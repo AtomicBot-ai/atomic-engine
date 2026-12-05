@@ -28,6 +28,35 @@ multiple GPUs are outside this port.
 
 ## Automatic CUDA settings
 
+The default CUDA build of `strata-poly` includes a Qwen4 35B stream mixer and
+sparse attention reader. Other models keep their existing kernels. A build
+configured with `STRATA_GEOMETRY=q4_lite` already has both kernels and reuses them.
+
+The worker reads `general.architecture` from the GGUF. For `qwen4exp` it
+checks the layer count, widths, attention heads and other dimensions before
+serving. Qwen3.8 Flash-Next shares that architecture name but has different
+dimensions and still uses `strata`. Renaming the file does not change dispatch.
+On Qwen4 the CUDA startup log reports the model and main build geometries.
+The faster kernels can change rounding and the generated text.
+
+### Checking a CUDA package on a GPU
+
+Compare the executable from the unpacked archive with a known Qwen4 35B
+`q4_lite` build. Use the same AD-IQ2_XS file and a text file of prompt token IDs.
+Use a fresh output directory for each comparison.
+
+```sh
+python tools/bench/poly_cuda_compare.py REFERENCE UNPACKED_WORKER MODEL.gguf IDS.txt results --qwen4-iq2
+```
+
+This checks the CUDA switches, draft activity and output IDs. It reports median
+decode speed after one warmup. Inspect the timings on the same idle GPU.
+Include a prompt longer than 2,052 tokens to exercise sparse attention.
+For another model, omit `--qwen4-iq2` and use the previous general build as
+the reference. The output directory contains both logs and per-request IDs.
+
+### CUDA placement and drafting
+
 For any supported Qwen4-35B-A3B GGUF on one CUDA device, start the native worker with
 
 ```powershell
@@ -466,7 +495,7 @@ It also compares all three packed activation buffers with the native quantizer.
   position 2052. Set `STRATA_POLY_QWEN4_CUDA_SPARSE=0` for the old fallback. Host PLE and ring KV attention stay outside replay.
   `--no-graphs` disables both replay switches.
 * `STRATA_POLY_QWEN4_CUDA_MIX=1` uses Strata's fused stream mixer for compatible
-  Q8 projections on one or two rows in a q4_lite build. It reads the GGUF blocks
+  Q8 projections on one or two rows. It reads the GGUF blocks
   directly. This changes arithmetic. On IQ3 the first 67 output IDs matched
   the original replay run, then the replies differed. On IQ2 the Q5_K projections
   instead share one quantization of their input. All 128 IQ2 IDs matched on this prompt.

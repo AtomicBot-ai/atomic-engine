@@ -2,24 +2,11 @@
 // Matches Qwen4-35B-A3B (40 trunk layers, excluding the optional embedded draft).
 #pragma once
 
+#include "strata/core/q4_lite_shape.hpp"
+
 namespace strata::core {
 
 inline constexpr const char* kGeometryName = "q4_lite";
-inline constexpr ModelGeometry kCompiledGeometry = [] {
-    ModelGeometry g;
-    g.n_embd = 2048;
-    g.n_layers = 40;
-    g.n_head = 16;
-    g.n_head_kv = 2;
-    g.ssm_v_heads = 32;
-    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_state_size * g.ssm_v_heads;
-    g.ssm_value_dim = g.ssm_state_size * g.ssm_v_heads;
-    g.hc_lr = 256;
-    g.n_expert = 256;
-    g.n_expert_used = 8;
-    g.n_ff = 512;
-    g.n_ff_shexp = 512;
-    return g;
-}();
+inline constexpr ModelGeometry kCompiledGeometry = kQwen4Geometry;
 
 }  // namespace strata::core

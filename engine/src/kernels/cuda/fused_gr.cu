@@ -37,20 +37,27 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
                         unsigned long long* sb = nullptr, int si = 0);
 }  // namespace strata::kernels
 
+#ifdef STRATA_QWEN4_KERNELS
+#include "strata/kernels/qwen4_cuda.hpp"
+namespace strata::kernels::qwen4 {
+int fused_gr_variant();
+static constexpr auto geometry = core::kQwen4Geometry;
+#else
 namespace strata::kernels {
+static constexpr auto geometry = core::kCompiledGeometry;
+#endif
 namespace {
 
-constexpr int N = strata::core::kCompiledGeometry.n_embd;         // 2560 in Flash-Next
-constexpr int HC = strata::core::kCompiledGeometry.hc;           // streams
+constexpr int N = geometry.n_embd;         // 2560 in Flash-Next
+constexpr int HC = geometry.hc;           // streams
 constexpr int D = N * HC;       // 10240
-constexpr int LR = strata::core::kCompiledGeometry.hc_lr;         // 320
+constexpr int LR = geometry.hc_lr;         // 320
 // the latency-hidden norm/up (gr_norm_fast_kernel / gr_up_fast_kernel, STRATA_GR_FAST): gfx906's, built for CUDA too
 #if defined(STRATA_HIP_GFX906) || !defined(__HIPCC__)
 #define STRATA_GR_FAST_BUILD 1
 #else
 #define STRATA_GR_FAST_BUILD 0
 #endif
-static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc && LR == strata::core::kCompiledGeometry.hc_lr, "fused_gr is compiled for core/geometry.hpp");
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows; one more for the inject rows
@@ -4691,7 +4698,8 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4], int* v70 = nullpt
                 m.T = T;
                 launch_multi(m, v - 3, st, nullptr, 0, true);
             }
-            if (T == 1) fused_gr_read(a[3][0], st);
+            // Suppress argument-dependent lookup of the other geometry's overload.
+            if (T == 1) (fused_gr_read)(a[3][0], st);
             if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
                 why[0] = "a kernel of the check failed";
                 ok = false;
@@ -4810,6 +4818,7 @@ void fused_gr_check() {
 }
 
 
+#ifndef STRATA_QWEN4_KERNELS
 namespace {
 __global__ void hc_q8_bf16_kernel(const int8_t* __restrict__ q, const float* __restrict__ sc, uint16_t* __restrict__ out,
                                   long long n) {
@@ -5318,7 +5327,5 @@ void fused_gr_persist_init() {}
 bool fused_gr_read_persist(const FusedGrArgs*, int, void*) { return false; }
 #endif
 
-}  // namespace strata::kernels
-
-
-
+#endif  // !STRATA_QWEN4_KERNELS
+}  // kernel namespace

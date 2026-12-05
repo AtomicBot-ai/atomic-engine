@@ -17,13 +17,20 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef STRATA_QWEN4_KERNELS
+#include "strata/kernels/qwen4_cuda.hpp"
+namespace strata::kernels::qwen4 {
+static constexpr auto geometry = core::kQwen4Geometry;
+#else
 namespace strata::kernels {
+static constexpr auto geometry = core::kCompiledGeometry;
+#endif
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;   // query heads per KV head (12 for Flash-Next; 1..16, a multiple of 4)
+constexpr int G = geometry.n_head / geometry.n_head_kv;   // query heads per KV head (12 for Flash-Next; 1..16, a multiple of 4)
 static_assert(G % 4 == 0 && G <= 16, "qsa_decode_attn: query heads per KV head must be 4, 8, 12 or 16 (float4 probability rows, the 16-lane score reduce)");
-static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_decode_attn is compiled for core/geometry.hpp");
+static_assert(HD == geometry.head_dim, "qsa_decode_attn is compiled for core/geometry.hpp");
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -1147,6 +1154,9 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
 }
 
+// Poly needs only the batch entry point. Scratch sizing is shared and uses
+// the supplied head count, with the same chunk size and head dimension.
+#ifndef STRATA_QWEN4_KERNELS
 bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
@@ -1388,4 +1398,5 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
     }
 }
 
-}  // namespace strata::kernels
+#endif  // !STRATA_QWEN4_KERNELS
+}  // kernel namespace

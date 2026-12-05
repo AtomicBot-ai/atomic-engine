@@ -11,10 +11,15 @@
 #include "strata/quant/types.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-#include "strata/kernels/fused_gr.hpp"
+#include "strata/core/layout.hpp"
+#include "strata/kernels/qwen4_cuda.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/qsa_decode_attn.hpp"
+#ifdef STRATA_POLY_USE_MAIN_QWEN4_KERNELS
+namespace q4_cuda = strata::kernels;
+#else
+namespace q4_cuda = strata::kernels::qwen4;
+#endif
 #endif
 #include <cstring>
 #include <cstdlib>
@@ -92,7 +97,7 @@ void Qwen4::load_geometry() {
     opt_.graphs = false;
 #else
     const auto* down = gg_->find("blk.0.hc_attn_down.weight");
-    const bool compatible = kernels::fused_gr_supported(E, 4, 256);
+    const bool compatible = q4_cuda::fused_gr_supported(E, 4, 256);
     const bool q5_mix = compatible && down && down->type == uint32_t(quant::Type::Q5_K);
     const bool fast = compatible && down && (q5_mix || down->type == q8);
     // Native kernels cache environment switches process-wide. Leave multi-model
@@ -131,7 +136,7 @@ void Qwen4::load_geometry() {
     group_pairs_ = enabled("STRATA_POLY_QWEN4_CUDA_GROUP");
     pass_replay_ = cuda_attention_ && enabled(opt_.draft ? "STRATA_POLY_QWEN4_CUDA_MTP" : "STRATA_POLY_QWEN4_CUDA_PASS");
     fuse_quant_ = cuda_mix_ && enabled("STRATA_POLY_QWEN4_CUDA_QFUSE") && (!opt_.draft || pass_replay_);
-    if (opt_.draft && pass_replay_ && q5_mix && expand_mix_) kernels::fused_gr_check();
+    if (opt_.draft && pass_replay_ && q5_mix && expand_mix_) q4_cuda::fused_gr_check();
     std::fprintf(stderr, "Qwen4 CUDA: graphs=%d attention=%d pass=%d mix=%d q5_bf16=%d qfuse=%d group=%d\n",
                  int(opt_.graphs), cuda_attention_, pass_replay_, cuda_mix_, q5_mix && expand_mix_, fuse_quant_, group_pairs_);
 #endif
@@ -149,6 +154,9 @@ void Qwen4::load_geometry() {
         throw std::runtime_error("strata-poly requires Qwen4-35B-A3B geometry");
     if (shape_i("attention.indexer.head_count") != 4 || shape_i("attention.indexer.key_length") != 128)
         throw std::runtime_error("invalid Qwen4 indexer dimensions");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    std::fprintf(stderr, "Qwen4 CUDA: model geometry q4_lite, main build geometry %s\n", core::kGeometryName);
+#endif
     auto read = [&](const char* key, auto& out) {
         const auto* v = meta_in(*gg_, key);
         if (!v || v->items.size() != std::size(out))
@@ -438,7 +446,7 @@ bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
     const bool packed = m.down.type == q8;
     if (cuda_mix_ && n <= 2 && (packed || m.down.type == uint32_t(quant::Type::BF16)) &&
         m.up.type == m.down.type && (!m.inject.p || m.inject.type == m.down.type) && m.down.scale == 1 && m.up.scale == 1 &&
-        m.inject.scale == 1 && kernels::fused_gr_supported(E, 4, 256)) {
+        m.inject.scale == 1 && q4_cuda::fused_gr_supported(E, 4, 256)) {
         kernels::FusedGrArgs args[2]{};
         for (int i = 0; i < n; ++i) {
             auto& a = args[i];
@@ -464,7 +472,7 @@ bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
                 a.q8_mixed = static_cast<uint8_t*>(xq_) + i * kernels::native_q8_1_bytes(E);
             }
         }
-        return kernels::fused_gr_read_multi(args, n, norm_, st_);
+        return q4_cuda::fused_gr_read_multi(args, n, norm_, st_, nullptr, 0);
     }
 #endif
     q4_run(st_, 4 * n, {{r, fp(m.norm), norm_}, Q4Op::StreamNorm, n});
@@ -913,7 +921,7 @@ void Qwen4::alloc_caches() {
     history_ = static_cast<float*>(hmalloc((2 + 2 * (E + 2)) * sizeof(float), "Qwen4 history and PLE pair"));
     // One cell per page maps Strata's reader directly onto Poly's [cell,head,dim]
     // buffers. Reuse score_ for split attention, including after cache resizing.
-    const auto shape = kernels::qsa_real_shapes();
+    const auto shape = core::qsa_shapes(core::kQwen4Geometry);
     const char* sparse = std::getenv("STRATA_POLY_QWEN4_CUDA_SPARSE");
     if (cuda_attention_ && (!sparse || std::strcmp(sparse, "0")) && opt_.max_context > 2052 &&
         !kv_ring() && !codes_read() && shape.n_head == 16 && shape.n_head_kv == 2 && shape.head_dim == 256) {
@@ -1048,7 +1056,7 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
         int m = std::min(n - at, batch);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         if (sparse_batch_) {
-            auto shape = kernels::qsa_real_shapes();
+            auto shape = core::qsa_shapes(core::kQwen4Geometry);
             shape.page_size = 1;
             kernels::QsaAttnPools kv{};
             kv.k_pool = reinterpret_cast<const uint16_t*>(b.keys);
@@ -1057,7 +1065,7 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
             // Recorded calls have at most two rows, so the live base needs no tile offset.
             q4_cells(st_, selection_ + size_t(at) * pools, pools, position ? at_ : nullptr,
                      pos + at, m, cells_, steps_);
-            kernels::qsa_decode_attn_batch(q_ + at * 4096, kv, cells_, steps_, 2052, shape,
+            q4_cuda::qsa_decode_attn_batch(q_ + at * 4096, kv, cells_, steps_, 2052, shape,
                                           score_, att_ + at * 4096, m, st_);
             continue;
         }

@@ -160,10 +160,11 @@ that supports your GPU and host compiler. On Windows install Visual Studio
 2022 Build Tools with Desktop development with C++ and open an **x64
 Developer PowerShell**. On Linux use a CUDA-compatible C++ compiler.
 
-From the repository root, build for the GPU in this machine.
+From the repository root, build for the GPU in this machine. The default CUDA
+build of `strata-poly` includes the Qwen4 35B kernels alongside the other models.
 
 ```sh
-cmake -S engine -B build/qwen4-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native -DSTRATA_ENABLE_CUDA=ON -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_POLY=ON
+cmake -S engine -B build/qwen4-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_POLY=ON
 cmake --build build/qwen4-cuda --target strata-poly -j 4
 ```
 
