@@ -173,23 +173,23 @@ Our focus is sustained throughput, TTFT and memory behavior on real consumer har
 
 The catalog also includes IQ4_XS, Q4_K_M, Q5_K_M, Q6_K and Q8_0. Their presence in the catalog is not proof of equivalent runtime validation. Qwen4 support through the `qwen4-poly` family is currently **experimental, text-only, single-device CUDA or Metal, and one request at a time**. External draft models, HIP and multiple GPUs are outside this Qwen4 port. See the [model guide](docs/models/qwen4.md) and [engine notes](docs/QWEN4_POLY.md).
 
-### Additional model families
+### Model coverage by backend
 
-The inherited runtime contains other model integrations. Their availability and hardware requirements vary; the linked documentation retains upstream compatibility information and benchmark results, not independent Atomic Engine validation.
+Atomic Engine r3 packages the native `strata-poly` worker for Apple Silicon Metal and NVIDIA CUDA 13 on Windows and Linux. The CUDA build includes the general model kernels and the Qwen4 35B kernels. The table links the model guides and the available Metal evidence. Measurements refer to the hardware, weights and revision in each report.
 
-| Model family | Reference |
+| Model | Apple Silicon Metal evidence |
 | --- | --- |
-| Qwen3.6-35B-A3B | [Guide](docs/models/qwen36.md) |
-| Qwen3.8-Flash-Next | [Guide](docs/models/qwen38.md) |
-| LFM2.5-24B-A2B | [Guide](docs/models/lfm25.md) |
-| Inkling 2 Mini | [Guide](docs/models/inkling.md) |
-| Gemma 4 26B-A4B | [Guide](docs/models/gemma4.md) |
-| Ornith 1.5 / Tiel Coder | [Ornith](docs/models/ornith.md) · [Tiel](docs/models/tiel.md) |
-| Flint 40B-A2.5B / Clover-35B-A3B | [Flint](docs/models/flint.md) · [Clover](docs/models/clover.md) |
-| Groot 19B-A3B / MiniCPM-V 4.7 | [Groot](docs/models/groot.md) · [MiniCPM-V](docs/models/minicpmv.md) |
-| Kolibri 1 | [Guide](docs/models/kolibri.md) |
-| GLM 5.3 Flash / DeepSeek V4 Flash | [GLM](docs/models/glm.md) · [DeepSeek](docs/models/deepseek.md) |
-| Hy4-Flash | [Upstream model support](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) |
+| [Qwen4-35B-A3B](docs/models/qwen4.md) | AtomicChat AD-IQ3_S on M4 Max 48 GB. [Measurements](#qwen4-35b-a3b--apple-silicon-metal) |
+| [Qwen3.6-35B-A3B](docs/models/qwen36.md) | UD-Q2_K_XL on M5 Ultra. [Prompt and decode measurements](docs/MAC.md#model-coverage) |
+| [LFM2.5-24B-A2B](docs/models/lfm25.md) | UD-Q3_K_XL on M5 Ultra. [Real-weight smoke test](docs/MAC.md#lfm25-real-weight-smoke-test) |
+| [Inkling 2 Mini](docs/models/inkling.md) | UD-Q3_K_XL on M5 Ultra 256 GB with and without a DSpark draft. [Results](docs/models/inkling.md) |
+| [GLM 5.3 Flash](docs/models/glm.md), [DeepSeek V4 Flash](docs/models/deepseek.md) | Listed in the Metal installer. Full-weight Mac validation is pending. |
+| [Ornith 1.5 35B-A3B](docs/models/ornith.md), [Tiel Coder 35B-A3B](docs/models/tiel.md) | Listed in the Metal installer. Full-weight Mac validation is pending. |
+| [Gemma 4 26B-A4B](docs/models/gemma4.md), [MiniCPM-V 4.7 35B-A3B](docs/models/minicpmv.md) | Metal includes image projector support. Full-weight Mac validation is pending. |
+
+The native catalog also includes [Flint 40B-A2.5B](docs/models/flint.md), [Clover-35B-A3B-Preview](docs/models/clover.md), [Groot 19B-A3B 261023](docs/models/groot.md), [Kolibri 1](docs/models/kolibri.md) and [Ornith 1.5 122B](docs/ORNITH.md). Consult each guide for its GGUFs, hardware requirements and validation. The separate upstream workers serve [Qwen3.8-Flash-Next](docs/models/qwen38.md) and [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18).
+
+Atomic Chat's Hub lists the documented native models for discovery. Its **Run with Atomic Engine** action is available for three AtomicChat Qwen4 files and two Qwen4 Uncensored files (AD-IQ2_XS and AD-IQ3_S) in r3. The [Atomic Chat manifest](https://github.com/AtomicBot-ai/atomic-chat-conf/blob/main/backends/atomic-engine-manifest.json) specifies the files for each platform.
 
 <a id="how-much-ram-it-keeps"></a>
 
