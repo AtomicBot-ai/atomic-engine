@@ -29,6 +29,9 @@ env:
   CMAKE_CUDA_COMPILER_LAUNCHER: sccache
   CMAKE_OBJCXX_COMPILER_LAUNCHER: sccache
   SCCACHE_GHA_ENABLED: 'on'
+  # Keep the general kernels. CUDA 13 also links the Qwen4 specializations
+  # into strata-poly. atomic_release.py checks the unpacked worker.
+  STRATA_CMAKE_EXTRA: '-DSTRATA_GEOMETRY=flash_next -DSTRATA_GEOMETRY_FILE='
 
 jobs:
   source:

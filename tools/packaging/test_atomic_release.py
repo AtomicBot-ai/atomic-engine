@@ -10,6 +10,14 @@ from pathlib import Path
 import atomic_release as release
 
 
+# Representative nvcc registration names. The compiler hash varies by build.
+CUDA_ENTRIES = (
+    b"_ZN6strata7kernels51_GLOBAL__N__abc17attn_chunk_kernelILi0E",
+    b"_ZN6strata7kernels5qwen450_GLOBAL__N__def17gr_down_v3_kernelILi1E",
+    b"_ZN6strata7kernels5qwen457_GLOBAL__N__ghi17attn_chunk_kernelILi0E",
+)
+
+
 class AtomicReleaseTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -21,7 +29,7 @@ class AtomicReleaseTests(unittest.TestCase):
         self.revision = "a" * 40
         self.version = release.project_version(release.engine.REPO / "engine")
 
-    def component(self, target):
+    def component(self, target, entries=CUDA_ENTRIES):
         platform, variant = target.rsplit("-", 1)
         files = []
         for name in release.programs(target):
@@ -35,6 +43,8 @@ class AtomicReleaseTests(unittest.TestCase):
                 header = bytearray(64)
                 header[:6] = b"\x7fELF\x02\x01"
                 header[18] = 62
+            if name.startswith("strata-poly") and variant == "cuda13":
+                header.extend(b"\0".join(entries) + b"\0")
             path.write_bytes(header)
             path.chmod(0o755)
             files.append(
@@ -91,6 +101,18 @@ class AtomicReleaseTests(unittest.TestCase):
         (self.src / "extra").touch()
         with self.assertRaisesRegex(ValueError, "component files"):
             release.verify(self.src, "linux-x86_64-cuda12")
+
+    def test_cuda13_rejects_missing_specializations_on_both_platforms(self):
+        for platform in ("windows", "linux"):
+            for i, label in enumerate(("general attention", "Qwen4 fused mixer", "Qwen4 sparse attention")):
+                with self.subTest(platform=platform, missing=label):
+                    folder = self.root / f"{platform}-{i}"
+                    folder.mkdir()
+                    self.src = folder
+                    target = platform + "-x86_64-cuda13"
+                    self.component(target, CUDA_ENTRIES[:i] + CUDA_ENTRIES[i + 1:])
+                    with self.assertRaisesRegex(ValueError, label):
+                        release.pack(folder, target, self.out, self.revision)
 
     def test_release_channel_matches_engine_version(self):
         prefix = f"atomic-v{self.version}-"

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import mmap
 import re
 import shutil
 import struct
@@ -54,6 +55,30 @@ def check_arch(path, platform):
     require(ok, f"Wrong executable architecture: {path}")
 
 
+def check_poly_cuda_kernels(path):
+    """Check nvcc device entry names retained for CUDA registration in PE and ELF.
+
+    The anonymous namespace contains a compiler-generated hash. Match the
+    enclosing namespace and kernel name on the same symbol, ignoring that hash.
+    A plain q4_lite build lacks the separate Qwen4 namespace. Older general
+    builds have only the original attention implementation.
+    """
+    prefix = rb"_ZN6strata7kernels"
+    qwen = prefix + rb"5qwen4"
+    entries = (
+        ("general attention", prefix + rb"(?!5qwen4)", rb"17attn_chunk_kernel"),
+        ("Qwen4 fused mixer", qwen, rb"17gr_down_v3_kernel"),
+        ("Qwen4 sparse attention", qwen, rb"17attn_chunk_kernel"),
+    )
+    with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        missing = [
+            label for label, namespace, kernel in entries
+            if not re.search(namespace + rb"[a-zA-Z0-9_]*" + kernel + rb"I", image)
+        ]
+    require(not missing, f"{path.name} lacks CUDA kernels: {', '.join(missing)}")
+    print(f"{path.name} contains general attention and both Qwen4 CUDA specializations")
+
+
 def verify(folder, target):
     component = engine.ec.read_manifest(folder)
     engine.ec.verify(component, full=True)
@@ -76,6 +101,8 @@ def verify(folder, target):
                 (folder / name).stat().st_mode & 0o111,
                 f"Missing executable mode: {name}",
             )
+    if target in ("windows-x86_64-cuda13", "linux-x86_64-cuda13"):
+        check_poly_cuda_kernels(folder / ("strata-poly.exe" if target.startswith("windows") else "strata-poly"))
     missing = binary_deps.uncovered(folder)
     require(not missing, f"Unbundled runtime libraries: {missing}")
     if component.backend == "metal":

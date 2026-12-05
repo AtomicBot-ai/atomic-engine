@@ -100,6 +100,11 @@ The Terminal bundles a private Python and its dependencies for `windows-x86_64`,
 In AtomicBot-ai/atomic-engine, pull requests that touch engine builds produce five downloadable native engine archives in
 the **Atomic engine archives** workflow. Each includes the engine, picture reader and runtime dependencies. The Mac Metal
 and CUDA 13 archives also include `strata-poly`. The two CUDA 12 archives contain the original `strata` engine and cover older NVIDIA cards.
+The CUDA 13 build keeps the default `flash_next` geometry. On Windows and Linux the packer checks
+the CUDA entry names in `strata-poly` for general attention, the Qwen4 stream mixer and Qwen4 sparse attention.
+A missing entry fails packaging. The check runs again on the unpacked archive, including after Windows signing.
+It needs no GPU or model. It checks which kernels were linked. Runtime selection and speed still depend on the model and GPU.
+
 Linux x86_64 uses a glibc 2.35 baseline. Set the library search path to the unpacked engine directory when launching it on Linux.
 Model weights and Terminal are separate downloads.
 
