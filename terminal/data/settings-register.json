@@ -35257,6 +35257,308 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_AUTO",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 37,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:75"
+   ],
+   "status": "rollback",
+   "owner": "",
+   "note": "Set to 0 to disable the Qwen4 automatic CUDA policy.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_CUDA_MIX",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 133,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:436",
+    "docs/QWEN4_POLY.md:497",
+    "docs/QWEN4_POLY.md:502"
+   ],
+   "status": "research",
+   "owner": "",
+   "note": "Select the CUDA stream mixer with 1 or request compatible Q5_K mixer expansion with bf16.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_CUDA_SPARSE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 925,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:495"
+   ],
+   "status": "rollback",
+   "owner": "",
+   "note": "Set to 0 to disable the live sparse attention path on CUDA.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_METAL_PIECES",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 89,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:829"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Set to 1 for incremental Metal expert buffers in balanced mode. The Metal fast preset enables these buffers.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_PARALLEL_PLE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 143,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:93",
+    "docs/QWEN4_POLY.md:133"
+   ],
+   "status": "default",
+   "owner": "",
+   "note": "The automatic CUDA policy reads independent PLE rows in parallel. Set to 0 to use serial reads.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_POOL_REPLAY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4749,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:95",
+    "docs/QWEN4_POLY.md:134"
+   ],
+   "status": "default",
+   "owner": "",
+   "note": "The automatic CUDA policy permits replay with a bounded expert pool when the worker supports it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_SPIN",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 92,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:737",
+    "docs/QWEN4_POLY.md:753",
+    "docs/QWEN4_POLY.md:763",
+    "docs/QWEN4_POLY.md:803",
+    "docs/QWEN4_POLY.md:806",
+    "docs/QWEN4_POLY.md:830"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Set to 1 to poll Metal decode completion with Metal optimization enabled. The Metal fast preset enables polling.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_TRACE",
+   "backends": [
+    "cuda",
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 88,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 908,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4977,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 11701,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:308",
+    "docs/QWEN4_POLY.md:535",
+    "docs/QWEN4_POLY.md:997"
+   ],
+   "status": "research",
+   "owner": "",
+   "note": "Presence enables diagnostic logging of Qwen4 scheduling and batching.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_TRIM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4754,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:101",
+    "docs/QWEN4_POLY.md:250"
+   ],
+   "status": "default",
+   "owner": "",
+   "note": "On Windows CUDA, trim ranked slots during bounded pool replay under the automatic policy.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_RECORD_DROP",
    "backends": [
     "cuda-hip"

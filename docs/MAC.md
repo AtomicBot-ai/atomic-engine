@@ -25,6 +25,10 @@ Pictures are on by default ([Limits](#limits-this-version)). The NVIDIA, AMD and
 The Mac installer and `setup.sh` read every family and quantization from the shared `setup.py` catalog.
 The added choices are experimental until tested with their actual weights. The existing Qwen defaults stay the same.
 
+Atomic Engine also provides `qwen4-poly` for Qwen4-35B-A3B. See the [M4 Max measurements](QWEN4_POLY.md#metal-prompt-and-decode-changes-after-0ff479204) for its AtomicChat GGUFs.
+
+On an M4 Pro with 24 GB of unified memory, Core 0.24.16 and the published r3 Metal worker ran the pinned AtomicChat Qwen4 Uncensored AD-IQ2_XS GGUF with embedded MTP and a 16,384-token context allocation. It answered a short arithmetic prompt with thinking off and on and emitted a tool call that Core parsed with the requested argument.
+
 These families use native Metal `strata-poly`:
 
 | `--family` | Model family |
@@ -52,11 +56,12 @@ and build dependencies are separate. Files retain the shared installer's filenam
 `--family` selects the smaller engine; a setup without it keeps the existing Qwen3.8 choice and defaults.
 Within a smaller family, the default is its smallest download; `--model` keeps an explicit choice. Inkling 2 Mini
 takes UD-Q3_K_XL from 32 GB of unified memory and UD-Q2_K_XL below that (UD-Q4_K_XL has not been measured on a Mac),
-and reads pictures on the CPU: its picture tower has no Metal kernels.
+and can read pictures through the separate `strata-vision` worker in a source installation. The [Inkling guide](models/inkling.md) covers Metal and CPU image encoding. The Atomic Engine r3 archive contains the `strata-poly` worker only.
 
 This is **experimental**. LFM2.5 UD-Q3_K_XL has passed the real-weight smoke test below, and it and Qwen3.6
-UD-Q2_K_XL have answered prompts up to 7,000 tokens on an M5 Ultra; the other families and quantizations have not
-been tested with full weights on Metal. There is no broad model-quality evaluation.
+UD-Q2_K_XL have answered prompts up to 7,000 tokens on an M5 Ultra. Inkling 2 Mini has separate
+[real-weight M5 Ultra measurements](models/inkling.md). Full-weight Metal validation is pending for GLM,
+DeepSeek, Ornith 35B, Gemma 4, Tiel and MiniCPM-V. There is no broad model-quality evaluation.
 The measured Qwen3.8 numbers elsewhere on this page do not describe these families. The default smaller-model
 context is 8,192 tokens.
 
