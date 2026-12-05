@@ -2,13 +2,11 @@
 set -euo pipefail
 folder=$1
 verify() {
-  local file details
-  for file in "$folder/strata" "$folder/strata-poly" "$folder/strata-vision"; do
-    codesign --verify --strict "$file"
-    details=$(codesign --display --verbose=4 "$file" 2>&1)
-    grep -Fxq "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details"
-    grep -q '^Authority=Developer ID Application:' <<<"$details"
-  done
+  local file="$folder/strata-poly" details
+  codesign --verify --strict "$file"
+  details=$(codesign --display --verbose=4 "$file" 2>&1)
+  grep -Fxq "TeamIdentifier=$APPLE_TEAM_ID" <<<"$details"
+  grep -q '^Authority=Developer ID Application:' <<<"$details"
 }
 if [[ ${2:-} == --verify ]]; then verify; exit 0; fi
 umask 077
@@ -24,7 +22,5 @@ security import "$p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/b
 security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
 identity=$(security find-identity -v -p codesigning "$keychain" | awk -v team="($APPLE_TEAM_ID)" '/Developer ID Application:/ && index($0,team) {print $2}')
 [[ "$identity" =~ ^[0-9A-Fa-f]{40}$ ]]
-for name in strata strata-poly strata-vision; do
-  codesign --force --keychain "$keychain" --sign "$identity" --timestamp --options runtime "$folder/$name"
-done
+codesign --force --keychain "$keychain" --sign "$identity" --timestamp --options runtime "$folder/strata-poly"
 verify

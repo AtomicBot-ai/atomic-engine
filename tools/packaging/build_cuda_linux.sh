@@ -45,8 +45,15 @@ cmake -G Ninja -S engine -B "$build" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_
     "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $ggml ${STRATA_CMAKE_EXTRA:-} $shape_cmake
 # (llama.cpp's MMQ and strata_kq left the tree in 0.2.16; MMQ comparison builds come from the v0.2.15 tag)
 . "$repo/tools/packaging/engine_targets.sh"
-targets=$(engine_targets cmake "$build")
-if [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then targets="$targets strata-poly"; fi
+entry=strata
+if [ "${STRATA_POLY_ONLY:-0}" = 1 ]; then
+  entry=strata-poly
+  targets=$entry
+  BUILD_VISION=0
+else
+  targets=$(engine_targets cmake "$build")
+  if [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then targets="$targets strata-poly"; fi
+fi
 jobs=${BUILD_JOBS:-$(nproc)}
 # shellcheck disable=SC2086
 cmake --build "$build" --target $targets -j "$jobs"
@@ -64,26 +71,26 @@ fi
 ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/\1/p' engine/CMakeLists.txt | head -1)
 stage=$(mktemp -d "${TMPDIR:-/tmp}/strata-engine-stage.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-cp "$build/strata" "$stage/"
+cp "$build/$entry" "$stage/"
 [ -f "$build/libstrata_kq.so" ] && cp "$build/libstrata_kq.so" "$stage/"
 vision_json=""
-if [ -f "$vision_dir/bin/strata-vision" ]; then
+if [ "${BUILD_VISION:-1}" = 1 ] && [ -f "$vision_dir/bin/strata-vision" ]; then
   cp "$vision_dir/bin/strata-vision" "$stage/"
   vision_json=", \"vision_archs\": \"$archs\""        # package_engine.py refuses a reader whose archs do not cover the engine's
 fi
 echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_cuda_linux.sh\", \"archs\": \"$archs\", \"cuda\": \"$cudafull\", \"portable\": true$vision_json}" > "$stage/BUILD.json"
-set -- --binary "$build/strata"
-if [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then
+set -- --binary "$build/$entry"
+if [ "$entry" = strata ] && [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then
   cp "$build/strata-poly" "$stage/"
   set -- "$@" --binary "$build/strata-poly"
 fi
 if [ -f "$stage/strata-vision" ]; then set -- "$@" --binary "$stage/strata-vision"; fi
 "$py" tools/packaging/collect_libs.py "$@" --search /usr/local/cuda/lib64 --out "$stage" --also 'libcublasLt.so*'
-shape_check env LD_LIBRARY_PATH="$stage" "$stage/strata"
+if [ "$entry" = strata ]; then shape_check env LD_LIBRARY_PATH="$stage" "$stage/strata"; fi
 arch_args=""; for a in $(echo "$archs" | tr ';,' '  '); do arch_args="$arch_args --arch sm_$a"; done
 mkdir -p "$out"
 # shellcheck disable=SC2086
-"$py" tools/packaging/package_engine.py --src "$stage" --backend cuda --version "$ver" --out "$out" $arch_args --arch "compute_$last" \
+"$py" tools/packaging/package_engine.py --src "$stage" --entrypoint "$entry" --backend cuda --version "$ver" --out "$out" $arch_args --arch "compute_$last" \
     --min-driver nvidia=$mindriver --variant "$variant" --platform linux-x86_64 --build-id "release-${ver}-${variant}-${cudafull}" \
     --include 'licenses/*' --include strata-poly --include SYSTEM-LIBS.txt --include 'libstrata_kq*' $shape_pkg
 for d in "$out"/*/; do "$py" tools/packaging/package_engine.py --verify "$d"; "$py" tools/packaging/binary_deps.py "$d"; done

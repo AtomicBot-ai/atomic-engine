@@ -172,8 +172,9 @@ def main(argv: list[str]) -> int:
     cmake = shutil.which("cmake", path=env["PATH"]) or fail("cmake not found")
 
     run([cmake, *configure_args(ENGINE_SRC, build, variant, cuda, extra, os.environ.get("STRATA_GGML_DIR", ""), archs)], env)
-    targets = engine_targets(cmake, build, env)
-    include_poly = os.environ.get("STRATA_PACKAGE_POLY") == "1"
+    only_poly = os.environ.get("STRATA_POLY_ONLY") == "1"
+    targets = [] if only_poly else engine_targets(cmake, build, env)
+    include_poly = only_poly or os.environ.get("STRATA_PACKAGE_POLY") == "1"
     if include_poly:
         targets.append("strata-poly")
     print("engine targets: " + " ".join(targets), flush=True)
@@ -181,7 +182,7 @@ def main(argv: list[str]) -> int:
 
     stage = Path(tempfile.mkdtemp(prefix="strata-engine-stage-"))
     try:
-        for name in ("strata.exe", "strata_kq.dll"):
+        for name in (() if only_poly else ("strata.exe", "strata_kq.dll")):
             if (build / name).is_file():
                 shutil.copy2(build / name, stage / name)
             elif name in targets or name == "strata.exe":
@@ -189,17 +190,21 @@ def main(argv: list[str]) -> int:
         if include_poly:
             shutil.copy2(build / "strata-poly.exe", stage)
         (stage / "BUILD.json").write_text(json.dumps({"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
-                                                      "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0],
+                                                      "archs": list(archs), "ptx": True, "cuda": cu, "vision": None if only_poly else "gpu-cuda" + cu.split(".")[0],
                                                       "portable": True}, indent=1), encoding="utf-8")
-        venv = dict(env, VISION_BUILD_DIR=str(vision_dir), BUILD_JOBS=jobs, VISION_ARCHS=";".join(str(a) for a in archs))
-        run(["cmd", "/d", "/c", str(PACKAGING / "build_vision_windows.bat"), variant, str(stage)], venv)   # writes vision_archs
+        if not only_poly:
+            venv = dict(env, VISION_BUILD_DIR=str(vision_dir), BUILD_JOBS=jobs, VISION_ARCHS=";".join(str(a) for a in archs))
+            run(["cmd", "/d", "/c", str(PACKAGING / "build_vision_windows.bat"), variant, str(stage)], venv)   # writes vision_archs
         out.mkdir(parents=True, exist_ok=True)
         py = sys.executable
         cmd = [py, str(PACKAGING / "package_engine.py"), "--src", str(stage), "--backend", "cuda", "--version", version, "--out", str(out),
                *[x for a in archs for x in ("--arch", "sm_%d" % a)], "--arch", "compute_%d" % archs[-1], "--min-driver", "nvidia=" + mindriver,
-               "--variant", variant, "--platform", "windows-x86_64", "--build-id", "%s+cuda%s" % (commit[:12], cu),
-               "--include", "strata-vision.exe", "--include", "strata_kq.dll"]
-        if include_poly:
+               "--variant", variant, "--platform", "windows-x86_64", "--build-id", "%s+cuda%s" % (commit[:12], cu)]
+        if only_poly:
+            cmd.extend(["--entrypoint", "strata-poly.exe"])
+        else:
+            cmd.extend(["--include", "strata-vision.exe", "--include", "strata_kq.dll"])
+        if include_poly and not only_poly:
             cmd.extend(["--include", "strata-poly.exe"])
         run(cmd, env)
     finally:

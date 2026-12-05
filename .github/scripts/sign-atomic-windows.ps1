@@ -1,7 +1,7 @@
 param([Parameter(Mandatory)][string]$Folder, [switch]$VerifyOnly)
 $ErrorActionPreference = 'Stop'
 $files = @(Get-ChildItem -LiteralPath $Folder -File | Where-Object {
-    $_.Name -in 'strata.exe', 'strata-poly.exe', 'strata-vision.exe', 'strata_kq.dll'
+    $_.Name -eq 'strata-poly.exe'
 })
 if (!$files) { throw 'No project executables to sign' }
 $expected = az keyvault certificate show --vault-name $env:AZURE_KEY_VAULT --name $env:AZURE_CODESIGN_CERT --query x509ThumbprintHex -o tsv

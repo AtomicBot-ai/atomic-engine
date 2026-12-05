@@ -1,4 +1,5 @@
 #!/bin/bash
+# Atomic sets STRATA_POLY_ONLY=1 to build and package just strata-poly with its Metal resources.
 # Build the Qwen engine package for Apple Silicon (backend metal): `strata` + `strata-vision` + the Metal sources the engine compiles at start-up.
 # This is the repository's version of the release scripts' Mac stage (phaseA-tests/rel213/scripts/mac_rel213.sh, rel212/scripts/mac_rel212.sh), so a release
 # builds the Mac Qwen package from the tag itself.
@@ -58,13 +59,22 @@ export STRATA_COMMIT=${STRATA_COMMIT:-$BUILD_ID}
 export CMAKE_BUILD_PARALLEL_LEVEL=$JOBS
 
 poly=OFF
+entry=strata
+reader_args=()
+vision=metal
 targets=(strata)
-if [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then
+if [ "${STRATA_POLY_ONLY:-0}" = 1 ]; then
+  poly=ON
+  entry=strata-poly
+  targets=("$entry")
+  reader_args=(--no-picture-reader)
+  vision=off
+elif [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then
   poly=ON
   targets+=(strata-poly)
 fi
 if has engine; then
-  echo "== metal engine build (strata)"
+  echo "== metal engine build ($entry)"
   rm -rf "$BUILD"
   # shellcheck disable=SC2086
   nice -n 19 "$CMAKE" -S engine/metal -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NINJA" -DMETAL_CPP_DIR="$METAL_CPP_DIR" $GGML \
@@ -73,7 +83,7 @@ if has engine; then
   tail -3 "$WORK/metal-build.log"
 fi
 
-if has vision; then
+if has vision && [ "$entry" = strata ]; then
   echo "== strata-vision (Metal GPU reader + CPU fallback)"
   rm -rf "$WORK/vision-out"
   # shellcheck disable=SC2086
@@ -81,32 +91,32 @@ if has vision; then
 fi
 
 if has pkg; then
-  echo "== metal engine package (strata + strata-vision)"
+  echo "== metal engine package ($entry)"
   QUANT=engine/include/strata/quant/strata-quant-common.h
   [ -f "$QUANT" ] && grep -q "^#ifndef GGML_COMMON_DECL$" "$QUANT" || { echo "$QUANT is missing or is not the header text"; exit 1; }
   rm -rf "$STAGE"; mkdir -p "$STAGE/metal/kernels" "$STAGE/metal/engine-msl" "$STAGE/metal/data"
-  cp "$BUILD/strata" "$STAGE/"
+  cp "$BUILD/$entry" "$STAGE/"
   if [ "$poly" = ON ]; then
-    cp "$BUILD/strata-poly" "$STAGE/"
+    if [ "$entry" = strata ]; then cp "$BUILD/strata-poly" "$STAGE/"; fi
     cp engine/metal/src/poly/*.metal "$STAGE/metal/"
   fi
-  cp "$WORK/vision-out/strata-vision" "$STAGE/"                 # BEFORE package_engine.py: it takes strata-vision from --src
+  if [ "$entry" = strata ]; then cp "$WORK/vision-out/strata-vision" "$STAGE/"; fi                 # BEFORE package_engine.py: it takes strata-vision from --src
   cp engine/metal/kernels/*.metal "$STAGE/metal/kernels/"
   cp engine/metal/src/engine/msl/*.metal "$STAGE/metal/engine-msl/"
   cp "$QUANT" "$STAGE/metal/strata-quant-common.h"
   cp "$QUANT" "$STAGE/metal/ggml-common.h"                      # the old name, same text, for two releases
   cp terminal/data/expert-profile.bin terminal/data/draft_vocab.bin "$STAGE/metal/data/"
-  echo '{"version": "'"$VERSION"'", "source": "tools/packaging/mac/build_engine.sh '"$BUILD_ID"'", "backend": "metal", "kernels": "compiled at start from engine/metal/ beside the binary", "portable": true, "vision": "metal"}' > "$STAGE/BUILD.json"
+  echo '{"version": "'"$VERSION"'", "source": "tools/packaging/mac/build_engine.sh '"$BUILD_ID"'", "backend": "metal", "kernels": "compiled at start from engine/metal/ beside the binary", "portable": true, "vision": "'"$vision"'"}' > "$STAGE/BUILD.json"
   rm -rf "$OUT"; mkdir -p "$OUT"
-  python3 tools/packaging/package_engine.py --src "$STAGE" --backend metal --version "$VERSION" --out "$OUT" --arch apple-gpu --build-id "$BUILD_ID+metal" --platform macos-arm64 --tree
+  python3 tools/packaging/package_engine.py --src "$STAGE" --entrypoint "$entry" "${reader_args[@]}" --backend metal --version "$VERSION" --out "$OUT" --arch apple-gpu --build-id "$BUILD_ID+metal" --platform macos-arm64 --tree
   python3 tools/packaging/package_engine.py --verify "$PKG"
   python3 tools/packaging/binary_deps.py "$PKG"
   python3 tools/packaging/binary_deps.py --mac-min-os "$PKG"            # #4634: strata and strata-vision start on the app's minimum macOS
-  test -f "$PKG/strata-vision" || { echo "strata-vision is not in the Mac engine package"; exit 1; }
+  [ "$entry" != strata ] || test -f "$PKG/strata-vision" || { echo "strata-vision is not in the Mac engine package"; exit 1; }
   # the quant header must be the text in the package, under both names (a forwarder there would leave the Metal kernels without their block layouts)
   for n in strata-quant-common.h ggml-common.h; do
     cmp "$PKG/metal/$n" "$QUANT" || { echo "metal/$n in the package is not the header text"; exit 1; }
   done
-  "$PKG/strata" --version
+  if [ "$entry" = strata ]; then "$PKG/strata" --version; fi
   echo "== done: $PKG (unsigned)"
 fi

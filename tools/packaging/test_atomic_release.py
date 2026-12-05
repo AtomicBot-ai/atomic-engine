@@ -95,12 +95,26 @@ class AtomicReleaseTests(unittest.TestCase):
         )
 
     def test_refuse_wrong_matrix_and_extra_files(self):
-        self.component("linux-x86_64-cuda12")
+        self.component("linux-x86_64-cuda13")
         with self.assertRaises(ValueError):
-            release.verify(self.src, "linux-x86_64-cuda13")
+            release.verify(self.src, "linux-x86_64-cuda12")
         (self.src / "extra").touch()
         with self.assertRaisesRegex(ValueError, "component files"):
-            release.verify(self.src, "linux-x86_64-cuda12")
+            release.verify(self.src, "linux-x86_64-cuda13")
+
+    def test_atomic_catalog_and_legacy_executable(self):
+        self.assertEqual(release.TARGETS, {"macos-arm64-metal", "linux-x86_64-cuda13", "windows-x86_64-cuda13"})
+        target = "windows-x86_64-cuda13"
+        self.assertEqual(release.programs(target), ["strata-poly.exe"])
+        self.component(target)
+        manifest = self.src / "engine-component.json"
+        data = json.loads(manifest.read_text())
+        extra = self.src / "strata-vision.exe"
+        extra.write_bytes(b"legacy")
+        data["files"].append({"path": extra.name, "bytes": 6, "sha256": release.engine.sha256(extra)})
+        release.write_json(manifest, data)
+        with self.assertRaisesRegex(ValueError, "legacy executable"):
+            release.verify(self.src, target)
 
     def test_cuda13_rejects_missing_specializations_on_both_platforms(self):
         for platform in ("windows", "linux"):

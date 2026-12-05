@@ -1,4 +1,4 @@
-"""Pack, verify and index the five native engine archives used by Atomic."""
+"""Pack, verify and index the three native engine archives used by Atomic."""
 
 import argparse
 import json
@@ -15,9 +15,7 @@ from build_cuda_windows import project_version
 
 TARGETS = {
     "macos-arm64-metal",
-    "windows-x86_64-cuda12",
     "windows-x86_64-cuda13",
-    "linux-x86_64-cuda12",
     "linux-x86_64-cuda13",
 }
 
@@ -32,10 +30,8 @@ def write_json(path, data):
 
 
 def programs(target):
-    names = ["strata", "strata-vision"]
-    if not target.endswith("cuda12"):
-        names.append("strata-poly")
-    return [name + (".exe" if target.startswith("windows") else "") for name in names]
+    require(target in TARGETS, f"Unsupported Atomic target: {target}")
+    return ["strata-poly.exe" if target.startswith("windows") else "strata-poly"]
 
 
 def check_arch(path, platform):
@@ -94,6 +90,9 @@ def verify(folder, target):
     require(
         actual == listed | {engine.ec.MANIFEST}, "Unexpected or missing component files"
     )
+    require(component.entrypoint == programs(target)[0], "Expected strata-poly entrypoint")
+    require(not any(Path(f).name.lower() in {"strata", "strata.exe", "strata-vision", "strata-vision.exe"}
+                    for f in listed), "Unexpected legacy executable")
     for name in programs(target):
         check_arch(folder / name, component.platform)
         if component.platform != "windows-x86_64":
@@ -102,7 +101,7 @@ def verify(folder, target):
                 f"Missing executable mode: {name}",
             )
     if target in ("windows-x86_64-cuda13", "linux-x86_64-cuda13"):
-        check_poly_cuda_kernels(folder / ("strata-poly.exe" if target.startswith("windows") else "strata-poly"))
+        check_poly_cuda_kernels(component.exe)
     missing = binary_deps.uncovered(folder)
     require(not missing, f"Unbundled runtime libraries: {missing}")
     if component.backend == "metal":
@@ -161,7 +160,7 @@ def refresh(folder):
     data = json.loads(manifest.read_text(encoding="utf-8"))
     target = data["platform"] + "-" + (data.get("variant") or data["backend"])
     for row in data["files"]:
-        if row["path"] in programs(target) or row["path"] == "strata_kq.dll":
+        if row["path"] in programs(target):
             path = folder / row["path"]
             row.update(sha256=engine.sha256(path), bytes=path.stat().st_size)
     write_json(manifest, data)
@@ -200,7 +199,10 @@ def index(folder, tag, revision):
             and row["sha256"] == engine.sha256(asset),
             f"Invalid asset: {filename}",
         )
+        require(row["executable_paths"] == programs(target), f"Wrong executables for {target}")
         records.append(row)
+    archives = {p.name for pattern in ("*.zip", "*.tar.gz") for p in folder.glob(pattern)}
+    require(archives == {r["filename"] for r in records}, "Unexpected release archives")
     write_json(
         folder / "manifest.json",
         {"schema_version": 1, "tag": tag, "artifacts": records},

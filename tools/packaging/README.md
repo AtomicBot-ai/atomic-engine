@@ -97,9 +97,10 @@ The Terminal bundles a private Python and its dependencies for `windows-x86_64`,
 
 ## Atomic fork engine releases
 
-In AtomicBot-ai/atomic-engine, pull requests that touch engine builds produce five downloadable native engine archives in
-the **Atomic engine archives** workflow. Each includes the engine, picture reader and runtime dependencies. The Mac Metal
-and CUDA 13 archives also include `strata-poly`. The two CUDA 12 archives contain the original `strata` engine and cover older NVIDIA cards.
+In AtomicBot-ai/atomic-engine, pull requests that touch engine builds produce three downloadable archives in
+the **Atomic engine archives** workflow. Atomic Chat runs only `strata-poly`. Each archive includes that
+worker and its runtime files. macOS arm64 includes Metal sources. Windows and Linux x86_64 use CUDA 13.
+The old CUDA 12 archives had no Poly worker. Other packaging workflows keep their own engine targets.
 The CUDA 13 build keeps the default `flash_next` geometry. On Windows and Linux the packer checks
 the CUDA entry names in `strata-poly` for general attention, the Qwen4 stream mixer and Qwen4 sparse attention.
 A missing entry fails packaging. The check runs again on the unpacked archive, including after Windows signing.
@@ -117,7 +118,7 @@ For a stable release, `make release REV=N` creates a protected `atomic-v<engine 
 Each tag pins one commit. Reusing an existing tag fails. To retry the same draft, rerun its workflow in Actions.
 Only repository administrators can create these tags under this fork's release rules.
 
-Both channels create a draft before signing. Once all five archives are ready, the workflow uploads them with
+Both channels create a draft before signing. Once all three archives are ready, the workflow uploads them with
 `manifest.json` and `SHA256SUMS` and verifies the uploaded archives. Check that the **attach-assets** job passed
 before clicking **Publish release** in GitHub Releases. Preview drafts have the **Pre-release** flag. Stable drafts
 are ready to publish as regular releases.

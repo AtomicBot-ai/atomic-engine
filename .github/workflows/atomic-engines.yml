@@ -9,7 +9,6 @@ on:
       - '.github/scripts/*atomic*'
       - 'engine/**'
       - 'tools/packaging/**'
-      - 'terminal/tools/vision/**'
       - 'terminal/data/**'
       - 'terminal/strata_control/**'
   push:
@@ -22,12 +21,13 @@ concurrency:
   group: atomic-engines-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# CMake initializes these launchers in each fresh engine and vision build tree.
+# CMake initializes these launchers in each fresh engine build tree.
 env:
   CMAKE_C_COMPILER_LAUNCHER: sccache
   CMAKE_CXX_COMPILER_LAUNCHER: sccache
   CMAKE_CUDA_COMPILER_LAUNCHER: sccache
   CMAKE_OBJCXX_COMPILER_LAUNCHER: sccache
+  STRATA_POLY_ONLY: '1'
   SCCACHE_GHA_ENABLED: 'on'
   # Keep the general kernels. CUDA 13 also links the Qwen4 specializations
   # into strata-poly. atomic_release.py checks the unpacked worker.
@@ -84,7 +84,6 @@ jobs:
     needs: source
     runs-on: ${{ github.ref_type == 'tag' && vars.ATOMIC_MACOS_RELEASE_RUNNER || 'macos-26' }}
     env:
-      STRATA_PACKAGE_POLY: '1'
       MACOSX_DEPLOYMENT_TARGET: '15.0'
       VERSION: ${{ needs.source.outputs.version }}
     steps:
@@ -95,7 +94,7 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.20.1
-      - name: Build native engines and bundled Metal sources
+      - name: Build strata-poly and bundled Metal sources
         shell: bash
         run: |
           test "$(uname -m)" = arm64
@@ -118,23 +117,16 @@ jobs:
   windows:
     needs: source
     runs-on: windows-2022
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { variant: cuda12, cuda: '12.9.1', poly: '0' }
-          - { variant: cuda13, cuda: '13.0.2', poly: '1' }
     env:
-      STRATA_PACKAGE_POLY: ${{ matrix.poly }}
       BUILD_JOBS: '2'
       VERSION: ${{ needs.source.outputs.version }}
-      VARIANT: ${{ matrix.variant }}
+      VARIANT: cuda13
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Install verified NVIDIA toolkit components
-        run: ./.github/scripts/install-atomic-cuda.ps1 -Version '${{ matrix.cuda }}'
+        run: ./.github/scripts/install-atomic-cuda.ps1 -Version '13.0.2'
       - name: Set up compiler cache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -143,12 +135,12 @@ jobs:
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
-          set "SCCACHE_GHA_VERSION=atomic-%RUNNER_OS%-%RUNNER_ARCH%-msvc-%VCToolsVersion%-sdk-%WindowsSDKVersion:\=%-cuda-${{ matrix.cuda }}"
+          set "SCCACHE_GHA_VERSION=atomic-%RUNNER_OS%-%RUNNER_ARCH%-msvc-%VCToolsVersion%-sdk-%WindowsSDKVersion:\=%-cuda-13.0.2"
           python tools\packaging\build_cuda_windows.py %VARIANT% || exit /b 1
           python tools\packaging\atomic_release.py pack "out-engine-win-%VARIANT%\%VERSION%-windows-x86_64-cuda-%VARIANT%" windows-x86_64-%VARIANT% dist %GITHUB_SHA%
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: build-windows-x86_64-${{ matrix.variant }}
+          name: build-windows-x86_64-cuda13
           path: dist/
           compression-level: 0
           if-no-files-found: error
@@ -156,18 +148,11 @@ jobs:
   linux:
     needs: source
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { variant: cuda12, cuda: '12.9.1', poly: '0' }
-          - { variant: cuda13, cuda: '13.0.2', poly: '1' }
-    container: nvidia/cuda:${{ matrix.cuda }}-devel-ubuntu22.04
+    container: nvidia/cuda:13.0.2-devel-ubuntu22.04
     env:
-      STRATA_PACKAGE_POLY: ${{ matrix.poly }}
       BUILD_JOBS: '2'
       VERSION: ${{ needs.source.outputs.version }}
-      VARIANT: ${{ matrix.variant }}
+      VARIANT: cuda13
     steps:
       - name: Build tools for the glibc 2.35 baseline
         run: |
@@ -184,12 +169,12 @@ jobs:
       - name: Build and verify the release archive
         run: |
           gcc_version=$(g++ -dumpfullversion)
-          export SCCACHE_GHA_VERSION="atomic-$RUNNER_OS-$RUNNER_ARCH-ubuntu22.04-gcc-$gcc_version-cuda-${{ matrix.cuda }}"
+          export SCCACHE_GHA_VERSION="atomic-$RUNNER_OS-$RUNNER_ARCH-ubuntu22.04-gcc-$gcc_version-cuda-13.0.2"
           sh tools/packaging/build_cuda_linux.sh
           python3 tools/packaging/atomic_release.py pack "out-engine-$VARIANT/$VERSION-linux-x86_64-cuda-$VARIANT" "linux-x86_64-$VARIANT" dist "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: final-linux-x86_64-${{ matrix.variant }}
+          name: final-linux-x86_64-cuda13
           path: dist/
           compression-level: 0
           if-no-files-found: error
@@ -203,7 +188,6 @@ jobs:
         include:
           - os: ${{ vars.ATOMIC_MACOS_RELEASE_RUNNER || 'macos-26' }}
             target: macos-arm64-metal
-          - { os: windows-2022, target: windows-x86_64-cuda12 }
           - { os: windows-2022, target: windows-x86_64-cuda13 }
     runs-on: ${{ matrix.os }}
     permissions:
