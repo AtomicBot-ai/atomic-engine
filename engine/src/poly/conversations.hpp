@@ -44,6 +44,7 @@ struct CacheOptions {
     std::function<bool(size_t)> admit;                 ///< whether the host can spare this many bytes; unset: it can
     std::function<std::optional<uint64_t>()> available;///< live free host RAM sampler; unset: disabled
     FILE* log = nullptr;       ///< where parking is reported; the server reads these lines
+    std::shared_ptr<HostBudget> host_budget;
 };
 
 template<class E>
@@ -56,6 +57,12 @@ public:
     std::vector<int32_t> seq() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         return slots_[cur_].seq;
+    }
+
+    // A conservative prefill bound for admission before resume() changes the current conversation.
+    int fresh_tokens(const std::vector<int32_t>& ids) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        return int(ids.size() - reach(cur_, common(slots_[cur_].seq, ids), int64_t(ids.size())));
     }
 
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
@@ -262,20 +269,21 @@ public:
         const size_t row = e_.row_bytes(), state = e_.state_bytes();
         const int64_t per = std::max<int64_t>((int64_t) (piece / std::max<size_t>(row, 1)), 1);
         const Saved head{row, state, (uint64_t) n, (uint64_t) s.prompt, marks_saved(s), (uint64_t) per};
-        const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[std::max((size_t) per * row, state)]);
+        Spill scratch(std::max((size_t) per * row, state), o_.host_budget);
+        uint8_t* buf = scratch.data();
         if (n < 1 || !buf || !put(&head, sizeof head) || !put(s.seq.data(), (size_t) n * 4)) return false;
         for (size_t k = first_saved(s); k < s.marks.size(); ++k) {
             const Checkpoint& m = s.marks[k];
             if (!m.state->data() || !put(&m.pos, 8) || !put(m.state->data(), state)) return false;
         }
         if (!at_end(s)) {
-            e_.save_state(buf.get());
-            if (!put(&n, 8) || !put(buf.get(), state)) return false;
+            e_.save_state(buf);
+            if (!put(&n, 8) || !put(buf, state)) return false;
         }
         for (int64_t first = 0; first < n; first += per) {
             const int64_t m = std::min(per, n - first);
-            e_.save_rows(first, m, buf.get());
-            if (!put(buf.get(), (size_t) m * row)) return false;
+            e_.save_rows(first, m, buf);
+            if (!put(buf, (size_t) m * row)) return false;
         }
         return true;
     }
@@ -297,18 +305,19 @@ public:
         Slot in;
         if (const Restored r = read_start(bytes, most, piece, get, head, in); r != Restored::ok) return r;
         const int64_t n = (int64_t) head.tokens, per = (int64_t) head.piece_rows;
-        const std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[(size_t) per * row]);
+        Spill scratch((size_t) per * row, o_.host_budget);
+        uint8_t* buf = scratch.data();
         if (!buf) return Restored::memory;
         // from here the engine holds the file's conversation, or none
         leave();
         e_.reset();
         for (int64_t first = 0; first < n; first += per) {
             const int64_t m = std::min(per, n - first);
-            if (!get(buf.get(), (size_t) m * row)) {
+            if (!get(buf, (size_t) m * row)) {
                 e_.reset();
                 return Restored::cut;
             }
-            e_.load_rows(buf.get(), first, m, first, m);
+            e_.load_rows(buf, first, m, first, m);
         }
         e_.load_state(in.marks.back().state->data(), n);
         while (!in.marks.empty() && in.marks.size() > (size_t) std::max(o_.checkpoints, 0)) {
@@ -738,8 +747,8 @@ private:
         return nullptr;   // resume() only goes to positions reach() found
     }
 
-    static BlobPtr blob(size_t bytes) {
-        auto b = std::make_shared<Blob>(bytes);
+    BlobPtr blob(size_t bytes) const {
+        auto b = std::make_shared<Blob>(bytes, o_.host_budget);
         return b->data() ? b : nullptr;
     }
 
@@ -814,6 +823,7 @@ private:
     // several short ones.  Slot `keep` stays; it is the one about to take the engine, if any, so it frees a slot.
     // False: it does not fit, or the host cannot spare the bytes.
     bool fit(size_t extra, size_t keep) {
+        if (o_.host_budget && extra > o_.host_budget->view().room().bytes) return false;
         const size_t budget = (size_t) o_.park_mib << 20;
         for (;;) {
             const Held h = held(cur_);

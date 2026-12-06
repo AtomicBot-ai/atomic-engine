@@ -1010,9 +1010,42 @@ void* Engine::dmalloc(size_t bytes, const char* what) {
     return p;
 }
 
+std::string Engine::host_status(const char* outcome, const char* reason, size_t requested) const {
+    const HostBudgetView v = host_budget_->view();
+    const auto value = [](std::optional<uint64_t> n) { return n ? std::to_string(*n) : "unknown"; };
+    size_t locked = 0;
+    for (const auto& range : pinned_host_ranges_) locked += range.second;
+    std::string process_ws = "unknown", process_commit = "unknown";
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS_EX pm{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm))) {
+        process_ws = std::to_string(pm.WorkingSetSize);
+        process_commit = std::to_string(pm.PrivateUsage);
+    }
+#endif
+    return "host_budget_bytes=" + std::to_string(v.limit) + " physical_free_bytes=" + value(v.os.physical) +
+        " commit_free_bytes=" + value(v.os.commit) + " physical_reserve_bytes=" + std::to_string(v.physical_floor) +
+        " commit_reserve_bytes=" + std::to_string(v.commit_floor) + " expert_private_bytes=" + std::to_string(v.bytes(HostUse::experts)) +
+        " mapped_target_bytes=" + std::to_string(v.bytes(HostUse::mapped_target)) + " pinned_scratch_bytes=" + std::to_string(v.bytes(HostUse::scratch)) +
+        " conversation_heap_bytes=" + std::to_string(v.bytes(HostUse::conversations)) + " pool_bytes=" + std::to_string(pool_bytes_) +
+        " expert_locked_bytes=" + std::to_string(locked) + " gguf_mapped_bytes=" + std::to_string((gg_ ? gg_->bytes() : 0) + (dg_ ? dg_->bytes() : 0)) +
+        " process_ws_bytes=" + process_ws + " process_private_commit_bytes=" + process_commit +
+        " reclaimable_scratch_bytes=" + std::to_string(h_marks_.size() * h_mark_bytes_ +
+            size_t(h_res_rows_) * streams() * size_t(n_embd_) * sizeof(float)) +
+        " requested_bytes=" + std::to_string(requested) + " outcome=" + outcome + " reason=" + reason;
+}
+
+void Engine::require_host(HostUse category, size_t bytes) {
+    const char* reason = nullptr;
+    if (host_budget_ && !host_budget_->acquire(category, bytes, &reason))
+        throw std::runtime_error(host_status("rejected", reason, bytes));
+}
+
 void* Engine::hmalloc(size_t bytes, const char* what, [[maybe_unused]] bool live) {
     void* p = nullptr;
     const std::string why = std::string(what) + " (" + std::to_string(bytes) + " bytes)";
+    const size_t allocation = std::max<size_t>(bytes, 256);
+    require_host(HostUse::scratch, allocation);
     // A container at its memory limit refused pinned memory with "invalid argument" five times in five minutes
     // while a download filled its page cache; a moment later the kernel has reclaimed some.
     cudaError_t e = cudaSuccess;
@@ -1038,7 +1071,9 @@ void* Engine::hmalloc(size_t bytes, const char* what, [[maybe_unused]] bool live
         std::fprintf(stderr, "strata-poly: %s: %s, trying again\n", why.c_str(), cudaGetErrorString(e));
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
+    if (e != cudaSuccess && host_budget_) host_budget_->release(HostUse::scratch, allocation);
     ck(e, why.c_str());
+    if (host_budget_) host_sizes_.emplace(p, allocation);
     host_allocs_.push_back(p);
     return p;
 }
@@ -1048,6 +1083,10 @@ void Engine::hfree(void* p) {
     if (!p) return;
     host_allocs_.erase(std::find(host_allocs_.begin(), host_allocs_.end(), p));
     ck(cudaFreeHost(p), "freeing pinned memory");
+    if (host_budget_) {
+        host_budget_->release(HostUse::scratch, host_sizes_.at(p));
+        host_sizes_.erase(p);
+    }
 }
 
 // A write into VRAM and a run of zeros in it, both on st_.
@@ -4256,6 +4295,19 @@ void Engine::load(const Options& o) {
     gpu::metal::set_scoped_residency(o.metal_balanced);
 #endif
     opt_ = o;
+    if (o.host_budget_bytes) {
+#if defined(_WIN32) && !defined(STRATA_USE_HIP)
+        if (split_) throw std::runtime_error("--host-budget-mib requires a single GPU");
+        host_budget_ = std::make_shared<HostBudget>(o.host_budget_bytes, o.host_physical_floor, [] {
+            MEMORYSTATUSEX m{};
+            m.dwLength = sizeof(m);
+            if (!GlobalMemoryStatusEx(&m)) return HostCounters{};
+            return HostCounters{m.ullAvailPhys, m.ullAvailPageFile};
+        });
+#else
+        throw std::runtime_error("--host-budget-mib currently requires native Windows CUDA");
+#endif
+    }
     if ((!opt_.kv_grow || opt_.batch > 0) && opt_.kv_resident > 0) opt_.kv_resident = 0;
     asked_reserve_mib_ = o.vram_reserve_mib;
     if (opt_.max_context < 16) throw std::runtime_error("the context must be at least 16 tokens");
@@ -4560,7 +4612,32 @@ void Engine::load(const Options& o) {
         for (int pct : {70, 75, 80, 85, 90, 93, 95, 96, 97, 98, 99})
             std::fprintf(stderr, "strata-poly: STRATA_COVER_DUMP: %d%% of the use outside VRAM in %zu MiB, of %zu MiB "
                                  "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
-    if (opt_.ram_experts_mib < -1) {
+    if (host_budget_) {
+        // These allocations follow the expert pool. The OS snapshot already includes alloc() and stage_pins().
+        const int swaps = opt_.expert_swaps < 0 ? default_swaps() : opt_.expert_swaps;
+        size_t pending = h_state_ ? 0 : std::max<size_t>(256, card_state_bytes());
+        if (!swap_ && cached_ && swaps)
+            pending = saturating_add_sz(pending, saturating_mul_sz(kSwapPins, std::max<size_t>(256, slot_max_)));
+        if (!ahead_dev_) pending = saturating_add_sz(pending, 128 * size_t(n_expert_) * sizeof(float));
+        // Leave space for the first long read and one checkpoint at request admission.
+        pending = saturating_add_sz(pending, saturating_mul_sz(read_rows_, size_t(streams()) * n_embd_ * sizeof(float)));
+        pending = saturating_add_sz(pending, card_state_bytes());
+        const auto v = host_budget_->view();
+        if (v.room().bytes < pending)
+            throw std::runtime_error(host_status("rejected", v.room().reason, pending));
+        // Apply the Windows standby-page guard that the existing planner uses, once, to physical room only.
+        const HostRoom room = expert_room(v, opt_.lock_experts || pool_uncached_, pending, cached_file_bytes());
+        const int64_t asked = opt_.ram_experts_mib;
+        const size_t outside_mib = saturating_add_sz(outside_bytes_, (1u << 20) - 1) >> 20;
+        const size_t wanted = asked >= 0 ? std::min(size_t(asked), outside_mib) : outside_mib;
+        const size_t target = std::min<size_t>(wanted, room.bytes >> 20);
+        if (asked == -1 && target < outside_mib)
+            throw std::runtime_error(host_status("rejected", "all_experts_do_not_fit", outside_bytes_));
+        opt_.ram_experts_mib = int64_t(target);
+        std::fprintf(stderr, "strata-poly: host budget experts requested_mib=%lld effective_mib=%zu "
+                     "pending_bytes=%zu outcome=%s reason=%s\n", (long long) asked, target, pending,
+                     target < wanted ? "limited" : "ready", target < wanted ? room.reason : "requested_target");
+    } else if (opt_.ram_experts_mib < -1) {
         constexpr size_t kRamHeadroom = size_t(4) << 30;
         size_t avail = ram_available();
 #ifdef _WIN32
@@ -4684,6 +4761,9 @@ void Engine::load(const Options& o) {
                 compute_pinned_ram_budget(asked_bytes, ram_available(), cached_file_bytes(), kIsWindows);
             const BoundedPinnedPlan plan = compute_bounded_pinned_plan(
                 ram_b.budget_bytes, want_lut, specs, cands, (size_t) 2 * kCpuRows * kMaxUsed);
+            if (host_budget_ && o.ram_experts_mib == -1 &&
+                plan.pool_total_slots + plan.selected_lut_indices.size() < cands.size())
+                throw std::runtime_error(host_status("rejected", "all_experts_do_not_fit", outside_bytes_));
             for (size_t c = 0; c < pool_sizes_.size() && c < plan.pool_classes.size(); ++c) {
                 pool_sizes_[c].n = plan.pool_classes[c].slots;
                 pool_sizes_[c].prot_max = plan.pool_classes[c].prot_max;
@@ -4716,6 +4796,8 @@ void Engine::load(const Options& o) {
                 PoolSize& z = pool_sizes_[c];
                 const double part = all ? (double) outside_bytes_cls[c] / (double) all : 0.0;
                 z.n = std::max<size_t>((size_t) ((double) want * part) / z.bytes, 64);
+                if (host_budget_)
+                    z.n = fitting_slots(z.n, outside_cnt_cls[c], z.bytes, want - pool_bytes_);
                 const size_t turn = std::min(z.n, (size_t) 2 * kCpuRows * kMaxUsed);
                 z.prot_max = z.n - std::max(turn, z.n / 4);
                 z.first = slots;
@@ -4728,6 +4810,7 @@ void Engine::load(const Options& o) {
             }
         }
         if (slots > 0 && pool_bytes_ > 0) {
+            require_host(HostUse::experts, pool_bytes_);
             pool_.reset(new uint8_t[pool_bytes_]);
             pool_of_.assign(layers_.size() * (size_t) n_expert_, -1);
             pool_who_.assign(slots, -1);
@@ -4767,6 +4850,10 @@ void Engine::load(const Options& o) {
         }
     } else if (opt_.lock_experts) {
         lut_budget_bytes = compute_unbounded_lock_cap(ram_available(), cached_file_bytes(), kIsWindows);
+    }
+    if (host_budget_ && !bounded_pinned_) {
+        const size_t target = size_t(opt_.ram_experts_mib) << 20;
+        require_host(HostUse::mapped_target, target - std::min(target, pool_bytes_));
     }
     const std::vector<uint8_t> keep =
         bounded_pinned_ ? std::vector<uint8_t>(layers_.size() * (size_t) n_expert_, 0) : ram_keep();
@@ -5481,10 +5568,13 @@ void Engine::mark_buffers() {
         const size_t need = (2 * (marks_wanted_ - h_marks_.size()) + 2) * bytes;
         if (avail <= host_min_free_bytes_ || (avail - host_min_free_bytes_) < need) break;
         void* p = nullptr;
+        if (host_budget_ && !host_budget_->acquire(HostUse::scratch, bytes)) break;
         if (cudaMallocHost(&p, bytes) != cudaSuccess) {
+            if (host_budget_) host_budget_->release(HostUse::scratch, bytes);
             cudaGetLastError();
             break;
         }
+        if (host_budget_) host_sizes_.emplace(p, bytes);
         host_allocs_.push_back(p);
         h_marks_.push_back((uint8_t*) p);
     }
@@ -5811,7 +5901,7 @@ void Engine::note_host_ram_ok(uint64_t recover_bytes) {
     std::fprintf(stderr, "Qwen4 CUDA: restored %zu MiB of mapped expert budget on demand\n", (before - room) >> 20);
 }
 
-size_t Engine::shrink_host_ram(uint64_t recover_bytes) {
+size_t Engine::shrink_host_ram(uint64_t recover_bytes, size_t* advised_file_bytes, bool between_requests) {
     size_t freed = 0;
     if (!in_read_) {
         OnCard here(device_, split_);
@@ -5821,7 +5911,7 @@ size_t Engine::shrink_host_ram(uint64_t recover_bytes) {
         }
         h_marks_.clear();
         marks_wanted_ = 0;
-        if (h_res_) {
+        if (h_res_ && (!host_budget_ || between_requests)) {
             freed += (size_t) h_res_rows_ * (size_t) streams() * (size_t) n_embd_ * sizeof(float);
             hfree(h_res_);
             h_res_ = nullptr;
@@ -5837,7 +5927,8 @@ size_t Engine::shrink_host_ram(uint64_t recover_bytes) {
             const int e = int(x % ne);
             expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {
                 drop_pages(p, n);
-                freed += n;
+                if (advised_file_bytes) *advised_file_bytes += n;
+                else freed += n;
             });
             if (pool_) kept_[x] = 0;
             if (trim_ranked_) restore_kept_ = true;
@@ -5870,11 +5961,12 @@ size_t Engine::shrink_host_ram(uint64_t recover_bytes) {
                                       (prior_.empty() ? 0 : prior_[x]) + use_[x]);
             };
             std::sort(cold.begin(), cold.end(), [&](size_t a, size_t b) { return rank(a) < rank(b); });
-            size_t check = freed;
+            size_t check = 0;
             for (size_t x : cold) {
-                if (freed >= check) {
+                const size_t trimmed = freed + (advised_file_bytes ? *advised_file_bytes : 0);
+                if (trimmed >= check) {
                     if (ram_available() >= recover_bytes) break;
-                    check = freed + (64u << 20);
+                    check = trimmed + (64u << 20);
                 }
                 release(x);
             }
@@ -5897,11 +5989,12 @@ size_t Engine::shrink_host_ram(uint64_t recover_bytes) {
         }
         if (dropped > 0) {
             host_pages_dropped_ = true;
-            freed += dropped;
+            if (advised_file_bytes) *advised_file_bytes += dropped;
+            else freed += dropped;
         }
     }
     if (next_) {
-        freed += next_->shrink_host_ram();
+        freed += next_->shrink_host_ram(recover_bytes, advised_file_bytes, between_requests);
     } else {
         drop_images();
     }
@@ -8218,6 +8311,7 @@ void Engine::build_cold_lut(size_t budget_bytes, const std::vector<std::pair<int
     }
 
     // Uninitialized allocation: pages fault in lazily layer-by-layer while raw mmap pages are dropped right behind.
+    require_host(HostUse::experts, total_bytes + 64u);
     cold_lut_buf_.reset(new uint8_t[total_bytes + 64u]);
     uintptr_t raw = (uintptr_t) cold_lut_buf_.get();
     uint8_t* base = (uint8_t*) ((raw + 63u) & ~uintptr_t(63));
@@ -10929,6 +11023,25 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
     tok_ = last.tok;
 }
 
+void Engine::ensure_host_residual(int rows) {
+    if (rows <= h_res_rows_) return;
+    hfree(h_res_);
+    h_res_ = nullptr;
+    h_res_rows_ = 0;
+    const int capacity = int(std::min<int64_t>(read_rows_, (int64_t(rows) + 4095) / 4096 * 4096));
+    h_res_ = (float*) hmalloc(size_t(capacity) * streams() * n_embd_ * sizeof(float), "prefill host residual");
+    h_res_rows_ = capacity;
+}
+
+void Engine::prepare_host_request(int tokens) {
+    if (!host_budget_) return;
+    const auto v = host_budget_->view();
+    if (const char* reason = v.admission_error()) throw std::runtime_error(host_status("rejected", reason));
+    // Reserve the scratch before resume() can replace a live conversation. A checkpoint may split a pack.
+    const int rows = std::min(tokens, read_rows_);
+    if (rows > rows_ && mmq_ && rows >= opt_.stage_ahead) ensure_host_residual(rows);
+}
+
 // A prompt's tokens in the calls eval() would get, max_rows() at a time.  With experts outside the cache, each
 // call copies every layer's through the staging buffer, which is most of what reading a prompt takes.  So the
 // calls go through a layer one after the other before any goes on to the next, and the second one finds the
@@ -11135,12 +11248,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     float* const r0 = r_;
     const int64_t pos0 = pos_;
     const bool host = n_packs > 2;
-    if (host && h_res_rows_ < all) {   // for this read's tokens and some more, so that a longer one seldom asks again
-        hfree(h_res_);
-        h_res_ = nullptr;
-        h_res_rows_ = std::min(read_rows_, (all + 4095) / 4096 * 4096);
-        h_res_ = (float*) hmalloc((size_t) h_res_rows_ * r_bytes, "pinned memory");
-    }
+    if (host) ensure_host_residual(all);
     const auto home = [&](int p) { return h_res_ + (size_t) packs_[(size_t) p].at * r_row; };
     const auto half = [&](int p) { return r0 + (size_t) (host ? p % 2 : p) * part; };
     // pack p's rows back into its half of r_, behind whatever the stream has there of the half's last pack

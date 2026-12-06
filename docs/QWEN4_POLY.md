@@ -137,6 +137,14 @@ $env:STRATA_POLY_QWEN4_POOL_REPLAY = "1"
   --vram-reserve-mib 512 --conversation-cache-mib 0
 ```
 
+On native Windows with one CUDA GPU, `--host-budget-mib N` optionally shares
+N MiB across CPU expert slots, retained file pages, pinned scratch buffers and
+saved conversations. Other allocations can take the process above N MiB.
+The worker also checks available RAM and Windows commit space before admitting
+work. It can reduce the expert target or refuse a request. If a request reports
+`reason=managed_budget`, release unused saved states or reduce the request.
+Omit this option to keep the usual memory policy.
+
 Omitting `--ram-experts-mib` keeps automatic budgeting. Adding
 `--ram-experts-mib -1` maps all CPU experts and can increase the working set.
 The OS can reclaim file pages. This mode still responds to memory pressure,

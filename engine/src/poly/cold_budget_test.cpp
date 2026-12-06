@@ -1,4 +1,5 @@
 #include "strata/poly/cold_budget.hpp"
+#include "host_budget.hpp"
 
 #include <cstdio>
 #include <limits>
@@ -184,9 +185,46 @@ void test_plan_pool_classes_no_wrap_or_hang() {
     CHECK(p3.pool_alloc_bytes == p3.pool_total_slots * size_t(4096));
 }
 
+void test_host_budget() {
+    CHECK(fitting_slots(64, 800, 3 * MiB, 8 * MiB) == 2);
+    CHECK(fitting_slots(64, 800, 3 * MiB, MiB) == 0);
+    CHECK(fitting_slots(64, 1, MiB, GiB) == 1);
+    HostBudgetView v{{12 * GiB, 10 * GiB}, 8 * GiB, 4 * GiB, 4 * GiB, {}};
+    v.used[static_cast<size_t>(HostUse::scratch)] = 2 * GiB;
+    CHECK(v.room().bytes == 6 * GiB);
+    CHECK(v.room(true, GiB).bytes == 5 * GiB);
+    v.os.commit = 5 * GiB + 256 * MiB;
+    CHECK(expert_room(v, true, GiB, 0).bytes == 256 * MiB);
+    CHECK(expert_room(v, false, GiB, 0).bytes == GiB);
+    CHECK(expert_room(v, false, 2 * GiB, 0).bytes == 0);
+    v.os.physical = 5 * GiB;
+    CHECK(expert_room(v, false, 0, 900 * MiB).bytes == 124 * MiB);
+    v.os.physical = 0;
+    CHECK(v.room().bytes == 0 && std::string(v.admission_error()) == "physical_reserve");
+    v.os.physical.reset();
+    CHECK(v.room().bytes == 0 && std::string(v.admission_error()) == "physical_unknown");
+    v.os.physical = UINT64_MAX;
+    v.os.commit.reset();
+    CHECK(!v.pressure_available() && v.room(false).bytes == 0);
+    v.os.commit = UINT64_MAX;
+    v.limit = UINT64_MAX;
+    v.used = {};
+    CHECK(expert_room(v, false, 0, 0).bytes == UINT64_MAX - 4 * GiB);
+    CHECK(v.room(true, UINT64_MAX).bytes == 0);
+
+    HostBudget shared(8 * GiB, 4 * GiB, [&] { return v.os; });
+    CHECK(shared.acquire(HostUse::mapped_target, 4 * GiB));
+    CHECK(shared.acquire(HostUse::experts, 2 * GiB));
+    CHECK(!shared.acquire(HostUse::conversations, 3 * GiB));
+    CHECK(shared.view().room().bytes == 2 * GiB);
+    shared.release(HostUse::experts, 2 * GiB);
+    CHECK(shared.acquire(HostUse::conversations, 3 * GiB));
+}
+
 }  // namespace
 
 int main() {
+    test_host_budget();
     test_bounded_pinned_coexistence_no_quarter_split();
     test_clamping_against_tighter_safe_avail_phys();
     test_cold_lut_full_fit_skips_pool();
