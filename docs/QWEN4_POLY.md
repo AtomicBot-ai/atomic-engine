@@ -320,6 +320,17 @@ On Metal the optimized sparse path shares KV reads across query heads. On CUDA
 the compatible FP16 path feeds selected cells from Poly's KV cache into Strata's
 attention kernel. Poly still owns the cache and its growth.
 
+On CUDA, set `STRATA_POLY_QWEN4_PROMPT_MMA=1` to try Strata's tensor-core
+attention for sparse prompt batches of more than two tokens. It uses the same
+selected positions and buffers. Rounding can change generated tokens.
+The default is off. Unsupported launches fall back to the usual kernel.
+Decode and two-token MTP verification keep their usual kernel.
+
+On CUDA, set `STRATA_POLY_QWEN4_BATCH_PLE=1` to distribute prompt rows
+across CPU workers when parallel mapped PLE reads are enabled. This applies
+to batches of at least 16 tokens. By default workers share the heads of
+each row. Both paths use the same two preceding token IDs.
+
 #### Single requests with AD-IQ3_S and embedded MTP
 
 Both machines chose 2048 and loaded all 10496 experts. Each read the same

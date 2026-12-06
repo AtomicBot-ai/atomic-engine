@@ -88,6 +88,7 @@ class Qwen4 final : public Qwen35 {
     std::vector<float> host_;
     float *norm_, *gate_, *low_, *inject_, *emb_, *value_buf_, *gated_;
     bool parallel_ple_ = false;
+    bool batch_ple_ = false;
     bool prepare_dynamic_pass(int n) override;
     bool bells() const override { return pass_replay_; }
     bool draft_card_picks() const override {
@@ -112,7 +113,7 @@ class Qwen4 final : public Qwen35 {
     unsigned* mix_counts_ = nullptr;
     float* prepare_ple(int n, float* ids, float* staging = nullptr);
     bool mix(const Mix&, float*, int, float*, const float* add = nullptr);
-    void gather_row(int32_t, const float*, float*);
+    void gather_row(int32_t, const float*, float*, bool parallel_heads = true);
     bool replay_head(int il, int n) const override;
     int head_key(int il, int n) const override;
     bool group_pairs_ = false;
@@ -124,6 +125,7 @@ class Qwen4 final : public Qwen35 {
     bool whole_pdl() const override;
 #endif
     int sparse_batch_ = 0;
+    bool prompt_mma_ = false, prompt_mma_logged_ = false;
     int *pages_ = nullptr, *cells_ = nullptr, *steps_ = nullptr;
     bool cuda_attention_ = false, cuda_mix_ = false, expand_mix_ = false;
     bool prepared_ = false;

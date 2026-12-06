@@ -130,6 +130,10 @@ void Qwen4::load_geometry() {
     };
     opt_.graphs = opt_.graphs && enabled("STRATA_POLY_QWEN4_CUDA_GRAPHS");
     cuda_attention_ = opt_.graphs && enabled("STRATA_POLY_QWEN4_CUDA_ATTN");
+    const char* batch_ple = std::getenv("STRATA_POLY_QWEN4_BATCH_PLE");
+    batch_ple_ = batch_ple && std::strcmp(batch_ple, "1") == 0;
+    const char* mma = std::getenv("STRATA_POLY_QWEN4_PROMPT_MMA");
+    prompt_mma_ = mma && std::strcmp(mma, "1") == 0;
     const char* mix = std::getenv("STRATA_POLY_QWEN4_CUDA_MIX");
     expand_mix_ = mix ? compatible && std::strcmp(mix, "bf16") == 0 : q5_mix;
     cuda_mix_ = mix ? expand_mix_ || std::strcmp(mix, "1") == 0 : fast;
@@ -492,7 +496,7 @@ bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
     return false;
 }
 
-void Qwen4::gather_row(int32_t token, const float* prev, float* out) {
+void Qwen4::gather_row(int32_t token, const float* prev, float* out, bool parallel_heads) {
     uint64_t hash = uint64_t(token) * mult_[0];
     uint64_t hashes[2];
     bool cut = false;
@@ -508,7 +512,7 @@ void Qwen4::gather_row(int32_t token, const float* prev, float* out) {
         for (int j = 0; j < 4; ++j)
             decode_(row + j * row_bytes_ / 4, out + h * 128 + j * 32);
     };
-    if (parallel_ple_ && locked_.empty() && threads() > 1) on_threads(16, read_head);
+    if (parallel_heads && parallel_ple_ && locked_.empty() && threads() > 1) on_threads(16, read_head);
     else for (int h = 0; h < 16; ++h) read_head(h);
 }
 
@@ -566,10 +570,21 @@ float* Qwen4::prepare_ple(int n, float* ids, float* staging) {
     if (!staging) host_.resize(size_t(n) * (E + 2));
     float* rows = staging ? staging : host_.data();
     float* tail = rows + size_t(n) * E;
-    for (int i = 0; i < n; ++i) {
-        gather_row(tok_[i], prev, rows + i * E);
-        tail[2 * i] = prev[0] = prev[1];
-        tail[2 * i + 1] = prev[1] = float(tok_[i]);
+    if (batch_ple_ && n >= 16 && parallel_ple_ && locked_.empty() && threads() > 1) {
+        // Publish both preceding IDs before dispatch. Each worker writes only its own row.
+        for (int i = 0; i < n; ++i) {
+            tail[2 * i] = i ? tail[2 * i - 1] : prev[1];
+            tail[2 * i + 1] = float(tok_[i]);
+        }
+        on_threads(n, [&](int i) {
+            gather_row(tok_[i], i ? tail + 2 * (i - 1) : prev, rows + i * E, false);
+        });
+    } else {
+        for (int i = 0; i < n; ++i) {
+            gather_row(tok_[i], prev, rows + i * E);
+            tail[2 * i] = prev[0] = prev[1];
+            tail[2 * i + 1] = prev[1] = float(tok_[i]);
+        }
     }
     if (!staging)
         ck(cudaMemcpyAsync(emb_, rows, size_t(n) * E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
@@ -1065,6 +1080,17 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
             // Recorded calls have at most two rows, so the live base needs no tile offset.
             q4_cells(st_, selection_ + size_t(at) * pools, pools, position ? at_ : nullptr,
                      pos + at, m, cells_, steps_);
+            // The tensor-core reduction can round differently. Keep single-token
+            // decode and draft verification on the original kernel.
+            if (prompt_mma_ && n > 2 &&
+                q4_cuda::qsa_prompt_attn_batch(q_ + at * 4096, kv, cells_, steps_, 2052, shape,
+                                              att_ + at * 4096, m, st_)) {
+                if (!prompt_mma_logged_) {
+                    std::fprintf(stderr, "Qwen4 CUDA: prompt MMA active\n");
+                    prompt_mma_logged_ = true;
+                }
+                continue;
+            }
             q4_cuda::qsa_decode_attn_batch(q_ + at * 4096, kv, cells_, steps_, 2052, shape,
                                           score_, att_ + at * 4096, m, st_);
             continue;
