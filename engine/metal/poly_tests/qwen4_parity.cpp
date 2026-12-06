@@ -239,7 +239,44 @@ int attention(g::Stream s) {
     q4_run(s, 32, {{q.ptr, k.ptr, v.ptr, nullptr, part.ptr}, Q4Op::PartialValues, 2, 0, 1});
     q4_run(s, 32, {{part.ptr, out.ptr}, Q4Op::MergeValues, 2, 0, 1});
     ck(g::stream_synchronize(s));
-    return bad + compare(out.read(8192), ref.read(8192), "causal attention");
+    bad += compare(out.read(8192), ref.read(8192), "causal attention");
+
+    // Independent signed codes and power-of-two scales give exactly representable
+    // FP16 references, including across the two KV heads and pool boundaries.
+    Buffer kc(kv.size()), vc(kv.size()), ks(kv.size() / 16), vs(kv.size() / 16);
+    auto pack = [&](Buffer& codes, Buffer& scales, Buffer& fp, int seed) {
+        std::vector<int8_t> c(kv.size());
+        std::vector<_Float16> d(kv.size() / 32);
+        for (size_t j = 0; j < d.size(); ++j)
+            d[j] = (1 + (j * seed) % 8) / 512.f;
+        for (size_t j = 0; j < c.size(); ++j) {
+            c[j] = int((j * seed) % 255) - 127;
+            kv[j] = c[j] * d[j / 32];
+        }
+        codes.put(c.data(), c.size());
+        scales.put(d.data(), d.size() * 2);
+        fp.put(kv.data(), kv.size() * 2);
+    };
+    pack(kc, ks, k, 5);
+    pack(vc, vs, v, 7);
+    for (bool sparse : {false, true}) {
+        const int at = sparse ? pos : 0, len = at + 2, tiles = sparse ? 64 : 1;
+        auto* selected = sparse ? ids.ptr : nullptr;
+        auto* pools_mask = sparse ? mask.ptr : nullptr;
+        const int groups = 32 * ((len + 7) / 8);
+        q4_run(s, groups, {{q.ptr, k.ptr, pools_mask, logits.ptr}, Q4Op::ScoreKeys, 2, at, len});
+        q4_run(s, 32, {{logits.ptr, v.ptr, ref.ptr}, Q4Op::SumValues, 2, at, len});
+        q4_run(s, groups, {{q.ptr, kc.ptr, pools_mask, logits.ptr, nullptr, ks.ptr}, Q4Op::ScoreKeys, 2, at, len});
+        q4_run(s, 32, {{logits.ptr, vc.ptr, out.ptr, nullptr, nullptr, vs.ptr}, Q4Op::SumValues, 2, at, len});
+        ck(g::stream_synchronize(s));
+        bad += compare(out.read(8192), ref.read(8192), "Q8 KV prompt");
+        q4_run(s, 32 * tiles, {{q.ptr, kc.ptr, vc.ptr, selected, part.ptr, ks.ptr, vs.ptr},
+                               Q4Op::PartialValues, 2, at, tiles});
+        q4_run(s, 32, {{part.ptr, out.ptr}, Q4Op::MergeValues, 2, 0, tiles});
+        ck(g::stream_synchronize(s));
+        bad += compare(out.read(8192), ref.read(8192), "Q8 KV verification");
+    }
+    return bad;
 }
 
 int hc(g::Stream s, bool five = false) {

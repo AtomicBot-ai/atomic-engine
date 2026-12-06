@@ -27,7 +27,12 @@ enum class Q4Op : int {
     DenseK = 22,
 };
 struct Q4Args {
-    const void* p[6];
+#ifdef STRATA_GPU_METAL
+    static constexpr int pointers = 7; // partial attention also binds separate K and V scales
+#else
+    static constexpr int pointers = 6;
+#endif
+    const void* p[pointers];
     Q4Op op;
     int n, pos = 0, stride = 0;
     float theta = 0;
@@ -73,8 +78,8 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
     switch (a.op) {
     case Q4Op::DenseK: {
         using A = gpu::metal::Access;
-        const A modes[6] = {A::R, A::R, A::W};
-        const size_t sizes[6] = {size_t(a.pos) * (a.stride / 256) * 210, size_t(a.n) * a.stride * 4,
+        const A modes[Q4Args::pointers] = {A::R, A::R, A::W};
+        const size_t sizes[Q4Args::pointers] = {size_t(a.pos) * (a.stride / 256) * 210, size_t(a.n) * a.stride * 4,
                                  size_t(a.n) * a.pos * 4};
         return q4_dispatch(stream, groups, a, a.n == 2 ? "q4_dense_q6_pair" : "q4_dense_q6", 128, false, modes, sizes);
     }
@@ -82,8 +87,8 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
         // Independent projections share an input. Give Metal exact ranges so
         // it can schedule them together, as Window::layer does.
         using A = gpu::metal::Access;
-        const A modes[6] = {A::R, A::R, A::W};
-        const size_t sizes[6] = {size_t(a.pos) * (a.stride / 32) * 34, size_t(a.n) * a.stride * 4,
+        const A modes[Q4Args::pointers] = {A::R, A::R, A::W};
+        const size_t sizes[Q4Args::pointers] = {size_t(a.pos) * (a.stride / 32) * 34, size_t(a.n) * a.stride * 4,
                                  size_t(a.n) * a.pos * 4};
         return q4_dispatch(stream, groups / a.n, a, a.n == 2 ? "q4_dense_pair" : "q4_dense_q8", 128, false, modes,
                            sizes);

@@ -2388,6 +2388,7 @@ void usage() {
                  "                         quantized and the values' in fp16); fp8 (Inkling 2's: the caches in\n"
                  "                         8 bits, about 0.7 GB less VRAM at a 32K context)\n"
 #if defined(STRATA_GPU_METAL)
+                 "                         Qwen4 on Metal accepts explicit q8_0 for both main and MTP attention.\n"
                  "                         Metal default: q8_0 for a compatible Qwen35MoE geometry, else fp16\n"
 #endif
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"

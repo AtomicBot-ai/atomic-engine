@@ -374,8 +374,8 @@ bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
         !resident_step(layers_[il], n))
         return Qwen35::route_card(il, n, ids, w);
     using A = gpu::metal::Access;
-    const A modes[6] = {A::R, A::W, A::W};
-    const size_t sizes[6] = {size_t(n) * 256 * sizeof(float), size_t(n) * 8 * sizeof(int32_t),
+    const A modes[Q4Args::pointers] = {A::R, A::W, A::W};
+    const size_t sizes[Q4Args::pointers] = {size_t(n) * 256 * sizeof(float), size_t(n) * 8 * sizeof(int32_t),
                              size_t(n) * 8 * sizeof(float)};
     q4_dispatch(st_, n, Q4Args{{rl_, ids, w}, Q4Op::Inject, n}, "q4_route", 32, false, modes, sizes);
     return true;
@@ -1067,6 +1067,11 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
     if (split && (tiles_at(pos) != tiles || (pos < 2052 && sparse)))
         batch = 1;
 #endif
+    const bool quantized = opt_.kv_format == KvFmt::kQ8_0;
+    const void* keys = quantized ? static_cast<const void*>(b.k_codes) : b.keys;
+    const void* vals = quantized ? static_cast<const void*>(b.v_codes) : b.vals;
+    const auto* ks = quantized ? b.k_scales : nullptr;
+    const auto* vs = quantized ? b.v_scales : nullptr;
     for (int at = 0; at < n; at += batch) {
         int m = std::min(n - at, batch);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -1103,14 +1108,14 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
             if (selected)
                 q4_run(st_, m, {{selection_ + size_t(at) * pools, selected}, Q4Op::CompactPools, m, pos + at, pools});
             q4_run(st_, m * 16 * count,
-                   {{q_ + at * 4096, b.keys, b.vals, selected, score_}, Q4Op::PartialValues, m, pos + at, count});
+                   {{q_ + at * 4096, keys, vals, selected, score_, ks, vs}, Q4Op::PartialValues, m, pos + at, count});
             q4_run(st_, m * 16, {{score_, att_ + at * 4096, qg_ + at * 8192 + 256}, Q4Op::MergeValues, m, 0, count});
             continue;
         }
 #endif
         q4_run(st_, m * 16 * ((stride + 7) / 8),
-               {{q_ + at * 4096, b.keys, selection_ + at * pools, score_}, Q4Op::ScoreKeys, m, pos + at, stride});
-        q4_run(st_, m * 16, {{score_, b.vals, att_ + at * 4096}, Q4Op::SumValues, m, pos + at, stride});
+               {{q_ + at * 4096, keys, selection_ + at * pools, score_, nullptr, ks}, Q4Op::ScoreKeys, m, pos + at, stride});
+        q4_run(st_, m * 16, {{score_, vals, att_ + at * 4096, nullptr, nullptr, vs}, Q4Op::SumValues, m, pos + at, stride});
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (fuse_quant_ && n <= 2 && b.wo.type == q8) {

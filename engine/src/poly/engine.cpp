@@ -2719,11 +2719,15 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     const std::string name = arch ? arch->s : std::string();
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
-    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
+#ifdef STRATA_GPU_METAL
+    const bool qwen4_q8 = name == "qwen4exp";
+#else
+    const bool qwen4_q8 = false;
+#endif
+    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4_q8 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
         name != "laguna" && name != "inkling2_loop" &&
         name != "inkling2")
-        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, kolibri1, flint, lfm2moe, laguna and "
-                                 "Inkling 2 models in v1; this is a '" + name + "' model");
+        throw std::runtime_error("--kv q8_0 is unavailable for " + name + " on this backend");
     // q4_0 is Qwen35's and Inkling 2's (the other architectures read a q8_0 cache, not this one, and would run fp16
     // without a word)
     if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && name != "inkling2_loop" && name != "inkling2")
