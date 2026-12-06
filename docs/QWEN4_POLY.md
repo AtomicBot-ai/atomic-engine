@@ -137,6 +137,14 @@ $env:STRATA_POLY_QWEN4_POOL_REPLAY = "1"
   --vram-reserve-mib 512 --conversation-cache-mib 0
 ```
 
+On native Windows with one CUDA GPU, `--host-budget-mib N` optionally shares
+N MiB across CPU expert slots, retained file pages, pinned scratch buffers and
+saved conversations. Other allocations can take the process above N MiB.
+The worker also checks available RAM and Windows commit space before admitting
+work. It can reduce the expert target or refuse a request. If a request reports
+`reason=managed_budget`, release unused saved states or reduce the request.
+Omit this option to keep the usual memory policy.
+
 Omitting `--ram-experts-mib` keeps automatic budgeting. Adding
 `--ram-experts-mib -1` maps all CPU experts and can increase the working set.
 The OS can reclaim file pages. This mode still responds to memory pressure,
@@ -269,6 +277,19 @@ a different budget, so use the fixed-budget pair above to compare policies.
 
 ## Memory and guesses
 
+On Metal, pass `--kv q8_0` to `strata-poly` to compress the keys and values
+of both the main model and the optional draft layer. Qwen4 defaults to FP16.
+The weight file stays the same. Rounding can change the generated text and
+which proposals MTP accepts. CUDA still uses FP16 for this model.
+
+With MTP there are eleven attention layers. Per token and layer, K and V
+together use 2048 bytes in FP16 or 1088 bytes with signed 8-bit codes and
+one FP16 scale per 32 values. At 32768 populated positions that saves
+330 MiB (704 down to 374 MiB). The separate 352 MiB attention index stays
+in FP32. These are payload sizes. Actual allocations grow in chunks and
+include scratch space, recurrent state and the expert cache.
+
+
 * `--ple-io mmap` lets the operating system page the n-gram embedding table in as needed.
 * `--ple-io ram` requires the entire table to stay in physical RAM. Startup fails if the OS refuses
   the lock. Compact needs about 10.73 GiB for this table alone.
@@ -311,6 +332,17 @@ the Metal attention boundary and the final logits token can split calls further.
 On Metal the optimized sparse path shares KV reads across query heads. On CUDA
 the compatible FP16 path feeds selected cells from Poly's KV cache into Strata's
 attention kernel. Poly still owns the cache and its growth.
+
+On CUDA, set `STRATA_POLY_QWEN4_PROMPT_MMA=1` to try Strata's tensor-core
+attention for sparse prompt batches of more than two tokens. It uses the same
+selected positions and buffers. Rounding can change generated tokens.
+The default is off. Unsupported launches fall back to the usual kernel.
+Decode and two-token MTP verification keep their usual kernel.
+
+On CUDA, set `STRATA_POLY_QWEN4_BATCH_PLE=1` to distribute prompt rows
+across CPU workers when parallel mapped PLE reads are enabled. This applies
+to batches of at least 16 tokens. By default workers share the heads of
+each row. Both paths use the same two preceding token IDs.
 
 #### Single requests with AD-IQ3_S and embedded MTP
 
@@ -1066,6 +1098,30 @@ They do not predict throughput while weights still spill to CPU.
 The separate Compact resize check above also passed with MTP. It shrank to
 5928 slots, used both CPU and GPU, regrouped weights over three growth steps,
 recovered all slots and reused 8191 prompt tokens with all 16 output IDs intact.
+
+### Comparing KV formats on Metal
+
+The sparse prompt and MTP kernels read the codes and scales directly.
+Poly still grows the buffers on demand and can evict and reload experts.
+In the Compact Q8_0 resize check on the 48 GiB M4 Max, Poly shrank from
+10496 to 6119 slots, served a hybrid request, recovered all slots, reused
+8191 prompt tokens and reproduced all 16 output IDs. To exercise this path,
+add `--kv q8_0` to the `qwen4_resize.py --mtp` invocation above.
+
+For the speed comparison, run each format sequentially on each GGUF.
+
+```sh
+python3 tools/bench/qwen4_kv.py "$POLY" "$GGUF" "$PACK/tokenizer" fp16
+python3 tools/bench/qwen4_kv.py "$POLY" "$GGUF" "$PACK/tokenizer" q8_0
+```
+
+The script enables the pieces and polling options, MTP window 2, mmap PLE,
+prompt batch 64 and context 33792. Each process warms up and reads 2048,
+8192 and 32768 tokens without prefix reuse, once each. It requests 256
+greedy output tokens and checks that all expert calls run on GPU. Prefill
+uses engine time. Time to first token and decode use streamed token times.
+The latter excludes the first token. The JSON lines include generated IDs,
+input hashes and draft counts. Single runs can vary with GPU load and text.
 
 ## Reproducing the measurements
 

@@ -10,6 +10,8 @@
 // stays in heap memory, as before.
 #pragma once
 
+#include "host_budget.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -19,7 +21,7 @@ namespace strata::poly {
 
 class Spill : public std::enable_shared_from_this<Spill> {
 public:
-    explicit Spill(size_t bytes);
+    explicit Spill(size_t bytes, std::shared_ptr<HostBudget> budget = {});
     ~Spill();
     Spill(const Spill&) = delete;
     Spill& operator=(const Spill&) = delete;
@@ -43,7 +45,11 @@ private:
     void map() const;
     void drop() const;
 
+    uint8_t* allocate_heap() const;
+    void free_heap() const;
+
     const size_t n_;
+    std::shared_ptr<HostBudget> budget_;
     mutable std::mutex m_;
     mutable uint8_t* heap_ = nullptr;
     mutable uint8_t* view_ = nullptr;   // the file's mapping, once the heap is freed and data() asked for it

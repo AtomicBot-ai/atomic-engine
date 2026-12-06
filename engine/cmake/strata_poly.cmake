@@ -232,7 +232,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       target_compile_definitions(strata-poly PRIVATE STRATA_POLY_USE_MAIN_QWEN4_KERNELS)
     else()
       target_sources(strata_kernels PRIVATE src/kernels/cuda/qwen4_fused_gr.cu
-                                            src/kernels/cuda/qwen4_qsa_decode_attn.cu)
+                                            src/kernels/cuda/qwen4_qsa_decode_attn.cu
+                                            src/kernels/cuda/qwen4_qsa_prompt_attn.cu)
     endif()
     if(STRATA_GEOMETRY STREQUAL "q4_lite")
       add_executable(poly_qwen4_cells_test EXCLUDE_FROM_ALL src/poly/qwen4_cells_test.cpp src/poly/qwen4_ops.cu)

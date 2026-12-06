@@ -716,7 +716,53 @@ void spill() {
     check(std::memcmp(s->data(), want.data(), n) == 0, "and reads back the same after its pages left");
 }
 
-int main() {
+void shared_host_budget() {
+    using namespace strata::poly;
+    HostCounters os{HostBudget::reserve + (8 << 20), HostBudget::reserve + (8 << 20)};
+    auto budget = std::make_shared<HostBudget>(2 << 20, HostBudget::reserve, [&] { return os; });
+    CacheOptions o = options(4);
+    o.host_budget = budget;
+    Chat chat(o);
+    auto ids = text(37, 3000);
+    chat.ask(ids);
+    auto file = saved(chat);
+    check(budget->view().bytes(HostUse::conversations) > 0, "live checkpoints are charged");
+    os.commit = 0;
+    check(restored(chat, file) == Restored::memory, "commit pressure rejects restore");
+    check(chat.kept.seq() == ids && chat.e.holds(ids), "a refused restore preserves the live conversation");
+    os.commit = HostBudget::reserve + (8 << 20);
+    const auto previous = ids.size();
+    ids.push_back(4);
+    check(chat.kept.fresh_tokens(ids) == 1, "admission counts only the new suffix for live resume");
+    check(chat.ask(ids) == int64_t(previous), "the next turn resumes the preserved state");
+    const auto charge = budget->view().bytes(HostUse::conversations);
+    {
+        auto b = std::make_shared<Spill>(65536, budget);
+        check(b->pin_ram() && b->data(), "resident blob charged");
+        b->release();
+        check(budget->view().bytes(HostUse::conversations) == charge + 65536, "resident release retains its charge");
+    }
+    check(budget->view().bytes(HostUse::conversations) == charge, "destroyed heap returns its charge");
+    auto spill = std::make_shared<Spill>(65536, budget);
+    spill->data()[0] = 73;
+    spill->release();
+    for (int i = 0; i < 500 && spill->has_heap(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        spill->release();
+    }
+    check(!spill->has_heap() && budget->view().bytes(HostUse::conversations) == charge,
+          "completed spill returns the charge exactly once");
+    check(spill->data()[0] == 73, "the spilled checkpoint still reads back");
+    os.commit = 0;
+    check(!spill->pin_ram() && spill->data()[0] == 73, "refused repin preserves the filed copy");
+}
+
+int main(int argc, char** argv) {
+    shared_host_budget();
+    if (argc == 2 && std::string(argv[1]) == "--host-budget") {
+        std::printf("conversation host budget: %d checks passed\n", checks);
+        return 0;
+    }
     spill();
     for (const int64_t f : {0, 6000, 700}) {   // 700: reads that start and end between checkpoints
         far = f;

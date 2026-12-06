@@ -130,6 +130,10 @@ void Qwen4::load_geometry() {
     };
     opt_.graphs = opt_.graphs && enabled("STRATA_POLY_QWEN4_CUDA_GRAPHS");
     cuda_attention_ = opt_.graphs && enabled("STRATA_POLY_QWEN4_CUDA_ATTN");
+    const char* batch_ple = std::getenv("STRATA_POLY_QWEN4_BATCH_PLE");
+    batch_ple_ = batch_ple && std::strcmp(batch_ple, "1") == 0;
+    const char* mma = std::getenv("STRATA_POLY_QWEN4_PROMPT_MMA");
+    prompt_mma_ = mma && std::strcmp(mma, "1") == 0;
     const char* mix = std::getenv("STRATA_POLY_QWEN4_CUDA_MIX");
     expand_mix_ = mix ? compatible && std::strcmp(mix, "bf16") == 0 : q5_mix;
     cuda_mix_ = mix ? expand_mix_ || std::strcmp(mix, "1") == 0 : fast;
@@ -370,8 +374,8 @@ bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
         !resident_step(layers_[il], n))
         return Qwen35::route_card(il, n, ids, w);
     using A = gpu::metal::Access;
-    const A modes[6] = {A::R, A::W, A::W};
-    const size_t sizes[6] = {size_t(n) * 256 * sizeof(float), size_t(n) * 8 * sizeof(int32_t),
+    const A modes[Q4Args::pointers] = {A::R, A::W, A::W};
+    const size_t sizes[Q4Args::pointers] = {size_t(n) * 256 * sizeof(float), size_t(n) * 8 * sizeof(int32_t),
                              size_t(n) * 8 * sizeof(float)};
     q4_dispatch(st_, n, Q4Args{{rl_, ids, w}, Q4Op::Inject, n}, "q4_route", 32, false, modes, sizes);
     return true;
@@ -492,7 +496,7 @@ bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
     return false;
 }
 
-void Qwen4::gather_row(int32_t token, const float* prev, float* out) {
+void Qwen4::gather_row(int32_t token, const float* prev, float* out, bool parallel_heads) {
     uint64_t hash = uint64_t(token) * mult_[0];
     uint64_t hashes[2];
     bool cut = false;
@@ -508,7 +512,7 @@ void Qwen4::gather_row(int32_t token, const float* prev, float* out) {
         for (int j = 0; j < 4; ++j)
             decode_(row + j * row_bytes_ / 4, out + h * 128 + j * 32);
     };
-    if (parallel_ple_ && locked_.empty() && threads() > 1) on_threads(16, read_head);
+    if (parallel_heads && parallel_ple_ && locked_.empty() && threads() > 1) on_threads(16, read_head);
     else for (int h = 0; h < 16; ++h) read_head(h);
 }
 
@@ -566,10 +570,21 @@ float* Qwen4::prepare_ple(int n, float* ids, float* staging) {
     if (!staging) host_.resize(size_t(n) * (E + 2));
     float* rows = staging ? staging : host_.data();
     float* tail = rows + size_t(n) * E;
-    for (int i = 0; i < n; ++i) {
-        gather_row(tok_[i], prev, rows + i * E);
-        tail[2 * i] = prev[0] = prev[1];
-        tail[2 * i + 1] = prev[1] = float(tok_[i]);
+    if (batch_ple_ && n >= 16 && parallel_ple_ && locked_.empty() && threads() > 1) {
+        // Publish both preceding IDs before dispatch. Each worker writes only its own row.
+        for (int i = 0; i < n; ++i) {
+            tail[2 * i] = i ? tail[2 * i - 1] : prev[1];
+            tail[2 * i + 1] = float(tok_[i]);
+        }
+        on_threads(n, [&](int i) {
+            gather_row(tok_[i], i ? tail + 2 * (i - 1) : prev, rows + i * E, false);
+        });
+    } else {
+        for (int i = 0; i < n; ++i) {
+            gather_row(tok_[i], prev, rows + i * E);
+            tail[2 * i] = prev[0] = prev[1];
+            tail[2 * i + 1] = prev[1] = float(tok_[i]);
+        }
     }
     if (!staging)
         ck(cudaMemcpyAsync(emb_, rows, size_t(n) * E * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
@@ -1052,6 +1067,11 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
     if (split && (tiles_at(pos) != tiles || (pos < 2052 && sparse)))
         batch = 1;
 #endif
+    const bool quantized = opt_.kv_format == KvFmt::kQ8_0;
+    const void* keys = quantized ? static_cast<const void*>(b.k_codes) : b.keys;
+    const void* vals = quantized ? static_cast<const void*>(b.v_codes) : b.vals;
+    const auto* ks = quantized ? b.k_scales : nullptr;
+    const auto* vs = quantized ? b.v_scales : nullptr;
     for (int at = 0; at < n; at += batch) {
         int m = std::min(n - at, batch);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -1065,6 +1085,17 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
             // Recorded calls have at most two rows, so the live base needs no tile offset.
             q4_cells(st_, selection_ + size_t(at) * pools, pools, position ? at_ : nullptr,
                      pos + at, m, cells_, steps_);
+            // The tensor-core reduction can round differently. Keep single-token
+            // decode and draft verification on the original kernel.
+            if (prompt_mma_ && n > 2 &&
+                q4_cuda::qsa_prompt_attn_batch(q_ + at * 4096, kv, cells_, steps_, 2052, shape,
+                                              att_ + at * 4096, m, st_)) {
+                if (!prompt_mma_logged_) {
+                    std::fprintf(stderr, "Qwen4 CUDA: prompt MMA active\n");
+                    prompt_mma_logged_ = true;
+                }
+                continue;
+            }
             q4_cuda::qsa_decode_attn_batch(q_ + at * 4096, kv, cells_, steps_, 2052, shape,
                                           score_, att_ + at * 4096, m, st_);
             continue;
@@ -1077,14 +1108,14 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
             if (selected)
                 q4_run(st_, m, {{selection_ + size_t(at) * pools, selected}, Q4Op::CompactPools, m, pos + at, pools});
             q4_run(st_, m * 16 * count,
-                   {{q_ + at * 4096, b.keys, b.vals, selected, score_}, Q4Op::PartialValues, m, pos + at, count});
+                   {{q_ + at * 4096, keys, vals, selected, score_, ks, vs}, Q4Op::PartialValues, m, pos + at, count});
             q4_run(st_, m * 16, {{score_, att_ + at * 4096, qg_ + at * 8192 + 256}, Q4Op::MergeValues, m, 0, count});
             continue;
         }
 #endif
         q4_run(st_, m * 16 * ((stride + 7) / 8),
-               {{q_ + at * 4096, b.keys, selection_ + at * pools, score_}, Q4Op::ScoreKeys, m, pos + at, stride});
-        q4_run(st_, m * 16, {{score_, b.vals, att_ + at * 4096}, Q4Op::SumValues, m, pos + at, stride});
+               {{q_ + at * 4096, keys, selection_ + at * pools, score_, nullptr, ks}, Q4Op::ScoreKeys, m, pos + at, stride});
+        q4_run(st_, m * 16, {{score_, vals, att_ + at * 4096, nullptr, nullptr, vs}, Q4Op::SumValues, m, pos + at, stride});
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (fuse_quant_ && n <= 2 && b.wo.type == q8) {

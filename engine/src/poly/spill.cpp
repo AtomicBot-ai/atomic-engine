@@ -154,12 +154,28 @@ void bring_in(const uint8_t* p, size_t n) {
 
 }  // namespace
 
-Spill::Spill(size_t bytes) : n_(bytes) { heap_ = new (std::nothrow) uint8_t[bytes]; }
+Spill::Spill(size_t bytes, std::shared_ptr<HostBudget> budget) : n_(bytes), budget_(std::move(budget)) {
+    heap_ = allocate_heap();
+}
+
+uint8_t* Spill::allocate_heap() const {
+    if (budget_ && !budget_->acquire(HostUse::conversations, n_)) return nullptr;
+    auto* p = new (std::nothrow) uint8_t[n_];
+    if (!p && budget_) budget_->release(HostUse::conversations, n_);
+    return p;
+}
+
+void Spill::free_heap() const {
+    if (!heap_) return;
+    delete[] heap_;
+    heap_ = nullptr;
+    if (budget_) budget_->release(HostUse::conversations, n_);
+}
 
 // The file and its mapping go on the writer's thread: the close lets go of the file's pages and its disk blocks, which
 // a request on its way in need not wait for.
 Spill::~Spill() {
-    delete[] heap_;
+    free_heap();
     if (file_ == -1) return;
     writer().add([view = view_, n = n_, mapping = mapping_, file = file_] {
 #ifdef _WIN32
@@ -190,8 +206,7 @@ void Spill::release() const {
     used_ = false;
     if (heap_) {
         if (filed_) {   // written out while a request used it
-            delete[] heap_;
-            heap_ = nullptr;
+            free_heap();
         } else if (!queued_ && n_ > 0) {
             queued_ = true;
             writer().add([s = shared_from_this()] { s->write(); });
@@ -210,7 +225,7 @@ bool Spill::pin_ram() const {
             bring_in(view_, n_);
             cold_ = false;
         }
-        uint8_t* copy = new (std::nothrow) uint8_t[n_];
+        uint8_t* copy = allocate_heap();
         if (!copy) return false;
         if (n_ > 0) std::memcpy(copy, view_, n_);
         heap_ = copy;
@@ -253,8 +268,7 @@ void Spill::write() const {
     file_ = f;
     filed_ = true;
     if (!used_ && !pinned_ram_) {
-        delete[] heap_;
-        heap_ = nullptr;
+        free_heap();
     }
 }
 

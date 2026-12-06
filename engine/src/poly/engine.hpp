@@ -15,6 +15,7 @@
 #pragma once
 
 #include "cpu_experts.hpp"
+#include "host_budget.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -108,6 +109,8 @@ struct Options {
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
                                   ///< from it or the disk when a token routes to them.  -1: all of them; below
                                   ///< that, all of them when they fit in the RAM that is free, else a budget
+    uint64_t host_budget_bytes = 0;
+    uint64_t host_physical_floor = HostBudget::reserve;
     bool lock_experts = false;    ///< the experts outside VRAM kept in RAM, so the system cannot give it to another
                                   ///< program: copied into the pinned mirror (Engine::build_mirror()), or where there
                                   ///< is none, their pages in the file locked (Linux: up to ulimit -l)
@@ -492,7 +495,10 @@ public:
     /// and proactively shrinks releasable host buffers (h_marks_, h_res_, unlocked kept_ / cold mmap pages, images).
     void set_host_min_free_bytes(uint64_t bytes);
     void note_host_ram_ok(uint64_t recover_bytes = 0);
-    size_t shrink_host_ram(uint64_t recover_bytes = 0);
+    size_t shrink_host_ram(uint64_t recover_bytes = 0, size_t* advised_file_bytes = nullptr, bool between_requests = false);
+    std::shared_ptr<HostBudget> host_budget() const { return host_budget_; }
+    std::string host_status(const char* outcome, const char* reason, size_t requested = 0) const;
+    void prepare_host_request(int tokens);
 
     /// Options::batch + 1 sequences, each with its own position, recurrent state, attention rows and pictures.  One
     /// is bound at a time, and every call above but step() is the bound one's.  bind(s) leaves the bound one as it
@@ -1119,6 +1125,10 @@ protected:
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
     void* ev_row_[8] = {}; ///< one for each token a window can have
     std::vector<void*> dev_allocs_, host_allocs_;
+    std::shared_ptr<HostBudget> host_budget_;
+    std::map<void*, size_t> host_sizes_;
+    void require_host(HostUse category, size_t bytes);
+    void ensure_host_residual(int rows);
     std::vector<void*> graphs_;   ///< every recorded graph, to destroy
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()

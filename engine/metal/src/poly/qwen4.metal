@@ -28,9 +28,23 @@ __device__ float warp_sum(float x) {
 #endif
 struct Q4Args {
     PTR float *x, *y, *z, *w, *u, *v;
+#ifdef __METAL_VERSION__
+    device float* value_scales;
+#endif
     int op, n, pos, stride;
     float theta;
 };
+// Metal stores Q8_0 codes and one half scale per 32 consecutive channels
+// in separate growing buffers. A null scale selects the original FP16 layout.
+#ifdef __METAL_VERSION__
+inline float q4_kv(device const float* data, device const float* scales, uint index) {
+    if (scales)
+        return float(((device const char*)data)[index]) * float(((device const half*)scales)[index / 32]);
+    return float(((device const half*)data)[index]);
+}
+#else
+#define q4_kv(data, scales, index) float(((PTR HALF*)(data))[index])
+#endif
 ENTRY {
 #ifndef __METAL_VERSION__
     unsigned i = threadIdx.x, b = blockIdx.x;
@@ -187,11 +201,10 @@ ENTRY {
             return;
         unsigned pools = (a.stride + 3) / 4;
         bool live = cell / 4 == (a.pos + row) / 4 || a.z[row * pools + cell / 4] > 0;
-        PTR HALF* keys = (PTR HALF*)a.y;
         float dot = 0;
         if (live)
             for (unsigned j = lane; j < 256; j += 32)
-                dot += a.x[head * 256 + j] * float(keys[cell * 512 + (head % 16) / 8 * 256 + j]);
+                dot += a.x[head * 256 + j] * q4_kv(a.y, a.v, cell * 512 + (head % 16) / 8 * 256 + j);
         dot = WARP_SUM(dot);
         if (!lane)
             a.w[head * a.stride + cell] = live ? dot / 16.f : -INFINITY;
@@ -203,7 +216,6 @@ ENTRY {
     } else if (a.op == 11) { // SumValues
         unsigned count = a.pos + b / 16 + 1;
         PTR float* scores = a.x + b * a.stride;
-        PTR HALF* vals = (PTR HALF*)a.y;
         float mx = -INFINITY;
         for (unsigned j = i; j < count; j += 256)
             mx = fmax(mx, scores[j]);
@@ -236,7 +248,7 @@ ENTRY {
         float sum = 0;
         for (unsigned j = 0; j < count; ++j)
             if (scores[j] > 0)
-                sum += scores[j] * float(vals[j * 512 + (b % 16) / 8 * 256 + i]);
+                sum += scores[j] * q4_kv(a.y, a.v, j * 512 + (b % 16) / 8 * 256 + i);
         a.z[b * 256 + i] = sum / tmp[0];
     }
 }
@@ -354,8 +366,7 @@ kernel void q4_partial(constant Q4Args& a [[buffer(0)]], uint i [[thread_positio
     const uint lo = (pos + 1) * part / tiles;
     const uint n = a.w ? 32 + (part == 63 ? pos % 4 + 1 : 0) : (pos + 1) * (part + 1) / tiles - lo;
     const uint lane = i % 32;
-    device half* key = (device half*)a.y + (head % 16) / 8 * 256;
-    device half* value = (device half*)a.z + (head % 16) / 8 * 256;
+    const uint offset = (head % 16) / 8 * 256;
     device float* out = a.u + b * 258;
     threadgroup uint cell[36];
     threadgroup float score[36];
@@ -371,7 +382,7 @@ kernel void q4_partial(constant Q4Args& a [[buffer(0)]], uint i [[thread_positio
     for (uint j = i / 32; j < n; j += 8) {
         float dot = 0;
         for (uint k = lane; k < 256; k += 32)
-            dot += a.x[head * 256 + k] * float(key[cell[j] * 512 + k]);
+            dot += a.x[head * 256 + k] * q4_kv(a.y, a.v, cell[j] * 512 + offset + k);
         dot = simd_sum(dot);
         if (!lane)
             score[j] = dot / 16.f;
@@ -387,7 +398,7 @@ kernel void q4_partial(constant Q4Args& a [[buffer(0)]], uint i [[thread_positio
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float sum = 0, denom = 0;
     for (uint j = 0; j < n; ++j) {
-        sum += score[j] * float(value[cell[j] * 512 + i]);
+        sum += score[j] * q4_kv(a.z, a.value_scales, cell[j] * 512 + offset + i);
         denom += score[j];
     }
     out[i] = sum;
@@ -404,8 +415,7 @@ kernel void q4_sparse_group(constant Q4Args& a [[buffer(0)]], uint i [[thread_po
     uint tile = b % 64, kv = b / 64, row = kv / 2, pos = a.pos + row;
     uint n = 32 + (tile == 63 ? pos % 4 + 1 : 0), lane = i % 32, sg = i / 32;
     device const uint* ids = (device const uint*)a.w + row * 512 + tile * 8;
-    device const half* key = (device const half*)a.y + (kv % 2) * 256;
-    device const half* val = (device const half*)a.z + (kv % 2) * 256;
+    const uint offset = (kv % 2) * 256;
     threadgroup uint cell[36];
     // Strata qsa_attn stages the eight query heads once per KV tile.
     threadgroup float query[8][256];
@@ -416,7 +426,7 @@ kernel void q4_sparse_group(constant Q4Args& a [[buffer(0)]], uint i [[thread_po
     for (uint j = sg; j < n; j += 8) {
         float dot[8] = {};
         for (uint k = lane; k < 256; k += 32) {
-            float x = float(key[cell[j] * 512 + k]);
+            float x = q4_kv(a.y, a.v, cell[j] * 512 + offset + k);
             for (uint h = 0; h < 8; ++h)
                 dot[h] += query[h][k] * x;
         }
@@ -439,7 +449,7 @@ kernel void q4_sparse_group(constant Q4Args& a [[buffer(0)]], uint i [[thread_po
     }
     float sum[8] = {};
     for (uint j = 0; j < n; ++j) {
-        float v = float(val[cell[j] * 512 + i]);
+        float v = q4_kv(a.z, a.value_scales, cell[j] * 512 + offset + i);
         for (uint h = 0; h < 8; ++h) sum[h] += score[h][j] * v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -1,5 +1,6 @@
 """Exercise live Metal expert eviction, parked Qwen4 state and full-cache recovery."""
 
+import argparse
 import os
 import re
 import tempfile
@@ -7,10 +8,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-exe, model, fixture, *flags = sys.argv[1:]
-if flags not in ([], ["--mtp"]):
-    raise SystemExit("usage: qwen4_resize.py EXE GGUF IDS [--mtp]")
-mtp = bool(flags)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("exe")
+parser.add_argument("model")
+parser.add_argument("fixture")
+parser.add_argument("--mtp", action="store_true")
+parser.add_argument("--kv", choices=["fp16", "q8_0"], default="fp16")
+args = parser.parse_args()
+exe, model, fixture, mtp = args.exe, args.model, args.fixture, args.mtp
 prompt = list(map(int, Path(fixture).read_text().split()))
 assert len(prompt) == 8192
 log = tempfile.NamedTemporaryFile()
@@ -29,7 +34,7 @@ p = subprocess.Popen(
         "--max-context",
         "9216",
         "--kv",
-        "fp16",
+        args.kv,
         "--ple-io",
         "mmap",
         "--conversation-cache-mib",

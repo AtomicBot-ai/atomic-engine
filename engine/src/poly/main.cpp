@@ -18,6 +18,7 @@
 #include <bit>
 #include <atomic>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cctype>
 #include <condition_variable>
@@ -581,9 +582,12 @@ struct Session {
                                    const std::shared_ptr<strata::core::HostRamPressurePolicy>& policy) {
         CacheOptions o = f.o;
         o.log = stderr;
-        o.available = []() { return strata::core::available_host_bytes(); };
-        o.admit = [floor = min_free_mib_to_bytes(f.min_free_mib), policy](size_t bytes) {
-            const auto avail = strata::core::available_host_bytes();
+        o.available = [budget = o.host_budget]() {
+            return budget ? budget->view().pressure_available() : strata::core::available_host_bytes();
+        };
+        o.admit = [floor = min_free_mib_to_bytes(f.min_free_mib), policy, sample = o.available, budget = o.host_budget](size_t bytes) {
+            if (budget && bytes > budget->view().room().bytes) return false;
+            const auto avail = sample();
             if (policy && floor > 0) {
                 const auto d = policy->evaluate(Clock::now(), avail, true);
                 if (d.active) return false;
@@ -597,13 +601,28 @@ struct Session {
         if (!ram_policy || ram_policy->soft_floor_bytes() == 0) return;
         const Clock::time_point now = Clock::now();
         if (!ram_policy->should_poll(now, force)) return;
-        const auto avail = strata::core::available_host_bytes();
+        const auto budget = engine.host_budget();
+        const auto avail = budget ? budget->view().pressure_available() : strata::core::available_host_bytes();
+        const bool was_active = ram_policy->active();
         const auto decision = ram_policy->evaluate(now, avail, force);
         // A user cap can bind even with abundant physical RAM. Keep the
         // full release path in that case and disable automatic readmission.
         const uint64_t recover = strata::core::memory_limit_bytes() ? 0 : ram_policy->recover_bytes();
         if (!decision.under_pressure) {
+            if (budget && was_active && !decision.active)
+                std::fprintf(stderr, "strata-poly: %s\n", engine.host_status("ready", "pressure_recovered").c_str());
             engine.note_host_ram_ok(recover);
+            return;
+        }
+        if (budget) {
+            size_t advised = 0;
+            const size_t released = engine.shrink_host_ram(recover, &advised, force);
+            // release() preserves the saved blobs. Queued spill writes keep their charge until the heap is freed.
+            // Only release between requests: pointers returned by Spill::data() may still be in use during a read.
+            if (force) kept.release();
+            if (!was_active || released || force)
+                std::fprintf(stderr, "strata-poly: %s released_scratch_bytes=%zu file_advice_bytes=%zu\n",
+                             engine.host_status("pending", "host_pressure").c_str(), released, advised);
             return;
         }
         const size_t eng_freed = engine.shrink_host_ram(recover);
@@ -1073,11 +1092,10 @@ bool is_valid_pin_name(const std::string& name) {
 // --pinned-session FILE before the first request, PIN <path>, and named PIN_LOAD <name> <path> / --pin-dir:
 // pins a saved session beside the conversation cache.  Returns what is wrong with the file, or nothing.
 std::string pin_session_named(Session& ss, const std::string& slot_name, bool resident, const std::string& file_name,
-                              bool& io) {
+                              strata::core::SessionError& kind) {
     namespace fs = std::filesystem;
     using Restored = Conversations<Engine>::Restored;
     const Clock::time_point t0 = Clock::now();
-    io = false;
     const auto no = [&](const std::string& why) {
         ss.kept.unpin_named(slot_name);
         return why;
@@ -1085,11 +1103,11 @@ std::string pin_session_named(Session& ss, const std::string& slot_name, bool re
     std::error_code ec;
     const fs::path path = session_path(file_name);
     const uint64_t total = fs::file_size(path, ec);
-    io = true;
+    kind = strata::core::SessionError::io;
     if (ec) return no("the file cannot be read: " + ec.message());
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) return no("the file cannot be opened");
-    io = false;
+    kind = strata::core::SessionError::invalid;
     strata::core::SessionHasher hash;
     const auto get = [&](void* p, size_t n) {
         in.read((char*) p, (std::streamsize) n);
@@ -1101,7 +1119,10 @@ std::string pin_session_named(Session& ss, const std::string& slot_name, bool re
     const Restored r =
         ss.kept.pin_named(slot_name, resident, total - kSessionFrame, ss.engine.max_context(), kSessionPiece, get);
     if (r == Restored::other) return no("the file is not a whole session of this model within --max-context");
-    if (r == Restored::memory) return no("no memory for it");
+    if (r == Restored::memory) {
+        if (ss.engine.host_budget()) kind = strata::core::SessionError::memory;
+        return no("no memory for it");
+    }
     uint64_t want = 0;
     if (r == Restored::ok) in.read((char*) &want, 8);
     if (r != Restored::ok || in.gcount() != 8 || want != hash.digest()) return no("the file is damaged");
@@ -1114,8 +1135,8 @@ std::string pin_session_named(Session& ss, const std::string& slot_name, bool re
     return {};
 }
 
-std::string pin_session(Session& ss, const std::string& name, bool& io) {
-    return pin_session_named(ss, "", true, name, io);
+std::string pin_session(Session& ss, const std::string& name, strata::core::SessionError& kind) {
+    return pin_session_named(ss, "", true, name, kind);
 }
 
 bool save_pin_file(Session& ss, const std::filesystem::path& path,
@@ -1206,8 +1227,8 @@ void load_pin_dir(Session& ss) {
             std::fprintf(stderr, "strata-poly: --pin-dir skipping %s: invalid pin name\n", p.string().c_str());
             continue;
         }
-        bool io = false;
-        if (const std::string why = pin_session_named(ss, name, true, p.string(), io); !why.empty()) {
+        auto kind = strata::core::SessionError::invalid;
+        if (const std::string why = pin_session_named(ss, name, true, p.string(), kind); !why.empty()) {
             std::fprintf(stderr, "strata-poly: --pin-dir %s: %s; skipped\n", p.string().c_str(), why.c_str());
         }
     }
@@ -1362,20 +1383,21 @@ int serve(Session& ss) {
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
         // prompt reads it then.
-        bool io = false;
-        if (const std::string why = pin_session(ss, ss.pinned, io); !why.empty())
+        auto kind = strata::core::SessionError::invalid;
+        if (const std::string why = pin_session(ss, ss.pinned, kind); !why.empty())
             std::fprintf(stderr, "strata-poly: --pinned-session %s: %s; the engine starts without it\n",
                          ss.pinned.c_str(), why.c_str());
     }
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
     engine.trim();
+    const std::string host_info = engine.host_budget() ? " " + engine.host_status("ready", "loaded") : "";
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "\n",
+                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "%s\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count());
+                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(), host_info.c_str());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -1713,16 +1735,16 @@ int serve(Session& ss) {
         // PINNED <tokens> <bytes> <ms>, or SERR as a session file's
         if (line.rfind("PIN ", 0) == 0) {
             const Clock::time_point t0 = Clock::now();
-            bool io = false;
+            auto kind = strata::core::SessionError::invalid;
             if (!writing()) ss.maybe_shrink_host_ram(true);
-            const std::string why = !writing() ? pin_session(ss, line.substr(4), io)
+            const std::string why = !writing() ? pin_session(ss, line.substr(4), kind)
                                                : "PIN requires all --batch slots to be idle";
             if (why.empty()) {
                 std::printf("PINNED %lld %zu %.1f\n", (long long) ss.kept.pinned_tokens(""), ss.kept.pinned_bytes(""),
                             ms_since(t0));
             } else {
                 std::fprintf(stderr, "strata-poly: session pin %s: %s\n", line.c_str() + 4, why.c_str());
-                std::printf("SERR %s 0 %s\n", io ? "io" : "invalid", why.c_str());
+                std::printf("SERR %s 0 %s\n", strata::core::session_error_name(kind), why.c_str());
             }
             std::fflush(stdout);
             continue;
@@ -1836,14 +1858,14 @@ int serve(Session& ss) {
                 continue;
             }
             ss.maybe_shrink_host_ram(true);
-            bool io = false;
-            const std::string why = pin_session_named(ss, slot_name, true, file_path, io);
+            auto kind = strata::core::SessionError::invalid;
+            const std::string why = pin_session_named(ss, slot_name, true, file_path, kind);
             if (why.empty()) {
                 std::printf("PINNED %lld %zu %.1f\n", (long long) ss.kept.pinned_tokens(slot_name),
                             ss.kept.pinned_bytes(slot_name), ms_since(t0));
             } else {
                 std::fprintf(stderr, "strata-poly: PIN_LOAD %s: %s\n", slot_name.c_str(), why.c_str());
-                std::printf("SERR %s 0 %s\n", io ? "io" : "invalid", why.c_str());
+                std::printf("SERR %s 0 %s\n", strata::core::session_error_name(kind), why.c_str());
             }
             std::fflush(stdout);
             continue;
@@ -1911,6 +1933,18 @@ int serve(Session& ss) {
             std::printf("ERR a token id is outside the vocabulary\n");
             std::fflush(stdout);
             continue;
+        }
+        if (engine.host_budget()) {
+            try {
+                ss.maybe_shrink_host_ram(!writing());
+                engine.prepare_host_request(co_set.empty() && slots.empty() && file.empty()
+                    ? ss.kept.fresh_tokens(ids) : engine.max_read());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: %s\n", e.what());
+                std::printf("ERR %s\n", e.what());
+                std::fflush(stdout);
+                continue;   // no bind, reset or resume has happened
+            }
         }
         std::string wrong;
         if (file.empty()) pictures = Pictures{};
@@ -2130,6 +2164,7 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     std::atomic<bool> stop{false};
     std::string out;
     ss.reads_logits = top_probs > 0;
+    ss.engine.prepare_host_request((int) ids.size());
     const Session::Result r = ss.generate(
         ids, pictures, pad, -1, max_new, s, stop,
         [&](int32_t t) {
@@ -2353,11 +2388,14 @@ void usage() {
                  "                         quantized and the values' in fp16); fp8 (Inkling 2's: the caches in\n"
                  "                         8 bits, about 0.7 GB less VRAM at a 32K context)\n"
 #if defined(STRATA_GPU_METAL)
+                 "                         Qwen4 on Metal accepts explicit q8_0 for both main and MTP attention.\n"
                  "                         Metal default: q8_0 for a compatible Qwen35MoE geometry, else fp16\n"
 #endif
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
                  "                         into VRAM, in place of cached ones it uses less (default 64, Inkling 2: 128;\n"
                  "                         up to 256; 0 = the cache stays as it was loaded)\n"
+                 "  --host-budget-mib N    native Windows CUDA: combined budget for expert slots/retained file pages,\n"
+                 "                         pinned scratch and conversation heap. Checks 4 GiB RAM and commit reserves.\n"
                  "  --ram-experts-mib N    hold N MiB of RAM for the experts outside VRAM, during answers too: the ones\n"
                  "                         used most lately; the rest stay in the file cache for other programs to take,\n"
                  "                         and are read back when a token needs them (default: all of them when they\n"
@@ -2581,6 +2619,17 @@ int main(int argc, char** argv) {
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model") o.draft_model = val();
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
+        else if (a == "--host-budget-mib") {
+            const char* text = val();
+            const char* end = text + std::strlen(text);
+            uint64_t mib = 0;
+            const auto r = std::from_chars(text, end, mib);
+            if (r.ec != std::errc{} || r.ptr != end || mib == 0 || mib > (SIZE_MAX >> 20)) {
+                std::fprintf(stderr, "strata-poly: --host-budget-mib requires a positive whole number of MiB in range\n");
+                return 2;
+            }
+            o.host_budget_bytes = mib << 20;
+        }
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
         else if (a == "--defer-rank") {
@@ -2710,6 +2759,14 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (o.host_budget_bytes) {
+        cache.min_free_mib = std::max(cache.min_free_mib, 4096LL);
+        o.host_physical_floor = uint64_t(cache.min_free_mib) << 20;
+        if (o.ram_experts_mib > int64_t(SIZE_MAX >> 20)) {
+            std::fprintf(stderr, "strata-poly: expert budget exceeds byte range\n");
+            return 2;
+        }
+    }
     std::unique_ptr<Engine> loaded;
     try {
         const Clock::time_point t0 = Clock::now();
@@ -2776,6 +2833,8 @@ int main(int argc, char** argv) {
             if (free_b) free_b = *free_b - std::min<uint64_t>(*free_b, engine.cached_file_bytes());
 #endif
             cache.o.park_mib = strata::core::auto_conversation_cache_mib(free_b, cache.min_free_mib);
+            if (const auto budget = engine.host_budget())
+                cache.o.park_mib = std::min<int64_t>(cache.o.park_mib, int64_t(budget->view().room().bytes >> 20));
             if (cache.o.park_mib > 0)
                 std::fprintf(stderr, "strata-poly: conversation cache sized from the free RAM: %lld MiB for up to %d "
                                      "parked conversations (--conversation-cache-mib N sets it, 0 turns it off)\n",
@@ -2785,6 +2844,9 @@ int main(int argc, char** argv) {
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
         if (!lookup_set && engine.qwen4_mtp_enabled()) lookup = 0;
+        cache.o.host_budget = engine.host_budget();
+        if (cache.o.host_budget)
+            std::fprintf(stderr, "strata-poly: %s\n", engine.host_status("ready", "loaded").c_str());
         Session ss(engine, eos, cache, lookup);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
