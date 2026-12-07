@@ -1,0 +1,19 @@
+2026-12-05 13:59:45 start full on NVIDIA GeForce RTX 3090, 24576 MiB; cpus=15 of quota 15 (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14); mem.max=86845 MiB; engines: atomic strata llama-default llama-mtp2
+2026-12-05 14:00:01 atomic up after 16s; strata-poly: loaded in 14.3 s; 10496 of 10496 routed experts in VRAM (15.3 GiB), 15 CPU threads
+atomic cold: 512 tok (477 chunks, length), decode 147.5 tok/s (client 137.2 chunks/s), prefill 304.2, ttft 0.294 s, draft 248/259
+atomic warm1: 512 tok (477 chunks, length), decode 156.5 tok/s (client 145.5 chunks/s), prefill 64.9, ttft 0.017 s, draft 249/259
+2026-12-05 14:00:14 atomic done ( hogs ok); alive=yes
+2026-12-05 14:00:31 strata up after 14s, model id qwen4-35b-a3b-ud-iq3_xxs;   Watch it:    strata monitor --url http://127.0.0.1:18474   Connect an app:  strata connect opencode      Stop:  strata launch --stop   To keep these settings for next time, add --save-preset NAME. 
+strata cold: 512 tok (482 chunks, length), decode 193.7 tok/s (client 182.3 chunks/s), prefill 332.9, ttft 0.260 s, draft 77/149
+strata warm1: 512 tok (474 chunks, length), decode 188.8 tok/s (client 174.8 chunks/s), prefill 357.1, ttft 0.022 s, draft 63/135
+2026-12-05 14:00:43 strata done ( hogs ok)
+2026-12-05 14:00:54 llama-default up after 4s; 
+llama-default cold: 512 tok (512 chunks, length), decode 115.3 tok/s (client 115.3 chunks/s), prefill 274.4, ttft 0.306 s, draft None/None
+llama-default warm1: 512 tok (512 chunks, length), decode 118.3 tok/s (client 118.3 chunks/s), prefill 80.4, ttft 0.084 s, draft None/None
+2026-12-05 14:01:09 llama-default done ( hogs ok); alive=yes
+2026-12-05 14:01:17 llama-mtp2 up after 4s; 
+llama-mtp2 cold: 512 tok (512 chunks, length), decode 171.5 tok/s (client 171.5 chunks/s), prefill 224.2, ttft 0.371 s, draft 307/408
+llama-mtp2 warm1: 512 tok (512 chunks, length), decode 178.8 tok/s (client 178.8 chunks/s), prefill 72.0, ttft 0.089 s, draft 307/408
+2026-12-05 14:01:29 llama-mtp2 done ( hogs ok); alive=yes
+2026-12-05 14:01:32 BENCH-DONE runs/full-20261205T135945Z
+2026-12-05 14:01:32 cleanup done

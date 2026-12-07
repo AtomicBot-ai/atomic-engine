@@ -1,0 +1,7 @@
+2026-12-05 14:26:58 start full on NVIDIA GeForce RTX 5090, 32607 MiB; cpus=15 of quota 15 (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14); mem.max=29944 MiB; engines: strata
+2026-12-05 14:27:20 strata up after 22s, model id qwen4-35b-a3b-ud-iq3_xxs;   Watch it:    strata monitor --url http://127.0.0.1:18474   Connect an app:  strata connect opencode      Stop:  strata launch --stop   To keep these settings for next time, add --save-preset NAME. 
+strata cold: 512 tok (470 chunks, length), decode 247.2 tok/s (client 227.0 chunks/s), prefill 345.1, ttft 0.254 s, draft 53/150
+strata warm1: 512 tok (470 chunks, length), decode 283.8 tok/s (client 260.5 chunks/s), prefill 581.4, ttft 0.014 s, draft 52/148
+2026-12-05 14:27:30 strata done ( hogs ok)
+2026-12-05 14:27:37 BENCH-DONE runs/full-20261205T142658Z
+2026-12-05 14:27:37 cleanup done

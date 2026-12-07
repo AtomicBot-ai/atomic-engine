@@ -1,0 +1,23 @@
+2026-12-05 15:03:27 start full on NVIDIA GeForce RTX 4070, 12282 MiB; cpus=38 of quota 38 (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37); mem.max=87124 MiB; engines: atomic strata llama-default llama-mtp2
+2026-12-05 15:03:49 atomic up after 22s; strata-poly: loaded in 18.9 s; 5261 of 10496 routed experts in VRAM (7.5 GiB), 38 CPU threads
+atomic cold: 512 tok (471 chunks, length), decode 66.3 tok/s (client 60.9 chunks/s), prefill 115.4, ttft 0.818 s, draft 246/259
+atomic warm1: 512 tok (470 chunks, length), decode 98.7 tok/s (client 90.4 chunks/s), prefill 9.4, ttft 0.111 s, draft 248/258
+2026-12-05 15:04:09 atomic done ( hogs ok); alive=yes
+2026-12-05 15:04:33 atomic up after 20s; strata-poly: loaded in 17.3 s; 5260 of 10496 routed experts in VRAM (7.5 GiB), 38 CPU threads
+atomic-q4 cold: 512 tok (470 chunks, length), decode 77.0 tok/s (client 70.5 chunks/s), prefill 105.0, ttft 0.828 s, draft 248/259
+atomic-q4 warm1: 512 tok (485 chunks, length), decode 86.9 tok/s (client 82.2 chunks/s), prefill 25.4, ttft 0.044 s, draft 251/254
+2026-12-05 15:04:52 atomic done ( hogs ok); alive=yes
+2026-12-05 15:05:22 strata up after 26s, model id qwen4-35b-a3b-ud-iq3_xxs;   Watch it:    strata monitor --url http://127.0.0.1:18474   Connect an app:  strata connect opencode      Stop:  strata launch --stop   To keep these settings for next time, add --save-preset NAME. 
+strata cold: 512 tok (473 chunks, length), decode 110.6 tok/s (client 102.3 chunks/s), prefill 166.3, ttft 0.560 s, draft 68/166
+strata warm1: 512 tok (471 chunks, length), decode 114.7 tok/s (client 105.6 chunks/s), prefill 212.8, ttft 0.040 s, draft 41/193
+2026-12-05 15:05:38 strata done ( hogs ok)
+2026-12-05 15:06:02 llama-default up after 15s; 
+llama-default cold: 512 tok (512 chunks, length), decode 4.1 tok/s (client 4.1 chunks/s), prefill 14.8, ttft 5.470 s, draft None/None
+llama-default warm1: 512 tok (512 chunks, length), decode 9.1 tok/s (client 9.1 chunks/s), prefill 4.7, ttft 0.915 s, draft None/None
+2026-12-05 15:09:16 llama-default done ( hogs ok); alive=yes
+2026-12-05 15:09:29 llama-mtp2 up after 10s; 
+llama-mtp2 cold: 512 tok (512 chunks, length), decode 5.3 tok/s (client 5.3 chunks/s), prefill 23.4, ttft 3.474 s, draft 307/406
+llama-mtp2 warm1: 512 tok (512 chunks, length), decode 49.8 tok/s (client 49.8 chunks/s), prefill 8.8, ttft 0.520 s, draft 307/406
+2026-12-05 15:11:25 llama-mtp2 done ( hogs ok); alive=yes
+2026-12-05 15:11:28 BENCH-DONE runs/full-20261205T150327Z
+2026-12-05 15:11:28 cleanup done

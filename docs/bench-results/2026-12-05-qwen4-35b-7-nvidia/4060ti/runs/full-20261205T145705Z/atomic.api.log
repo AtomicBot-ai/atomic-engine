@@ -1,0 +1,27 @@
+loading the model (the first start takes a minute or two) ...
+[strata] starting the engine: reading the model's weights ...
+[strata] memory guard: freed 11 GB of memory that still held copies of this model's files from an earlier start, so that loading does not run short of memory and a memory guard of this computer (such as systemd-oomd) does not end the container
+[strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+ready: http://127.0.0.1:18473/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens)
+       Monitor: http://127.0.0.1:18473/ in a browser; close this window to stop the model
+[strata] reading the prompt: 39 of 80 tokens, 1 s so far
+[strata] answering: 28 of max 512 tokens, 26.6 tok/s, 3 s
+[strata] answering: 63 of max 512 tokens, 29.8 tok/s, 4 s
+[strata] answering: 109 of max 512 tokens, 34.7 tok/s, 5 s
+[strata] answering: 159 of max 512 tokens, 38.3 tok/s, 6 s
+[strata] answering: 211 of max 512 tokens, 40.7 tok/s, 7 s
+[strata] answering: 264 of max 512 tokens, 42.6 tok/s, 8 s
+[strata] answering: 326 of max 512 tokens, 45.2 tok/s, 9 s
+[strata] answering: 393 of max 512 tokens, 47.8 tok/s, 10 s
+[strata] answering: 469 of max 512 tokens, 50.8 tok/s, 11 s
+[strata] done: 512 tokens in 11 s (51.5 tok/s) (length, cancel=False), expert cache 76.3% hit
+[strata] answering: 64 of max 512 tokens, 67.1 tok/s, 1 s
+[strata] answering: 136 of max 512 tokens, 69.4 tok/s, 2 s
+[strata] answering: 209 of max 512 tokens, 70.5 tok/s, 3 s
+[strata] answering: 281 of max 512 tokens, 70.5 tok/s, 4 s
+[strata] answering: 359 of max 512 tokens, 71.9 tok/s, 5 s
+[strata] answering: 440 of max 512 tokens, 73.2 tok/s, 6 s
+[strata] done: 512 tokens in 7 s (74.2 tok/s) (length, cancel=False), expert cache 82.8% hit
+
+[strata] stopping (Ctrl+C again to end the engine at once) ...
+[strata] stopped

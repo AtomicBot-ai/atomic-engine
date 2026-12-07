@@ -1,0 +1,7 @@
+2026-12-05 14:37:14 start; cgroup cpus=15 affinity=16 mem.max=15848177664 MemTotal:       16122084 kB
+NVIDIA GeForce RTX 4060 Ti, 8188 MiB, 595.99.02, 8.9, 4, 8
+2026-12-05 14:37:22 apt done: aria2 version 1.37.0
+2026-12-05 14:37:22 llama.cpp build: sm_89 -j 7 (mem 14G)
+2026-12-05 14:37:23 hog built
+2026-12-05 14:37:23 ramhog built
+2026-12-05 14:53:27 setup finished: AE_OK LLAMA_OK MODEL_OK SMODEL_OK STRATA_OK 

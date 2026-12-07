@@ -1,0 +1,9 @@
+2026-12-05 14:26:57 start budget on NVIDIA GeForce RTX 3060, 12288 MiB; cpus=5 of quota 5 (0,1,2,3,4); mem.max=55259 MiB; engines: atomic-q4
+2026-12-05 14:27:03 vram hog 17540 holds 4162 MiB: free now 7688 MiB (target 7800)
+2026-12-05 14:27:24 ram hog 17554 holds 38875 MiB of the 55259 MiB limit: room now 14430 MiB (holding 38875 MiB, mlock=0)
+2026-12-05 14:27:38 atomic up after 14s; strata-poly: loaded in 7.6 s; 2420 of 10496 routed experts in VRAM (3.4 GiB), 5 CPU threads
+atomic-q4 cold: 512 tok (475 chunks, length), decode 41.0 tok/s (client 38.0 chunks/s), prefill 58.4, ttft 1.445 s, draft 244/248
+atomic-q4 warm1: 512 tok (484 chunks, length), decode 37.7 tok/s (client 35.5 chunks/s), prefill 10.4, ttft 0.103 s, draft 251/256
+2026-12-05 14:28:12 atomic done ( hogs ok); alive=yes
+2026-12-05 14:28:15 BENCH-DONE runs/budget-20261205T142657Z
+2026-12-05 14:28:15 cleanup done

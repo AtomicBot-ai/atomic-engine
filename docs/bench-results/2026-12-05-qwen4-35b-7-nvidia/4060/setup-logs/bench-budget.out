@@ -1,0 +1,21 @@
+2026-12-05 15:15:09 start budget on NVIDIA GeForce RTX 4060, 8188 MiB; cpus=4 of quota 4 (0,1,2,3); mem.max=43710 MiB; engines: atomic llama-default llama-mtp2
+2026-12-05 15:15:09 vram: card already at 7807 MiB free, no hog
+2026-12-05 15:15:28 ram hog 14178 holds 27326 MiB of the 43710 MiB limit: room now 1 MiB (holding 27326 MiB, mlock=0)
+2026-12-05 15:16:45 atomic up after 76s; strata-poly: loaded in 29.3 s; 2671 of 10496 routed experts in VRAM (3.8 GiB), 4 CPU threads
+atomic cold: 512 tok (470 chunks, length), decode 15.1 tok/s (client 13.8 chunks/s), prefill 24.2, ttft 3.393 s, draft 247/256
+atomic warm1: 512 tok (471 chunks, length), decode 34.6 tok/s (client 31.8 chunks/s), prefill 12.3, ttft 0.085 s, draft 246/252
+2026-12-05 15:17:43 atomic done ( hogs ok); alive=yes
+2026-12-05 15:19:00 atomic up after 73s; strata-poly: loaded in 27.5 s; 2668 of 10496 routed experts in VRAM (3.8 GiB), 4 CPU threads
+atomic-q4 cold: 512 tok (478 chunks, length), decode 14.7 tok/s (client 13.7 chunks/s), prefill 24.0, ttft 3.404 s, draft 241/252
+atomic-q4 warm1: 512 tok (470 chunks, length), decode 37.6 tok/s (client 34.4 chunks/s), prefill 15.9, ttft 0.066 s, draft 243/250
+2026-12-05 15:19:58 atomic done ( hogs ok); alive=yes
+2026-12-05 15:20:27 llama-default up after 25s; 
+llama-default cold: 512 tok (512 chunks, length), decode 10.2 tok/s (client 10.3 chunks/s), prefill 3.5, ttft 22.793 s, draft None/None
+llama-default warm1: 512 tok (512 chunks, length), decode 16.2 tok/s (client 16.2 chunks/s), prefill 12.2, ttft 0.450 s, draft None/None
+2026-12-05 15:22:18 llama-default done ( hogs ok); alive=yes
+2026-12-05 15:22:45 llama-mtp2 up after 24s; 
+llama-mtp2 cold: 512 tok (512 chunks, length), decode 9.4 tok/s (client 9.4 chunks/s), prefill 3.2, ttft 24.779 s, draft 308/404
+llama-mtp2 warm1: 512 tok (512 chunks, length), decode 15.3 tok/s (client 15.3 chunks/s), prefill 12.1, ttft 0.453 s, draft 308/404
+2026-12-05 15:24:44 llama-mtp2 done ( hogs ok); alive=yes
+2026-12-05 15:24:47 BENCH-DONE runs/budget-20261205T151509Z
+2026-12-05 15:24:48 cleanup done

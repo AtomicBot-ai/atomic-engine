@@ -1,0 +1,7 @@
+    Checking the engine for Qwen Qwen4-35B-A3B…
+    Engine for Qwen Qwen4-35B-A3B 0.1.74 (cuda) is installed.
+    qwen4-35b-a3b UD-IQ3_XXS is already installed with these choices.
+    Writing this launch's settings…
+    Settings are saved.
+    Starting the engine and loading the model. The first start can take a few minutes.
+strata: The engine stopped while it was loading the model (exit code 1): strata: expert arena: MAP_HUGETLB unavailable (needed 6761 2 MiB pages, vm.nr_hugepages=0); transparent huge pages NOT requested: only 0 GiB of free 2 MiB blocks for a 13 GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 reques. Run it again; if it repeats, report the log. The engine's log: /root/.local/state/strata/launch/ud-iq3_xxs-32k.engine.log

@@ -1,0 +1,10 @@
+2026-12-05 14:25:43 start budget on NVIDIA GeForce RTX 5090, 32607 MiB; cpus=6 of quota 15 (0,1,2,3,4,5); mem.max=29944 MiB; engines: atomic-q4
+2026-12-05 14:25:49 vram hog 15136 holds 24308 MiB: free now 7294 MiB (target 7800)
+2026-12-05 14:25:57 vram hog 15149 holds 23802 MiB: free now 7800 MiB (target 7800)
+2026-12-05 14:26:02 ram hog 15164 holds 13560 MiB of the 29944 MiB limit: room now 2337 MiB (holding 13560 MiB, mlock=0)
+2026-12-05 14:26:14 atomic up after 12s; strata-poly: loaded in 6.8 s; 2033 of 10496 routed experts in VRAM (2.9 GiB), 6 CPU threads
+atomic-q4 cold: 512 tok (470 chunks, length), decode 25.2 tok/s (client 23.1 chunks/s), prefill 14.2, ttft 5.666 s, draft 187/192
+atomic-q4 warm1: 512 tok (471 chunks, length), decode 61.9 tok/s (client 56.9 chunks/s), prefill 8.1, ttft 0.128 s, draft 245/250
+2026-12-05 14:26:55 atomic done ( hogs ok); alive=yes
+2026-12-05 14:26:58 BENCH-DONE runs/budget-20261205T142543Z
+2026-12-05 14:26:58 cleanup done

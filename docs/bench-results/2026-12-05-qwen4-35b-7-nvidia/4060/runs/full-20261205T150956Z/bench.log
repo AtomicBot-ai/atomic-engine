@@ -1,0 +1,39 @@
+2026-12-05 15:09:56 start full on NVIDIA GeForce RTX 4060, 8188 MiB; cpus=4 of quota 4 (0,1,2,3); mem.max=43710 MiB; engines: atomic llama-default llama-mtp2
+2026-12-05 15:10:31 atomic up after 34s; strata-poly: loaded in 30.1 s; 2845 of 10496 routed experts in VRAM (4.0 GiB), 4 CPU threads
+Exception in thread Thread-1 (sampler):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/workspace/bench/capture.py", line 74, in sampler
+    power_w=float(g[2]), sm_mhz=float(g[3]), temp_c=float(g[4]), pressure_level=None)
+            ^^^^^^^^^^^
+ValueError: could not convert string to float: ' [N/A]'
+atomic cold: 512 tok (477 chunks, length), decode 31.1 tok/s (client 28.9 chunks/s), prefill 40.8, ttft 2.012 s, draft 245/254
+atomic warm1: 512 tok (485 chunks, length), decode 42.6 tok/s (client 40.3 chunks/s), prefill 16.4, ttft 0.065 s, draft 246/253
+2026-12-05 15:11:08 atomic done ( hogs ok); alive=yes
+2026-12-05 15:11:30 atomic up after 19s; strata-poly: loaded in 16.6 s; 2842 of 10496 routed experts in VRAM (4.0 GiB), 4 CPU threads
+Exception in thread Thread-1 (sampler):
+Traceback (most recent call last):
+  File "/usr/lib/python3.12/threading.py", line 1073, in _bootstrap_inner
+    self.run()
+  File "/usr/lib/python3.12/threading.py", line 1010, in run
+    self._target(*self._args, **self._kwargs)
+  File "/workspace/bench/capture.py", line 74, in sampler
+    power_w=float(g[2]), sm_mhz=float(g[3]), temp_c=float(g[4]), pressure_level=None)
+            ^^^^^^^^^^^
+ValueError: could not convert string to float: ' [N/A]'
+atomic-q4 cold: 512 tok (471 chunks, length), decode 35.6 tok/s (client 32.7 chunks/s), prefill 76.7, ttft 1.101 s, draft 243/258
+atomic-q4 warm1: 512 tok (470 chunks, length), decode 45.2 tok/s (client 41.4 chunks/s), prefill 14.5, ttft 0.073 s, draft 249/257
+2026-12-05 15:12:03 atomic done ( hogs ok); alive=yes
+2026-12-05 15:12:16 llama-default up after 10s; 
+llama-default cold: 512 tok (512 chunks, length), decode 14.6 tok/s (client 14.6 chunks/s), prefill 12.6, ttft 6.404 s, draft None/None
+llama-default warm1: 512 tok (512 chunks, length), decode 15.9 tok/s (client 15.9 chunks/s), prefill 13.0, ttft 0.374 s, draft None/None
+2026-12-05 15:13:36 llama-default done ( hogs ok); alive=yes
+2026-12-05 15:13:47 llama-mtp2 up after 7s; 
+llama-mtp2 cold: 512 tok (512 chunks, length), decode 14.3 tok/s (client 14.3 chunks/s), prefill 27.1, ttft 3.001 s, draft 308/404
+llama-mtp2 warm1: 512 tok (512 chunks, length), decode 15.0 tok/s (client 15.0 chunks/s), prefill 14.2, ttft 0.345 s, draft 308/404
+2026-12-05 15:15:06 llama-mtp2 done ( hogs ok); alive=yes
+2026-12-05 15:15:09 BENCH-DONE runs/full-20261205T150956Z
+2026-12-05 15:15:09 cleanup done

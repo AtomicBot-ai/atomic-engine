@@ -1,0 +1,37 @@
+{
+  "config": "llama-mtp2",
+  "engine": "stock",
+  "quant": "AD-IQ3_S",
+  "model_id": "qwen4-llamacpp",
+  "model_sha256": "662ef4b8404f8c6246d0bc491f6810bfdc85e517ffa1f7da06a454a3cbed93fc",
+  "prompt_sha256": "5b21300a3b5612fee615386475c1265cd4457617366031fd1f82e5954901ea12",
+  "request": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Write a complete Tetris game as a single HTML file with JavaScript and canvas: all seven tetrominoes, rotation with wall kicks, line clearing, score and level, next-piece preview, increasing speed, pause and a game-over screen. Return only the code with brief comments."
+      }
+    ],
+    "temperature": 0,
+    "max_tokens": 512,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    },
+    "model": "qwen4-llamacpp",
+    "stream": true
+  },
+  "engine_processes": [
+    {
+      "pid": 9189,
+      "cmd": "llama.cpp/build/bin/llama-server -m /workspace/bench/models/Qwen4-35B-A3B-AD-IQ3_S.gguf -c 32768 -np 1 --host 127.0.0.1 --port 18472 --jinja --metrics --alias qwen4-llamacpp -t 5 --spec-type draft-mtp --spec-draft-n-max 2"
+    }
+  ],
+  "hardware": {
+    "chip": "NVIDIA GeForce RTX 3060",
+    "memory_bytes": 12884901888,
+    "driver": "615.71.09",
+    "host_ram": "MemTotal:       131801140 kB"
+  },
+  "started": "2026-12-05T14:07:02Z",
+  "prompt_tokens": 80
+}

@@ -1,0 +1,37 @@
+{
+  "config": "atomic",
+  "engine": "atomic",
+  "quant": "AD-IQ3_S",
+  "model_id": "qwen4-35b-a3b-poly-ad-iq3_s",
+  "model_sha256": "662ef4b8404f8c6246d0bc491f6810bfdc85e517ffa1f7da06a454a3cbed93fc",
+  "prompt_sha256": "5b21300a3b5612fee615386475c1265cd4457617366031fd1f82e5954901ea12",
+  "request": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Write a complete Tetris game as a single HTML file with JavaScript and canvas: all seven tetrominoes, rotation with wall kicks, line clearing, score and level, next-piece preview, increasing speed, pause and a game-over screen. Return only the code with brief comments."
+      }
+    ],
+    "temperature": 0,
+    "max_tokens": 512,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    },
+    "model": "qwen4-35b-a3b-poly-ad-iq3_s",
+    "stream": true
+  },
+  "engine_processes": [
+    {
+      "pid": 6593,
+      "cmd": "/workspace/bench/ae/strata-poly --serve --model /workspace/bench/models/Qwen4-35B-A3B-AD-IQ3_S.gguf --max-context 32768"
+    }
+  ],
+  "hardware": {
+    "chip": "NVIDIA GeForce RTX 3090",
+    "memory_bytes": 25769803776,
+    "driver": "595.99.02",
+    "host_ram": "MemTotal:       131005632 kB"
+  },
+  "started": "2026-12-05T14:00:01Z",
+  "prompt_tokens": 80
+}

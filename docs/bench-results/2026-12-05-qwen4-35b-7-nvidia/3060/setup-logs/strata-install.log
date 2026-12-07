@@ -1,0 +1,10 @@
+Strata Terminal installer
+  This computer: Linux x86_64 (linux-x86_64), graphics: NVIDIA GeForce RTX 3060
+  Release folder: https://github.com/Niko1221/Strata/releases/latest/download
+  Terminal 0.1.75.0 (92 MB)
+Downloading…
+  Checksum ok.
+Checking the release's signature…
+  Signature ok.
+Installed. Run: /workspace/bench/strata-bin/strata launch
+  (To type just 'strata', add this line to your shell profile: export PATH="/workspace/bench/strata-bin:$PATH")

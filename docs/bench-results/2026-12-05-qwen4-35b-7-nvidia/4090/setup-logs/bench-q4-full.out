@@ -1,0 +1,7 @@
+2026-12-05 14:10:43 start full on NVIDIA GeForce RTX 4090, 24564 MiB; cpus=15 of quota 15 (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14); mem.max=42184 MiB; engines: atomic-q4
+2026-12-05 14:10:50 atomic up after 7s; strata-poly: loaded in 5.4 s; 10496 of 10496 routed experts in VRAM (15.3 GiB), 15 CPU threads
+atomic-q4 cold: 512 tok (479 chunks, length), decode 289.2 tok/s (client 270.0 chunks/s), prefill 305.8, ttft 0.279 s, draft 249/262
+atomic-q4 warm1: 512 tok (479 chunks, length), decode 299.3 tok/s (client 279.4 chunks/s), prefill 92.6, ttft 0.012 s, draft 249/262
+2026-12-05 14:11:00 atomic done ( hogs ok); alive=yes
+2026-12-05 14:11:03 BENCH-DONE runs/full-20261205T141043Z
+2026-12-05 14:11:03 cleanup done
