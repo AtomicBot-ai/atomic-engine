@@ -858,6 +858,9 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
+#ifdef ATOMIC_ANDROID_QWEN4
+    vk_pipeline android_routes[GGML_TYPE_COUNT][2];
+#endif
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
@@ -1300,6 +1303,16 @@ class vk_perf_logger {
 };
 
 struct ggml_backend_vk_context {
+#ifdef ATOMIC_ANDROID_QWEN4
+    ggml_tensor * const * android_rows = nullptr;
+    ggml_tensor * android_activation = nullptr;
+    bool android_check = false, android_registered = false;
+    uint32_t android_done = 0;
+    uint64_t * android_dispatches = nullptr;
+    vk::QueryPool android_clock;
+    uint64_t android_mask = 0;
+    bool android_started = false, android_finished = false;
+#endif
     std::string name;
 
     vk_device device;

@@ -1155,6 +1155,9 @@ struct llm_graph_context {
     bool expert_graph_lookahead = false;
     int32_t grouped_attention_variant = 0;
     const std::array<ggml_tensor *, 3> * prefill_expert_weights;
+#ifdef ATOMIC_ANDROID_QWEN4
+    ggml_tensor * android_shared = nullptr;
+#endif
     mutable const ggml_tensor * published_moe_for_shared = nullptr;
 
     const llama_hadamard * hdmd;

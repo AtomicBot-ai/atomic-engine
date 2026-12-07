@@ -13,6 +13,9 @@
 
 #include "mul_mat_vec_iface.glsl"
 
+#ifdef ANDROID_ROUTES
+#include "android_routes.glsl"
+#else
 layout (push_constant) uniform parameter
 {
     uint ncols;
@@ -89,10 +92,46 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 #endif
 }
 
+#endif
+
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 layout (constant_id = 1) const uint NUM_ROWS = 1;
 layout (constant_id = 2) const uint NUM_COLS = 1;
 
+#ifdef ANDROID_ROUTES
+// Two independent reductions share a workgroup and the IQ lookup table.
+// Preserve the original binary reduction order along x. Only lane (0,0)
+// writes the result after both halves have finished.
+layout(constant_id = 3) const uint ROUTE_LANES = 1;
+shared float partial[ROUTE_LANES][NUM_ROWS][BLOCK_SIZE];
+void reduce_result(float temp[NUM_COLS][NUM_ROWS], uint offset, uint first, uint rows, uint tid) {
+    uint lane = gl_LocalInvocationID.y;
+    for (uint n = 0; n < rows; ++n) { partial[lane][n][tid] = temp[0][n]; }
+    barrier();
+    for (uint step = BLOCK_SIZE / 2; step > 0; step >>= 1) {
+        if (tid < step) {
+            for (uint n = 0; n < rows; ++n) {
+                partial[lane][n][tid] += partial[lane][n][tid + step];
+            }
+        }
+        barrier();
+    }
+    if (tid == 0 && lane == 0) {
+        for (uint n = 0; n < rows; ++n) {
+            float value = partial[0][n][0];
+            if (ROUTE_LANES == 2) {
+                float gate = partial[ROUTE_LANES-1][n][0];
+                if (p.fusion_flags != 0 && gl_WorkGroupID.y == 0) {
+                    check_up[first + n] = value;
+                    check_gate[first + n] = gate;
+                }
+                value = gate / (1.0f + exp(-gate)) * value;
+            }
+            data_d[offset + first + n] = value;
+        }
+    }
+}
+#else
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -240,3 +279,4 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
 #endif
 }
 #endif
+#endif // ANDROID_ROUTES

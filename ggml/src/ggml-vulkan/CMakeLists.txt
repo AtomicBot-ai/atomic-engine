@@ -239,6 +239,7 @@ if (Vulkan_FOUND)
     add_custom_command(
         OUTPUT ${_ggml_vk_header}
         COMMAND ${_ggml_vk_genshaders_cmd}
+            $<$<BOOL:${ATOMIC_ANDROID_QWEN4}>:--android-qwen4>
             --output-dir ${_ggml_vk_output_dir}
             --target-hpp ${_ggml_vk_header}
         DEPENDS ${_ggml_vk_shaders_gen_sources}
@@ -255,6 +256,7 @@ if (Vulkan_FOUND)
             OUTPUT  ${_ggml_vk_target_cpp}
             DEPFILE ${_ggml_vk_target_cpp}.d
             COMMAND ${_ggml_vk_genshaders_cmd}
+                $<$<BOOL:${ATOMIC_ANDROID_QWEN4}>:--android-qwen4>
                 --glslc      ${Vulkan_GLSLC_EXECUTABLE}
                 --source     ${file_full}
                 --output-dir ${_ggml_vk_output_dir}

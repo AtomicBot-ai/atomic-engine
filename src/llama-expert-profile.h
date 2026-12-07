@@ -8,6 +8,10 @@
 // All phases are included in projection_ns. Query
 // only while idle. No timestamps are sampled when profiling is disabled.
 struct llama_expert_profile_data {
+#ifdef ATOMIC_ANDROID_QWEN4
+    uint64_t android_dispatches = 0;
+    uint64_t android_joins = 0, android_join_ns = 0, android_advice_ns = 0, android_grouped = 0;
+#endif
     uint64_t projection_ns = 0;
     uint64_t acquire_ns = 0;
     uint64_t admission_ns = 0;

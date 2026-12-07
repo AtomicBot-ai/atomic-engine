@@ -1,4 +1,23 @@
 #include "llama-context.h"
+
+#ifdef ATOMIC_ANDROID_QWEN4
+#include "llama-android.h"
+
+// Keep the outer graph and its allocations on CPU. Only the nested expert
+// executor uses the selected device, captured synchronously during init.
+static thread_local ggml_backend_dev_t android_expert_device = nullptr;
+static thread_local bool android_overlap = false;
+llama_context * llama_android_init(llama_model * model, llama_context_params params, ggml_backend_dev_t device, bool overlap) {
+    struct restore {
+        ggml_backend_dev_t previous;
+        bool old;
+        ~restore() { android_expert_device = previous; android_overlap = old; }
+    } guard{android_expert_device, android_overlap};
+    android_overlap = overlap;
+    android_expert_device = device;
+    return llama_init_from_model(model, params);
+}
+#endif
 #include "../ggml/src/ggml-atomic-attention.h"
 #include "llama-context-budget.h"
 #include "llama-prefix-state.h"
@@ -682,6 +701,14 @@ llama_context::llama_context(
             std::vector<const ggml_tensor *> weights(model.streamed_experts.begin(), model.streamed_experts.end());
             auto device = model.devices.empty() || model.n_gpu_layers() == 0 ?
                 ggml_backend_get_device(backend_cpu) : model.devices.front().dev;
+#ifdef ATOMIC_ANDROID_QWEN4
+            if (android_expert_device) {
+                if (model.arch != LLM_ARCH_QWEN4EXP || !model.streamed_ple || device != ggml_backend_get_device(backend_cpu)) {
+                    throw std::runtime_error("Android Vulkan requires the Qwen4 CPU graph with streamed rows");
+                }
+                device = android_expert_device;
+            }
+#endif
             std::vector<const ggml_tensor *> cpu_weights;
             if (model.memory_contract && model.memory_contract->stream_cpu_layers_on_cpu) {
                 for (size_t il = 0; il < model.layers.size(); ++il) {
@@ -695,6 +722,9 @@ llama_context::llama_context(
             expert_executor.reset(new llama_expert_executor(model.expert_source, weights, device, model.expert_streaming_size,
                 model.memory_contract ? model.memory_contract->ledger : nullptr,
                 model.memory_contract && model.memory_contract->stream_experts ? model.memory_contract.get() : nullptr, cpu_weights));
+#ifdef ATOMIC_ANDROID_QWEN4
+            if (android_overlap && android_expert_device) { expert_executor->enable_overlap(); }
+#endif
             if (model.streamed_ple) { expert_executor->configure_rows(model.expert_source, model.streamed_ple); }
             if (model.streamed_tok_embd) { expert_executor->configure_token_rows(model.expert_source, model.streamed_tok_embd); }
         }
@@ -3551,9 +3581,20 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     if (expert_executor) { expert_executor->bind_preview_graph(gf); expert_executor->bind_early_graph(gf); }
+#ifdef ATOMIC_ANDROID_QWEN4
+    // Keep borrowed graph storage alive even if scheduler submission throws.
+    struct drain_on_exit {
+        llama_expert_executor * executor;
+        ~drain_on_exit() { if (executor) { executor->drain_overlap(); } }
+    } pending{expert_executor && expert_executor->overlaps() ? expert_executor.get() : nullptr};
+#endif
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (expert_executor) {
         ggml_backend_sched_synchronize(sched.get());
+#ifdef ATOMIC_ANDROID_QWEN4
+        // An aborted graph can skip the join. Drain before freeing graph storage or resizing.
+        if (pending.executor) { pending.executor->drain_overlap(); pending.executor = nullptr; }
+#endif
         if (batched && model.arch == LLM_ARCH_INKLING2_LOOP) { expert_executor->release_prompt_matrix(); }
         if (expert_executor->error()) {
             LLAMA_LOG_ERROR("expert streaming failed; discard this context: %s\n", expert_executor->error());

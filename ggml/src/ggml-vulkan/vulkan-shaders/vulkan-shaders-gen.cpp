@@ -40,6 +40,7 @@ std::vector<std::pair<std::string, std::string>> shader_fnames;
 static std::atomic<bool> compile_failed{false};
 std::locale c_locale("C");
 
+static bool android_qwen4 = false;
 std::string GLSLC = "glslc";
 std::string input_filepath = "";
 std::string output_dir = "/tmp";
@@ -381,6 +382,7 @@ void string_to_spv_func(std::string name, std::string in_path, std::string out_p
         cmd.push_back("-g");
     #endif
 
+    if (android_qwen4) { cmd.push_back("-DATOMIC_ANDROID_QWEN4=1"); }
     for (const auto& define : defines) {
         cmd.push_back("-D" + define.first + "=" + define.second);
     }
@@ -796,6 +798,11 @@ void process_shaders() {
         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
         std::string shader = (string_ends_with(tname, "_k") || string_starts_with(tname, "iq1_") || string_starts_with(tname, "iq2_") || string_starts_with(tname, "iq3_") || tname == "iq4_xs" || tname == "tq2_0" || tname == "tq1_0") ? "mul_mat_vec_" + tname + ".comp" : "mul_mat_vec.comp";
 
+        if (android_qwen4 && (tname == "iq2_xs" || tname == "iq2_s" || tname == "iq3_xxs")) {
+            string_to_spv("android_routes_" + tname, shader, merge_maps(base_dict, {
+                {data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"},
+                {"D_TYPE", "float"}, {"ANDROID_ROUTES", "1"}}));
+        }
         string_to_spv("mul_mat_vec_" + tname + "_f32_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}));
         string_to_spv("mul_mat_vec_" + tname + "_f16_f32", shader, merge_maps(base_dict, {{data_a_key, "1"}, {"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}, {"D_TYPE", "float"}}));
 
@@ -1391,6 +1398,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    android_qwen4 = args.count("--android-qwen4") != 0;
     if (args.find("--glslc") != args.end()) {
         GLSLC = args["--glslc"]; // Path to glslc
     }

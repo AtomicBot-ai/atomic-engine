@@ -72,6 +72,12 @@ public:
     ggml_tensor * build_inkling_ffn(ggml_context *, const ggml_tensor * gate_up, const ggml_tensor * down,
             ggml_tensor * input, ggml_tensor * ids, float beta, float linear_beta);
     ggml_backend_t inkling_ffn_backend(ggml_backend_sched_t, ggml_tensor *, ggml_backend_t fallback) const;
+#ifdef ATOMIC_ANDROID_QWEN4
+    void enable_overlap();
+    bool overlaps() const;
+    void drain_overlap();
+    ggml_tensor * join_shared(ggml_context *, ggml_cgraph *, ggml_tensor *, ggml_tensor *);
+#endif
     ggml_tensor * build_moe(ggml_context * ctx, const ggml_tensor * up, const ggml_tensor * gate,
                             const ggml_tensor * down, ggml_tensor * input, ggml_tensor * ids,
                             const ggml_tensor * router = nullptr,

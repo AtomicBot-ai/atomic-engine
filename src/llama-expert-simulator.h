@@ -1,7 +1,12 @@
 #pragma once
 
 #include "ggml-cpu.h"
+#ifdef ATOMIC_ANDROID_QWEN4
+#include <omp.h>
+#endif
+#ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#endif
 
 // Group inputs by expert, using the same conversion and per-output vec_dot as the CPU
 // MUL_MAT_ID kernel. dispatch_apply_f joins before the weight lease expires.
@@ -31,7 +36,7 @@ static bool llama_expert_simulator_dot(const ggml_tensor * weight, float * input
         size_t rows, stride;
     } job{weight, traits->vec_dot, packed, outputs, rows, packed_bytes};
     constexpr size_t lanes = 4;
-    dispatch_apply_f(lanes, nullptr, &job, [](void * opaque, size_t lane) {
+    auto run = [](void * opaque, size_t lane) {
         auto & job = *static_cast<work *>(opaque);
         const auto * w = job.weight;
         const size_t first = w->ne[1] * lane / lanes;
@@ -43,6 +48,16 @@ static bool llama_expert_simulator_dot(const ggml_tensor * weight, float * input
                 job.dot(w->ne[0], output + i, 0, row, 0, job.packed + r * job.stride, 0, 1);
             }
         }
-    });
+    };
+#ifdef ATOMIC_ANDROID_QWEN4
+    if (omp_in_parallel()) {
+        for (size_t lane = 0; lane < lanes; ++lane) { run(&job, lane); }
+        return true;
+    }
+#pragma omp parallel for num_threads(4) schedule(static)
+    for (int lane = 0; lane < int(lanes); ++lane) { run(&job, lane); }
+#else
+    dispatch_apply_f(lanes, nullptr, &job, run);
+#endif
     return true;
 }

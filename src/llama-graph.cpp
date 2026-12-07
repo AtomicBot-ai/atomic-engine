@@ -2639,6 +2639,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // A private streaming capability owns the complete routed FP32 FFN.
         // Keep router, shared FFN, weighting and reduction in the original graph.
         if (expert_executor && ((expert_executor->combined_moe_enabled() && n_outputs == ubatch.n_tokens) ||
+#ifdef ATOMIC_ANDROID_QWEN4
+                (arch == LLM_ARCH_QWEN4EXP && n_tokens == 1 && !down_exps_b && !cache.slots) ||
+#endif
                 expert_executor->fused_window_moe_enabled()) && !mm_ids &&
                 loras->empty() && !gate_up_exps && !up_exps_b && !gate_exps_b &&
                 !up_exps_s && !gate_exps_s && !down_exps_s && type_op == LLM_FFN_SILU &&
@@ -2662,6 +2665,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     if (expert_executor->moe_shared_publication(up_exps)) published_moe_for_shared = up_exps;
                 }
                 ggml_backend_sched_set_tensor_backend(sched, combined, backend_cpu);
+#ifdef ATOMIC_ANDROID_QWEN4
+                if (android_shared) {
+                    combined = expert_executor->join_shared(ctx0, gf, combined, android_shared);
+                    ggml_backend_sched_set_tensor_backend(sched, combined, backend_cpu);
+                }
+#endif
                 cb(combined, "ffn_moe_down", il);
                 return combined;
             }

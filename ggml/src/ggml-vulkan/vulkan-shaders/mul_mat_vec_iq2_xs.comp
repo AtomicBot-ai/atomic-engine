@@ -2,8 +2,13 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
 #include "mul_mat_vec_base.glsl"
+#include "iq_grid_f32.glsl"
 
+#ifdef ANDROID_ROUTES
+layout(local_size_x_id = 0, local_size_y_id = 3, local_size_z = 1) in;
+#else
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+#endif
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
@@ -32,8 +37,8 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, 
             sign_vals[l] = qs >> 9;
             sign7_vals[l] = bitCount(sign_vals[l]);
             const uvec2 grid_data = iq2xs_grid[qs & 511];
-            grid0_vals[l] = vec4(unpack8(grid_data.x));
-            grid1_vals[l] = vec4(unpack8(grid_data.y));
+            grid0_vals[l] = iq_grid_f32(grid_data.x);
+            grid1_vals[l] = iq_grid_f32(grid_data.y);
         }
         // Preload B data for all j columns (reduce repeated index calculations)
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -91,7 +96,11 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
+#ifdef ANDROID_ROUTES
+    init_iq_shmem(uvec3(gl_WorkGroupSize.x * gl_WorkGroupSize.y, 1, 1));
+#else
     init_iq_shmem(gl_WorkGroupSize);
+#endif
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {

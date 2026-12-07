@@ -10,6 +10,19 @@ frees cached weights while keeping the session alive. On Apple Silicon, Inkling 
 Mini runs through the same core layers several times, so Atomic Engine prioritizes
 keeping their expert weights in memory.
 
+## Qwen4 35B-A3B on Android
+
+[Build Qwen4Chat, download IQ2_XS or Q4_K_M Compact, and install over USB](examples/llama.android/qwen4/README.md).
+The experimental ARM64 app streams experts from GGUF. Auto currently selects
+CPU. Vulkan offloads routed expert projections and checks sampled outputs
+against CPU arithmetic. Select **Hybrid** to overlap the CPU shared expert
+with grouped Vulkan expert kernels. On Honor Magic7 Pro with an 8 GiB
+budget, Hybrid averaged 5.00 tokens/s on Q4_K_M Compact and 3.88 on
+IQ2_XS over 128 decode steps. Thermal conditions differed across runs.
+The experimental **Vulkan graph** mode also moves the main graph and KV
+cache to the GPU. It used less CPU time and decoded more slowly on this
+phone. See the app guide for measurements and the ARM dot-product build.
+
 ## Qwen4 35B-A3B on iPhone
 
 **Qwen4Chat runs locally on an iPhone 14 Pro with a 4 GiB engine budget.**

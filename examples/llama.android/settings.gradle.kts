@@ -14,5 +14,10 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "AiChat"
-include(":app")
-include(":lib")
+// The reference apps use different NDKs. Configure only the requested one.
+if (providers.gradleProperty("qwen4").isPresent) {
+    include(":qwen4")
+} else {
+    include(":app")
+    include(":lib")
+}

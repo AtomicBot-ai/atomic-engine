@@ -9,6 +9,10 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 shared FLOAT_TYPE sccache[2][BLOCK_SIZE/16][16];
 
 FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+
+#ifdef ATOMIC_ANDROID_QWEN4
+#include "mobile_k_matvec.glsl"
+#else
 uint csel = 0;
 
 void calc_superblock(const uint a_offset, const uint b_offset, const uint itid, const uint ix, const uint ql_offset, const uint qh_offset, const uint s_offset, const uint y_offset, const uint i, const uint num_blocks_per_row, const uint first_row, const uint num_rows, const bool all_threads) {
@@ -114,6 +118,8 @@ void compute_outputs(const uint first_row, const uint num_rows) {
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
+
+#endif
 
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);

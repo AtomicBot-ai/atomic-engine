@@ -12,6 +12,9 @@
 #include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
+#if defined(ATOMIC_ANDROID_QWEN4) && defined(__ANDROID__)
+#include <fcntl.h>
+#endif
 
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
@@ -372,7 +375,7 @@ void llama_expert_source::read_experts(const read_request * requests, size_t cou
         read_expert(req.tensor->name, req.expert, req.destination, req.tensor->expert_bytes());
         return;
     }
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(ATOMIC_ANDROID_QWEN4)
     if (!count || count > 16) { throw std::invalid_argument("invalid expert read batch size"); }
     struct job {
         int fd;
@@ -423,6 +426,11 @@ void llama_expert_source::read_experts(const read_request * requests, size_t cou
                 job.complete = job.read(0, job.bytes);
             }
         };
+#ifdef ATOMIC_ANDROID_QWEN4
+        (void) layout;
+#pragma omp parallel for num_threads(4) schedule(static)
+        for (int lane = 0; lane < int(work.width); ++lane) { read(&work, lane); }
+#else
         if (layout == llama_expert_read_layout::parallel_slices && !speculative && !concurrent_demand) {
             // Split even a single large miss across readers. Each worker owns a
             // disjoint byte range of the already admitted Metal buffer.
@@ -496,6 +504,7 @@ void llama_expert_source::read_experts(const read_request * requests, size_t cou
         } else {
             dispatch_apply_f(work.width, nullptr, &work, read);
         }
+#endif
         for (const auto & shard : pimpl->shards) { shard.check(); }
         if (!std::all_of(work.jobs.begin(), work.jobs.begin() + count, [](const job & j) { return j.complete; })) {
             throw std::runtime_error("incomplete batched expert read");
@@ -518,8 +527,8 @@ void llama_expert_source::read_experts(const read_request * requests, size_t cou
 }
 
 bool llama_expert_source::advise_expert(const std::string & name, int64_t expert) {
-#if defined(__APPLE__)
-    std::lock_guard<std::mutex> lock(pimpl->mutex);
+#if defined(__APPLE__) || (defined(ATOMIC_ANDROID_QWEN4) && defined(__ANDROID__))
+    std::unique_lock<std::mutex> lock(pimpl->mutex);
     const auto found = pimpl->by_name.find(name);
     if (pimpl->failed || found == pimpl->by_name.end()) { return false; }
     const auto & info = pimpl->tensors[found->second];
@@ -528,8 +537,16 @@ bool llama_expert_source::advise_expert(const std::string & name, int64_t expert
     if (bytes > size_t(std::numeric_limits<int>::max())) { return false; }
     // The immutable index bounds this range. Only the subsequent demand read
     // validates the file and publishes bytes; a hint failure is not a read error.
+#ifdef __ANDROID__
+    // The source owns immutable open shard handles throughout this call.
+    const int fd = expert_fileno(pimpl->shards[info.shard].file.get());
+    const off_t offset = off_t(info.offset + size_t(expert) * bytes);
+    lock.unlock();
+    return posix_fadvise(fd, offset, bytes, POSIX_FADV_WILLNEED) == 0;
+#else
     struct radvisory advice {off_t(info.offset + size_t(expert) * bytes), int(bytes)};
     return fcntl(expert_fileno(pimpl->shards[info.shard].file.get()), F_RDADVISE, &advice) != -1;
+#endif
 #else
     (void) name; (void) expert;
     return false;

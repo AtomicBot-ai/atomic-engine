@@ -121,6 +121,9 @@ struct llama_expert_store::impl {
     llama_expert_read_probe submitted_read_probe = nullptr;
     using host_base_t = void * (*)(ggml_backend_buffer_t);
     host_base_t host_base = nullptr;
+#ifdef ATOMIC_ANDROID_QWEN4
+    host_base_t coherent_mapping = nullptr;
+#endif
     bool reuse_zero_tail = false;
     bool compact_buffers;
     llama_memory_domain buffer_domain;
@@ -253,6 +256,10 @@ struct llama_expert_store::impl {
         }
         const auto device = ggml_backend_get_device(backend);
         if (device) {
+#ifdef ATOMIC_ANDROID_QWEN4
+            coherent_mapping = reinterpret_cast<host_base_t>(ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(device), "ggml_vk_expert_mapping"));
+#endif
             host_base = reinterpret_cast<host_base_t>(ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(device), "ggml_backend_metal_buffer_get_host_base"));
         }
@@ -1086,6 +1093,9 @@ llama_expert_store::lease llama_expert_store::acquire_locked(const std::string &
     void * direct = ggml_backend_buffer_is_host(e->buffer.get()) ? e->tensor->data :
         (pimpl->host_base ? pimpl->host_base(e->buffer.get()) : nullptr);
     if (direct != e->tensor->data) { direct = nullptr; }
+#ifdef ATOMIC_ANDROID_QWEN4
+    if (!direct && pimpl->coherent_mapping) { direct = pimpl->coherent_mapping(e->buffer.get()); }
+#endif
     // Keep the same conservative I/O reservation on both paths. Direct reads
     // need no physical staging allocation, so that ticket remains uncommitted.
     std::unique_ptr<uint8_t[]> staging;

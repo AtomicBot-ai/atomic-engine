@@ -13,11 +13,16 @@
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
-#if TARGET_OS_IOS && TARGET_OS_SIMULATOR
+#endif
+#if (defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR) || defined(ATOMIC_ANDROID_QWEN4)
 #include "llama-expert-simulator.h"
 #endif
-#endif
 
+#ifdef ATOMIC_ANDROID_QWEN4
+#include <thread>
+#include <condition_variable>
+extern "C" void kmp_set_blocktime(int);
+#endif
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -67,7 +72,7 @@ struct llama_expert_executor::impl {
     std::unique_ptr<llama_expert_moe> moe;
     ggml_backend_ptr cpu_backend;
     std::unique_ptr<llama_expert_store> cpu_store;
-#if defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR
+#if (defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR) || defined(ATOMIC_ANDROID_QWEN4)
     bool simulator_experts = false;
     bool reported_parallel_rows = false;
     bool reported_grouped_rows = false;
@@ -121,6 +126,48 @@ struct llama_expert_executor::impl {
     size_t workspace_groups = 1, max_expert_payload = 0, max_expert_allocation = 0;
     size_t full_expert_storage = 0;
     llama_discrete_buffer_types discrete;
+#ifdef ATOMIC_ANDROID_QWEN4
+    bool mobile_cpu = false, mobile_vk = false;
+#include "llama-android-ffn.inc"
+    size_t check_offset = 0;
+    bool checked_projection[GGML_TYPE_COUNT][max_wave_rows + 1] {};
+
+    // Some mobile drivers accept IQ pipelines but return corrupt products.
+    // Sample the first nonzero input for each quant and routed batch width.
+    // Use the synchronized lease and the budgeted tail of the host workspace.
+    void check_projection(ggml_tensor * out, const float * x, const float * y, bool force = false) {
+        auto * w = out->src[0];
+        const auto rows = out->ne[1];
+        GGML_ASSERT(rows > 0 && rows <= int64_t(max_wave_rows));
+        if (!force && checked_projection[w->type][rows]) { return; }
+        const auto unpack = ggml_get_type_traits(w->type)->to_float;
+        const size_t width = w->ne[0];
+        const size_t count = std::min<size_t>(32, w->ne[1]);
+        if (!unpack || w->nb[1] > width * sizeof(float)) {
+            throw std::runtime_error("Unsupported Vulkan projection check. Select CPU.");
+        }
+        float * row = host.get() + check_offset;
+        auto * raw = reinterpret_cast<unsigned char *>(row + width);
+        ggml_backend_tensor_get(w, raw, 0, count * w->nb[1]);
+        double error = 0, norm = 0;
+        for (size_t i = 0; i < count; ++i) {
+            unpack(raw + i * w->nb[1], row, width);
+            double ref = 0;
+            for (size_t j = 0; j < width; ++j) { ref += double(row[j]) * x[j]; }
+            error += (ref - y[i]) * (ref - y[i]);
+            norm += ref * ref;
+        }
+        // Allow activation quantization and FP16 rounding. Reject gross drift.
+        if (!std::isfinite(error) || error > 0.01 * norm + 1e-12) {
+            throw std::runtime_error(std::string("Vulkan projection differs from CPU for ") +
+                                     ggml_type_name(w->type) + " (" + std::to_string(rows) + " rows, relative L2 " +
+                                     std::to_string(std::sqrt(error / std::max(norm, 1e-30))) + "). Select CPU.");
+        }
+        checked_projection[w->type][rows] = norm > 1e-10;
+    }
+#else
+    static constexpr bool mobile_cpu = false, mobile_vk = false;
+#endif
     bool metal = false;
     bool qwen_cuda = false;
     bool read_overlap = false;
@@ -208,7 +255,12 @@ struct llama_expert_executor::impl {
                 std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "CUDA") != 0)) {
             throw std::invalid_argument("invalid discrete CUDA expert executor configuration");
         }
-        if (!discrete.device && device_name != "CPU" && device_name != "MTL0") {
+#ifdef ATOMIC_ANDROID_QWEN4
+        mobile_cpu = source->architecture() == "qwen4exp" && device_name == "CPU";
+        mobile_vk = source->architecture() == "qwen4exp" &&
+            !std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "Vulkan");
+#endif
+        if (!discrete.device && !mobile_vk && device_name != "CPU" && device_name != "MTL0") {
             throw std::runtime_error("expert executor currently supports CPU and MTL0 only");
         }
         metal = device_name == "MTL0";
@@ -218,10 +270,10 @@ struct llama_expert_executor::impl {
         // The iOS simulator lacks the Metal indexed quantized matmul kernels.
         // Keep file-backed paging and charge CPU slices to the same host ledger.
         bool simulator_cpu = false;
-#if defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR
+#if (defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR) || defined(ATOMIC_ANDROID_QWEN4)
         const char * mode = std::getenv("LLAMA_QWEN4_IOS_SIMULATOR");
         simulator_cpu = metal && source->architecture() == "qwen4exp" && mode && !std::strcmp(mode, "1");
-        simulator_experts = simulator_cpu;
+        simulator_experts = simulator_cpu || mobile_cpu;
 #endif
         vector_read_overlap = metal && source->architecture() == "qwen4exp" && !simulator_cpu;
         const bool requested_acceleration = metal && !discrete.device && llama_expert_acceleration_requested();
@@ -312,7 +364,7 @@ struct llama_expert_executor::impl {
                     if (inkling_metal) { break; }
                     [[fallthrough]];
                 case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS:
-                    if (source->architecture() == "qwen4exp" && (metal || discrete.device)) { break; }
+                    if (source->architecture() == "qwen4exp" && (metal || discrete.device || mobile_cpu || mobile_vk)) { break; }
                     throw std::runtime_error("this expert format requires experimental Qwen4Exp Metal or CUDA streaming");
                 case GGML_TYPE_Q5_0: // Inkling's 1152-wide down projection.
                 case GGML_TYPE_IQ1_S:
@@ -324,7 +376,7 @@ struct llama_expert_executor::impl {
             if (!info.can_read_experts() || info.type != w->type || !std::equal(info.ne.begin(), info.ne.end(), w->ne)) {
                 throw std::runtime_error("expert source layout differs from model: " + std::string(w->name));
             }
-            const bool on_cpu = simulator_cpu || (!cpu_weights.empty() &&
+            const bool on_cpu = mobile_cpu || simulator_cpu || (!cpu_weights.empty() &&
                 std::find(cpu_weights.begin(), cpu_weights.end(), w) != cpu_weights.end());
             projections.emplace(w, projection{this, w->name, w->ne[0], w->ne[1], w->ne[2], on_cpu});
             max_input = std::max(max_input, size_t(w->ne[0]));
@@ -340,10 +392,10 @@ struct llama_expert_executor::impl {
         }
         max_expert_payload = max_expert;
         const char * compact_mode = std::getenv("LLAMA_EXPERIMENTAL_EXPERT_COMPACT");
-        const bool compact_buffers = automatic_acceleration || inkling_acceleration ||
+        const bool compact_buffers = mobile_cpu || mobile_vk || automatic_acceleration || inkling_acceleration ||
             (!llama_expert_acceleration_off() && vector_read_overlap && compact_mode && std::strcmp(compact_mode, "1") == 0);
         const char * recycle_mode = std::getenv("LLAMA_EXPERIMENTAL_EXPERT_RECYCLE");
-        const bool recycle_buffers = compact_buffers && (automatic_acceleration || inkling_acceleration || (max_expert <= 1024 * 1024 &&
+        const bool recycle_buffers = compact_buffers && (mobile_vk || automatic_acceleration || inkling_acceleration || (max_expert <= 1024 * 1024 &&
             recycle_mode && std::strcmp(recycle_mode, "1") == 0));
         size_t expert_granularity = allocation_granularity;
         // Equal-sized Metal slots avoid reallocating mixed-quantization LRU
@@ -374,17 +426,25 @@ struct llama_expert_executor::impl {
         // Qwen4Exp and Inkling2 amortize vector submissions across up to
         // sixteen experts. Other Metal families retain four; admission below
         // halves the workspace if the requested budget cannot hold it.
-        workspace_groups = metal ? (vector_read_overlap || inkling_acceleration ? max_wave_groups : 4) : 1;
+        workspace_groups = mobile_vk ? 8 : metal ? (vector_read_overlap || inkling_acceleration ? max_wave_groups : 4) : 1;
         for (;;) {
             const size_t total_rows = max_wave_rows * workspace_groups;
-            meta_size = (metal ? 2 * total_rows + 1 : 4) * ggml_tensor_overhead() +
-                ggml_graph_overhead_custom(metal ? 4 * total_rows : 8, false);
+            meta_size = ((metal || mobile_vk) ? 2 * total_rows + 1 : 4) * ggml_tensor_overhead() +
+                ggml_graph_overhead_custom((metal || mobile_vk) ? 4 * total_rows : 8, false);
             ids_offset = rounded(total_rows * max_input * sizeof(float));
             output_offset = ids_offset + rounded(max_wave_rows * sizeof(int32_t));
             // Include per-node Metal indexed-matmul maps and alignment padding.
             buffer_size = output_offset + rounded(total_rows * max_output * sizeof(float)) + allocation_granularity;
             host_output = total_rows * max_input;
             host_elements = total_rows * (max_input + max_output);
+#ifdef ATOMIC_ANDROID_QWEN4
+            if (mobile_vk) {
+                check_offset = host_elements;
+                host_elements += 33 * max_input;
+                android_fallback_offset = host_elements;
+                if (workspace_groups == 8) { host_elements += 16 * max_output; }
+            }
+#endif
             host_bytes = host_elements * sizeof(float);
             minimum = meta_size + buffer_size + host_bytes + max_expert_allocation + max_expert;
             fixed_workspace = meta_size + buffer_size + host_bytes;
@@ -480,7 +540,7 @@ struct llama_expert_executor::impl {
         return id;
     }
 
-#if defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR
+#if (defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR) || defined(ATOMIC_ANDROID_QWEN4)
     // Decode knows every route before the first dot. Read the eight independent
     // slices together, retaining their leases until all dispatch lanes join.
     bool compute_simulator_batch(const projection & p, ggml_tensor * dst,
@@ -490,17 +550,36 @@ struct llama_expert_executor::impl {
                 dst->nb[0] != sizeof(float)) {
             return false;
         }
-        const size_t slice = cpu_store->compact_slice_bytes(p.name);
+        auto & cache = mobile_cpu ? store : cpu_store;
+        const size_t slice = cache->compact_slice_bytes(p.name);
         const auto state = budget->snapshot(llama_memory_domain::host);
         // Allow a full staging slice per read in addition to each charged buffer.
-        if (!slice || state.used() > state.requested ||
-                slice > (state.requested - state.used()) / (2 * count)) {
+        const size_t fixed = state.used() - (mobile_cpu ? cache->storage_bytes() : 0);
+        if (!slice || fixed > state.requested ||
+                slice > (state.requested - fixed) / (2 * count)) {
             return false;
         }
         std::array<int64_t, count> experts;
         std::array<llama_expert_store::lease, count> weights;
         for (size_t i = 0; i < count; ++i) { experts[i] = id_at(ids, i, 0); }
-        cpu_store->acquire_many(p.name, experts.data(), count, weights.data());
+        cache->acquire_many(p.name, experts.data(), count, weights.data());
+        llama_expert_timer dot_timer(mobile_cpu && profile ? &profile->compute_ns : nullptr);
+#ifdef ATOMIC_ANDROID_QWEN4
+        // Join once per projection. Each route owns a disjoint slice of the
+        // admitted scratch and writes its original slot before leases expire.
+        int failed_dot = 0;
+        const size_t stride = host_output / count;
+#pragma omp parallel for num_threads(4) schedule(static) reduction(|:failed_dot)
+        for (int i = 0; i < int(count); ++i) {
+            const size_t slot = input->ne[1] == 1 ? 0 : i;
+            float * scratch = host.get() + i * stride;
+            std::memcpy(scratch, static_cast<const char *>(input->data) + slot * input->nb[1],
+                        p.input * sizeof(float));
+            char * out = static_cast<char *>(dst->data) + i * dst->nb[1];
+            failed_dot |= !llama_expert_simulator_dot(weights[i].tensor(), scratch, stride, &out, 1);
+        }
+        if (failed_dot) { return false; }
+#else
         for (size_t i = 0; i < count; ++i) {
             const size_t slot = input->ne[1] == 1 ? 0 : i;
             std::memcpy(host.get(), static_cast<const char *>(input->data) + slot * input->nb[1],
@@ -510,9 +589,10 @@ struct llama_expert_executor::impl {
                 return false;
             }
         }
+#endif
         n_matmuls += count;
         if (!reported_batch_reads) {
-            std::fprintf(stderr, "Qwen4 simulator: batched expert reads active\n");
+            std::fprintf(stderr, "Qwen4 CPU: batched expert reads active\n");
             reported_batch_reads = true;
         }
         return true;
@@ -520,9 +600,10 @@ struct llama_expert_executor::impl {
 #endif
 
     void compute_cpu(const projection & p, ggml_tensor * dst, const ggml_tensor * input, const ggml_tensor * ids) {
-#if defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR
+#if (defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR) || defined(ATOMIC_ANDROID_QWEN4)
         if (simulator_experts && compute_simulator_batch(p, dst, input, ids)) {
-            cpu_store->evict_idle();
+            if (mobile_cpu) { ++n_projections; }
+            else { cpu_store->evict_idle(); }
             return;
         }
 #endif
@@ -543,17 +624,19 @@ struct llama_expert_executor::impl {
                 }
             }
             if (!rows) { continue; }
-            auto weight = cpu_store->acquire(p.name, expert);
-#if defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR
+            auto & cache = mobile_cpu ? store : cpu_store;
+            auto weight = cache->acquire(p.name, expert);
+            llama_expert_timer dot_timer(mobile_cpu && profile ? &profile->compute_ns : nullptr);
+#if (defined(__APPLE__) && TARGET_OS_IOS && TARGET_OS_SIMULATOR) || defined(ATOMIC_ANDROID_QWEN4)
             if (simulator_experts &&
                     llama_expert_simulator_dot(weight.tensor(), host.get(), host_output,
                                                destinations.data(), rows)) {
                 if (rows > 1 && !reported_grouped_rows) {
-                    std::fprintf(stderr, "Qwen4 simulator: grouped CPU expert rows active\n");
+                    std::fprintf(stderr, "Qwen4 CPU: grouped CPU expert rows active\n");
                     reported_grouped_rows = true;
                 }
                 if (!reported_parallel_rows) {
-                    std::fprintf(stderr, "Qwen4 simulator: parallel CPU expert rows active\n");
+                    std::fprintf(stderr, "Qwen4 CPU: parallel CPU expert rows active\n");
                     reported_parallel_rows = true;
                 }
                 ++n_matmuls;
@@ -572,7 +655,7 @@ struct llama_expert_executor::impl {
             auto plan = ggml_graph_plan(graph, 1, nullptr);
             auto charge = budget->reserve(llama_memory_domain::host, llama_memory_category::scratch, plan.work_size);
             if (plan.work_size && !charge) {
-                cpu_store->evict_idle();
+                cache->evict_idle();
                 charge = admitted(*budget, llama_memory_category::scratch, plan.work_size);
             }
             std::unique_ptr<uint8_t[]> work;
@@ -593,7 +676,7 @@ struct llama_expert_executor::impl {
         }
         // Keep host paging bounded to one projection so it cannot consume the
         // staging headroom of a later CUDA projection.
-        cpu_store->evict_idle();
+        if (!mobile_cpu) { cpu_store->evict_idle(); }
         ++n_projections;
     }
 
@@ -780,11 +863,13 @@ struct llama_expert_executor::impl {
         if (discrete.device && ids->ne[1] > int64_t(max_wave_rows)) {
             throw std::runtime_error("discrete expert projection requires a microbatch of at most 32 tokens");
         }
-        const size_t wave_rows = discrete.device ? size_t(ids->ne[1]) : matrix_wave || vector_batch ? max_wave_rows : 1;
+        // Keep Android projections within the eight-column Vulkan mat-vec
+        // kernels. Larger IQ batches select a different, inaccurate Adreno path.
+        const size_t wave_rows = mobile_vk ? 8 : discrete.device ? size_t(ids->ne[1]) : matrix_wave || vector_batch ? max_wave_rows : 1;
         // Select a group size that can retain every referenced expert plus one
         // miss staging buffer, even if every victim has the largest slice size.
         size_t available = 0;
-        bool file_advice = false;
+        bool file_advice = mobile_vk;
         const bool decode_advice = window_advice_budget && read_overlap && !layer_window && ids->ne[1] == 1;
         if (!discrete.device) {
             const auto resident = store->storage_bytes();
@@ -805,7 +890,7 @@ struct llama_expert_executor::impl {
         const bool inkling_prompt = inkling_reads && matrix_wave && ids->ne[1] >= 64;
         // Long Inkling prompts can fill the admitted wave while workers read the
         // next routed experts. Keep staging space and both lease sets within the budget.
-        const size_t group_limit = (inkling_prompt || ((vector_read_overlap || inkling_acceleration) && !matrix_wave)) ? workspace_groups :
+        const size_t group_limit = (mobile_vk || inkling_prompt || ((vector_read_overlap || inkling_acceleration) && !matrix_wave)) ? workspace_groups :
             std::min(workspace_groups, size_t(4));
         const size_t groups = std::max(size_t(1), std::min(group_limit,
             available > max_expert_payload ? (available - max_expert_payload) / max_expert_allocation : 0));
@@ -815,10 +900,13 @@ struct llama_expert_executor::impl {
         // lifetime as matrix waves. Qualify this overlap separately by family.
         const bool overlap_wave = vector_read_overlap ? vector_batch : matrix_wave || (inkling_acceleration && vector_batch);
         const size_t read_groups = (inkling_prompt || vector_read_overlap || (inkling_acceleration && vector_batch)) ? max_wave_groups : 4;
-        const size_t ahead_limit = read_overlap && overlap_wave && expert_capacity > groups ?
+        // Acquire the next known Android routes while the GPU owns this wave.
+        // Keep both lease sets and one staging slice within the current budget.
+        const bool mobile_ahead = mobile_vk && ids->ne[1] > 1 && !tracing && expert_capacity >= 2 * groups;
+        const size_t ahead_limit = mobile_ahead ? groups : read_overlap && overlap_wave && expert_capacity > groups ?
             std::min(read_groups, expert_capacity - groups) : 0;
         const bool inkling_batch_reads = inkling_prompt || (inkling_reads && !matrix_wave);
-        const bool parallel_ahead = (inkling_batch_reads || (parallel_window_reads && layer_window && vector_batch && !tracing)) && ahead_limit > 1;
+        const bool parallel_ahead = (mobile_ahead || inkling_batch_reads || (parallel_window_reads && layer_window && vector_batch && !tracing)) && ahead_limit > 1;
         const size_t early_limit = expert_capacity > groups ? std::min(size_t(4), expert_capacity - groups) : 0;
         if (early_target && (!matrix_wave || !early_limit)) {
             if (profile) { ++(matrix_wave ? profile->early_skip_budget : profile->early_skip_short); }
@@ -892,7 +980,7 @@ struct llama_expert_executor::impl {
             }
             offset += (bytes + alignment - 1) / alignment * alignment;
         };
-        const size_t advice_limit = decode_advice ? std::min(size_t(ids->ne[0]), groups) : ahead_limit;
+        const size_t advice_limit = mobile_ahead ? 0 : mobile_vk ? groups : decode_advice ? std::min(size_t(ids->ne[0]), groups) : ahead_limit;
         auto advise = [&](int64_t previous) {
             if (!file_advice || !advice_limit) { return; }
             // At most one known-route group: existing prefill lookahead, or the
@@ -951,7 +1039,8 @@ struct llama_expert_executor::impl {
                 if (profile) { ++profile->moe_batch_groups; }
             } else {
                 for (size_t n = 0; n < nodes; ++n) {
-                    ggml_backend_tensor_set(inputs[n], host.get() + host_rows[n] * p.input, 0, node_rows * p.input * sizeof(float));
+                    ggml_backend_tensor_set(inputs[n], host.get() + host_rows[n] * p.input, 0,
+                                            mobile_vk ? ggml_nbytes(inputs[n]) : node_rows * p.input * sizeof(float));
                 }
             }
             timer.next(profile ? &profile->compute_ns : nullptr);
@@ -1084,6 +1173,39 @@ struct llama_expert_executor::impl {
                 for (size_t n = 0; n < nodes; ++n) {
                     std::memcpy(destinations[host_rows[n]], host.get() + host_output + n * p.output, p.output * sizeof(float));
                 }
+#ifdef ATOMIC_ANDROID_QWEN4
+            } else if (mobile_vk) {
+                // All results occupy one aligned range of the same idle buffer.
+                // Read it through ggml once, retaining the backend's device-to-host
+                // barrier. Skip padding when scattering the individual routed rows.
+                const size_t span = output_cursor - output_offset;
+                float * packed = host.get() + host_output;
+                const bool fits = span <= (check_offset - host_output) * sizeof(float);
+                if (fits) {
+                    size_t cursor = output_offset;
+                    auto * range = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, span / sizeof(float));
+                    bind(range, cursor, ggml_backend_buffer_get_size(buffer.get()));
+                    ggml_backend_tensor_get(range, packed, 0, span);
+                }
+                for (size_t n = 0; n < nodes; ++n) {
+                    const size_t offset = uintptr_t(outputs[n]->data) - uintptr_t(base) - output_offset;
+                    GGML_ASSERT(offset <= span && ggml_nbytes(outputs[n]) <= span - offset);
+                    float * result = packed;
+                    if (fits) {
+                        result += offset / sizeof(float);
+                    } else {
+                        timer.next(profile ? &profile->readback_ns : nullptr);
+                        ggml_backend_tensor_get(outputs[n], result, 0, ggml_nbytes(outputs[n]));
+                    }
+                    check_projection(outputs[n], host.get() + host_rows[n] * p.input, result);
+                    timer.next(profile ? &profile->scatter_ns : nullptr);
+                    for (int64_t r = 0; r < outputs[n]->ne[1]; ++r) {
+                        if (auto * target = destinations[host_rows[n] + r]) {
+                            std::memcpy(target, result + r * p.output, p.output * sizeof(float));
+                        }
+                    }
+                }
+#endif
             } else {
                 for (size_t n = 0; n < nodes; ++n) {
                     ggml_backend_tensor_get(outputs[n], host.get() + host_output + host_rows[n] * p.output, 0,
@@ -1116,8 +1238,8 @@ struct llama_expert_executor::impl {
                 if (!rows) { return; }
                 llama_expert_timer timer(profile ? &profile->graph_setup_ns : nullptr);
                 if (!graph) {
-                    graph = ggml_new_graph_custom(ctx.get(), metal ? 4 * max_wave_rows * workspace_groups : 8, false);
-                    if (!address_batch) {
+                    graph = ggml_new_graph_custom(ctx.get(), (metal || mobile_vk) ? 4 * max_wave_rows * workspace_groups : 8, false);
+                    if (!address_batch && !mobile_vk) {
                         local_ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, node_rows);
                         size_t cursor = ids_offset;
                         bind(local_ids, cursor, output_offset);
@@ -1126,7 +1248,7 @@ struct llama_expert_executor::impl {
                     }
                 }
                 const size_t row_base = waves * max_wave_rows;
-                if (!vector_batch) {
+                if (!vector_batch && !mobile_vk) {
                     std::fill(host.get() + (row_base + rows) * p.input,
                               host.get() + (row_base + wave_rows) * p.input, 0.0f);
                 }
@@ -1138,8 +1260,29 @@ struct llama_expert_executor::impl {
                         host_rows[nodes++] = row_base + n;
                         continue;
                     }
-                    inputs[nodes] = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, p.input, 1, node_rows);
-                    outputs[nodes] = ggml_mul_mat_id(ctx.get(), current.tensor(), inputs[nodes], local_ids);
+                    if (mobile_vk) {
+                        size_t width = rows;
+#ifdef ATOMIC_ANDROID_QWEN4
+                        // Limit first-prompt pipeline compilation to four column counts.
+                        // Padding stays inside the admitted eight-row slot and never
+                        // reaches the router, the output tensor or the ordered sum.
+                        if (overlap && rows > 2 && rows < 8 &&
+                                (current.tensor()->type == GGML_TYPE_IQ2_XS ||
+                                 current.tensor()->type == GGML_TYPE_IQ2_S ||
+                                 current.tensor()->type == GGML_TYPE_IQ3_XXS)) {
+                            width = rows <= 4 ? 4 : 8;
+                            for (size_t r = rows; r < width; ++r) {
+                                destinations[row_base + r] = nullptr;
+                                std::fill_n(host.get() + (row_base + r) * p.input, p.input, 0.0f);
+                            }
+                        }
+#endif
+                        inputs[nodes] = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, p.input, width);
+                        outputs[nodes] = ggml_mul_mat(ctx.get(), current.tensor(), inputs[nodes]);
+                    } else {
+                        inputs[nodes] = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, p.input, 1, node_rows);
+                        outputs[nodes] = ggml_mul_mat_id(ctx.get(), current.tensor(), inputs[nodes], local_ids);
+                    }
                     if (!ggml_backend_supports_op(backend.get(), outputs[nodes])) {
                         throw std::runtime_error("backend does not support the streamed expert projection");
                     }
@@ -1287,9 +1430,9 @@ llama_expert_executor::llama_expert_executor(std::shared_ptr<llama_expert_source
 llama_expert_executor::~llama_expert_executor() = default;
 
 void llama_expert_executor::configure_rows(std::shared_ptr<llama_expert_source> source, const ggml_tensor * table) {
-    if (pimpl->row_table || !source || !table || (!pimpl->metal && !pimpl->discrete.device) ||
+    if (pimpl->row_table || !source || !table || (!pimpl->metal && !pimpl->mobile_cpu && !pimpl->mobile_vk && !pimpl->discrete.device) ||
         (pimpl->discrete.device && source->architecture() != "qwen4exp") ||
-        (table->type != GGML_TYPE_IQ4_NL && !(pimpl->metal && source->architecture() == "qwen4exp" &&
+        (table->type != GGML_TYPE_IQ4_NL && !((pimpl->metal || pimpl->mobile_cpu || pimpl->mobile_vk) && source->architecture() == "qwen4exp" &&
             table->type == GGML_TYPE_Q4_0)) || table->ne[2] != 1 || table->ne[3] != 1 ||
         !ggml_get_type_traits(table->type)->to_float) {
         throw std::invalid_argument("unsupported streamed row configuration");
@@ -1320,7 +1463,8 @@ ggml_tensor * llama_expert_executor::build_rows(ggml_context * ctx, ggml_tensor 
 
 void llama_expert_executor::configure_token_rows(std::shared_ptr<llama_expert_source> source, const ggml_tensor * table) {
     if (pimpl->token_row_table || !source || !table || source->architecture() != "qwen4exp" ||
-        !((pimpl->qwen_cuda && table->type == GGML_TYPE_IQ3_S) || (pimpl->metal && table->type == GGML_TYPE_Q4_0)) || table->ne[2] != 1 || table->ne[3] != 1 ||
+        !(((pimpl->mobile_cpu || pimpl->mobile_vk) && (table->type == GGML_TYPE_Q4_0 || table->type == GGML_TYPE_Q8_0)) ||
+          (pimpl->qwen_cuda && table->type == GGML_TYPE_IQ3_S) || (pimpl->metal && table->type == GGML_TYPE_Q4_0)) || table->ne[2] != 1 || table->ne[3] != 1 ||
         !ggml_get_type_traits(table->type)->to_float) {
         throw std::invalid_argument("unsupported streamed token row configuration");
     }
@@ -1506,9 +1650,40 @@ bool llama_expert_executor::automatic_acceleration() const { return pimpl->autom
 bool llama_expert_executor::combined_moe_enabled() const { return pimpl->moe && !pimpl->layer_window; }
 bool llama_expert_executor::fused_window_moe_enabled() const { return pimpl->fused_window_moe; }
 
+#ifdef ATOMIC_ANDROID_QWEN4
+void llama_expert_executor::enable_overlap() {
+    if (!pimpl->mobile_vk) { return; }
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(pimpl->backend.get()));
+    pimpl->route_time = reinterpret_cast<decltype(pimpl->route_time)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_vk_android_route_time"));
+    pimpl->route_graph = reinterpret_cast<decltype(pimpl->route_graph)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_vk_android_route_graph"));
+    pimpl->overlap.reset(new impl::worker(pimpl.get()));
+}
+bool llama_expert_executor::overlaps() const { return bool(pimpl->overlap); }
+void llama_expert_executor::drain_overlap() {
+    if (overlaps()) { pimpl->overlap->drain(); }
+}
+ggml_tensor * llama_expert_executor::join_shared(ggml_context * ctx, ggml_cgraph * gf,
+                                                ggml_tensor * op, ggml_tensor * shared) {
+    ggml_custom_op_params params;
+    std::memcpy(&params, op->op_params, sizeof(params));
+    if (params.fun != impl::android_callback) { return op; }
+    params.fun = impl::launch;
+    std::memcpy(op->op_params, &params, sizeof(params));
+    ggml_build_forward_expand(gf, op);
+    ggml_build_forward_expand(gf, shared);
+    ggml_tensor * deps[] = {op, shared, op->src[0], op->src[1]};
+    return ggml_custom_4d(ctx, op->type, op->ne[0], op->ne[1], 1, 1, deps, 4, impl::join, 1, pimpl.get());
+}
+#endif
+
 ggml_tensor * llama_expert_executor::build_moe(ggml_context * ctx, const ggml_tensor * up,
         const ggml_tensor * gate, const ggml_tensor * down, ggml_tensor * input, ggml_tensor * ids,
         const ggml_tensor * router, const std::array<const ggml_tensor *, 3> & future, ggml_backend_sched_t predictor_sched) {
+#ifdef ATOMIC_ANDROID_QWEN4
+    if (pimpl->mobile_vk) { return pimpl->build_android_decode(ctx, up, gate, down, input, ids); }
+#endif
     if (!pimpl->moe || pimpl->tracing || pimpl->class_policy || (pimpl->layer_window && !pimpl->fused_window_moe) || pimpl->route_observer ||
             pimpl->preview || pimpl->early || !pimpl->projections.count(up) ||
             !pimpl->projections.count(gate) || !pimpl->projections.count(down)) { return nullptr; }

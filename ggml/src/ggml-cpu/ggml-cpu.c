@@ -582,6 +582,15 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+#if defined(ATOMIC_ANDROID_QWEN4) && !defined(GGML_USE_OPENMP)
+// The app calls graph compute synchronously on worker zero. Exclude nested
+// one-thread fallback graphs, which are already timed inside their parent.
+static _Thread_local int64_t * android_op_us;
+void ggml_android_profile_ops(int64_t * counters);
+void ggml_android_profile_ops(int64_t * counters) { android_op_us = counters; }
+
+#endif
+
 void ggml_barrier(struct ggml_threadpool * tp) {
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
@@ -3151,6 +3160,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+#ifdef ATOMIC_ANDROID_QWEN4
+        const bool measure = state->ith == 0 && tp->n_threads > 1 && android_op_us;
+        const int64_t started = measure ? ggml_time_us() : 0;
+#endif
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3169,6 +3182,19 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
+#ifdef ATOMIC_ANDROID_QWEN4
+        if (measure) {
+            int bucket = node->op;
+            if (node->op == GGML_OP_MUL_MAT) {
+                const char * weight = node->src[0]->name;
+                if (node->ne[0] > 100000) { bucket = GGML_OP_COUNT; }
+                else if (strstr(weight, "shexp")) { bucket = GGML_OP_COUNT + 1; }
+                else if (strstr(weight, "ffn_gate_inp")) { bucket = GGML_OP_COUNT + 2; }
+                else if (strstr(weight, "attn") || strstr(weight, "ssm")) { bucket = GGML_OP_COUNT + 3; }
+            }
+            android_op_us[bucket] += ggml_time_us() - started;
+        }
+#endif
     }
 
 #ifdef GGML_USE_OPENMP

@@ -343,6 +343,15 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
                                 {});
     {
         ggml_vk_debug_label dbg(subctx, pipeline->name, wg0, wg1, wg2);
+#ifdef ATOMIC_ANDROID_QWEN4
+        if (ctx->android_dispatches && ctx->android_clock && !ctx->android_started) {
+            auto cmd = subctx->s->buffer->buf;
+            cmd.resetQueryPool(ctx->android_clock, 0, 2);
+            cmd.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, ctx->android_clock, 0);
+            ctx->android_started = true;
+        }
+        if (ctx->android_dispatches) { ++*ctx->android_dispatches; }
+#endif
         subctx->s->buffer->buf.dispatch(wg0, wg1, wg2);
     }
 }

@@ -27,6 +27,11 @@ void * llama_allocation_scope::reserve(ggml_backend_buffer_type_t buft, size_t s
             supported = host || domain == llama_memory_domain::device;
         } else {
             supported = !std::strcmp(name, "CPU") || !std::strcmp(name, "MTL0") || !std::strcmp(name, "Metal");
+#ifdef ATOMIC_ANDROID_QWEN4
+            // The reference app selects Vulkan device zero on a unified-memory phone.
+            // Both GPU buffers and pinned transfers consume the same host budget.
+            supported |= !std::strcmp(name, "Vulkan0") || !std::strcmp(name, "Vulkan_Host");
+#endif
         }
         if (!supported) {
             std::fprintf(stderr, "engine budget: buffer type %s is outside the qualified ownership contract\n", name);

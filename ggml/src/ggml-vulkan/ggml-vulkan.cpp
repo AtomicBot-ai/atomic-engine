@@ -1956,6 +1956,17 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device) {
     return major > 2 || (major == 2 && build >= 416);
 }
 
+#ifdef ATOMIC_ANDROID_QWEN4
+// Only the private Android executor requests these pipelines. Registration
+// and compilation both run synchronously under the existing compile lock.
+static thread_local bool android_register_routes = false;
+struct android_route_constants {
+    uint32_t columns, rows, input_stride, output_stride, flags, pair;
+    uint32_t addresses[24];
+};
+static_assert(sizeof(android_route_constants) == 120);
+#endif
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -3304,6 +3315,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     const uint32_t force_subgroup_size = use_subgroups ? subgroup_size : 0;
     const uint32_t force_subgroup_size16 = use_subgroups16 ? subgroup_size16 : 0;
+#ifdef ATOMIC_ANDROID_QWEN4
+    if (android_register_routes && device->buffer_device_address && !use_subgroups16) {
+        auto routes = [&](ggml_type type, const char * name, size_t bytes, const void * code, uint32_t rows) {
+            for (uint32_t lanes = 1; lanes <= 2; ++lanes) {
+                const auto & limits = device->properties.limits;
+                if (lanes > limits.maxComputeWorkGroupSize[1] || lanes * subgroup_size16 > limits.maxComputeWorkGroupInvocations) { continue; }
+                ggml_vk_create_pipeline(device, device->android_routes[type][lanes-1], name, bytes, code, "main", 5,
+                    sizeof(android_route_constants), {rows, 1, 1}, {subgroup_size16, rows, 1, lanes},
+                    1, true, false, 0);
+            }
+        };
+        routes(GGML_TYPE_IQ2_XS, "android_routes_iq2_xs", android_routes_iq2_xs_len, android_routes_iq2_xs_data, rm_iq);
+        routes(GGML_TYPE_IQ2_S, "android_routes_iq2_s", android_routes_iq2_s_len, android_routes_iq2_s_data, rm_iq);
+        routes(GGML_TYPE_IQ3_XXS, "android_routes_iq3_xxs", android_routes_iq3_xxs_len, android_routes_iq3_xxs_data, rm_iq);
+    }
+#endif
     static constexpr uint32_t mul_mat_vec_num_bindings = 5;
     static constexpr uint32_t mul_mat_vec_id_num_bindings = 6;
 
@@ -8176,12 +8203,55 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
 }
 
+#ifdef ATOMIC_ANDROID_QWEN4
+#include "ggml-vulkan-android.inc"
+
+// Keep the prompt microbatch intact while routing wide, contiguous quantized products
+// through the same checked mobile kernels as decode. Each dispatch writes a
+// disjoint column range. The surrounding graph still owns synchronization.
+static bool android_quant_columns(ggml_backend_vk_context * ctx, vk_context & subctx, ggml_tensor * dst) {
+    const auto * a = dst->src[0];
+    const auto * b = dst->src[1];
+    constexpr uint32_t width = 8;
+    const auto & limits = ctx->device->properties.limits;
+    if (dst->ne[1] <= width || ctx->num_additional_fused_ops ||
+        (a->type != GGML_TYPE_Q4_K && a->type != GGML_TYPE_Q5_K && a->type != GGML_TYPE_Q6_K && a->type != GGML_TYPE_Q8_0) ||
+        b->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_matrix(a) || !ggml_is_matrix(b) || !ggml_is_matrix(dst) ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(dst) ||
+        ggml_nbytes(a) > limits.maxStorageBufferRange || dst->ne[0] > limits.maxComputeWorkGroupCount[0] ||
+        get_misalign_bytes(ctx, a) || get_misalign_bytes(ctx, b) || get_misalign_bytes(ctx, dst) ||
+        (width * b->nb[1]) % limits.minStorageBufferOffsetAlignment ||
+        (width * dst->nb[1]) % limits.minStorageBufferOffsetAlignment) { return false; }
+    const uint32_t k = a->ne[0], m = a->ne[1];
+    const vk_mat_vec_push_constants pc = {k, k, k, m, 0, k, m, 0, 0, 1, 1, 1, 1};
+    const auto weights = ggml_vk_tensor_subbuffer(ctx, a);
+    auto input = ggml_vk_tensor_subbuffer(ctx, b);
+    auto output = ggml_vk_tensor_subbuffer(ctx, dst);
+    for (int64_t col = 0; col < dst->ne[1]; col += width) {
+        const uint32_t n = std::min<int64_t>(width, dst->ne[1] - col);
+        auto pipeline = ggml_vk_get_dequantize_mul_mat_vec(ctx, a->type, b->type, n, m, k);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        input.size = n * b->nb[1];
+        output.size = n * dst->nb[1];
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, {weights, input, output, output, output}, pc, {m, 1, 1});
+        input.offset += input.size;
+        output.offset += output.size;
+    }
+    return true;
+}
+#endif
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
 
+#ifdef ATOMIC_ANDROID_QWEN4
+    if (android_route_dispatch(ctx, subctx, dst)) { return; }
+    if (android_quant_columns(ctx, subctx, dst)) { return; }
+#endif
     // Handle huge A matrix by splitting the M dimensions. This works well for convolution use cases
     // where the M dimension is very large.
     // Split_k doesn't work with M splitting.
@@ -13708,6 +13778,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         case GGML_GLU_OP_GEGLU_ERF:
         case GGML_GLU_OP_GEGLU_QUICK:
         case GGML_GLU_OP_SWIGLU_CLAMP:
+#ifdef ATOMIC_ANDROID_QWEN4
+            // The paired dispatch already wrote this activation. Keep the node
+            // in the graph so the downstream read sees the normal range barrier.
+            if (ctx->android_rows && (ctx->android_done & 8u) && node == ctx->android_activation) { break; }
+#endif
             ggml_vk_glu(ctx, compute_ctx, src0, src1, node);
             break;
         default:
@@ -13917,6 +13992,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     last_node = true;
 #endif
 
+#ifdef ATOMIC_ANDROID_QWEN4
+    if (last_node && ctx->android_dispatches && ctx->android_started) {
+        compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eComputeShader, ctx->android_clock, 1);
+        ctx->android_finished = true;
+    }
+#endif
     if (submit || last_node) {
         ggml_vk_ctx_end(compute_ctx);
 
@@ -14059,6 +14140,9 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->device->device.destroyFence(ctx->fence);
     ctx->device->device.destroyFence(ctx->almost_ready_fence);
+#ifdef ATOMIC_ANDROID_QWEN4
+    if (ctx->android_clock) { ctx->device->device.destroyQueryPool(ctx->android_clock); }
+#endif
 
     for (auto& pool : ctx->descriptor_pools) {
         ctx->device->device.destroyDescriptorPool(pool);
@@ -15837,6 +15921,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+#ifdef ATOMIC_ANDROID_QWEN4
+        // A joined layer is consumed synchronously. An early fence would
+        // split two small dispatches without hiding any host work.
+        if (ctx->android_rows) { almost_ready = false; }
+#endif
         bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
@@ -17457,8 +17546,24 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+#ifdef ATOMIC_ANDROID_QWEN4
+// The normal Vulkan base is a synthetic address. Only expose a coherent
+// mapping to the owner of an idle, unpublished expert buffer.
+static void * ggml_vk_expert_mapping(ggml_backend_buffer_t buffer) {
+    if (buffer->buft->iface.get_name != ggml_backend_vk_buffer_type_name) { return nullptr; }
+    auto & allocation = static_cast<ggml_backend_vk_buffer_context *>(buffer->context)->dev_buffer;
+    constexpr auto required = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+    return (allocation->memory_property_flags & required) == required ? allocation->ptr : nullptr;
+}
+#endif
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+#ifdef ATOMIC_ANDROID_QWEN4
+    if (!strcmp(name, "ggml_vk_android_route_time")) { return (void *) android_route_time; }
+    if (!strcmp(name, "ggml_vk_android_route_graph")) { return (void *) android_route_graph; }
+    if (!strcmp(name, "ggml_vk_expert_mapping")) { return (void *) ggml_vk_expert_mapping; }
+#endif
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_vk_comm_init;
