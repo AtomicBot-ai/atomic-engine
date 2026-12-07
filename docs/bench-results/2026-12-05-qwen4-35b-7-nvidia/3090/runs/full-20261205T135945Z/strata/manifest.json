@@ -1,0 +1,41 @@
+{
+  "config": "strata",
+  "engine": "strata",
+  "quant": "UD-IQ3_XXS",
+  "model_id": "qwen4-35b-a3b-ud-iq3_xxs",
+  "model_sha256": "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",
+  "prompt_sha256": "5b21300a3b5612fee615386475c1265cd4457617366031fd1f82e5954901ea12",
+  "request": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Write a complete Tetris game as a single HTML file with JavaScript and canvas: all seven tetrominoes, rotation with wall kicks, line clearing, score and level, next-piece preview, increasing speed, pause and a game-over screen. Return only the code with brief comments."
+      }
+    ],
+    "temperature": 0,
+    "max_tokens": 512,
+    "chat_template_kwargs": {
+      "enable_thinking": false
+    },
+    "model": "qwen4-35b-a3b-ud-iq3_xxs",
+    "stream": true
+  },
+  "engine_processes": [
+    {
+      "pid": 7041,
+      "cmd": "/workspace/bench/strata-data/terminal/0.1.75.0/python/bin/python3.12 -m strata_control.runtime --host launch-ud-iq3_xxs-32k --shutdown-timeout 30 --startup-wait 600"
+    },
+    {
+      "pid": 7048,
+      "cmd": "/workspace/bench/strata-data/terminal/0.1.75.0/python/bin/python3.12 -m serve.server --engine strata --config /root/.local/state/strata/launch/ud-iq3_xxs-32k.json --host 127.0.0.1 --port 18474 --parallel 3 --ready-file /root/.local/state/strata/runtime/launch-ud-iq3_xxs-32k-755823e54c1745c58a4e4bc66e647bd6.ready.json --shutdown-timeout 30.0 --owner-fd 19"
+    }
+  ],
+  "hardware": {
+    "chip": "NVIDIA GeForce RTX 3090",
+    "memory_bytes": 25769803776,
+    "driver": "595.99.02",
+    "host_ram": "MemTotal:       131005632 kB"
+  },
+  "started": "2026-12-05T14:00:31Z",
+  "prompt_tokens": 80
+}

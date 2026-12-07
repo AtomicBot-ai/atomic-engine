@@ -1,0 +1,26 @@
+2026-12-05 14:02:10 start budget on NVIDIA GeForce RTX 5090, 32607 MiB; cpus=6 of quota 15 (0,1,2,3,4,5); mem.max=29944 MiB; engines: atomic strata llama-default llama-mtp2
+2026-12-05 14:02:17 vram hog 7876 holds 24308 MiB: free now 7294 MiB (target 7800)
+2026-12-05 14:02:17 vram: card already at 7294 MiB free, no hog
+2026-12-05 14:02:22 ram hog 7896 holds 13560 MiB of the 29944 MiB limit: room now 2338 MiB (holding 13560 MiB, mlock=0)
+2026-12-05 14:02:34 atomic up after 12s; strata-poly: loaded in 5.9 s; 1687 of 10496 routed experts in VRAM (2.4 GiB), 6 CPU threads
+atomic cold: 512 tok (471 chunks, length), decode 21.8 tok/s (client 20.0 chunks/s), prefill 14.2, ttft 5.642 s, draft 246/255
+atomic warm1: 512 tok (484 chunks, length), decode 48.1 tok/s (client 45.4 chunks/s), prefill 11.7, ttft 0.090 s, draft 246/253
+2026-12-05 14:03:20 atomic done ( hogs ok); alive=yes
+2026-12-05 14:18:41 strata: not up after 900s
+    Checking the engine for Qwen Qwen4-35B-A3B…
+    Engine for Qwen Qwen4-35B-A3B 0.1.74 (cuda) is installed.
+    qwen4-35b-a3b UD-IQ3_XXS is already installed with these choices.
+    Writing this launch's settings…
+    Settings are saved.
+    Starting the engine and loading the model. The first start can take a few minutes.
+strata: The engine stopped while it was loading the model (exit code 1): strata: expert arena: MAP_HUGETLB unavailable (needed 6761 2 MiB pages, vm.nr_hugepages=0); transparent huge pages NOT requested: only 0 GiB of free 2 MiB blocks for a 13 GiB arena, compaction would stall the load (STRATA_ARENA_THP=1 reques. Run it again; if it repeats, report the log. The engine's log: /root/.local/state/strata/launch/ud-iq3_xxs-32k.engine.log
+2026-12-05 14:18:49 llama-default up after 8s; 
+llama-default cold: 512 tok (512 chunks, length), decode 15.5 tok/s (client 15.5 chunks/s), prefill 9.8, ttft 8.205 s, draft None/None
+llama-default warm1: 512 tok (512 chunks, length), decode 56.9 tok/s (client 56.9 chunks/s), prefill 37.5, ttft 0.151 s, draft None/None
+2026-12-05 14:19:45 llama-default done ( hogs ok); alive=yes
+2026-12-05 14:19:55 llama-mtp2 up after 7s; 
+llama-mtp2 cold: 512 tok (512 chunks, length), decode 12.0 tok/s (client 12.0 chunks/s), prefill 13.7, ttft 5.862 s, draft 309/402
+llama-mtp2 warm1: 512 tok (512 chunks, length), decode 30.1 tok/s (client 30.1 chunks/s), prefill 6.5, ttft 0.670 s, draft 309/402
+2026-12-05 14:21:08 llama-mtp2 done ( hogs ok); alive=yes
+2026-12-05 14:21:11 BENCH-DONE runs/budget-20261205T140210Z
+2026-12-05 14:21:11 cleanup done

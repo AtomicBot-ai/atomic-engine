@@ -1,0 +1,14 @@
+loading the model (the first start takes a minute or two) ...
+[strata] starting the engine: reading the model's weights ...
+[strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+ready: http://127.0.0.1:18473/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens)
+       Monitor: http://127.0.0.1:18473/ in a browser; close this window to stop the model
+[strata] answering: 156 of max 512 tokens, 214.6 tok/s, 1 s
+[strata] answering: 363 of max 512 tokens, 210.1 tok/s, 2 s
+[strata] done: 512 tokens in 3 s (213.3 tok/s) (length, cancel=False), expert cache 100.0% hit
+[strata] answering: 219 of max 512 tokens, 220.4 tok/s, 1 s
+[strata] answering: 438 of max 512 tokens, 219.1 tok/s, 2 s
+[strata] done: 512 tokens in 2 s (221.3 tok/s) (length, cancel=False), expert cache 100.0% hit
+
+[strata] stopping (Ctrl+C again to end the engine at once) ...
+[strata] stopped

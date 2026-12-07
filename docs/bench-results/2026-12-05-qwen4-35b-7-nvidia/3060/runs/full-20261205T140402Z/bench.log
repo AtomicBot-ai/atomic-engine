@@ -1,0 +1,19 @@
+2026-12-05 14:04:02 start full on NVIDIA GeForce RTX 3060, 12288 MiB; cpus=5 of quota 5 (0,1,2,3,4); mem.max=55259 MiB; engines: atomic strata llama-default llama-mtp2
+2026-12-05 14:04:24 atomic up after 21s; strata-poly: loaded in 18.0 s; 4975 of 10496 routed experts in VRAM (7.1 GiB), 5 CPU threads
+atomic cold: 512 tok (470 chunks, length), decode 60.0 tok/s (client 55.0 chunks/s), prefill 100.6, ttft 0.881 s, draft 247/256
+atomic warm1: 512 tok (481 chunks, length), decode 71.0 tok/s (client 66.6 chunks/s), prefill 34.2, ttft 0.033 s, draft 250/259
+2026-12-05 14:04:46 atomic done ( hogs ok); alive=yes
+2026-12-05 14:05:17 strata up after 27s, model id qwen4-35b-a3b-ud-iq3_xxs;   Watch it:    strata monitor --url http://127.0.0.1:18474   Connect an app:  strata connect opencode      Stop:  strata launch --stop   To keep these settings for next time, add --save-preset NAME. 
+strata cold: 512 tok (473 chunks, length), decode 75.4 tok/s (client 69.6 chunks/s), prefill 163.9, ttft 0.584 s, draft 65/128
+strata warm1: 512 tok (470 chunks, length), decode 83.5 tok/s (client 76.7 chunks/s), prefill 142.5, ttft 0.054 s, draft 94/211
+2026-12-05 14:05:36 strata done ( hogs ok)
+2026-12-05 14:05:57 llama-default up after 12s; 
+llama-default cold: 512 tok (512 chunks, length), decode 22.0 tok/s (client 22.0 chunks/s), prefill 19.4, ttft 4.187 s, draft None/None
+llama-default warm1: 512 tok (512 chunks, length), decode 24.9 tok/s (client 24.9 chunks/s), prefill 25.2, ttft 0.206 s, draft None/None
+2026-12-05 14:06:51 llama-default done ( hogs ok); alive=yes
+2026-12-05 14:07:02 llama-mtp2 up after 8s; 
+llama-mtp2 cold: 512 tok (512 chunks, length), decode 22.8 tok/s (client 22.8 chunks/s), prefill 37.6, ttft 2.205 s, draft 303/414
+llama-mtp2 warm1: 512 tok (512 chunks, length), decode 23.6 tok/s (client 23.6 chunks/s), prefill 22.6, ttft 0.228 s, draft 303/414
+2026-12-05 14:07:55 llama-mtp2 done ( hogs ok); alive=yes
+2026-12-05 14:07:58 BENCH-DONE runs/full-20261205T140402Z
+2026-12-05 14:07:58 cleanup done

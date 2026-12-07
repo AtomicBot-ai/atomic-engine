@@ -1,0 +1,13 @@
+Recent request activity (redacted; newest 32 only)
+#1      15:05:22  c9fe6f4d12b3  queued
+#2      15:05:22  c9fe6f4d12b3  admitted
+#3      15:05:22  c9fe6f4d12b3  first_token
+#4      15:05:22  c9fe6f4d12b3  finished (length)
+#5      15:05:25  26b435cb0935  queued
+#6      15:05:25  26b435cb0935  admitted
+#7      15:05:26  26b435cb0935  first_token
+#8      15:05:31  26b435cb0935  finished (length)
+#9      15:05:32  49bb9510388a  queued
+#10     15:05:32  49bb9510388a  admitted
+#11     15:05:32  49bb9510388a  first_token
+#12     15:05:36  49bb9510388a  finished (length)

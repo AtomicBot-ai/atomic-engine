@@ -1,0 +1,18 @@
+[strata] 2026-12-05 14:04:04 engine started: /workspace/bench/ae/strata-poly --serve --model /workspace/bench/models/Qwen4-35B-A3B-AD-IQ3_S.gguf --max-context 32768
+Qwen4 CUDA: automatic embedded MTP
+Qwen4 CUDA: graphs=0 attention=0 pass=0 mix=0 q5_bf16=0 qfuse=0 group=0
+strata-poly: PLE lock unavailable: mlock failed (raise ulimit -l)
+strata-poly: Qwen4 PLE mmap, 10986 MiB, embedded MTP on
+strata-poly: STRATA_GDN_MMA: prefill through chunked GDN MMA; decode and snapshots unchanged
+strata-poly: STRATA_FATTN: prompt attention through llama.cpp's flash-attention kernel (STRATA_FATTN=0 turns it off)
+strata-poly: STRATA_FDEC: decode attention through the tensor-core decode kernel from 4,096 tokens of context (STRATA_FDEC=0 turns it off)
+Qwen4 CUDA: built-in Qwen4 expert profile (IQ2 calibration)
+strata-poly: the 6784 experts outside VRAM in 10.1 GiB of pinned memory in 4.2 s
+strata-poly: a token's experts the card lacks: 37.8 MiB by the profile, 3.34 ms at 11.9 GB/s; routed on the host, 40 round trips of 16 us, 0.62 ms: routed on the host
+strata-poly: loaded in 18.0 s; 4975 of 10496 routed experts in VRAM (7.1 GiB), 5 CPU threads
+strata-poly: ready for requests (context 32768); an engine that waits for one uses no CPU
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=351 MiB -> arena=7232 MiB vpool=0 MiB released=0 MiB
+strata-poly: the expert cache 4975 -> 4968 experts (7.06 GiB) for the VRAM free now, 373 MiB left
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=371 MiB -> arena=7168 MiB vpool=0 MiB released=0 MiB
+strata serve: prompt 80 tokens = 0 reused + 80 read in 795 ms (100.6 tok/s), 512 generated in 8532 ms (60.0 tok/s), drafts accepted 247 of 256
+strata serve: prompt 80 tokens = 79 reused + 1 read in 29 ms (34.3 tok/s), 512 generated in 7207 ms (71.0 tok/s), drafts accepted 250 of 259

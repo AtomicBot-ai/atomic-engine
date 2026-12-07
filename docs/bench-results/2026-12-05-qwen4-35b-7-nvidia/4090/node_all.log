@@ -1,0 +1,18 @@
+2026-12-05 14:01:16 node_all start
+total 45279644
+drwxr-xr-x 2 root root        4096 Dec  5 13:58 .
+drwxr-xr-x 3 root root          27 Dec  5 13:57 ..
+-rw-r--r-- 1 root root 17214963808 Dec  5 13:54 Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+-rw-r--r-- 1 root root          71 Dec  5 13:57 Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf.done
+-rw-r--r-- 1 root root 11520258240 Dec  5 13:53 Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+-rw-r--r-- 1 root root          71 Dec  5 13:57 Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf.done
+-rw-r--r-- 1 root root       81944 Dec  5 13:58 expert-profile-40x256.bin
+-rw-r--r-- 1 root root   902822144 Dec  5 13:58 mmproj-BF16.gguf
+-rw-r--r-- 1 root root          71 Dec  5 13:58 mmproj-BF16.gguf.done
+-rw-r--r-- 1 root root 16728177792 Dec  5 13:58 trunk40-UD-IQ3_XXS.gguf
+-rw-r--r-- 1 root root          71 Dec  5 13:58 trunk40-UD-IQ3_XXS.gguf.prepared.json
+2026-12-05 14:01:16 bench full: atomic strata llama-default llama-mtp2
+2026-12-05 14:03:07 full: 2026-12-05 14:03:07 cleanup done
+2026-12-05 14:03:07 bench budget: atomic strata llama-default llama-mtp2
+2026-12-05 14:06:00 budget: 2026-12-05 14:06:00 cleanup done
+2026-12-05 14:06:00 ALL_DONE

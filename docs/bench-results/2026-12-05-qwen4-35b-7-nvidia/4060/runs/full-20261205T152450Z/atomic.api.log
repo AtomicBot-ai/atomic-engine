@@ -1,0 +1,37 @@
+loading the model (the first start takes a minute or two) ...
+[strata] starting the engine: reading the model's weights ...
+[strata] still starting (20 s) - please wait ...
+[strata] Monitor: watching GPU 0 (main) (as nvidia-smi numbers them)
+ready: http://127.0.0.1:18473/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens)
+       Monitor: http://127.0.0.1:18473/ in a browser; close this window to stop the model
+[strata] reading the prompt: 80 of 80 tokens, 1 s so far
+[strata] answering: 26 of max 512 tokens, 24.6 tok/s, 2 s
+[strata] answering: 60 of max 512 tokens, 29.0 tok/s, 3 s
+[strata] answering: 100 of max 512 tokens, 32.1 tok/s, 4 s
+[strata] answering: 140 of max 512 tokens, 33.9 tok/s, 5 s
+[strata] answering: 170 of max 512 tokens, 32.8 tok/s, 6 s
+[strata] answering: 208 of max 512 tokens, 33.4 tok/s, 7 s
+[strata] answering: 239 of max 512 tokens, 32.9 tok/s, 8 s
+[strata] answering: 269 of max 512 tokens, 32.5 tok/s, 9 s
+[strata] answering: 307 of max 512 tokens, 33.0 tok/s, 10 s
+[strata] answering: 349 of max 512 tokens, 33.8 tok/s, 11 s
+[strata] answering: 392 of max 512 tokens, 34.6 tok/s, 12 s
+[strata] answering: 438 of max 512 tokens, 35.5 tok/s, 13 s
+[strata] answering: 490 of max 512 tokens, 36.6 tok/s, 15 s
+[strata] done: 512 tokens in 15 s (36.9 tok/s) (length, cancel=False), expert cache 79.9% hit
+[strata] answering: 34 of max 512 tokens, 35.7 tok/s, 1 s
+[strata] answering: 77 of max 512 tokens, 38.6 tok/s, 2 s
+[strata] answering: 121 of max 512 tokens, 40.1 tok/s, 3 s
+[strata] answering: 160 of max 512 tokens, 39.2 tok/s, 4 s
+[strata] answering: 199 of max 512 tokens, 39.0 tok/s, 5 s
+[strata] answering: 240 of max 512 tokens, 39.2 tok/s, 6 s
+[strata] answering: 290 of max 512 tokens, 40.5 tok/s, 7 s
+[strata] answering: 338 of max 512 tokens, 41.3 tok/s, 8 s
+[strata] answering: 388 of max 512 tokens, 42.2 tok/s, 9 s
+[strata] answering: 437 of max 512 tokens, 42.8 tok/s, 10 s
+[strata] answering: 487 of max 512 tokens, 43.4 tok/s, 11 s
+[strata] answering: 509 of max 512 tokens, 41.5 tok/s, 12 s
+[strata] done: 512 tokens in 12 s (41.5 tok/s) (length, cancel=False), expert cache 83.4% hit
+
+[strata] stopping (Ctrl+C again to end the engine at once) ...
+[strata] stopped

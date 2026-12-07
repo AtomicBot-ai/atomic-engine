@@ -1,0 +1,19 @@
+2026-12-05 14:44:04 node_all start
+chat_template.jinja
+merges.txt
+token_type.json
+tokenizer.json
+vocab.json
+AE-PREP-DONE
+total 28061764
+drwxr-xr-x 2 root root         110 Dec  5 14:59 .
+drwxr-xr-x 3 root root          27 Dec  5 14:59 ..
+-rw-r--r-- 1 root root 17214963808 Dec  5 14:55 Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+-rw-r--r-- 1 root root 11520258240 Dec  5 14:52 Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+2026-12-05 14:59:47 strata prep (first launch)
+2026-12-05 15:03:16 strata prep done in 209s
+2026-12-05 15:03:27 bench full: atomic strata llama-default llama-mtp2
+2026-12-05 15:11:28 full: 2026-12-05 15:11:28 cleanup done
+2026-12-05 15:11:28 bench budget: atomic strata llama-default llama-mtp2
+2026-12-05 15:19:28 budget: 2026-12-05 15:19:28 cleanup done
+2026-12-05 15:19:28 ALL_DONE

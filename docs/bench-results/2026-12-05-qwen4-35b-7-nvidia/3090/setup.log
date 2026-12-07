@@ -1,0 +1,7 @@
+2026-12-05 13:34:31 start; cgroup cpus=15 affinity=32 mem.max=91063582720 MemTotal:       131005632 kB
+NVIDIA GeForce RTX 3090, 24576 MiB, 595.99.02, 8.6, 4, 16
+2026-12-05 13:34:46 apt done: aria2 version 1.37.0
+2026-12-05 13:34:46 llama.cpp build: sm_86 -j 15 (mem 84G)
+2026-12-05 13:34:47 hog built
+2026-12-05 13:34:47 ramhog built
+2026-12-05 13:44:55 setup finished: AE_OK LLAMA_OK MODEL_OK STRATA_OK 

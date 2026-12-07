@@ -1,0 +1,20 @@
+{
+ "exe": "/workspace/bench/ae/strata-poly",
+ "cwd": "/workspace/bench",
+ "tokenizer": "/workspace/bench/ae-pack/tokenizer",
+ "log": "/workspace/bench/logs/atomic-engine.log",
+ "model_name": "qwen4-35b-a3b-poly-ad-iq3_s",
+ "backend": "cuda",
+ "host": "127.0.0.1",
+ "port": 18473,
+ "parallel": 1,
+ "lib_dirs": [
+  "/workspace/bench/ae"
+ ],
+ "args": [
+  "--model",
+  "/workspace/bench/models/Qwen4-35B-A3B-AD-IQ3_S.gguf",
+  "--max-context",
+  "32768"
+ ]
+}

@@ -1,0 +1,21 @@
+2026-12-05 14:07:58 start budget on NVIDIA GeForce RTX 3060, 12288 MiB; cpus=5 of quota 5 (0,1,2,3,4); mem.max=55259 MiB; engines: atomic strata llama-default llama-mtp2
+2026-12-05 14:08:04 vram hog 10164 holds 4162 MiB: free now 7688 MiB (target 7800)
+2026-12-05 14:08:27 ram hog 10178 holds 38875 MiB of the 55259 MiB limit: room now 0 MiB (holding 38875 MiB, mlock=0)
+2026-12-05 14:08:39 atomic up after 12s; strata-poly: loaded in 3.9 s; 2423 of 10496 routed experts in VRAM (3.4 GiB), 5 CPU threads
+atomic cold: 512 tok (471 chunks, length), decode 36.8 tok/s (client 33.8 chunks/s), prefill 59.2, ttft 1.443 s, draft 246/258
+atomic warm1: 512 tok (472 chunks, length), decode 40.1 tok/s (client 36.9 chunks/s), prefill 14.6, ttft 0.073 s, draft 248/260
+2026-12-05 14:09:13 atomic done ( hogs ok); alive=yes
+2026-12-05 14:09:45 strata up after 28s, model id qwen4-35b-a3b-ud-iq3_xxs;   Watch it:    strata monitor --url http://127.0.0.1:18474   Connect an app:  strata connect opencode      Stop:  strata launch --stop   To keep these settings for next time, add --save-preset NAME. 
+strata cold: 512 tok (473 chunks, length), decode 59.4 tok/s (client 54.9 chunks/s), prefill 128.2, ttft 0.712 s, draft 41/93
+strata warm1: 512 tok (474 chunks, length), decode 66.6 tok/s (client 61.7 chunks/s), prefill 77.2, ttft 0.088 s, draft 79/114
+2026-12-05 14:10:08 strata done ( hogs ok)
+2026-12-05 14:10:27 llama-default up after 11s; 
+llama-default cold: 512 tok (512 chunks, length), decode 15.4 tok/s (client 15.4 chunks/s), prefill 12.1, ttft 6.670 s, draft None/None
+llama-default warm1: 512 tok (512 chunks, length), decode 13.9 tok/s (client 13.9 chunks/s), prefill 16.8, ttft 0.291 s, draft None/None
+2026-12-05 14:11:50 llama-default done ( hogs ok); alive=yes
+2026-12-05 14:12:06 llama-mtp2 up after 12s; 
+llama-mtp2 cold: 512 tok (512 chunks, length), decode 14.6 tok/s (client 14.6 chunks/s), prefill 9.7, ttft 8.297 s, draft 307/406
+llama-mtp2 warm1: 512 tok (512 chunks, length), decode 16.5 tok/s (client 16.5 chunks/s), prefill 15.9, ttft 0.304 s, draft 307/406
+2026-12-05 14:13:27 llama-mtp2 done ( hogs ok); alive=yes
+2026-12-05 14:13:30 BENCH-DONE runs/budget-20261205T140758Z
+2026-12-05 14:13:30 cleanup done

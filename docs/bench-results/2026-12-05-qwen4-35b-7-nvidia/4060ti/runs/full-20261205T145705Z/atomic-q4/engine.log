@@ -1,0 +1,19 @@
+[strata] 2026-12-05 14:57:49 engine started: /workspace/bench/ae-q4/strata-poly --serve --model /workspace/bench/models/Qwen4-35B-A3B-AD-IQ3_S.gguf --max-context 32768
+Qwen4 CUDA: automatic embedded MTP
+Qwen4 CUDA: graphs=1 attention=1 pass=1 mix=1 q5_bf16=0 qfuse=1 group=1
+strata-poly: Qwen4 PLE mmap, 10986 MiB, embedded MTP on
+Qwen4 CUDA sparse attention: live positions, 64 scratch rows
+strata-poly: STRATA_GDN_MMA: prefill through chunked GDN MMA; decode and snapshots unchanged
+strata-poly: STRATA_FATTN: prompt attention through llama.cpp's flash-attention kernel (STRATA_FATTN=0 turns it off)
+strata-poly: STRATA_FDEC: decode attention through the tensor-core decode kernel from 4,096 tokens of context (STRATA_FDEC=0 turns it off)
+Qwen4 CUDA: built-in Qwen4 expert profile (IQ2 calibration)
+strata-poly: the model's files are 29.0 GiB and the container has 14.8 GiB: the file cache cannot hold them beside the engine, so answers will read experts from the disk, and the container may end the engine
+strata-poly: 13.5 GiB of RAM free for 11.6 GiB of experts outside VRAM: they do not fit, so the ones used most stay in RAM (--ram-experts-mib -1 maps them all)
+Qwen4 CUDA: bounded expert pool replay enabled
+strata-poly: loaded in 6.9 s; 2652 of 10496 routed experts in VRAM (3.7 GiB), 15 CPU threads
+strata-poly: 9711 MiB of RAM for the 11.6 GiB of experts outside VRAM; the others come from the file cache when a token needs them (--ram-experts-mib, -1 for all)
+strata-poly: ready for requests (context 32768); an engine that waits for one uses no CPU
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=510 MiB -> arena=3776 MiB vpool=0 MiB released=0 MiB
+strata-poly: the expert cache 2652 -> 2620 experts (3.69 GiB) for the VRAM free now, 564 MiB left
+strata serve: prompt 80 tokens = 0 reused + 80 read in 1530 ms (52.3 tok/s), 512 generated in 9936 ms (51.5 tok/s), drafts accepted 248 of 257
+strata serve: prompt 80 tokens = 79 reused + 1 read in 52 ms (19.2 tok/s), 512 generated in 6901 ms (74.2 tok/s), drafts accepted 250 of 258

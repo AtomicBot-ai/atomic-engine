@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on 7 NVIDIA cards: Atomic Engine vs llama.cpp vs Strata (05.12.2026)
 
-Seven vast.ai boxes with one card each (RTX 5090, 4090, 3090, 4070, 3060, 4060 Ti, 4060), rented on 05.12.2026 and destroyed after the runs. Every engine had the whole card. The raw logs are in [AtomicBot-ai/strata-benchmarks](https://github.com/AtomicBot-ai/strata-benchmarks/tree/main/nvidia-7-cards-qwen4-35b-2026-12-05): every streamed chunk with VRAM and RAM samples every 0.25 s, the server logs and a manifest per run with the command line, GPU, driver and file hashes.
+Seven vast.ai boxes with one card each (RTX 5090, 4090, 3090, 4070, 3060, 4060 Ti, 4060), rented on 05.12.2026 and destroyed after the runs. Every engine had the whole card. Each card's folder below holds the raw logs: every streamed chunk with VRAM and RAM samples every 0.25 s, the server logs and a manifest per run with the command line, GPU, driver and file hashes.
 
 <img src="speed-chart.png" width="560" alt="Qwen4-35B-A3B decode speed on 7 NVIDIA GPUs: Atomic Engine, llama.cpp and Strata">
 
@@ -36,5 +36,13 @@ One run per engine on each card and one prompt, so small gaps (a few percent) ar
 ## Files
 
 - `speed-chart.png`: the chart above.
-- `results.csv`: one row per card and engine with warm and cold decode, TTFT, peak VRAM, peak host RAM, MTP acceptance, the run folder in the raw logs and the model and prompt hashes.
-- `summary.json`: every card and engine with warm and cold tokens per second, TTFT, peak VRAM, peak host RAM and MTP acceptance. It also holds runs not shown here: the prebuilt `atomic` release and a mode limited to about 7.8 GB of VRAM (`budget`).
+- `results.csv`: one row per card and engine with warm and cold decode, TTFT, peak VRAM, peak host RAM, MTP acceptance, the run folder and the model and prompt hashes.
+- `summary.json`: every card and engine with warm and cold tokens per second, TTFT, peak VRAM, peak host RAM and MTP acceptance. It also holds runs not in the table: the prebuilt `atomic` release and a mode limited to about 7.8 GB of VRAM (`budget`).
+- `<card>/runs/<mode>-<UTC time>/<engine>/`: one folder per engine run. The mode is `full` (the whole card, the table above) or `budget` (about 7.8 GB of VRAM, 16 GiB of RAM and a few CPU cores, not in the table). When a setup ran twice the latest run is the one in the table.
+  - `manifest.json`: the engine command line, the GPU, driver and host RAM, model and prompt sha256.
+  - `requests.jsonl`: the full answers with token usage.
+  - `events.jsonl.gz`: every streamed chunk with its timestamp plus VRAM, RSS, GPU power and clocks every 0.25 s.
+  - `engine.log` and `*.server.log` (gzipped when large): what each engine printed. Atomic Engine's log has the expert placement it picked.
+- `<card>/runs/budget-*/vhog.log`, `rhog.log`: the processes that held VRAM and RAM for the budget runs.
+- `<card>/setup-logs/`: setup and build logs. `<card>/llamacpp-commit.txt`: the llama.cpp commit.
+- Engine folder names: `atomic-q4` is Atomic Engine in the table, `atomic` is the prebuilt atomic-v0.1.66-r2 release (built without q4_lite, not in the table), `strata`, `llama-default` and `llama-mtp2`.

@@ -1,0 +1,14 @@
+[strata] 2026-12-05 14:10:44 engine started: /workspace/bench/ae-q4/strata-poly --serve --model /workspace/bench/models/Qwen4-35B-A3B-AD-IQ3_S.gguf --max-context 32768
+Qwen4 CUDA: automatic embedded MTP
+Qwen4 CUDA: graphs=1 attention=1 pass=1 mix=1 q5_bf16=0 qfuse=1 group=1
+strata-poly: PLE lock unavailable: mlock failed (raise ulimit -l)
+strata-poly: Qwen4 PLE mmap, 10986 MiB, embedded MTP on
+Qwen4 CUDA sparse attention: live positions, 64 scratch rows
+strata-poly: STRATA_GDN_MMA: prefill through chunked GDN MMA; decode and snapshots unchanged
+strata-poly: STRATA_FATTN: prompt attention through llama.cpp's flash-attention kernel (STRATA_FATTN=0 turns it off)
+strata-poly: STRATA_FDEC: decode attention through the tensor-core decode kernel from 4,096 tokens of context (STRATA_FDEC=0 turns it off)
+Qwen4 CUDA: built-in Qwen4 expert profile (IQ2 calibration)
+strata-poly: loaded in 5.4 s; 10496 of 10496 routed experts in VRAM (15.3 GiB), 15 CPU threads
+strata-poly: ready for requests (context 32768); an engine that waits for one uses no CPU
+strata serve: prompt 80 tokens = 0 reused + 80 read in 262 ms (305.8 tok/s), 512 generated in 1771 ms (289.2 tok/s), drafts accepted 249 of 262
+strata serve: prompt 80 tokens = 79 reused + 1 read in 11 ms (92.5 tok/s), 512 generated in 1711 ms (299.3 tok/s), drafts accepted 249 of 262

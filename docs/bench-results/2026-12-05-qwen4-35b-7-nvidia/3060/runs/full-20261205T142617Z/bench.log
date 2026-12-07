@@ -1,0 +1,7 @@
+2026-12-05 14:26:18 start full on NVIDIA GeForce RTX 3060, 12288 MiB; cpus=5 of quota 5 (0,1,2,3,4); mem.max=55259 MiB; engines: atomic-q4
+2026-12-05 14:26:31 atomic up after 13s; strata-poly: loaded in 10.4 s; 4974 of 10496 routed experts in VRAM (7.1 GiB), 5 CPU threads
+atomic-q4 cold: 512 tok (478 chunks, length), decode 57.9 tok/s (client 53.9 chunks/s), prefill 88.0, ttft 0.986 s, draft 245/256
+atomic-q4 warm1: 512 tok (470 chunks, length), decode 77.8 tok/s (client 71.3 chunks/s), prefill 34.5, ttft 0.033 s, draft 249/259
+2026-12-05 14:26:53 atomic done ( hogs ok); alive=yes
+2026-12-05 14:26:56 BENCH-DONE runs/full-20261205T142617Z
+2026-12-05 14:26:57 cleanup done

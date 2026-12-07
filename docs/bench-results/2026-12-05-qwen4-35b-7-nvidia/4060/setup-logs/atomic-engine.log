@@ -1,0 +1,21 @@
+[strata] 2026-12-05 15:26:22 engine started: /workspace/bench/ae-q4/strata-poly --serve --model /workspace/bench/models/Qwen4-35B-A3B-AD-IQ3_S.gguf --max-context 32768
+Qwen4 CUDA: automatic embedded MTP
+Qwen4 CUDA: graphs=1 attention=1 pass=1 mix=1 q5_bf16=0 qfuse=1 group=1
+strata-poly: PLE lock unavailable: mlock failed (raise ulimit -l)
+strata-poly: Qwen4 PLE mmap, 10986 MiB, embedded MTP on
+Qwen4 CUDA sparse attention: live positions, 64 scratch rows
+strata-poly: STRATA_GDN_MMA: prefill through chunked GDN MMA; decode and snapshots unchanged
+strata-poly: STRATA_FATTN: prompt attention through llama.cpp's flash-attention kernel (STRATA_FATTN=0 turns it off)
+strata-poly: STRATA_FDEC: decode attention through the tensor-core decode kernel from 4,096 tokens of context (STRATA_FDEC=0 turns it off)
+Qwen4 CUDA: built-in Qwen4 expert profile (IQ2 calibration)
+strata-poly: the 8168 experts outside VRAM in 12.1 GiB of pinned memory in 9.6 s
+strata-poly: a token's experts the card lacks: 116.6 MiB by the profile, 19.10 ms at 6.4 GB/s; routed on the host, 40 round trips of 15 us, 0.60 ms: routed on the host
+strata-poly: loaded in 20.4 s; 2842 of 10496 routed experts in VRAM (4.0 GiB), 4 CPU threads
+strata-poly: the CPU threads stay on NUMA node 0, which has 100% of the experts' pages
+strata-poly: ready for requests (context 32768); an engine that waits for one uses no CPU
+strata-poly: VRAM pressure guard: dxgi=0/0 MiB cuda_free=230 MiB -> arena=4032 MiB vpool=0 MiB released=0 MiB
+strata-poly: the expert cache 2842 -> 2794 experts (3.94 GiB) for the VRAM free now, 310 MiB left
+strata serve: prompt 80 tokens = 0 reused + 80 read in 1148 ms (69.7 tok/s), 512 generated in 13883 ms (36.9 tok/s), drafts accepted 245 of 251
+strata serve: prompt 80 tokens = 79 reused + 1 read in 66 ms (15.3 tok/s), 512 generated in 12335 ms (41.5 tok/s), drafts accepted 249 of 257
+strata-poly: 79 of 160 prompt tokens were not read again (49.4%); 0 conversations parked in 0 MiB, 0 pushed out; 264 MiB of VRAM free at the end
+strata-poly: the engine ends (exit code 0)
