@@ -61,6 +61,49 @@ Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& ta
 }
 
 void unit_tests() {
+    {
+        SuffixDrafter d(8, 64, 128, true, true);
+        const int32_t hist[] = {1,2,3,4,91,92,0,1,2}, prefix[] = {3,4};
+        int32_t out[6] = {};
+        d.append(hist, 9);
+        const auto saved = d.history();
+        const auto& index = d;
+        check(index.extend(prefix, 2, 2, out) == 2 && out[0] == 91 && out[1] == 92,
+              "graft four-token match below full index length");
+        check(index.extend(prefix, 2, 1, out) == 1 && d.history() == saved && !d.last_match(),
+              "limit counts only additional tokens and leaves history untouched");
+        d.reset();
+        d.append(hist + 7, 2);
+        check(!d.extend(prefix, 2, 2, out), "reset clears shorter matches");
+        const int32_t periodic[] = {1,2,1,2,1};
+        check(d.extend(periodic, 5, 6, out) == 6 && out[0] == 2 && out[5] == 1,
+              "overlap can cross the draft boundary and repeat");
+        d.reset();
+        const int32_t tied[] = {1,2,3,4,9,7,0,1,2,3,4,9,8,6,1,2};
+        d.append(tied, 16);
+        check(d.extend(prefix, 2, 3, out) == 1 && out[0] == 9, "stop at first ambiguous token");
+        d.reset();
+        const int32_t tri[] = {2,3,4,9,0,2};
+        d.append(tri, 6);
+        check(!d.extend(prefix, 2, 2, out), "three tokens never suffice");
+    }
+    {   // Common trigrams must not evict an exact longer copy in the full-key index.
+        SuffixDrafter d(8, 64, 128, true);
+        int32_t prefix[] = {1, 2, 3, 4, 5, 6, 7, 8}, out[2]{};
+        d.append(prefix, 7);
+        check(!d.propose(2, out), "short history");
+        d.append(8);
+        d.append(91);
+        d.append(92);
+        for (int i = 0; i < 6; ++i) {
+            d.append(100 + i);
+            d.append(prefix + 5, 3);
+        }
+        check(!d.propose(2, out), "common ending alone is insufficient");
+        d.append(prefix, 8);
+        check(d.propose(2, out) == 2 && out[0] == 91 && out[1] == 92 && d.last_match() == 8,
+              "retain full suffix despite trigram eviction");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};

@@ -44,6 +44,24 @@ struct VramBudgetSnapshot {
     uint64_t extra_need_bytes = 0;
 };
 
+// Keep the graph allowance separate. Already allocated BasinKV buffers are
+// reflected in the live snapshot. Only future mappings need extra headroom.
+inline uint64_t adaptive_vram_floor(uint64_t reserve, uint64_t graph, uint64_t platform_floor) {
+    return vram_saturating_add(std::max(reserve / 2, platform_floor), graph);
+}
+
+// Scratch is a reversible loan. Limit its size by both device and desktop
+// headroom, including the next batch's additional KV pages. Round down before
+// mapping the arena, whose last allocation can span a whole mapping unit.
+inline uint64_t prompt_loan_bytes(const VramBudgetSnapshot& snap, uint64_t floor, uint64_t kv_growth,
+                                  uint64_t released, uint64_t unit) {
+    const uint64_t free = snap.dxgi_valid
+        ? std::min(snap.cuda_free_bytes, vram_saturating_sub(snap.dxgi_budget_bytes, snap.dxgi_usage_bytes))
+        : snap.cuda_free_bytes;
+    const uint64_t room = vram_saturating_sub(free, vram_saturating_add(floor, kv_growth));
+    return unit ? std::min(released, room) / unit * unit : 0;
+}
+
 enum class VramPressureAction {
     None,
     Hold,

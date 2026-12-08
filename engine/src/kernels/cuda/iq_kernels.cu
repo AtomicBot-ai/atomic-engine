@@ -7215,13 +7215,19 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD>
+template<int TD, bool FixedQwen = false>
 __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_dst,
                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                               float* __restrict__ out) {
+    // The host checks both dimensions before selecting this specialization.
+    // Constant strides and dot lengths eliminate unused sub-warp paths.
+    if constexpr (FixedQwen) {
+        L.n_embd = 2048;
+        L.n_ff = 512;
+    }
     using F = Fmt<TD>;
     constexpr bool kStageSplit = (TD == 18 || TD == 21);
     constexpr int kGridN = (TD == 21) ? 1024 : (TD == 18) ? 512 : 1;
@@ -7457,13 +7463,19 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 // bitwise the separate kernels' hq, two launches fewer per call.
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
-template<int TG>
+template<int TG, bool FixedQwen = false>
 __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_tok,
                                                               const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                               block_q8_1* __restrict__ hq) {
+    // The host checks both dimensions before selecting this specialization.
+    // Constant strides and dot lengths eliminate unused sub-warp paths.
+    if constexpr (FixedQwen) {
+        L.n_embd = 2048;
+        L.n_ff = 512;
+    }
     using F = Fmt<TG>;
     constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
     // TG == 18 (IQ3_XXS): 256 grid + 256 sign masks = 512 u32s; TG == 21 (IQ3_S): 512 grid + 512 sign masks = 1024 u32s!
@@ -8065,6 +8077,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
+#if !defined(__HIPCC__)
+    static const bool specialize = [] {
+        const char* v = std::getenv("STRATA_VERIFY_EXPERTS");
+        return v && v[0] == '1';
+    }();
+    const bool fixed_qwen = specialize && L.n_embd == 2048 && L.n_ff == 512 && cap_groups <= 64;
+#endif
     const bool fused_gu = !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
@@ -8081,8 +8100,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 8:  native_gu_fused_kernel<8><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 10: native_gu_fused_kernel<10><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 11: native_gu_fused_kernel<11><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 12: native_gu_fused_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 13: native_gu_fused_kernel<13><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            case 12:
+#if !defined(__HIPCC__)
+                if (fixed_qwen) {
+                    native_gu_fused_kernel<12, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                    break;
+                }
+#endif
+                native_gu_fused_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                break;
+            case 13:
+#if !defined(__HIPCC__)
+                if (fixed_qwen) {
+                    native_gu_fused_kernel<13, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                    break;
+                }
+#endif
+                native_gu_fused_kernel<13><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                break;
 #ifdef STRATA_Q6K_EXPERTS
             case 14: native_gu_fused_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
 #endif
@@ -8232,9 +8267,25 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         switch (L.d_type) {
             case 8:  native_down_lds_kernel<8><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             case 12: native_down_lds_kernel<12><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-            case 13: native_down_lds_kernel<13><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            case 13:
+#if !defined(__HIPCC__)
+                if (fixed_qwen) {
+                    native_down_lds_kernel<13, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    break;
+                }
+#endif
+                native_down_lds_kernel<13><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                break;
 #ifdef STRATA_Q6K_EXPERTS
-            case 14: native_down_lds_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            case 14:
+#if !defined(__HIPCC__)
+                if (fixed_qwen) {
+                    native_down_lds_kernel<14, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    break;
+                }
+#endif
+                native_down_lds_kernel<14><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                break;
 #endif
             case 18: native_down_lds_kernel<18><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             case 20: native_down_lds_kernel<20><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;

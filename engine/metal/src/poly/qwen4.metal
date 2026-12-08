@@ -1074,3 +1074,326 @@ kernel void q4_combine(constant Q4Args& a [[buffer(0)]], uint j [[thread_positio
         a.v[(t * 4 + c) * 2048 + d] += sum * (2.f / (1.f + exp(-.25f * a.u[t * 4 + c])));
 }
 #endif
+
+// Qwen4 DFlash2. Separate entry point keeps the target kernels unchanged.
+// Gufo selector tables have one Q4_K superblock per token.
+#ifdef __METAL_VERSION__
+inline float df_code(device const float* table, unsigned id, unsigned i) {
+#else
+__device__ float df_code(const float* table, unsigned id, unsigned i) {
+#endif
+    PTR const unsigned char* p = (PTR const unsigned char*)table + id * 144;
+    PTR const unsigned char* s = p + 4;
+    unsigned g = i / 32;
+    unsigned scale = g < 4 ? s[g] & 63 : (s[g + 4] & 15) | ((s[g - 4] >> 6) << 4);
+    unsigned bias = g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) | ((s[g] >> 6) << 4);
+    unsigned q = (p[16 + (g / 2) * 32 + i % 32] >> (4 * (g % 2))) & 15;
+    PTR const HALF* d = (PTR const HALF*)p;
+    return float(d[0]) * float(scale * q) - float(d[1]) * float(bias);
+}
+
+#ifdef __METAL_VERSION__
+kernel void q4_df(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                  uint b [[threadgroup_position_in_grid]]) {
+#else
+__global__ void q4_df(Q4Args a) {
+    if (a.pos < 0) a.pos = reinterpret_cast<const int*>(a.v)[a.op == 31 ? 1 : 0];
+    unsigned i = threadIdx.x, b = blockIdx.x;
+#endif
+    LOCAL float tmp[256];
+    LOCAL unsigned ids[256];
+    if (a.op == 23) { // Pack one mixed input into each pending row.
+        unsigned j = b * 256 + i;
+        a.y[(j / 2048) * 10240 + a.pos * 2048 + j % 2048] = a.x[j];
+    } else if (a.op == 24) { // Causal two-tap dynamic convolution, pre or post projection.
+        unsigned j = b * 256 + i, t = j / 2048, c = j % 2048, side = unsigned(a.pos);
+        unsigned p = side * 4096 + c, q = t * 512 + side * 256 + c / 16;
+        float v = a.x[j] * (a.y[p] + a.z[q]);
+        if (t)
+            v += a.x[j - 2048] * (a.y[p + 2048] + a.z[q + 128]);
+        a.w[j] = v + (side ? a.w[j] : 0.f);
+    } else if (a.op == 25) { // NeoX rotation of already normalized heads.
+        if (i >= 64)
+            return;
+        float angle = float(a.pos + int(b) / a.stride) * pow(10000000.f, -float(i) / 64.f);
+        float x = a.x[b * 128 + i], y = a.x[b * 128 + i + 64];
+        a.x[b * 128 + i] = x * cos(angle) - y * sin(angle);
+        a.x[b * 128 + i + 64] = x * sin(angle) + y * cos(angle);
+    } else if (a.op == 26) { // Committed K,V wrap. Draft rows occupy a separate tail.
+        unsigned slot = a.stride ? 2048 + b : (unsigned(a.pos) + b) % 2048;
+        a.z[slot * 256 + i] = a.x[b * 256 + i];
+        a.w[slot * 256 + i] = a.y[b * 256 + i];
+    } else if (a.op == 27) {
+        unsigned head = b / unsigned(a.stride), j = b % unsigned(a.stride);
+        int end = a.pos + int(head / 16), start = end > 2047 ? end - 2047 : 0;
+        int pos = start + int(j);
+        if (pos > end)
+            return;
+        unsigned slot = pos < a.pos ? unsigned(pos) % 2048 : 2048 + unsigned(pos - a.pos);
+        if (i < 128)
+            tmp[i] = a.x[head * 128 + i] * a.y[slot * 256 + (head % 16 / 8) * 128 + i];
+        SYNC;
+        for (unsigned d = 64; d; d /= 2) {
+            if (i < d)
+                tmp[i] += tmp[i + d];
+            SYNC;
+        }
+        if (!i)
+            a.z[head * 2048 + j] = tmp[0] * 0.08838834764831845f;
+    } else if (a.op == 28) {
+        int end = a.pos + int(b / 16), start = end > 2047 ? end - 2047 : 0;
+        unsigned n = unsigned(end - start + 1);
+        PTR float* scores = a.x + b * 2048;
+        float mx = -3.40282346e38f;
+        for (unsigned j = i; j < n; j += 256)
+            mx = fmax(mx, scores[j]);
+        tmp[i] = mx;
+        SYNC;
+        for (unsigned d = 128; d; d /= 2) {
+            if (i < d)
+                tmp[i] = fmax(tmp[i], tmp[i + d]);
+            SYNC;
+        }
+        mx = tmp[0];
+        SYNC;
+        float sum = 0;
+        for (unsigned j = i; j < n; j += 256)
+            sum += (scores[j] = exp(scores[j] - mx));
+        tmp[i] = sum;
+#ifdef __METAL_VERSION__
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+#else
+        SYNC;
+#endif
+        for (unsigned d = 128; d; d /= 2) {
+            if (i < d)
+                tmp[i] += tmp[i + d];
+            SYNC;
+        }
+        if (i < 128) {
+            float v = 0;
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP)
+            // Expose independent value loads while retaining the serial FP32 sum.
+#pragma unroll 8
+#endif
+            for (unsigned j = 0; j < n; ++j) {
+                int pos = start + int(j);
+                unsigned slot = pos < a.pos ? unsigned(pos) % 2048 : 2048 + unsigned(pos - a.pos);
+                v += scores[j] * a.y[slot * 256 + (b % 16 / 8) * 128 + i];
+            }
+            a.z[b * 128 + i] = v / tmp[0];
+        }
+    } else if (a.op == 29) {
+        unsigned j = b * 256 + i;
+        a.x[j] = a.x[j] * a.y[j] / (1.f + exp(-a.x[j]));
+    } else if (a.op == 30) { // Tile vocabulary, then merge tile lists. Stable lower-ID tie break.
+        unsigned groups = unsigned(a.stride), t = b / groups, tile = b % groups;
+        unsigned length = unsigned(a.n); // logits per row, then candidates per row
+        unsigned first = a.pos ? 0 : tile * 1024;
+        unsigned last = a.pos || first + 1024 > length ? length : first + 1024;
+        float ceiling = 3.40282346e38f;
+        unsigned previous = 0;
+        for (unsigned k = 0; k < 16; ++k) {
+            float best = -3.40282346e38f;
+            unsigned id = 0xffffffffu;
+            for (unsigned j = first + i; j < last; j += 256) {
+                unsigned p = t * length + j;
+                float v = a.pos ? a.x[2 * p] : a.x[p];
+                // A short final tile can have fewer than 16 candidates.
+                if (a.pos && v == -3.40282346e38f) continue;
+                unsigned token = a.pos ? unsigned(a.x[2 * p + 1]) : j;
+                if (k && (v > ceiling || (v == ceiling && token <= previous)))
+                    continue;
+                if (v > best || (v == best && token < id)) {
+                    best = v;
+                    id = token;
+                }
+            }
+            tmp[i] = best;
+            ids[i] = id;
+            SYNC;
+            for (unsigned d = 128; d; d /= 2) {
+                if (i < d && (tmp[i + d] > tmp[i] || (tmp[i + d] == tmp[i] && ids[i + d] < ids[i]))) {
+                    tmp[i] = tmp[i + d];
+                    ids[i] = ids[i + d];
+                }
+                SYNC;
+            }
+            ceiling = tmp[0];
+            previous = ids[0];
+            if (!i) {
+                a.y[b * 32 + 2 * k] = ceiling;
+                a.y[b * 32 + 2 * k + 1] = float(previous);
+            }
+            SYNC;
+        }
+    } else if (a.op == 31) {
+        // Flags in stride: trace (1), score all edges (2), solve the chain (4), reuse greedy edges (8).
+        // One root row, then 16 parent rows per subsequent position.
+        // Return contiguous IDs and conditional probabilities in one host transfer.
+        const unsigned trace_base = 2 * a.n, edge_base = trace_base + 32 * a.n;
+        // The tree already paid for every conditional edge. Walk the greedy
+        // chain directly, preserving the original running softmax and tie rule.
+        if (a.stride & 8) {
+            if (i) return;
+            unsigned parent = 0;
+            for (int t = 0; t < a.n; ++t) {
+                unsigned row = t ? 1 + (t - 1) * 16 + parent : 0;
+                float best = -3.40282346e38f, sum = 0;
+                unsigned id = 0xffffffffu;
+                for (unsigned k = 0; k < 16; ++k) {
+                    unsigned p = t * 32 + 2 * k;
+                    float candidate = a.x[p + 1];
+                    if (!(candidate >= 0 && candidate < 248320)) {
+                        a.u[0] = -1.f;
+                        return;
+                    }
+                    float v = a.u[edge_base + row * 16 + k];
+                    a.u[trace_base + p] = v;
+                    a.u[trace_base + p + 1] = candidate;
+                    sum = v > best ? sum * exp(best - v) + 1.f : sum + exp(v - best);
+                    if (v > best || (v == best && unsigned(candidate) < id)) {
+                        best = v;
+                        id = unsigned(candidate);
+                        parent = k;
+                    }
+                }
+                a.u[t] = float(id);
+                a.u[a.n + t] = 1.f / sum;
+            }
+            return;
+        }
+        if (a.stride & 4) {
+            // Reject incomplete shortlists before consulting any edge row.
+            if (i < unsigned(a.n) * 16) {
+                float token = a.x[2 * i + 1];
+                ids[i] = token >= 0 && token < 248320 ? 0 : 1;
+            }
+            SYNC;
+            if (!i) {
+                unsigned bad = 0;
+                for (int k = 0; k < a.n * 16; ++k) bad |= ids[k];
+                tmp[0] = float(bad);
+                if (bad) a.u[0] = -1.f;
+            }
+            SYNC;
+            const bool invalid = tmp[0] != 0;
+            SYNC;
+            if (invalid) return;
+            for (int t = a.n - 1; t >= 0; --t) {
+                if (i < (t ? 16u : 1u)) {
+                    unsigned row = t ? 1 + (t - 1) * 16 + i : 0;
+                    unsigned base = edge_base + row * 16;
+                    float mx = a.u[base];
+                    for (unsigned k = 1; k < 16; ++k)
+                        mx = max(mx, a.u[base + k]);
+                    float sum = 0, best = -1, selected_mass = 0;
+                    unsigned pick = 0;
+                    for (unsigned k = 0; k < 16; ++k) {
+                        float mass = exp(a.u[base + k] - mx);
+                        sum += mass;
+                        // Expected accepted prefix length, or probability of the entire path.
+                        float tail = t + 1 == a.n ? 1.f : tmp[(t + 1) * 16 + k] + (a.theta == 0 ? 1.f : 0.f);
+                        float value = mass * tail;
+                        if (value > best || (value == best && a.x[t * 32 + 2 * k + 1] < a.x[t * 32 + 2 * pick + 1])) {
+                            best = value;
+                            pick = k;
+                            selected_mass = mass;
+                        }
+                    }
+                    // Seven positions fit in each half of tmp. The path objective
+                    // can choose a lower-probability token, so keep its own mass.
+                    tmp[128 + t * 16 + i] = selected_mass / sum;
+                    tmp[t * 16 + i] = best / sum;
+                    ids[t * 16 + i] = pick;
+                }
+                SYNC;
+            }
+            if (!i) {
+                unsigned parent = 0;
+                for (int t = 0; t < a.n; ++t) {
+                    unsigned row = t ? 1 + (t - 1) * 16 + parent : 0;
+                    a.u[a.n + t] = tmp[128 + t * 16 + parent];
+                    parent = ids[t * 16 + parent];
+                    a.u[t] = a.x[t * 32 + 2 * parent + 1];
+                    if (a.stride & 1) for (unsigned k = 0; k < 16; ++k) {
+                        unsigned p = t * 32 + 2 * k;
+                        a.u[trace_base + p] = a.u[edge_base + row * 16 + k];
+                        a.u[trace_base + p + 1] = a.x[p + 1];
+                    }
+                }
+            }
+            return;
+        }
+        const bool edges = (a.stride & 2) != 0;
+        int first = edges && b ? 1 + int((b - 1) / 16) : 0;
+        unsigned prev = unsigned(a.pos);
+        if (first) {
+            float parent = a.x[(first - 1) * 32 + 2 * ((b - 1) % 16) + 1];
+            if (!(parent >= 0 && parent < 248320)) return;
+            prev = unsigned(parent);
+        }
+        for (int t = first; t < (edges ? first + 1 : a.n); ++t) {
+            float h = a.y[t * 256 + i] * df_code(a.z, prev, i);
+            float best = -3.40282346e38f, sum = 0;
+            unsigned id = 0xffffffffu;
+            for (unsigned k = 0; k < 16; ++k) {
+                unsigned p = unsigned(t) * 32 + 2 * k;
+                float candidate = a.x[p + 1];
+                if (!(candidate >= 0 && candidate < 248320)) {
+                    if (!i && !edges) a.u[t] = -1.f;
+                    return;
+                }
+                unsigned token = unsigned(candidate);
+                tmp[i] = h * df_code(a.w, token, i);
+                SYNC;
+                for (unsigned d = 128; d; d /= 2) {
+                    if (i < d)
+                        tmp[i] += tmp[i + d];
+                    SYNC;
+                }
+                float v = a.x[p] + tmp[0];
+#ifdef Q4_CUDA_RANK
+                if (!i && !t && (a.stride & (df_rank::enable | df_rank::trace))) ids[k] = __float_as_uint(v);
+#endif
+                // Optional trace in the original head order, after selector adjustment.
+                if (!i && edges) a.u[edge_base + b * 16 + k] = v;
+                if (!i && (a.stride & 1)) {
+                    a.u[trace_base + p] = v;
+                    a.u[trace_base + p + 1] = float(token);
+                }
+                // Accumulate the softmax denominator relative to the running maximum.
+                if (!i && !edges)
+                    sum = v > best ? sum * exp(best - v) + 1.f : sum + exp(v - best);
+                if (v > best || (v == best && token < id)) {
+                    best = v;
+                    id = token;
+                }
+                SYNC;
+            }
+#ifdef Q4_CUDA_RANK
+            // Publish the new parent before computing the remaining conditional scores.
+            if (!t && (a.stride & (df_rank::enable | df_rank::trace))) {
+                if (!i) {
+                    float probability = 1.f / sum;
+                    if (!(a.stride & 1)) a.u[2*a.n] = float(id);
+                    ids[16] = rank_first(a.x, ids, a.n, a.pos, a.stride, a.u, probability);
+                    a.u[a.n] = probability;
+                    a.u[0] = float(ids[16]);
+                }
+                SYNC;
+                prev = ids[16];
+                if (prev >= 248320) return;
+                continue;
+            }
+#endif
+            if (!i && !edges) {
+                a.u[t] = float(id);
+                a.u[a.n + t] = 1.f / sum;
+            }
+            if (id >= 248320)
+                return;
+            prev = id;
+        }
+    }
+}

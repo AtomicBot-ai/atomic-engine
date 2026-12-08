@@ -6,8 +6,12 @@
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
+#include "dflash_window.hpp"
+#include "dflash_budget.hpp"
 #include "engine.hpp"
 #include "guesses.hpp"
+#include "mtp_window.hpp"
+#include "qwen4_taps.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/quant/tmac.hpp"
@@ -548,6 +552,11 @@ struct Session {
     std::mt19937_64 rng{std::random_device{}()};
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
     const float* picked_from = nullptr;             // the logits of the last token picked
+    bool native_df = false, budget_df = false, tree_df = false;
+    strata::poly::Qwen4Taps* probe = nullptr;
+    bool basin_pairs = false;
+    bool auto_window = false;
+    strata::poly::MtpWindow resident_window, hybrid_window;
     bool reads_logits = false;                      // something reads picked_from (--top-probs)
     long long asked = 0, reused = 0;   // prompt tokens of every request, and those of them not read again
     // Guesses at the tokens to come, checked a window at a time (Engine::window).  They come from the block some
@@ -570,13 +579,13 @@ struct Session {
         return clamped > (UINT64_MAX >> 20) ? UINT64_MAX : (clamped << 20);
     }
 
-    Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup)
+    Session(Engine& e, std::vector<int32_t> eos_ids, const CacheFlags& f, int lookup, bool extensions)
         : engine(e), eos(std::move(eos_ids)), flags(f),
           ram_policy(std::make_shared<strata::core::HostRamPressurePolicy>(min_free_mib_to_bytes(f.min_free_mib))),
           kept(e, with_floor(f, ram_policy)),
           most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
           look(lookup > 0 && most > 1),
-          repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096), policy(most) {}
+          repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096, e.native_dflash(), extensions && look), policy(most) {}
 
     static CacheOptions with_floor(const CacheFlags& f,
                                    const std::shared_ptr<strata::core::HostRamPressurePolicy>& policy) {
@@ -661,6 +670,7 @@ struct Session {
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         r.resume = kept.resume(ids);
+        engine.begin_request();
         if (const size_t freed = engine.trim_kv(n)) {
             const int had = engine.cached_experts();
             engine.mind_vram();
@@ -679,6 +689,7 @@ struct Session {
         // which the engine reads faster than the calls (read()), and the checkpoints due inside are the engine's
         // to write.  A stretch with a picture in it goes in eval() calls, a picture whole, up to the checkpoint;
         // the text before and after that picture is read like a prompt without pictures.
+        if (native_df && !between && !r.resume && !prefill_only) engine.dflash_prompt_end(n);
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
@@ -754,6 +765,7 @@ struct Session {
             }
         }
         engine.end_read();
+        if (native_df) engine.dflash_prompt_end(0);
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
@@ -774,8 +786,10 @@ struct Session {
             if (follow && r.produced < (int64_t) follow->size()) return (*follow)[(size_t) r.produced];
             return (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng);
         };
+        strata::poly::DFlashBudget budget;
         // Shows a token.  False when the answer ends with it.
         const auto show = [&](int32_t t) {
+            if (budget_df) budget.emitted(t);
             on_token(t);
             ++r.produced;
             history.push_back(t);
@@ -803,6 +817,22 @@ struct Session {
             // Only this request's resident MTP pairs count. Forget old hits
             // as the subject changes, including after a run of rejections.
             uint32_t pair_hits = 0, pair_trials = 0;
+            strata::poly::DFlashWindow df_window;
+            const bool df_timing = native_df && std::getenv("STRATA_DF2_TIMING");
+            struct Phase { int rounds = 0, accepted = 0; double draft = 0, verify = 0, keep = 0; };
+            Phase phases[8]{};
+            const char* cut = std::getenv("STRATA_DF2_CUT");
+            const bool cut_tail = budget_df && !tree_df && cut && !std::strcmp(cut, "1");
+            int trimmed = 0;
+            int tree_rounds = 0, tree_rows = 0, tree_hits = 0, side_hits = 0, side_total = 0;
+            int widths[9]{};
+            int generated_total = 0, grafts = 0, graft_offered = 0, graft_hits = 0;
+            int copies = 0, copied = 0, proposed = 0, df_calls = 0;
+            // Diagnostic control to measure the cost of always taking the
+            // longest safe chain, even when the confidence policy declines.
+            const char* force = std::getenv("STRATA_POLY_QWEN4_FORCE_WINDOW");
+            const bool force_width = basin_pairs && most > 2 && force && !std::strcmp(force, "1");
+            const bool tune = !native_df && auto_window && card_picks && !force_width;
             int joined_token = -1;
             float joined_prob = 0;
             bool prefetched_draft = false;
@@ -811,42 +841,220 @@ struct Session {
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             while (show(t)) {
                 maybe_shrink_host_ram(false);
+                if (probe || native_df) {
+                    if (probe && probe->positions() != engine.pos()) throw std::logic_error("DFlash2 position mismatch");
+                    int count = int(std::min<int64_t>(engine.verification_limit() - 1, max_new - r.produced));
+                    w[0] = t;
+                    // Only bypass the drafter for a complete window. keep() commits
+                    // the verified target taps to the ring for either proposal source.
+                    const bool copy = native_df && look && repeats.propose(count, w + 1) == count;
+                    const bool timed = native_df && !copy && (auto_window || budget_df || df_timing);
+                    int generated = 0, graft = 0;
+                    strata::poly::DFlashTree tree;
+                    bool branched = false;
+                    int side_tokens = 0;
+                    const auto begin = timed ? Clock::now() : Clock::time_point{};
+                    if (copy) {
+                        ++copies;
+                        proposed += count;
+                    } else if (native_df) {
+                        const int limit = count;
+                        generated = budget_df ? budget.generate(limit, tree_df) : auto_window ? df_window.choose(limit) : limit;
+                        ++df_calls;
+                        generated_total += generated;
+                        engine.dflash_propose(t, generated, w + 1);
+                        count = generated;
+                        if (budget_df) {
+                            const float* confidence = engine.dflash_confidence();
+                            if (!confidence) throw std::logic_error("missing DFlash2 confidence");
+                            budget.remember(w + 1, confidence, generated);
+                            auto best = budget.plan(confidence, generated, generated, 0);
+                            int32_t tail[7]{}, selected[7]{};
+                            if (look) for (int n = 1; n <= generated && n < limit; ++n) {
+                                const int extra = repeats.extend(w + 1, n, limit - n, tail);
+                                if (!extra) continue;
+                                const auto plan = budget.plan(confidence, generated, n, extra);
+                                if (!plan.extra || plan.rate <= best.rate) continue;
+                                best = plan;
+                                std::copy_n(tail, plan.extra, selected);
+                            }
+                            // A/B the incremental value of a hard confidence ceiling.
+                            // Lookup grafts have no selector probability for the copied tail.
+                            if (cut_tail && !best.extra) {
+                                const int before = best.neural;
+                                for (int i = 1; i < before; ++i)
+                                    if (confidence[i] < .6f) { best.neural = i; break; }
+                                trimmed += before - best.neural;
+                            }
+                            graft = best.extra;
+                            count = best.neural + graft;
+                            std::copy_n(selected, graft, w + 1 + best.neural);
+                            if (!graft && card_picks && generated > 1) {
+                                branched = engine.dflash_tree(tree, limit + 1, budget, w + 1, count);
+                                if (branched) {
+                                    count = tree.n - 1;
+                                    std::copy_n(tree.token, tree.n, w);
+                                    ++tree_rounds;
+                                    tree_rows += count;
+                                }
+                            }
+                            if (graft) ++grafts;
+                            graft_offered += graft;
+                        }
+                        ++widths[count + 1];
+                    } else {
+                        std::fprintf(stderr, "DF2_REQUEST %d %d %d\n", probe->positions(), int(t), count);
+                        std::fflush(stderr);
+                        std::string line;
+                        std::vector<int32_t> guesses_in;
+                        if (!std::getline(std::cin, line) || !parse_ids(line.c_str(), guesses_in) ||
+                            int(guesses_in.size()) != count ||
+                            std::any_of(guesses_in.begin(), guesses_in.end(), [&](int id) { return id >= engine.n_vocab(); }))
+                            throw std::runtime_error("invalid DFlash2 proposals");
+                        std::copy(guesses_in.begin(), guesses_in.end(), w + 1);
+                    }
+                    const bool profile = native_df && std::getenv("STRATA_DF2_PROFILE");
+                    const auto start = (profile || (timed && (df_timing || budget_df))) ? Clock::now() : Clock::time_point{};
+                    if (native_df && card_picks) engine.eval_picks();
+                    engine.window(w, count + 1);
+                    if (profile) std::fprintf(stderr, "DF2_MS verify %d %.5f\n", count + 1, ms_since(start));
+                    int accepted = 0;
+                    bool more = true;
+                    int node = 0;
+                    for (;;) {
+                        t = native_df && card_picks ? engine.picked(node) : pick(engine.logits_of(node));
+                        const int child = branched ? tree.child(node, t) :
+                            (node < count && t == w[node + 1] ? node + 1 : -1);
+                        if (child < 0) break;
+                        if (branched) {
+                            ++tree_hits;
+                            bool side = false;
+                            for (int i = node + 1; i < child; ++i)
+                                if (tree.parent[i] == node) { side = true; break; }
+                            side_hits += int(side);
+                            if (side || side_tokens) ++side_tokens;
+                            w[accepted + 1] = t;
+                        }
+                        ++accepted;
+                        if (!(more = show(t))) break;
+                        node = child;
+                    }
+                    // As in the normal loop, the terminal token is shown but never fed.
+                    const int retain = accepted + int(more);
+                    const auto verified = timed && df_timing ? Clock::now() : Clock::time_point{};
+                    if (branched) engine.keep_tree(node);
+                    else engine.keep(retain);
+                    if (copy) copied += accepted;
+                    if (graft && accepted >= count - graft) {
+                        const int hits = accepted - (count - graft);
+                        graft_hits += hits;
+                        if (more) budget.copied(graft, hits);
+                    }
+                    if (timed) {
+                        const auto end = Clock::now();
+                        const bool recorded = engine.took_record();
+                        const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+                        if (branched) {
+                            side_total += side_tokens;
+                            if (more) budget.observed_tree(generated, count, side_tokens, ms(start - begin),
+                                                          ms(end - start), recorded);
+                        }
+                        if (budget_df && more && !branched)
+                            budget.observe(generated, count, ms(start - begin), ms(end - start), recorded);
+                        if (auto_window && more) df_window.observe(count, accepted, ms(end - begin), recorded);
+                        if (df_timing && !recorded) {
+                            auto& p = phases[count];
+                            ++p.rounds;
+                            p.accepted += accepted;
+                            p.draft += ms(start - begin);
+                            p.verify += ms(verified - start);
+                            p.keep += ms(end - verified);
+                        }
+                    }
+                    if (probe) probe->commit(retain);
+                    kept.read(w, retain);
+                    r.guessed += count;
+                    r.guessed_right += accepted;
+                    if (probe) std::fprintf(stderr, "DF2_KEEP %d %d %d\n", accepted, retain, int(t));
+                    if (!more) break;
+                    continue;
+                }
                 // t goes into the model now, and with it guesses at what follows when there are any that pay
                 const Clock::time_point round = Clock::now();
                 const bool room = engine.pos() + most <= engine.max_context();
-                const int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
+                // QSA retains only four raw keys. Even a rejected copy writes
+                // rows, so bound the proposal before it reaches window().
+                const int copy_cap = look && basin_pairs
+                    ? (card_picks && !force_width
+                        ? strata::poly::copy_capacity(most, engine.verification_limit(), max_new - r.produced) : 0)
+                    : most - 1;
+                const int offered = look && room && copy_cap > 0 ? repeats.propose(copy_cap, w + 1) : 0;
                 const int match = repeats.last_match();
                 const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
                 const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
                 const int k = std::min(offered, repeat_widest - 1);
+                // BasinKV lookup already enforces the minimum match.
+                // Verify that continuation directly. Without a match, use MTP.
+                const bool copy = basin_pairs && k > 0;
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
                 // Recheck placement because the cache can shrink mid-request.
-                // CPU misses still use the ordinary timing and confidence gates.
+                // Experimental BasinKV can join accepted draft rows even with CPU misses.
                 bool use_pair = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                use_pair = blocks && card_picks && engine.draft_card_picks() && most == 2 && !k &&
-                           engine.cached_experts() == engine.total_experts();
+                use_pair = blocks && card_picks && engine.draft_card_picks() && (most == 2 || basin_pairs) && !k &&
+                           (basin_pairs || engine.cached_experts() == engine.total_experts());
 #endif
                 // A probe of single-token speed may have to record a whole
                 // extra graph. Skip that probe while the last 32 pairs earn
                 // more tokens than Guesses estimates the second row costs.
                 const bool keep_pair = use_pair && (joined_token >= 0 || !pair_trials ||
                     std::popcount(pair_hits) > Guesses::kUnmeasured * std::popcount(pair_trials));
-                const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once()) || keep_pair;
+                // Placement can shrink while generating. Keep independent timings.
+                auto& timing = tune && engine.cached_experts() < engine.total_experts()
+                    ? hybrid_window : resident_window;
+                const int limit = tune && use_pair
+                    ? int(std::min<int64_t>(engine.verification_limit(), max_new - r.produced)) : 1;
+                const int probe = tune && !copy ? timing.probe(limit) : 0;
+                const bool ask = !copy && !tune && (guesses.begin(blocks, policy, engine.guesses_at_once()) ||
+                                           keep_pair || (force_width && blocks));
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
-                const auto count = [&](int in, int n, bool fused = false) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                const auto count = [&](int in, int n, bool fused = false, bool complete = true) {
+                    const double ms = ms_since(round);
+                    const bool recorded = engine.took_record();
+                    if (!tune) return guesses.end(in, n, ms, recorded, fused);
+                    if (complete && limit >= 2 && max_new - r.produced >= 2)
+                        timing.observe(in, n, dp, ms, recorded);
+                    return recorded ? 0.0 : ms;
                 };
                 const bool have_prefetched =
                     prefetched_draft && prefetched_anchor == t && prefetched_pos == engine.pos() && engine.fused_draft_ready();
                 prefetched_draft = false;
-                strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                strata::spec::DraftPolicy::Pick use{};
+                if (!copy) use = policy.choose(1, k, match);
                 int dcut_sent = 0;
-                if (ask) {
-                    const int max_d = std::min(most, block_window) - 1;
+                if (copy) {
+                    engine.clear_fused_draft();
+                    use = {true, 1 + k};
+                } else if (tune) {
+                    int width = 1;
+                    if (probe > 1 || (!probe && timing.start(joined_token >= 0))) {
+                        do {
+                            const int i = width - 1;
+                            if (!i && joined_token >= 0) {
+                                d[i] = joined_token;
+                                dp[i] = joined_prob;
+                            } else {
+                                d[i] = engine.draft(i ? d[i - 1] : t, i, &dp[i]);
+                            }
+                            ++width;
+                        } while (width < limit && (probe ? width < probe : timing.extend(width, dp)));
+                    }
+                    use = {false, width};
+                } else if (ask) {
+                    const int max_d = std::min({most, block_window, engine.verification_limit()}) - 1;
                     int n_d = 0;
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
@@ -877,7 +1085,7 @@ struct Session {
                             ++n_d;
                         }
                     } else {
-                        for (int32_t from = t; n_d < max_d && (guesses.wants(n_d) || keep_pair); from = d[n_d++]) {
+                        for (int32_t from = t; n_d < max_d && (guesses.wants(n_d) || (keep_pair && !n_d) || force_width); from = d[n_d++]) {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             const bool ready = n_d == 0 && joined_token >= 0;
@@ -885,12 +1093,14 @@ struct Session {
                                 d[n_d] = joined_token;
                                 p = joined_prob;
                             } else d[n_d] = engine.draft(from, n_d, &p);
-                            if (!guesses.takes(n_d, p, ready ? 0.0 : ms_since(asked_at)) && !use_pair) break;
+                            if (!guesses.takes(n_d, p, ready ? 0.0 : ms_since(asked_at)) && !(use_pair && !n_d) && !force_width) break;
                         }
                     }
                     use = policy.choose(1 + n_d, k, match);
+                    if (force_width) use = {false, 1 + n_d};
                 }
                 joined_token = -1;
+                if (basin_pairs && use.t <= 4) ++widths[use.t];
                 if (use.t == 1) {
                     engine.clear_fused_draft();
                     if (card_picks) engine.eval_picks();
@@ -917,9 +1127,9 @@ struct Session {
                 t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
                 while (right < use.t - 1 && t == w[right + 1] && (more = show(t)))
                     t = card_picks ? engine.picked(++right) : pick(engine.logits_of(++right));
-                if (card_picks && engine.draft_card_picks() && more && !use.lookup && right == 1 &&
+                if (card_picks && engine.draft_card_picks() && more && !use.lookup && right >= 1 &&
                     r.produced + 1 < max_new)
-                    joined_token = engine.keep_predict(2, t, &joined_prob);
+                    joined_token = engine.keep_predict(right + 1, t, &joined_prob);
                 else engine.keep(right + 1);
                 kept.read(w, right + 1);
                 if (use_pair && use.t == 2) {
@@ -929,8 +1139,17 @@ struct Session {
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
-                policy.observe(use.lookup, use.t, right, match,
-                               count(use.t, right + 1, joined_token >= 0 || engine.fused_draft_ready()));
+                if (copy) {
+                    // This round has no MTP probabilities or draft time. Consume
+                    // the graph recording marker without training either MTP timer.
+                    engine.took_record();
+                    ++copies;
+                    proposed += use.t - 1;
+                    copied += right + int(!more);
+                } else {
+                    policy.observe(use.lookup, use.t, right, match,
+                                   count(use.t, right + 1, joined_token >= 0 || engine.fused_draft_ready(), more));
+                }
                 if (!more) break;
                 if (engine.fused_draft_ready()) {
                     prefetched_draft = true;
@@ -938,6 +1157,40 @@ struct Session {
                     prefetched_pos = engine.pos();
                 }
             }
+            // Host intervals preserve graph replay. Asynchronous keep work
+            // can finish in the next draft interval. No extra stream sync.
+            if (budget.tree_candidates())
+                std::fprintf(stderr, "DF2_TREE rounds=%d offered=%d accepted=%d side_hits=%d side_tokens=%d candidates=%u\n",
+                             tree_rounds, tree_rows, tree_hits, side_hits, side_total, budget.tree_candidates());
+            if (cut_tail) std::fprintf(stderr, "DF2_CUT trimmed=%d\n", trimmed);
+            if (budget_df)
+                std::fprintf(stderr, "DFlash2 generated=%d grafts=%d graft_accepted=%d graft_offered=%d verified_2..8=%d,%d,%d,%d,%d,%d,%d\n",
+                             generated_total, grafts, graft_hits, graft_offered, widths[2], widths[3], widths[4],
+                             widths[5], widths[6], widths[7], widths[8]);
+            if (df_timing) for (int n = 1; n <= 7; ++n) {
+                const auto& p = phases[n];
+                if (p.rounds) std::fprintf(stderr,
+                    "DF2_HOST width=%d rounds=%d accepted=%d draft_ms=%.4f verify_ms=%.4f keep_ms=%.4f\n",
+                    n + 1, p.rounds, p.accepted, p.draft, p.verify, p.keep);
+            }
+            if (native_df && auto_window)
+                std::fprintf(stderr, "DFlash2 auto draft windows 2..4 = %d %d %d\n", widths[2], widths[3], widths[4]);
+            if (native_df && look)
+                std::fprintf(stderr, "DFlash2 lookup rounds=%d accepted=%d proposed=%d draft_calls=%d\n",
+                             copies, copied, proposed, df_calls);
+            if (basin_pairs && look && std::getenv("STRATA_POLY_MTP_TIMING"))
+                std::fprintf(stderr, "BasinKV lookup rounds=%d accepted=%d proposed=%d total_rounds=%d\n",
+                             copies, copied, proposed, widths[1] + widths[2] + widths[3] + widths[4]);
+            if (tune && std::getenv("STRATA_POLY_MTP_TIMING")) {
+                std::fprintf(stderr, "MTP auto rounds 1..4 = %d %d %d %d\n",
+                             widths[1], widths[2], widths[3], widths[4]);
+                for (auto* stats : {&resident_window, &hybrid_window})
+                    std::fprintf(stderr, "MTP auto %s recent tok/s 1..4 = %.2f %.2f %.2f %.2f\n",
+                                 stats == &resident_window ? "resident" : "hybrid",
+                                 stats->rate(1), stats->rate(2), stats->rate(3), stats->rate(4));
+            }
+            if (basin_pairs && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+                std::fprintf(stderr, "MTP widths 1..4 = %d %d %d %d\n", widths[1], widths[2], widths[3], widths[4]);
         }
         r.decode_ms = ms_since(t0);
         return r;
@@ -1058,6 +1311,7 @@ uint64_t session_binds(const Engine& engine) {
         b.bytes("tail", data + (size - edge), edge);
     }
     b.i64("kv", engine.kv_format());
+    if (engine.basinkv_enabled()) b.str("archive", "qsa-int8-v1");
     b.u64("row", engine.row_bytes());
     b.u64("state", engine.state_bytes());
     return b.digest();
@@ -2163,15 +2417,20 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
          const Sampling& s, int top_probs) {
     std::atomic<bool> stop{false};
     std::string out;
+    const bool trace = ss.basin_pairs && std::getenv("STRATA_BASINKV_TIMING") != nullptr;
+    std::vector<Clock::time_point> emitted;
     ss.reads_logits = top_probs > 0;
     ss.engine.prepare_host_request((int) ids.size());
     const Session::Result r = ss.generate(
         ids, pictures, pad, -1, max_new, s, stop,
         [&](int32_t t) {
+            if (trace) emitted.push_back(Clock::now());
             if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
             out += (out.empty() ? "" : ",") + std::to_string(t);
         },
         [](int64_t, int64_t, double, bool) {});
+    for (size_t i = 0; i < emitted.size(); ++i)
+        std::fprintf(stderr, "QTIME %zu %.4f\n", i, std::chrono::duration<double, std::milli>(emitted[i] - emitted[0]).count());
     std::printf("%s\n", out.c_str());
     const strata::poly::Stats& st = ss.engine.stats();
     const double experts = (double) std::max<int64_t>(st.gpu_experts + st.cpu_experts, 1);
@@ -2342,6 +2601,8 @@ void usage() {
                  "                         thirty-second of the card, 256 to 768, or a sixteenth, 512 to 1024,\n"
                  "                         when the PC's free RAM is within 4 GiB of the model's files, and then\n"
                  "                         kept whole; else half of it after the first request)\n"
+                 "  --adaptive-vram        require expert borrowing (automatic for compatible CUDA BasinKV with VMM)\n"
+                 "  --no-adaptive-vram     keep the original reserve policy instead of lending up to half to experts\n"
                  "  --vram-pool            claim the card's VRAM once at load (what is free but for the reserve above,\n"
                  "                         which is then the margin left outside), keep it for the whole run and move\n"
                  "                         it between the expert cache and the attention caches as the context grows\n"
@@ -2358,23 +2619,39 @@ void usage() {
                  "  --no-gpu-experts       keep every routed expert on the CPU\n"
                  "  --any-node             on a PC with several NUMA nodes, let the CPU threads run on any of them\n"
                  "                         (default: on the node whose memory holds most of the experts)\n"
-                 "  --window N             the most tokens that go through the model at once while an answer is\n"
+                 "  --window MODE          the most tokens that go through the model at once while an answer is\n"
                  "                         written: the one that is known and guesses at the ones after it, which\n"
                  "                         count when they turn out right (1 = no guesses; default 8, of which\n"
                  "                         the block guesses 3, and 4 for GLM 5.3 Flash)\n"
+                 "                         CUDA Qwen4 BasinKV device MTP defaults to auto (numeric limits 2..4)\n"
+                 "                         auto times MTP widths 1..4 or times DFlash2 widths 2..4 per emitted token\n"
+                 "                         DFlash2 auto4/auto8 selects draft and verify widths by confidence and cost.\n"
+                 "                         tree8 adds experimental UBTree to auto8 on resident CUDA.\n"
+                 "                         Above 4 requires CUDA device BasinKV QSA. Numeric widths stay fixed.\n"
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
-                 "                         (default 3, 0 = never)\n"
+                 "                         (0 = never, default 8 for DFlash2 and BasinKV device MTP, off for other BasinKV\n"
+                 "                         or Qwen4 MTP, otherwise 3). DFlash2 accepts 0 or 3..64.\n"
                  "  --ple-io MODE         Qwen4 token table residency: auto, mmap or ram (require a full lock)\n"
+                 "  --qwen4-dflash2 FILE   experimental Gufo Q4_K_M draft, single greedy text request\n"
+                 "                         defaults to adaptive auto8 on CUDA device QSA, capped at 4 elsewhere\n"
+                 "  --auto8                shorthand for --window auto8 (requires CUDA device QSA)\n"
                  "  --qwen4-mtp           use the embedded Qwen4 draft block (automatic for compatible single-model CUDA runs)\n"
+                 "  --qwen4-dflash2-probe  diagnostic greedy windows with an external proposer (see QWEN4_DFLASH2_TAPS.md)\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
-                 "                         131072 for Qwen3.6, Ornith and Tiel, all of it for the others; 0 = all)\n"
+                 "                         131072 for DFlash2, CUDA BasinKV device MTP, Qwen3.6, Ornith and Tiel; 0 = all)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
+                 "  --basinkv / --no-basinkv  INT8 QSA by default for compatible CUDA Qwen4 text requests\n"
+                 "  --horizon / --no-horizon  selective prefill (default on for compatible BasinKV QSA)\n"
+                 "  --basinkv-resident N   hot rows (2048), --basinkv-cap N cold blocks per head (8)\n"
+                 "  --basinkv-index MODE   qsa (default), quest, or sphere\n"
+                 "                        qsa uses learned selection (CUDA UVA INT8, independent of Quest cap)\n"
+                 "  --basinkv-kv-quant FORMAT int8 or wht_int4\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
@@ -2405,7 +2682,7 @@ void usage() {
                  "                         into --cold-lut / pool; else pins into pinned memory or locked file pages\n"
                  "  --cold-lut             repack RAM-resident cold experts into T-MAC bit-plane LUT format at load\n"
                  "  --cold-q2-lut          quantize and repack RAM-resident cold experts into 2-bit T-MAC LUT format\n"
-                 "  --prompt-batch N|auto  default auto sizes Qwen4 batches on CUDA/Metal (otherwise 1024)\n"
+                 "  --prompt-batch N|auto  auto sizes Qwen4 on CUDA/Metal (Horizon up to 1024)\n"
                  "  --stage-mib N          VRAM the experts outside the cache pass through in a prompt batch (default\n"
                  "                         128 on an NVIDIA card where a longer read widens it, else 2048; never more\n"
                  "                         than a layer's experts take); with less, more of them are copied after the\n"
@@ -2546,11 +2823,15 @@ int main(int argc, char** argv) {
 #endif
     Options o;
     o.auto_prompt = true;
+    o.auto_adaptive_vram = true;
     CacheFlags cache;
     Sampling s;
+    bool basin_options = false, native_kv = false, explicit_kv = false;
+    o.basin_index = "qsa";
+    const char* horizon_mode = nullptr;
     bool want_serve = false;
     long long max_new = 32;
-    bool lookup_set = false;
+    bool lookup_set = false, auto_window = false, budget_df = false;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
     std::string images, pinned, pin_dir;
@@ -2585,6 +2866,10 @@ int main(int argc, char** argv) {
         else if (a == "--max-context") o.max_context = std::atoi(val());
         else if (a == "--threads") o.threads = std::atoi(val());
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
+        else if (a == "--adaptive-vram" || a == "--no-adaptive-vram") {
+            o.auto_adaptive_vram = false;
+            o.adaptive_vram = a == "--adaptive-vram";
+        }
         else if (a == "--vram-pool") o.vram_pool = true;
         else if (a == "--expert-profile") o.profile = val();
         else if (a == "--pinned-session") pinned = val();
@@ -2597,8 +2882,17 @@ int main(int argc, char** argv) {
         else if (a == "--cold-q2-lut") o.cold_q2_lut = true;
         else if (a == "--no-graphs") o.graphs = false;
         else if (a == "--kv-whole") o.kv_grow = false;
+        else if (a == "--horizon") horizon_mode = "selective";
+        else if (a == "--no-horizon") horizon_mode = "full";
+        else if (a == "--basinkv") { o.basinkv = true; native_kv = false; }
+        else if (a == "--no-basinkv") { native_kv = true; o.basinkv = false; }
+        else if (a == "--basinkv-resident") { basin_options = true; o.basin_resident = std::atoi(val()); }
+        else if (a == "--basinkv-cap") { basin_options = true; o.basin_cap = std::atoi(val()); }
+        else if (a == "--basinkv-index") { basin_options = true; o.basin_index = val(); }
+        else if (a == "--basinkv-kv-quant") { basin_options = true; o.basin_quant = val(); }
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
         else if (a == "--kv") {
+            explicit_kv = true;
             const std::string fmt = val();
             if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
             else if (fmt == "q8_0") o.kv_format = KvFmt::kQ8_0;
@@ -2612,10 +2906,28 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
         }
-        else if (a == "--window") o.window = std::atoi(val());
+        else if (a == "--window" || a == "--auto8") {
+            const char* value = a == "--auto8" ? "auto8" : val();
+            auto_window = !std::strcmp(value, "auto");
+            o.qwen4_tree = !std::strcmp(value, "tree8");
+            budget_df = o.qwen4_tree || !std::strcmp(value, "auto8") || !std::strcmp(value, "auto4");
+            if (budget_df || auto_window) {
+                o.window = budget_df ? value[4] - '0' : 4;
+            } else {
+                char* end = nullptr;
+                const long width = std::strtol(value, &end, 10);
+                if (end == value || *end || width < 0 || width > 8) {
+                    std::fprintf(stderr, "--window requires 0..8, auto, auto4, auto8 or tree8\n");
+                    return 2;
+                }
+                o.window = int(width);
+            }
+        }
         else if (a == "--lookup") { lookup = std::atoi(val()); lookup_set = true; }
         else if (a == "--ple-io") o.ple_io = val();
         else if (a == "--qwen4-mtp") { o.qwen4_mtp = true; if (!lookup_set) lookup = 0; }
+        else if (a == "--qwen4-dflash2") o.qwen4_dflash = val();
+        else if (a == "--qwen4-dflash2-probe") o.qwen4_probe = true;
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model") o.draft_model = val();
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
@@ -2736,6 +3048,40 @@ int main(int argc, char** argv) {
         o.freeze_experts = true;
         o.cpu_share = 0;
     }
+    if (horizon_mode) {
+        if (std::string(horizon_mode) == "selective") o.basinkv = true;
+        if (o.basinkv && (native_kv || (std::string(horizon_mode) == "selective" && o.basin_index != "qsa"))) {
+            std::fprintf(stderr, "--horizon requires BasinKV QSA\n");
+            return 2;
+        }
+        // Explicit CLI selection takes precedence over the research environment.
+#ifdef _WIN32
+        const int rc = _putenv_s("STRATA_BASINKV_PREFILL_MODE", horizon_mode);
+#else
+        const int rc = setenv("STRATA_BASINKV_PREFILL_MODE", horizon_mode, 1);
+#endif
+        if (rc) {
+            std::fprintf(stderr, "Cannot set Horizon prefill mode\n");
+            return 2;
+        }
+    }
+    if (basin_options && !native_kv) o.basinkv = true;
+    const char* defer = std::getenv("STRATA_BASINKV_DEFER");
+    const bool deferred_server = want_serve && defer && !std::strcmp(defer, "1");
+    if (deferred_server && o.basinkv) {
+        std::fprintf(stderr, "Deferred BasinKV compression cannot resume a conversation\n");
+        return 2;
+    }
+    const bool auto_basin = !native_kv && !o.basinkv && !explicit_kv && !check && !deferred_server &&
+                            (want_serve || !ids.empty()) && images.empty() && !o.kv_resident && !o.batch && !o.dump &&
+                            o.layer_split.empty() && o.draft_model.empty();
+    if ((basin_options && !o.basinkv) ||
+        (o.basinkv && ((want_serve && o.basin_index != "qsa") || check || (!want_serve && ids.empty()) ||
+                       !images.empty() || o.kv_resident ||
+                       o.basin_cap < 1 || o.basin_cap > 64))) {
+        std::fprintf(stderr, "BasinKV needs text, cap 1..64, no KV ring, and QSA for --serve\n");
+        return 2;
+    }
     if (!o.kv_grow && o.kv_resident > 0) {
         std::fprintf(stderr, "strata-poly: --kv-whole takes precedence over --kv-resident (caches fully resident in VRAM)\n");
         o.kv_resident = 0;
@@ -2767,12 +3113,53 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if (budget_df && o.qwen4_dflash.empty()) {
+        std::fprintf(stderr, "--window auto4/auto8/tree8 requires native DFlash2\n");
+        return 2;
+    }
+    if (!o.qwen4_dflash.empty()) {
+        if (want_serve || check || o.batch || o.qwen4_probe || o.qwen4_mtp || !o.draft_model.empty() ||
+            !images.empty() || !follow.empty() || !Sampler::greedy(s) || ids.empty()) {
+            std::fprintf(stderr,"DFlash2 requires a single greedy text request without other drafters\n");
+            return 2;
+        }
+        o.draft = false;
+        // Leave the zero sentinel for Qwen4 to resolve after device QSA and
+        // prompt capacity are known. Explicit numeric windows stay fixed.
+        if (!o.window) budget_df = true;
+        if (!lookup_set) lookup = 8;
+        if (lookup && (lookup < 3 || lookup > 64)) {
+            std::fprintf(stderr, "DFlash2 --lookup requires 0 or 3..64\n");
+            return 2;
+        }
+    }
+    if (o.qwen4_probe) {
+        if (want_serve || check || o.batch || o.qwen4_mtp || !images.empty() || !follow.empty() ||
+            !Sampler::greedy(s) || ids.empty() || ids.size() > 256 || max_new < 1 ||
+            max_new > 256 - (long long) ids.size() || (lookup_set && lookup)) {
+            std::fprintf(stderr, "Qwen4 probe requires a single greedy text fixture within 256 tokens\n");
+            return 2;
+        }
+        o.draft = false;
+        lookup = 0;
+    }
     std::unique_ptr<Engine> loaded;
     try {
         const Clock::time_point t0 = Clock::now();
         o.cli_kernel_defaults = true;
-        loaded = Engine::open(o);
+        loaded = Engine::open(o, auto_basin);
         Engine& engine = *loaded;
+        if (engine.basinkv_enabled()) {
+            const bool device_mtp = engine.qwen4_mtp_enabled() && engine.draft_card_picks() &&
+                                    engine.max_window() >= 2 && engine.max_window() <= 4;
+            if (!lookup_set && !engine.native_dflash()) lookup = device_mtp ? 8 : 0;
+            if (!o.window && device_mtp && engine.max_window() == 4) auto_window = true;
+            if (lookup && (lookup < 3 || lookup > 64 || (!device_mtp && !engine.native_dflash()))) {
+                std::fprintf(stderr, "BasinKV --lookup requires 3..64 and either native DFlash2 or device MTP with window 2..4 or auto\n");
+                return 2;
+            }
+            if (!want_serve) cache.o.checkpoints = 0;
+        }
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),
                      engine.threads());
@@ -2843,11 +3230,30 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata-poly: conversation cache off: not enough free RAM to park conversations "
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
-        if (!lookup_set && engine.qwen4_mtp_enabled()) lookup = 0;
+        if (!lookup_set && !engine.basinkv_enabled() && engine.qwen4_mtp_enabled()) lookup = 0;
         cache.o.host_budget = engine.host_budget();
         if (cache.o.host_budget)
             std::fprintf(stderr, "strata-poly: %s\n", engine.host_status("ready", "loaded").c_str());
-        Session ss(engine, eos, cache, lookup);
+        Session ss(engine, eos, cache, lookup, budget_df);
+        ss.native_df = engine.native_dflash();
+        if (!o.qwen4_dflash.empty() && !ss.native_df) throw std::runtime_error("DFlash2 requires Qwen4");
+        if (o.qwen4_probe) {
+            ss.probe = engine.probe_taps();
+            if (!ss.probe || engine.max_window() < 2 || engine.drafts())
+                throw std::runtime_error("probe requires a Qwen4 verifier without MTP");
+        }
+        ss.basin_pairs = engine.basinkv_enabled() && engine.qwen4_mtp_enabled();
+        if (auto_window && !ss.native_df && (!ss.basin_pairs || !engine.draft_card_picks() || engine.max_window() != 4)) {
+            std::fprintf(stderr, "--window auto requires native DFlash2 or CUDA Qwen4 device BasinKV with MTP\n");
+            return 2;
+        }
+        ss.auto_window = auto_window;
+        ss.budget_df = budget_df;
+        ss.tree_df = o.qwen4_tree;
+        if (ss.basin_pairs || ss.native_df)
+            std::fprintf(stderr, "%s window=%s max=%d lookup=%d draft-vocab=%d\n",
+                         ss.native_df ? "DFlash2" : "BasinKV MTP",
+                         budget_df ? "adaptive" : auto_window ? "auto" : "fixed", engine.max_window(), lookup, engine.draft_rows());
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;

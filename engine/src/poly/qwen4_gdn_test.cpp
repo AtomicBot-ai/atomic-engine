@@ -11,9 +11,9 @@ namespace {
 constexpr int channels = 8192, state_size = 32 * 128 * 128;
 
 struct Buffers {
-    float proj[2 * channels], conv[4 * channels], past[3 * channels], qkv[2 * channels];
-    float alpha[64], beta[64], dt[32], decay[32], state[state_size];
-    float z[8192], norm[128], out[8192], saved_conv[3 * channels], saved_state[state_size];
+    float proj[8 * channels], conv[4 * channels], past[3 * channels], qkv[8 * channels];
+    float alpha[256], beta[256], dt[32], decay[32], state[state_size];
+    float z[32768], norm[128], out[32768], saved_conv[7 * state_size], saved_state[7 * state_size];
 };
 
 void check(cudaError_t rc) {
@@ -22,13 +22,13 @@ void check(cudaError_t rc) {
 
 void reference(Buffers& b, int rows) {
     using namespace strata::poly;
-    conv4_silu(b.proj, b.past, b.conv, b.qkv, channels, rows, nullptr, b.saved_conv, 0, rows - 1);
+    conv4_silu(b.proj, b.past, b.conv, b.qkv, channels, rows, nullptr, b.saved_conv, state_size, (1u << (rows - 1)) - 1);
     gdn_step(b.qkv, b.alpha, b.beta, b.dt, b.decay, b.state, b.z, b.norm, b.out, 128, 32, 16, rows,
-             1.e-6f, nullptr, b.saved_state, 0, rows - 1, true);
+             1.e-6f, nullptr, b.saved_state, state_size, (1u << (rows - 1)) - 1, true);
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     Buffers *original, *expected, *actual;
     for (auto p : {&original, &expected, &actual}) check(cudaMallocManaged(p, sizeof(Buffers)));
     std::mt19937 rng(42);
@@ -47,13 +47,47 @@ int main() {
     fill(original->state);
     fill(original->z);
     fill(original->norm);
-    for (int rows : {1, 2}) {
+    if (argc == 2 && !std::strcmp(argv[1], "--tree")) {
+        using namespace strata::poly;
+        const int parent[8] = {-1, 0, 0, 1, 2, 3, 4, 5};
+        unsigned shape = 1u << 24;
+        for (int i = 1; i < 8; ++i) shape |= unsigned(parent[i]) << (3 * i);
+        auto& b = *actual;
+        b = *original;
+        qwen4_gdn_decode(b.proj, b.past, b.conv, b.qkv, b.alpha, b.beta, b.dt, b.decay,
+                        b.state, b.z, b.norm, b.out, 8, 1.e-6f, nullptr, b.saved_conv, b.saved_state,
+                        nullptr, state_size, shape);
+        check(cudaDeviceSynchronize());
+        for (int leaf = 0; leaf < 8; ++leaf) {
+            auto& e = *expected;
+            e = *original;
+            int path[8], n = 0;
+            for (int i = leaf; i >= 0; i = parent[i]) path[n++] = i;
+            for (int i = 0; i < n; ++i) {
+                const int src = path[n - i - 1];
+                std::memcpy(e.proj + channels * i, original->proj + channels * src, channels * sizeof(float));
+                std::memcpy(e.z + 4096 * i, original->z + 4096 * src, 4096 * sizeof(float));
+                std::memcpy(e.alpha + 32 * i, original->alpha + 32 * src, 32 * sizeof(float));
+                std::memcpy(e.beta + 32 * i, original->beta + 32 * src, 32 * sizeof(float));
+            }
+            reference(e, n);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(e.past, leaf == 7 ? b.past : b.saved_conv + leaf * state_size, sizeof(e.past)) ||
+                std::memcmp(e.state, leaf == 7 ? b.state : b.saved_state + leaf * state_size, sizeof(e.state)) ||
+                std::memcmp(e.out + 4096 * (n - 1), b.out + 4096 * leaf, 4096 * sizeof(float)))
+                throw std::runtime_error("tree GDN differs from linear ancestor path");
+        }
+        for (auto p : {original, expected, actual}) check(cudaFree(p));
+        std::puts("All eight GDN tree nodes match linear paths bytewise");
+        return 0;
+    }
+    for (int rows : {3, 4, 5, 6, 7, 8, 1, 2}) {
         *actual = *expected = *original;
         reference(*expected, rows);
         auto& b = *actual;
         strata::poly::qwen4_gdn_decode(b.proj, b.past, b.conv, b.qkv, b.alpha, b.beta, b.dt, b.decay,
                                        b.state, b.z, b.norm, b.out, rows, 1.e-6f, nullptr,
-                                       rows == 2 ? b.saved_conv : nullptr, rows == 2 ? b.saved_state : nullptr);
+                                       rows > 1 ? b.saved_conv : nullptr, rows > 1 ? b.saved_state : nullptr, nullptr, state_size);
         check(cudaDeviceSynchronize());
         if (std::memcmp(expected, actual, sizeof(Buffers))) throw std::runtime_error("GDN differs from reference");
     }
@@ -95,5 +129,5 @@ int main() {
     check(cudaStreamDestroy(stream));
     std::puts("Qwen4 packed activations match the native quantizer");
     for (auto p : {original, expected, actual}) check(cudaFree(p));
-    std::puts("Qwen4 CUDA GDN and first-token rollback match the reference");
+    std::puts("Qwen4 CUDA GDN and prefix checkpoints match the reference");
 }

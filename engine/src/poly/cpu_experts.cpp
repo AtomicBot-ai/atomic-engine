@@ -25,7 +25,9 @@ constexpr int kRowsPerTask = 32;
 constexpr int kRowsStep = 4;   // a gate and up task's rows are a multiple of this, from it up to kRowsPerTask
 constexpr int kRowsPerDownTask = 16;
 constexpr int kRowsOnCaller = 4;   // up to this many rows' activations are quantized by the caller's thread
-constexpr int kSpinsBeforeSleep = 4000;   // short spin (~120-200 us) before sleeping so host/control threads aren't starved
+// During hybrid decode the next layer often needs the CPU again within
+// a few hundred microseconds. Stay awake across that gap, then park.
+constexpr int kSpinsBeforeSleep = 20000;
 
 namespace Q = strata::quant;
 

@@ -234,6 +234,9 @@ void Qwen35::alloc_caches() {
             st += past_n;
             B.s = st;
             st += s_n;
+        } else if (opt_.basinkv) {
+            // Qwen4 owns the bounded slab and the host backing store.
+            continue;
         } else if (codes) {
             B.k_codes = codes;
             B.v_codes = codes + width;
@@ -408,7 +411,7 @@ void Qwen35::assign_scratch() {
             work_halves_ = kQ8WorkRows * (size_t) n_kv_ * head_dim_;
             q8w_ = fbuf((2 * work_halves_ + 1) / 2);
         }
-        if (kv_ring() > 0) {
+        if (kv_ring() > 0 || opt_.basinkv) {
             // a streamed layer's attention pieces: each piece's output and its (max, sum) pairs (attn_stream())
             part_out_ = fbuf(heads);
             part_ml_ = fbuf(4 * n * n_head_);
@@ -758,8 +761,12 @@ void Qwen35::gdn(Block& B, int n) {
         conv4_silu(proj_, B.past, fp(B.conv), qkv_, conv_dim_, n, st_,
                    snap_bits_ ? snap_at_ + (B.past - state_) : nullptr, rec_n_, snap_bits_);
 #ifdef STRATA_POLY_GDN_MMA
-        if (!(!hyper_connections() && gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
-                                          s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0)))
+        // Qwen4 uses sigmoid gating. Match PolyStrata's chunked recurrence
+        // only for the explicit BasinKV QSA experiment.
+        const bool sigmoid = hyper_connections();
+        const bool allow = !sigmoid || (opt_.basinkv && opt_.basin_index == "qsa");
+        if (!(allow && gdn_mma_.enabled() && !recording_ && gdn_mma_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_,
+                                          s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, snap_bits_ != 0, sigmoid)))
 #endif
         gdn_step(qkv_, alpha_, beta_, fp(B.dt), fp(B.a), B.s, z_, fp(B.o_norm), gated_, s_dim_, v_heads_, k_heads_, n,
                  rms_eps_, st_, snap_bits_ ? snap_at_ + (B.s - state_) : nullptr, rec_n_, snap_bits_, hyper_connections());

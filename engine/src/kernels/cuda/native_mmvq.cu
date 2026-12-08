@@ -1926,6 +1926,53 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
     }
 }
 #endif
+#if !defined(__HIPCC__)
+// Q8 verification. Keep the four partial sums and their addition order,
+// but let all four warps finish columns instead of serializing on warp zero.
+template<int NC>
+__global__ void verify_q8_columns(const Q80Block* w, const Q81Block* x, float* y,
+                                  int blocks, int rows, const Q80Block* w2, float* y2, int rows2) {
+    using F = SmallTraits<Q80Block, 8>;
+    const int lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
+    int row = blockIdx.x;
+    if (row >= rows) {
+        row -= rows;
+        w = w2;
+        y = y2;
+        rows = rows2;
+    }
+    const int q = F::kqs(tid);
+    float acc[NC] = {};
+    // Dispatch requires whole 1024-element tiles.
+#pragma unroll 2
+    for (int k = tid / 4; k < blocks; k += 32) {
+        const auto weight = F::load(w + size_t(row) * blocks + k, q);
+#pragma unroll
+        for (int j = 0; j < NC; ++j)
+            acc[j] += F::apply(weight, x + size_t(j) * blocks + k, q);
+    }
+    __shared__ float part[NC][4][32];
+#pragma unroll
+    for (int j = 0; j < NC; ++j) part[j][warp][lane] = acc[j];
+    __syncthreads();
+    for (int j = warp; j < NC; j += 4) {
+        float v = part[j][0][lane];
+#pragma unroll
+        for (int k = 1; k < 4; ++k) v += part[j][k][lane];
+        v = warp_sum(v);
+        if (!lane) y[size_t(j) * rows + row] = v;
+    }
+}
+
+bool verify_columns_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_VERIFY_Q8");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+#endif
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1951,6 +1998,14 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
+#if !defined(__HIPCC__)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 2 && NCOLS <= 8) {
+        if (n_in % 1024 == 0 && verify_columns_enabled()) {
+            verify_q8_columns<NCOLS><<<n_out, threads, 0, s>>>(w, x, y, n_in / 32, n_out, nullptr, nullptr, 0);
+            return;
+        }
+    }
+#endif
     if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
         if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
         else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2, 0);
@@ -4311,12 +4366,19 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_f32<Q50Block, 4>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-template<int NCOLS>
-void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
+template<int NCOLS, typename F = SmallTraits<Q80Block, 8>>
+void pair_launch(const typename F::Block* w1, const typename F::Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
                       int n_out2, cudaStream_t s) {
-    using F = SmallTraits<Q80Block, 8>;
     const dim3 threads(WARP, WARPS);
     const unsigned blocks = unsigned(n_out + n_out2);
+#if !defined(__HIPCC__)
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        if (n_in % 1024 == 0 && verify_columns_enabled()) {
+            verify_q8_columns<NCOLS><<<blocks, threads, 0, s>>>(w1, x, y1, n_in / 32, n_out, w2, y2, n_out2);
+            return;
+        }
+    }
+#endif
     if (s26_tsum_on())
         native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, true><<<blocks, threads, 0, s>>>(w1, x, y1, n_in, n_out, w2, y2, n_out2);
     else
@@ -4326,6 +4388,21 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream, int n_out2) {
     if (n_out2 <= 0) n_out2 = n_out;
+#if !defined(__HIPCC__)
+    // Qwen4 verification shares one normalized input between 256 mixer
+    // rows and four injection rows. The latter alone occupy just four SMs.
+    if (ggml_type == Q5KTraits::TYPE && g_multi_exact && n_in == 8192 && n_out == 256 && n_out2 == 4 &&
+        ncols >= 2 && ncols <= 4 && !b6_rows_mode() && w1 && w2 && x_q8_1 && y1 && y2 && stream) {
+        const auto* a = static_cast<const Q5KBlock*>(w1);
+        const auto* b = static_cast<const Q5KBlock*>(w2);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto st = static_cast<cudaStream_t>(stream);
+        if (ncols == 2) pair_launch<2, Q5KTraits>(a, b, x, y1, y2, n_in, n_out, n_out2, st);
+        else if (ncols == 3) pair_launch<3, Q5KTraits>(a, b, x, y1, y2, n_in, n_out, n_out2, st);
+        else pair_launch<4, Q5KTraits>(a, b, x, y1, y2, n_in, n_out, n_out2, st);
+        return true;
+    }
+#endif
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
@@ -4338,13 +4415,13 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
-        case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
-        case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
-        case 4: q8_0_pair_launch<4>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
-        case 5: q8_0_pair_launch<5>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
-        case 6: q8_0_pair_launch<6>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
-        case 7: q8_0_pair_launch<7>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
-        default: q8_0_pair_launch<8>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
+        case 2: pair_launch<2>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
+        case 3: pair_launch<3>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
+        case 4: pair_launch<4>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
+        case 5: pair_launch<5>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
+        case 6: pair_launch<6>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
+        case 7: pair_launch<7>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
+        default: pair_launch<8>(a, b, x, y1, y2, n_in, n_out, n_out2, s); break;
     }
     launch_check();
     return true;

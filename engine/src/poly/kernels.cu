@@ -2920,13 +2920,22 @@ __device__ __forceinline__ float* snap_of(float* snap, size_t stride, unsigned s
 // is after a token of `snaps` goes to snap (snap_of()).
 __device__ __forceinline__ void conv4_silu_body(const float* __restrict__ x, float* __restrict__ state,
                                                 const float* __restrict__ w, float* __restrict__ out, int channels,
-                                                int rows, float* __restrict__ snap, size_t stride, unsigned snaps) {
+                                                int rows, float* __restrict__ snap, size_t stride, unsigned snaps, unsigned parents = 0) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const float* wc = w + 4 * size_t(c);
     float* st = state + size_t(c) * 3;
     float s0 = st[0], s1 = st[1], s2 = st[2];
     for (int row = 0; row < rows; ++row) {
+        if (parents && row) {
+            const int parent = (parents >> (3 * row)) & 7;
+            if (parent != row - 1) {
+                const float* saved = snap + parent * stride + size_t(c) * 3;
+                s0 = saved[0];
+                s1 = saved[1];
+                s2 = saved[2];
+            }
+        }
         const size_t at = size_t(row) * channels + c;
         const float v = x[at];
         const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
@@ -3171,7 +3180,7 @@ template <int PER>
 __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                    const float* __restrict__ share, float* __restrict__ s,
                                                    float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
-                                                   float* __restrict__ snap, size_t stride, unsigned snaps) {
+                                                   float* __restrict__ snap, size_t stride, unsigned snaps, unsigned parents = 0) {
     const int per_head = dim / int(blockDim.x / WARP);
     const int h = blockIdx.x / per_head, hk = h % k_heads;
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
@@ -3198,6 +3207,14 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
     };
     if (rows > 0) fetch(0, qa, ka, va, da, sa);
     for (int row = 0; row < rows; ++row) {
+        if (parents && row) {
+            const int parent = (parents >> (3 * row)) & 7;
+            if (parent != row - 1) {
+                const float* saved = snap + parent * stride + mine;
+#pragma unroll
+                for (int k = 0; k < PER; ++k) c[k] = saved[lane + k * WARP];
+            }
+        }
         float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
         if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
         // the products and sums as gdn_state_kernel's compiled code has them, so that the result is the same bits
@@ -5204,8 +5221,10 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f, window, ring, sinks);
         return;
     }
-    if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && kq8.codes == nullptr &&
-        vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
+    // Like upstream PolyStrata, keep requests for merge statistics on the
+    // batch path below. The D256 flash kernel writes only the attention output.
+    if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && !ml_out &&
+        kq8.codes == nullptr && vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
         const auto k = per == 8 ? attn_flash256_kernel<8> : attn_flash256_kernel<16>;
         const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH256_SMEM);
         if (e != cudaSuccess)
@@ -5433,7 +5452,7 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 #ifdef STRATA_POLY_GDN_MMA
 bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
                   const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                  float norm_eps, void* stream, bool snapshots) {
+                  float norm_eps, void* stream, bool snapshots, bool sigmoid) {
     if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
     const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
     kernels::GdnMmaArgs args{};
@@ -5459,7 +5478,7 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
     // if device availability unexpectedly changes after the preflight above.
     if (!kernels::gdn_mma_try(args, stream))
         throw std::runtime_error("GDN MMA: prepared execution became unavailable");
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, false);
+    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, sigmoid);
     return true;
 }
 #endif
@@ -5486,6 +5505,56 @@ __device__ __forceinline__ void pack_activation(void* packed, int i, float x) {
     if (!(i % 32)) block.ds = kernels::q8_1_ds(scale, sum);
 }
 
+// Match q4_op's 256-lane StreamNorm reduction. Combine the eight
+// warps at each lane before reducing lanes, preserving the addition tree.
+__global__ void q4_stream_pack(float* residual, const float* scale, const float* add, const float* inject,
+                               float* norm, void* packed) {
+    const int h = blockIdx.x, t = threadIdx.x, base = h * 2048;
+    const float gain = add ? 2.f / (1.f + expf(-.25f * inject[h])) : 0.f;
+    float x[8], sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int j = t + k * 256;
+        float v = residual[base + j];
+        if (add) {
+            v = __fmaf_rn(gain, add[(h / 4) * 2048 + j], v);
+            residual[base + j] = v;
+        }
+        x[k] = v;
+        sum = __fmaf_rn(v, v, sum);
+    }
+    __shared__ float part[256];
+    part[t] = sum;
+    __syncthreads();
+    if (t < 32) {
+        const float a = (part[t] + part[t+128]) + (part[t+64] + part[t+192]);
+        const float b = (part[t+32] + part[t+160]) + (part[t+96] + part[t+224]);
+        float total = a + b;
+        for (int d = 16; d; d >>= 1) total += __shfl_down_sync(~0u, total, d);
+        if (!t) part[0] = 1.f / sqrtf(total / 2048.f + 1.e-6f);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int j = t + k * 256;
+        const float v = x[k] * part[0] * scale[(h % 4) * 2048 + j];
+        norm[base + j] = v;
+        pack_activation(packed, base + j, v);
+    }
+}
+
+__global__ void q4_mix_pack(const float* norm, const float* gate, float* out, void* packed) {
+    const int i = blockIdx.x * 128 + threadIdx.x;
+    float sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int j = (i / 2048 * 4 + k) * 2048 + i % 2048;
+        sum += norm[j] / (1.f + expf(-gate[j]));
+    }
+    out[i] = .25f * sum;
+    pack_activation(packed, i, .25f * sum);
+}
+
 __global__ void q4_swiglu_pack(const float* gate, const float* up, float limit, void* packed) {
     int i = blockIdx.x * 128 + threadIdx.x;
     float g = fminf(gate[i], limit);
@@ -5510,17 +5579,19 @@ __global__ void q4_norm_pack(const float* out, const float* z, const float* norm
 // immediately after convolution. The last block prepares the independent gates.
 template<int Rows>
 __global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv, float* qkv,
-                              float* alpha, float* beta, const float* dt, const float* a, float eps, float* snap) {
+                              float* alpha, float* beta, const float* dt, const float* a, float eps,
+                              float* snap, size_t stride, unsigned parents, const long long* live_parents) {
     if (blockIdx.x == 64) {
-        int i = threadIdx.x;
-        if (i < Rows * 32) {
+        for (int i = threadIdx.x; i < Rows * 32; i += blockDim.x) {
             float g = alpha[i] + dt[i % 32];
             alpha[i] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[i % 32]);
             beta[i] = sigmoid(beta[i]);
         }
         return;
     }
-    conv4_silu_body(proj, past, conv, qkv, 8192, Rows, snap, 0, snap ? 1u : 0u);
+    conv4_silu_body(proj, past, conv, qkv, 8192, Rows, snap, stride,
+                      snap ? ((1u << (Rows > 1 ? Rows - 1 : 1)) - 1) : 0u,
+                      live_parents ? unsigned(*live_parents) : parents);
     if (blockIdx.x >= 32) return;
     __shared__ float part[8];
     for (int r = 0; r < Rows; ++r) {
@@ -5534,10 +5605,21 @@ __global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv,
 // more SMs. Keep the same per-column reduction and rollback arithmetic.
 template<int Rows>
 __global__ void q4_gdn_state(const float* qkv, const float* alpha, const float* beta, float* state,
-                             float* out, float* snap) {
-    gdn_state_reg_body<4>(qkv, alpha, beta, state, out, 128, 32, 16, Rows, snap, 0, snap ? 1u : 0u);
+                             float* out, float* snap, size_t stride, unsigned parents, const long long* live_parents) {
+    gdn_state_reg_body<4>(qkv, alpha, beta, state, out, 128, 32, 16, Rows, snap, stride,
+                      snap ? ((1u << (Rows > 1 ? Rows - 1 : 1)) - 1) : 0u,
+                      live_parents ? unsigned(*live_parents) : parents);
 }
 } // namespace
+
+void qwen4_stream_q8(float* residual, const float* scale, const float* add, const float* inject,
+                     float* norm, void* packed, int rows, void* stream) {
+    q4_stream_pack<<<4 * rows, 256, 0, cs(stream)>>>(residual, scale, add, inject, norm, packed);
+}
+
+void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream) {
+    q4_mix_pack<<<16 * rows, 128, 0, cs(stream)>>>(norm, gate, out, packed);
+}
 
 void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream) {
     q4_swiglu_pack<<<count / 128, 128, 0, cs(stream)>>>(gate, up, limit, packed);
@@ -5550,13 +5632,22 @@ void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count,
 void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* qkv,
                       float* alpha, float* beta, const float* dt, const float* a, float* state,
                       const float* z, const float* norm, float* out, int rows, float eps, void* stream,
-                      float* conv_snap, float* state_snap, void* packed) {
+                      float* conv_snap, float* state_snap, void* packed, size_t stride, unsigned parents,
+                      const long long* live_parents) {
     auto st = cs(stream);
     auto launch = [&]<int Rows>() {
-        q4_gdn_inputs<Rows><<<65, 128, 0, st>>>(proj, past, conv, qkv, alpha, beta, dt, a, eps, conv_snap);
-        q4_gdn_state<Rows><<<512, 256, 0, st>>>(qkv, alpha, beta, state, out, state_snap);
+        q4_gdn_inputs<Rows><<<65, 128, 0, st>>>(proj, past, conv, qkv, alpha, beta, dt, a, eps,
+                                                 conv_snap, stride, parents, live_parents);
+        q4_gdn_state<Rows><<<512, 256, 0, st>>>(qkv, alpha, beta, state, out, state_snap,
+                                                 stride, parents, live_parents);
     };
-    if (rows == 2) launch.template operator()<2>();
+    if (rows == 8) launch.template operator()<8>();
+    else if (rows == 7) launch.template operator()<7>();
+    else if (rows == 6) launch.template operator()<6>();
+    else if (rows == 5) launch.template operator()<5>();
+    else if (rows == 4) launch.template operator()<4>();
+    else if (rows == 3) launch.template operator()<3>();
+    else if (rows == 2) launch.template operator()<2>();
     else launch.template operator()<1>();
     if (packed) q4_norm_pack<<<rows * 32, 128, 0, st>>>(out, z, norm, eps, packed);
     else gdn_out_kernel<<<rows * 32, 128, 0, st>>>(out, z, norm, 128, eps, true);

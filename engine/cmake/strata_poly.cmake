@@ -73,8 +73,22 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME poly_q35_scratch_arena_test COMMAND poly_q35_scratch_arena_test)
   add_executable(poly_stream_stage_test src/poly/stage_copy_test.cpp)
   add_test(NAME poly_stream_stage_test COMMAND poly_stream_stage_test)
+  add_executable(poly_prompt_budget_test src/poly/prompt_budget_test.cpp)
+  add_test(NAME poly_prompt_budget_test COMMAND poly_prompt_budget_test)
+  add_executable(poly_dflash_tree_test src/poly/dflash_tree_test.cpp)
+  add_test(NAME poly_dflash_tree_test COMMAND poly_dflash_tree_test)
+  add_executable(poly_dflash_budget_test src/poly/dflash_budget_test.cpp)
+  add_test(NAME poly_dflash_budget_test COMMAND poly_dflash_budget_test)
+  add_executable(poly_dflash_window_test src/poly/dflash_window_test.cpp)
+  add_test(NAME poly_dflash_window_test COMMAND poly_dflash_window_test)
+  add_executable(poly_mtp_window_test src/poly/mtp_window_test.cpp)
+  add_test(NAME poly_mtp_window_test COMMAND poly_mtp_window_test)
+
   add_executable(poly_split_plan_test src/poly/split_plan_test.cpp)
   add_test(NAME poly_split_plan_test COMMAND poly_split_plan_test)
+  add_executable(poly_basinkv_host_test src/poly/basinkv_host_test.cpp src/poly/basinkv.cpp)
+  target_compile_definitions(poly_basinkv_host_test PRIVATE STRATA_BASINKV_HOST_ONLY=1)
+  add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
 endif()
 
 # Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
@@ -224,7 +238,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
                             src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
   if(NOT STRATA_ENABLE_HIP)
-    target_sources(strata-poly PRIVATE src/poly/qwen4.cpp src/poly/qwen4_ops.cu)
+    target_sources(strata-poly PRIVATE src/poly/qwen4.cpp src/poly/qwen4_ops.cu src/poly/basinkv.cpp src/poly/basinkv.cu)
+    target_compile_definitions(strata-poly PRIVATE STRATA_ARV_CUDA)
     target_compile_definitions(strata-poly PRIVATE STRATA_POLY_QWEN4)
     # The shared kernels retain the selected geometry. Only Poly's Qwen4
     # reader needs the 35B mixer and sparse attention alongside them.
@@ -235,6 +250,10 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                             src/kernels/cuda/qwen4_qsa_decode_attn.cu
                                             src/kernels/cuda/qwen4_qsa_prompt_attn.cu)
     endif()
+    add_executable(poly_qwen4_mix_test EXCLUDE_FROM_ALL src/poly/qwen4_mix_test.cpp src/poly/qwen4_ops.cu src/poly/kernels.cu)
+    target_include_directories(poly_qwen4_mix_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(poly_qwen4_mix_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+                          ${_strata_gpu_blas_target} CUDA::cudart CUDA::cuda_driver Threads::Threads)
     if(STRATA_GEOMETRY STREQUAL "q4_lite")
       add_executable(poly_qwen4_cells_test EXCLUDE_FROM_ALL src/poly/qwen4_cells_test.cpp src/poly/qwen4_ops.cu)
       target_include_directories(poly_qwen4_cells_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
@@ -534,6 +553,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(poly_kv_q8_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                                   Threads::Threads)
     add_test(NAME poly_kv_q8_test COMMAND poly_kv_q8_test)
+    # BasinKV GPU suite: Quest INT8 outward rounding + scoring parity, SphereIndex INT4 WHT parity,
+    # Radix Top-K + successor co-fetch + LRS eviction bijection, short-context bit-identicality,
+    # INT8/WHT-INT4 UVA & non-UVA gather, CUDA graph replay across block boundaries, truncate & export/import.
+    add_executable(poly_basinkv_test src/poly/basinkv_test.cu src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/kernels.cu)
+    target_include_directories(poly_basinkv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                         ${_strata_gpu_include_directories})
+    target_link_libraries(poly_basinkv_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+                                                    Threads::Threads)
+    add_test(NAME poly_basinkv_test COMMAND poly_basinkv_test)
+    set_tests_properties(poly_basinkv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # --kv int8/int8k's kernels (store_int8 / attend_int8) against ggml's own quantizer and against attend() over the
   # same numbers in fp16.  The reference is ggml-cpu's quantize_row_q8_0_ref, hence the ggml links; under HIP the

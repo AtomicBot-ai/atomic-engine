@@ -1,5 +1,18 @@
 #pragma once
+#include <cstddef>
+#include <cstdint>
 namespace strata::poly {
+// The backup contains the previous four raw keys followed by the proposed rows.
+// A completed pool has its own absolute slot. Only the open group can wrap.
+template<class Copy>
+inline void q4_restore_open(int tail, int width, int keep, Copy copy) {
+    if (!tail || tail + width - keep <= 4) return;
+    const int fresh = keep < tail ? keep : tail;
+    const int old = tail - fresh;
+    if (old) copy(0, 0, old);
+    if (fresh) copy(old, 4 + keep - fresh, fresh);
+}
+
 // Operation numbers are the dispatch ABI shared with qwen4.metal.
 enum class Q4Op : int {
     StreamNorm = 0,
@@ -25,6 +38,7 @@ enum class Q4Op : int {
     ExpertDown = 20,
     HcNorm = 21,
     DenseK = 22,
+    DfPack = 23, DfConv, DfRope, DfStore, DfScores, DfValues, DfSilu, DfTop, DfSelect,
 };
 struct Q4Args {
 #ifdef STRATA_GPU_METAL
@@ -74,6 +88,7 @@ inline void q4_dispatch(void* stream, unsigned groups, Args a, const char* name,
 }
 
 inline void q4_run(void* stream, unsigned groups, Q4Args a) {
+    if (a.op >= Q4Op::DfPack) return q4_dispatch(stream,groups,a,"q4_df",256);
     const char* name = "q4_op";
     switch (a.op) {
     case Q4Op::DenseK: {
@@ -139,11 +154,29 @@ void q4_run(void* stream, unsigned groups, Q4Args a);
 void q4_combine(void* stream, const float* experts, const float* weights, const float* shared,
                 const float* gate, const float* inject, float* residual, int n);
 void q4_pages(void* stream, int* pages, int n);
+void q4_tree_parent(void* stream, float* past, const float* snap, size_t stride, int count,
+                    const long long* at, int row);
+void q4_tree_select(void* stream, const long long* at, const float* index, const float* norm,
+                    const float* raw, const float* query, const float* k, const float* v,
+                    int width, float theta, float eps, float* branches, uint16_t* keys, uint16_t* vals,
+                    float* scores, int stride, int* ids, int* steps, int* owner, int n);
+void q4_live_index(void* stream, const float* raw, const float* norm, float* index,
+                   const long long* live, int n, float theta, float eps);
+void q4_live_score(void* stream, float* query, float* index, float* scores,
+                   const long long* live, int n, int pools);
+void q4_index_append(void* stream, const float* raw, const float* norm, float* index,
+                     int pos, int n, float theta, float eps);
+void q4_index_score_grouped(void* stream, const float* query, const float* index, float* scores,
+                            int pos, int n, int pools);
+void q4_index_score(void* stream, float* query, float* index, float* scores, int pos, int n, int pools);
 void q4_cells(void* stream, const float* scores, int stride, const long long* live, int pos, int n,
-              int* ids, int* steps);
+              int* ids, int* steps, bool complete = false);
+void q4_prefill_g8(void* stream, const float* q, const void* keys, const void* vals,
+                   const int* ids, const int* steps, float* out, int n);
+void q4_mark_selected(void* stream, const int* ids, const int* steps, int n, int* rows);
 struct Q4PairPlan {
-    unsigned long long ptr[16];
-    int count, start[17], dst[16], token[16];
+    unsigned long long ptr[64];
+    int count, start[65], dst[64], token[64];
 };
 void q4_plan_pair(void* stream, Q4PairPlan* plan, const void* const* slots, const int* ids, int entries);
 #endif

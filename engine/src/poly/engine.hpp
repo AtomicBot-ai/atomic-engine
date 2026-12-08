@@ -14,6 +14,7 @@
 // memory, and the next one goes on from them.
 #pragma once
 
+#include "dflash_tree.hpp"
 #include "cpu_experts.hpp"
 #include "host_budget.hpp"
 #include "strata/poly/kernels.hpp"
@@ -71,6 +72,8 @@ struct Options {
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size
+    bool auto_adaptive_vram = false;  ///< CLI may enable lending once VMM and expert placement are known
+    bool adaptive_vram = false;  ///< let reclaimable experts borrow spare VRAM between prompts
     bool vram_pool = false;       ///< one pool of VRAM claimed at load, kept for the whole run: the expert cache and the
                                   ///< attention caches trade pieces of it and nothing is given back to the card; the
                                   ///< reserve above is then the margin left outside it (needs VMM)
@@ -120,6 +123,9 @@ struct Options {
     bool graphs = true;           ///< a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
+    bool basinkv = false;
+    int basin_resident = 2048, basin_cap = 8;
+    std::string basin_index = "quest", basin_quant = "int8";
     int kv_resident = 0;          ///< attention-cache cells kept resident in VRAM (--kv-resident N); 0 = all of them (default)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
 #if defined(STRATA_GPU_METAL)
@@ -131,6 +137,9 @@ struct Options {
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
     std::string ple_io = "auto";
     bool qwen4_mtp = false;
+    bool qwen4_probe = false;
+    bool qwen4_tree = false;
+    std::string qwen4_dflash;
     bool qwen4_cuda_fast = false;
     bool cli_kernel_defaults = false; // Only the single-model executable may set process-wide kernel flags.
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
@@ -278,6 +287,8 @@ public:
     /// The engine of the architecture the model file names, loaded.  Throws std::runtime_error, as do eval and
     /// the other calls that touch the device.
     static std::unique_ptr<Engine> open(const Options& o);
+    static std::unique_ptr<Engine> open(const Options& o, bool auto_basin);
+    bool basinkv_enabled() const { return opt_.basinkv; }
     void load(const Options& o);
 
     int n_vocab() const { return n_vocab_; }
@@ -313,6 +324,8 @@ public:
 
     /// Forget the sequence.
     void reset();
+    // A resumed text request may follow speculative device writes beyond pos_.
+    virtual void begin_request() {}
     /// STRATA_FREEZE_EXPERTS: lift the freeze for the caller's own cache change (the serve VRAM
     /// resize); refreeze_experts() puts it back, and the resized cache is what every request reads.
     void unfreeze_experts();
@@ -380,6 +393,8 @@ public:
     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
     /// What a kept token computed is what eval() would have computed for it.
     int max_window() const { return opt_.window; }
+    /// Safe width at the current position, including the known token.
+    int verification_limit() const;
     void window(const int32_t* tokens, int t);
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
@@ -409,6 +424,15 @@ public:
     /// call, and the calls after it return them, whatever guess they are given.  It does so only while the card holds
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
+    // A one-shot text request can discard draft rows that expire before decode.
+    void dflash_prompt_end(int64_t end) { df_prompt_end_ = end; }
+    virtual bool native_dflash() const { return false; }
+    virtual bool dflash_tree(DFlashTree&, int, class DFlashBudget&, const int32_t*, int) { return false; }
+    virtual void keep_tree(int) { throw std::logic_error("no active DFlash2 tree"); }
+    virtual const float* dflash_confidence() const { return nullptr; }
+    virtual void dflash_propose(int,int,int32_t*) { throw std::logic_error("DFlash2 unavailable"); }
+    virtual void dflash_commit(int) { throw std::logic_error("DFlash2 unavailable"); }
+    virtual class Qwen4Taps* probe_taps() { return nullptr; }
     bool qwen4_mtp_enabled() const { return opt_.qwen4_mtp; }
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
     /// Single-proposal families that can keep greedy verification on the GPU.
@@ -582,6 +606,9 @@ protected:
     virtual int streams() const = 0;
     /// Clear any per-call state before run(), step(), or read_groups() starts (or unwinds).
     virtual void reset_call() {}
+    virtual void begin_decode() {}
+    virtual void reset_archive() {}
+    virtual void finish_placement() {}
     virtual void begin_eval();
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).
     virtual void layer_head(Layer& L, int il, int n) = 0;
@@ -866,8 +893,8 @@ protected:
                   bool defer_cur = false, const void* const* resident = nullptr);
     virtual bool paired_products(const Layer&, int, int, const void* const*) { return false; }
     void card_products(const Layer&, int, int, const void* const*);
-    virtual bool joined_draft(const int32_t*) { return false; }
-    void replay_resident_draft(const std::function<void()>& work, int rows = 1);
+    virtual bool joined_draft(const int32_t*, int) { return false; }
+    void replay_resident_draft(const std::function<void()>& work, int rows, bool chained);
     /// Whether n tokens take layer L's routed experts as a prompt batch, through MMQ (moe_rows()), and not a few at
     /// a time (moe()).
     bool batched(const Layer& L, int n) const;
@@ -893,6 +920,7 @@ protected:
     // step_cap_ are held, the least recently launched dropped first (trim_step_graphs()), and a recording the card has
     // no memory for runs unrecorded (record_step()).  The other families' step() records as before.
     bool step_replay(std::map<std::vector<int>, void*>& in, const std::vector<int>& key, const std::function<void()>& work);
+    void replay_dflash(int rows, const std::function<void()>& work);
     void* record_step(const std::function<void()>& work);
     void trim_step_graphs(size_t keep, bool all);
     void moe_rows(Layer& L, int il, int n);
@@ -922,7 +950,7 @@ protected:
     const uint8_t* ahead_of(int il, int e, unsigned& read);
     bool up_busy() const;   ///< up_ has uploads ahead still to copy (up_last_)
     void mind_memory();
-    void follow(int written);
+    void follow(int written, int prompt_layer = -1);
     void follow_loop();
     void embed(int32_t token, float* dst) const;
     void dbg(const char* name, int il, const float* dev, int n);
@@ -977,6 +1005,7 @@ protected:
     size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses) const;
     VramBudgetConfig vram_budget_config() const;
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
+    bool reclaim_for_prompt(size_t bytes, size_t* returned = nullptr);
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
     void shrink_cache(size_t bytes);
     int grow_cache(size_t bytes, bool later = false);
@@ -1040,6 +1069,7 @@ protected:
 #endif
 
     Options opt_;
+    int64_t dflash_read_end_ = 0; // absolute end during a layer-major prompt read
     std::unique_ptr<Shards> gg_;
     std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
     const Shards* block_ = nullptr;   ///< the file the draft block is in: gg_ or dg_
@@ -1166,6 +1196,7 @@ protected:
     int n_ff_ = 0;            ///< a dense FFN's width, in the architectures that have one
     int n_expert_ = 0, n_used_ = 0, n_ff_exp_ = 0, n_ff_shexp_ = 0, n_moe_ = 0;
     bool adaptive_prompt_ = false;
+    bool horizon_auto_ = false;
     int prompt_boundary_ = 0;   ///< split a call where the attention kernel changes
     size_t prompt_kv_growth(int64_t end) const;
     int rows_ = 1;            ///< tokens the scratch is sized for
@@ -1325,6 +1356,9 @@ protected:
     void draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out);
     std::vector<int> step_seqs_, step_rows_;   ///< the sequences of the step, and how many rows each had
     std::vector<int32_t> step_tok_;            ///< each sequence's token and guess, two places a sequence
+    unsigned tree_shape_ = 0; // Packed parent indices, with bit 24 marking a tree.
+    int64_t df_prompt_end_ = 0;
+    bool df_open_groups_ = false; // Device QSA can restore a partially overwritten raw group.
     int win_ = 0;                ///< the tokens of the window that keep() has not settled yet
     // A window with experts on the CPU goes through the layers whole, or in two halves one behind the other
     // (run()).  Which takes less time depends on the card, on the CPU and on how many of the experts the cache

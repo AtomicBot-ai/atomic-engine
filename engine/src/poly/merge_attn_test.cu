@@ -108,9 +108,56 @@ int check_edges(const Buffers& b) {
     return kept && taken ? 0 : 1;
 }
 
+// A causal D256 piece must publish its maximum and denominator even when the
+// flash kernel could otherwise handle its shape. Use exactly representable
+// logits 0 and 1 on opposite sides of the 4096-row staging boundary.
+int check_d256(int heads) {
+    constexpr int dim = 256, prefix = 4096, n = 33;
+    const size_t count = size_t(n) * heads, vals = count * dim;
+    std::vector<float> q(vals);
+    for (size_t i = 0; i < count; ++i) q[i * dim] = 16.f;
+    std::vector<uint16_t> k((prefix + n) * dim), v(k.size(), __half_as_ushort(__float2half(1.f)));
+    for (int i = prefix; i < prefix + n; ++i) {
+        k[i * dim] = __half_as_ushort(__float2half(1.f));
+        std::fill_n(v.begin() + i * dim, dim, __half_as_ushort(__float2half(3.f)));
+    }
+    Buffers b{};
+    b.q = upload(q), b.k = upload(k), b.v = upload(v);
+    b.score_n = count * prefix;
+    cudaMalloc(&b.score, b.score_n * sizeof(float));
+    cudaMalloc(&b.work, (vals + vals / 2 + 1 + 3 * count) * sizeof(float));
+    for (float** p : {&b.out, &b.piece}) cudaMalloc(p, vals * sizeof(float));
+    for (float** p : {&b.ml, &b.pml}) cudaMalloc(p, 2 * count * sizeof(float));
+    cudaMemset(b.pml, 0xff, 2 * count * sizeof(float));  // NaNs expose an unwritten pair.
+    b.blas = blas_create(nullptr);
+    attend_batch(b.blas, b.q, b.k, b.v, prefix - n, n, b.score, b.score_n, b.work, b.out, dim, heads, 1,
+                 1.f / 16, nullptr, 0, 0, true, {}, {}, nullptr, nullptr, 0, nullptr, b.ml);
+    attend_batch(b.blas, b.q, b.k + prefix * dim, b.v + prefix * dim, 0, n, b.score, b.score_n, b.work, b.piece,
+                 dim, heads, 1, 1.f / 16, nullptr, 0, 0, false, {}, {}, nullptr, nullptr, 0, nullptr, b.pml);
+    const auto piece = download(b.pml, 2 * count);
+    merge_attn_piece(b.out, b.ml, b.piece, b.pml, n, heads, dim, nullptr);
+    const auto output = download(b.out, vals), merged = download(b.ml, 2 * count);
+    bool ok = cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess;
+    for (size_t i = 0; i < count; ++i) {
+        const double rows = 1 + i / heads;
+        const double sum = prefix * std::exp(-1.0) + rows;
+        const double expected = 1.0 + 2.0 * rows / sum;
+        ok = ok && piece[2 * i] == 1 && piece[2 * i + 1] == rows && merged[2 * i] == 1 &&
+             std::fabs(merged[2 * i + 1] - sum) < 1e-3;
+        for (int j = 0; j < dim; ++j) ok = ok && std::fabs(output[i * dim + j] - expected) < 1e-5;
+    }
+    blas_destroy(b.blas);
+    cudaFree(b.q), cudaFree(b.k), cudaFree(b.v), cudaFree(b.score), cudaFree(b.work);
+    cudaFree(b.out), cudaFree(b.piece), cudaFree(b.ml), cudaFree(b.pml);
+    std::printf("%s D256 group %d causal statistics and merged output\n", ok ? "ok" : "FAIL", heads);
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const int d256 = check_d256(8) + check_d256(16);
+    if (argc == 2 && std::strcmp(argv[1], "--d256") == 0) return d256;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> q(size_t(kTokens) * kHeads * kDim);
@@ -127,7 +174,7 @@ int main() {
     for (float** p : {&b.out, &b.piece}) cudaMalloc(p, vals * sizeof(float));
     for (float** p : {&b.ml, &b.pml}) cudaMalloc(p, pairs * sizeof(float));
     b.blas = blas_create(nullptr);
-    int bad = 0;
+    int bad = d256;
     // attend()'s kernels sum in floats: the pieces are the one call's result to rounding.  attend_batch() gives the
     // softmax's weights as halves, each piece against its own largest score, so its pieces part from the one call in
     // the fourth or fifth digit.

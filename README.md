@@ -6,7 +6,7 @@ Atomic Engine is an open-source inference engine by [AtomicBot](https://github.c
 
 Instead of requiring the entire model to fit on the GPU, Atomic Engine makes use of GPU memory, system RAM and SSD-backed weights. The goal is not just to load a large model, but to keep it responsive during real workloads, including long prompts and multi-turn conversations.
 
-[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Models](#which-model-should-i-pick) · [Architecture](#how-does-it-work) · [Documentation](#documentation) · [Acknowledgments](#acknowledgments)
+[Quick start](#quick-start) · [DFlash2](#qwen4-dflash2) · [Benchmarks](#benchmarks) · [Models](#which-model-should-i-pick) · [Architecture](#how-does-it-work) · [Documentation](#documentation) · [Acknowledgments](#acknowledgments)
 
 ## What Atomic Engine focuses on
 
@@ -60,6 +60,59 @@ Put the downloaded GGUF in your `Models` directory under your home folder, or ch
 ```
 
 The CUDA worker detects the embedded MTP draft when available, chooses prompt batch sizes and adapts expert placement to memory pressure. Leave the expert RAM budget on Auto to start. Add `--no-draft` to disable MTP. See [CUDA settings](docs/QWEN4_POLY.md#automatic-cuda-settings) for manual controls.
+
+**Automatic CUDA settings.** On compatible single-GPU Qwen4 text runs, both the native worker and new CUDA setup configurations use [BasinKV](docs/BASINKV_QSA.md). It stores the older context in INT8, uses QSA to select relevant history and uses Horizon for prompt processing. On supported CUDA VMM systems, adaptive VRAM lets experts use spare memory between prompt batches. Keep the memory reserve for other GPU work.
+
+With the embedded MTP weights and device verification available, the worker chooses a window of up to four positions, looks for repeats of at least eight tokens and scores the first 131072 vocabulary entries for proposals. Look for `BasinKV MTP window=auto max=4 lookup=8 draft-vocab=131072` on stderr. The target checks proposals against its full vocabulary. No second download is needed for MTP.
+
+Existing launch scripts keep explicit flags. Remove saved `--kv fp16`, `--window 2` and `--lookup 0` to allow automatic selection. To reproduce the earlier native KV configuration, use `--no-basinkv --kv fp16 --window 2 --lookup 0 --draft-vocab 0`. Use `--no-adaptive-vram` to disable borrowing. Changing attention or verification width can change the generated text.
+
+<a id="qwen4-dflash2"></a>
+
+### Qwen4 with DFlash2
+
+Use DFlash2 for a single greedy text request. For the HTTP server, conversations, images or sampling, leave DFlash2 off. MTP is the default CUDA choice when available. Compare both on your own prompts, since a longer draft helps only when enough consecutive tokens match.
+
+1. Build the CUDA worker above. Use a build from this revision or newer. Check that `strata-poly --help` lists `--qwen4-dflash2`.
+2. Keep the main [Qwen4 GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF) and download the separate [Gufo Q4_K_M DFlash2 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf) (about 240 MB). Put both in `~/Models`. The example uses Q4 Compact. For a split target, point to the first shard and keep the others beside it.
+3. For plain text, install `regex` in your Python 3.10+ environment with `python -m pip install regex`. The helper reads the tokenizer from the main GGUF, formats one turn with reasoning off and decodes the answer. Inference runs in the native worker.
+
+**Linux**
+
+```sh
+worker=./build/qwen4-cuda/strata-poly
+model="$HOME/Models/Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf"
+draft="$HOME/Models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+prompt="Write a Python duration parser for inputs like 2h30m. Include two tests."
+
+python tools/qwen4_prompt.py "$worker" "$model" "$prompt" --max-context 8192 --max-new 256 --qwen4-dflash2 "$draft"
+python tools/qwen4_prompt.py "$worker" "$model" "$prompt" --max-context 8192 --max-new 256 --qwen4-mtp
+```
+
+**Windows (PowerShell)**
+
+```powershell
+$worker = ".\build\qwen4-cuda\strata-poly.exe"
+$model = "$HOME\Models\Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf"
+$draft = "$HOME\Models\Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+$promptText = "Write a Python duration parser for inputs like 2h30m. Include two tests."
+
+python tools/qwen4_prompt.py $worker $model $promptText --max-context 8192 --max-new 256 --qwen4-dflash2 $draft
+python tools/qwen4_prompt.py $worker $model $promptText --max-context 8192 --max-new 256 --qwen4-mtp
+```
+
+**Native token IDs.** If your application already formats Qwen4 input, save comma-separated token IDs in `prompt.ids`. The worker writes generated IDs to stdout and timing to stderr.
+
+```sh
+"$worker" --model "$model" --tokens @prompt.ids --max-context 8192 --max-new 256 --qwen4-dflash2 "$draft"
+```
+
+**Check the mode.** On CUDA with device BasinKV QSA, expect `DFlash2 window=adaptive max=8 lookup=8 draft-vocab=131072`. DFlash2 replaces embedded MTP for this request. Do not combine the two flags. Allow room in `--max-context` for both input and output.
+
+* Omitting `--window` selects the adaptive policy. On device QSA this is `--window auto8` (also `--auto8`). Eight includes the known token and up to seven guesses. The worker adjusts how many to propose and verify using recent matches and measured costs.
+* With native KV or Metal the automatic limit is four. Small prompt batches can lower the limit further. On Apple Silicon use the Metal executable built below and omit CUDA flags. Explicit `auto8` requires CUDA device QSA and room for eight rows.
+* Use `--window auto4` for a smaller adaptive window, or `--window 4` for the previous fixed setting. Wider verification needs more memory. Branching stays opt-in.
+* Use `--lookup 0` to disable copying repeated passages or `--draft-vocab 0` to score all proposal tokens. The target still verifies copied tokens. See [DFlash2 controls and limitations](docs/QWEN4_DFLASH2_TAPS.md#native-greedy-decoding).
 
 ### Qwen4 on Metal with MTP
 

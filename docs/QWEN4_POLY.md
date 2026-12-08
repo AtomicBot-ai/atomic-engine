@@ -28,6 +28,12 @@ multiple GPUs are outside this port.
 
 ## Automatic CUDA settings
 
+Compatible Qwen4 text runs now use [BasinKV QSA and Horizon](BASINKV_QSA.md)
+automatically. Device MTP adapts up to four positions. The optional
+[one-shot DFlash2 worker](../README.md#qwen4-dflash2) adapts up to eight.
+For older native KV measurements below, pass `--no-basinkv` and the
+documented window, lookup and vocabulary settings.
+
 The default CUDA build of `strata-poly` includes a Qwen4 35B stream mixer and
 sparse attention reader. Other models keep their existing kernels. A build
 configured with `STRATA_GEOMETRY=q4_lite` already has both kernels and reuses them.

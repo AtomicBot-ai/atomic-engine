@@ -31,6 +31,18 @@ class Qwen4Poly(unittest.TestCase):
         args = setup.qwen4_poly_args(choice, "auto")
         self.assertEqual(args, ["--kv", "fp16", "--lookup", "0", "--ple-io", "auto"])
 
+    def test_cuda_leaves_archive_choice_to_worker(self):
+        for mtp in (None, True, False):
+            args = setup.qwen4_poly_args(mtp, "auto", cuda=True)
+            self.assertNotIn("--kv", args)
+            self.assertEqual("--qwen4-mtp" in args, mtp is True)
+            self.assertNotIn("--lookup", args)
+            self.assertNotIn("--draft-vocab", args)
+            if mtp is False:
+                self.assertEqual(args[args.index("--window") + 1], "1")
+            else:
+                self.assertNotIn("--window", args)
+
     def test_manual_and_saved_choices(self):
         self.assertIs(setup.qwen4_poly_draft(False, None, cuda=True), False)
         self.assertIs(setup.qwen4_poly_draft(False, "off", cuda=True), False)

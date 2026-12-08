@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 #include "device_pick.hpp"
+#include "prompt_budget.hpp"
 #include "stage_copy.hpp"
 
 #include "deepseek4.hpp"
@@ -1368,6 +1369,15 @@ VramBudgetConfig Engine::vram_budget_config() const {
     cfg.reserve_bytes = (uint64_t) std::max(shrink_reserve_mib + rec_room_mib_, 0) << 20;
     cfg.grow_reserve_bytes = (uint64_t) std::max(full_reserve_mib + rec_room_mib_, 0) << 20;
     cfg.wddm_floor_bytes = kDefaultWddmVramFloorBytes;
+    if (opt_.adaptive_vram) {
+        uint64_t floor = uint64_t(256) << 20;
+#ifdef _WIN32
+        floor = cfg.wddm_floor_bytes;
+#endif
+        cfg.reserve_bytes = adaptive_vram_floor(uint64_t(full_reserve_mib) << 20,
+                                                uint64_t(rec_room_mib_) << 20, floor);
+        cfg.grow_reserve_bytes = std::max(cfg.grow_reserve_bytes, cfg.reserve_bytes);
+    }
     cfg.arena_hysteresis_bytes = kArenaPiece;
     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
 #ifdef _WIN32
@@ -1527,6 +1537,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         }
     }
     if (!dec.can_cover_need) {
+        if (opt_.adaptive_vram) return false;
         const uint64_t hard_floor = std::min<uint64_t>(dec.effective_margin_bytes, uint64_t(256) << 20);
         if (snap.dxgi_valid &&
             vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(hard_floor, more)) >
@@ -2714,9 +2725,22 @@ void Engine::load_moe(int il, bool shared) {
 
 // The engine for a model file: its general.architecture says which.
 std::unique_ptr<Engine> Engine::open(const Options& o) {
+    return open(o, false);
+}
+
+std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     const Shards file(o.model);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
+    if (o.basinkv) {
+#ifndef STRATA_ARV_CUDA
+        throw std::runtime_error("--basinkv requires the CUDA research executable");
+#else
+        if (name != "qwen4exp" || (o.graphs && o.basin_index != "qsa") || (o.draft && o.basin_index != "qsa") || o.batch || o.kv_resident ||
+            (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
+            throw std::runtime_error("--basinkv needs single-sequence Qwen4, default KV and either --no-draft or QSA");
+#endif
+    }
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
 #ifdef STRATA_GPU_METAL
@@ -2772,6 +2796,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
             throw std::runtime_error("--qwen4-metal-fast requires balanced memory, Metal optimizations and live resizing");
     }
 #endif
+    if (o.adaptive_vram && (name != "qwen4exp" || !o.layer_split.empty() || o.vram_pool || o.batch))
+        throw std::invalid_argument("--adaptive-vram requires single-GPU Qwen4 BasinKV without pooling or batching");
     if (o.qwen4_cuda_fast && (name != "qwen4exp" || o.freeze_experts || !o.gpu_experts))
         throw std::runtime_error("--qwen4-cuda-fast requires Qwen4 and live GPU expert placement");
     const auto make = [&]() -> std::unique_ptr<Engine> {
@@ -2833,6 +2859,13 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
 #if defined(STRATA_POLY_QWEN4) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         if (name == "qwen4exp") {
             Options configured = o;
+#ifdef STRATA_ARV_CUDA
+            if (auto_basin) {
+                configured.basinkv = true;
+                configured.basin_index = "qsa";
+                std::fprintf(stderr, "Qwen4 CUDA: automatic BasinKV INT8/QSA (--no-basinkv for native KV)\n");
+            }
+#endif
             engine->qwen4_auto_cuda_ = Qwen4::cuda_defaults(file, configured);
             engine->load(configured);
             return engine;
@@ -3046,6 +3079,8 @@ void Engine::fill_expert_cache() {
 #endif
                    default_reserve_mib(total_b, ram_tight_);
     size_t reserve = size_t(reserve_mib_) << 20;
+    // Initial placement must respect the same platform floor as later cache growth.
+    if (opt_.adaptive_vram) reserve = size_t(vram_budget_config().grow_reserve_bytes);
     // The first time the pool claims what the card has but the margin (the reserve), for the whole run, and no more
     // than the model can use (below, where the experts' bytes are known): from then on the cache and the rows share it.
     // A later call (resize_cache()) divides what the pool holds again.
@@ -3617,11 +3652,26 @@ bool Engine::mind_card_vram() {
     return false;
 }
 
-// A read of several calls copies each layer's experts that are not cached through the staging buffer, a round
-// at a time, and again for each call: at 1 GiB, a layer of GLM 5.3 Flash Q2_K (about 2.4 GiB) went through in
-// three rounds a call.  For the read the buffer grows to stage_wide_, which holds the layer, with VRAM the
-// expert cache gives up (its least used experts) when the card has not that much free; narrow_stage() gives it
-// back.  VRAM the card does not give leaves the buffer as it was.
+// A prompt can take back its loan even if the desktop budget changed
+// since decode. Recheck after eviction before committing another mapping.
+bool Engine::reclaim_for_prompt(size_t bytes, size_t* returned) {
+    const auto cfg = vram_budget_config();
+    auto need = evaluate_vram_budget(cfg, query_vram_snapshot(bytes, true));
+    if (!need.can_cover_need && exp_) {
+        const size_t had = arena_.mapped;
+        shrink_cache((size_t) need.shrink_target_bytes);
+        if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "Adaptive VRAM: prompt=%zu reclaimed=%zu bytes\n",
+                         bytes, had - std::min(had, arena_.mapped));
+        if (returned && arena_.mapped < had) {
+            held_is_budget();
+            *returned += had - arena_.mapped;
+        }
+        need = evaluate_vram_budget(cfg, query_vram_snapshot(bytes, true));
+    }
+    return need.can_cover_need;
+}
+
 // A call of kStageRows rows or more needs the buffers lend_prompt() gave the expert cache: it takes the VRAM back,
 // the cache's least used experts first, and maps them again.  The products' work memory (work_map_) is lent from
 // the start, so the first prompt takes it here.
@@ -3636,11 +3686,13 @@ void Engine::take_prompt() {
     const size_t mine = prompt_lent_ ? up_to(prompt_bytes_, grain) : 0;
     const size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
     size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (!opt_.adaptive_vram) ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     work_over_ = 0;
-    if (exp_ && free_b < want + quarter) {
+    if (opt_.adaptive_vram) {
+        if (!reclaim_for_prompt(want)) throw KvFull("adaptive VRAM: insufficient room for prompt buffers");
+    } else if (exp_ && free_b < want + quarter) {
         // shrink_cache() cuts whole pieces (kArenaPiece) from the cache's end, more than the need.  The part of that
         // excess the prompt's buffers alone would not have cut is the work memory's, and lend_prompt() gives it back
         // with the memory: Qwen3.6 UD-Q3_K_M at a prompt batch of 1,024 cut 242 MiB for a need of 184, where the
@@ -3688,16 +3740,23 @@ void Engine::lend_prompt() {
     grow_cache(bytes, true);
 }
 
+// A read of several calls copies each layer's experts that are not cached through the staging buffer, a round
+// at a time, and again for each call: at 1 GiB, a layer of GLM 5.3 Flash Q2_K (about 2.4 GiB) went through in
+// three rounds a call.  For the read the buffer grows to stage_wide_, which holds the layer, with VRAM the
+// expert cache gives up (its least used experts) when the card has not that much free; narrow_stage() gives it
+// back.  VRAM the card does not give leaves the buffer as it was.
 void Engine::widen_stage() {
     if (stage_lent_ || stage_wide_ <= stage_narrow_) return;
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
     ck(cudaStreamSynchronize(cs(st_)), "the expert staging buffer");
     const size_t want = up_to(stage_wide_ + 256 + kTail, pool_on_ ? pg_ : grain_) - stage_map_.mapped;
     size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (!opt_.adaptive_vram) ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     if (pool_on_) free_b = vpool_bytes();   // what the card has is the pool's
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
-    if (exp_ && free_b < want + quarter) {
+    if (opt_.adaptive_vram) {
+        if (!reclaim_for_prompt(want, &stage_cut_)) return;
+    } else if (exp_ && free_b < want + quarter) {
         const size_t had = arena_.mapped;
         shrink_cache(want + quarter - free_b);
         held_is_budget();
@@ -3853,6 +3912,18 @@ int Engine::grow_cache(size_t bytes, bool later) {
     if (!vmm_ || !exp_) return 0;
     // As shrink_cache(): a frozen answer's cache does not change under it.
     if (freeze_experts_) return 0;
+    // Prompt scratch, staging and grouped reads can all return memory.
+    // Bound every refill by the current budget, including ordinary growth.
+    if (opt_.adaptive_vram) {
+        const auto cfg = vram_budget_config();
+        const auto snap = query_vram_snapshot(0, true);
+        const size_t growth = prompt_kv_growth(std::min<int64_t>(opt_.max_context, pos_ + rows_));
+        const size_t requested = bytes;
+        bytes = (size_t) prompt_loan_bytes(snap, cfg.reserve_bytes, growth, requested, grain_);
+        if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "Adaptive VRAM: requested=%zu next_kv=%zu loan=%zu bytes\n", requested, growth, bytes);
+        if (!bytes) return 0;
+    }
     later = later && n_swap_ > 0;
     settle_swaps();
     ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
@@ -4062,9 +4133,9 @@ int Engine::swap_half() const { return kSwapHalf; }
 // slots.  Then, for written tokens, the experts used lately that the cache lacks start on their way, each to the
 // slot of the cached expert of its size that was used least (among equals, the one the profile ranks last).
 //
-// A prompt batch neither counts nor moves anything.  What a prompt routes to says no more about the answer than
-// the profile does, and moving the cache while the prompt was read cost 3% of the reading speed (measured).
-void Engine::follow(int written) {
+// Prompt batches normally leave placement alone. Native DFlash2 can opt
+// into trading within one finished prompt layer using its observed routes.
+void Engine::follow(int written, int prompt_layer) {
     {
         std::lock_guard<std::mutex> l(swap_m_);
         if (!swap_error_.empty()) throw std::runtime_error("expert upload: " + swap_error_);
@@ -4139,9 +4210,12 @@ void Engine::follow(int written) {
         }
         n_free += s.at.load() == Swap::kFree;
     }
-    if (written <= 0) return;
-    const float keep = std::exp2(-(float) written / (float) swap_half());
-    for (float& r : recent_) r *= keep;
+    // read() has already scored the completed layer for a prompt trade.
+    if (prompt_layer < 0) {
+        if (written <= 0) return;
+        const float keep = std::exp2(-(float) written / (float) swap_half());
+        for (float& r : recent_) r *= keep;
+    }
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
         s.from = -1;
         if (!pool_) return;
@@ -4205,6 +4279,7 @@ void Engine::follow(int written) {
         return a.recent != b.recent ? a.recent < b.recent : a.prior < b.prior;
     };
     for (int il = 0; il < (int) layers_.size(); ++il) {
+        if (prompt_layer >= 0 && il != prompt_layer) continue;
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
         Pick* in = in_.data() + (size_t) L.trade * most;
@@ -4479,6 +4554,12 @@ void Engine::load(const Options& o) {
                grain_ > 0;
     }
     pool_on_ = opt_.vram_pool && vmm_ && opt_.kv_grow;
+    // Resolve the CLI default only after probing VMM and applying placement overrides.
+    const bool can_lend = opt_.basinkv && vmm_ && !opt_.vram_pool && !split_ && !opt_.batch &&
+                          !freeze_experts_ && opt_.gpu_experts;
+    if (opt_.auto_adaptive_vram) opt_.adaptive_vram = can_lend;
+    if (opt_.adaptive_vram && !can_lend)
+        throw std::invalid_argument("--adaptive-vram requires single-GPU CUDA BasinKV with movable VMM experts and no --vram-pool");
     if (opt_.vram_pool && !pool_on_)
         std::fprintf(stderr, "strata-poly: --vram-pool needs VMM and growing attention caches: off\n");
     if (pool_on_) pg_ = up_to(size_t(2) << 20, grain_);
@@ -4586,6 +4667,13 @@ void Engine::load(const Options& o) {
                 cover(opt_.max_context);
             }
         }
+    }
+    finish_placement();
+    if (opt_.adaptive_vram) {
+        const auto cfg = vram_budget_config();
+        std::fprintf(stderr, "Adaptive VRAM: floor=%llu MiB growth target=%llu MiB batch=%d\n",
+                     (unsigned long long) (cfg.reserve_bytes >> 20),
+                     (unsigned long long) (cfg.grow_reserve_bytes >> 20), rows_);
     }
     const int threads = opt_.threads > 0 ? opt_.threads : default_threads();
     mind_memory();
@@ -4835,7 +4923,7 @@ void Engine::load(const Options& o) {
 #if defined(STRATA_POLY_QWEN4) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
             const char* replay = std::getenv("STRATA_POLY_QWEN4_POOL_REPLAY");
             pool_bells_ = (replay ? std::strcmp(replay, "1") == 0 : qwen4_auto_cuda_) &&
-                          opt_.qwen4_mtp && paired_bells() &&
+                          (opt_.qwen4_mtp || !opt_.qwen4_dflash.empty()) && paired_bells() &&
                           h_bell_ && !split_ && !ecard_ && !opt_.lock_experts && opt_.defer_rank < 0;
 #if defined(_WIN32)
             const char* trim = std::getenv("STRATA_POLY_QWEN4_TRIM");
@@ -5011,9 +5099,12 @@ void Engine::shared_scratch() {
     xn_ = fbuf(e);
     ao_ = fbuf(e);
     fo_ = fbuf(e);
-    g_ = fbuf(ff);   // a routed expert's gate and up rows come out of one launch, back to back
+    // Wide device verification routes up to eight experts for every row
+    // even when using the small decode scratch layout.
+    const size_t routed = !opt_.qwen4_dflash.empty() && opt_.window > 4 ? size_t(card_rows()) * n_ff_exp_ : 0;
+    g_ = fbuf(std::max(ff, 2 * routed)); // gate and up, back to back
     u_ = fbuf(ff);
-    h_ = fbuf(ff);
+    h_ = fbuf(std::max(ff, routed));
     d_ = fbuf((size_t) card_rows() * n_embd_);   // the routed experts of a few tokens, until they are added up
     rl_ = fbuf(n * n_expert_);
     logits_ = fbuf((size_t) n_vocab_);
@@ -5087,7 +5178,9 @@ void Engine::alloc() {
     }
     if (block_guess_) h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
     // window(): the state after tokens of it, for keep(), and every token's logits
-    snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
+    // DFlash stages one set of target taps for the entire window. A partial
+    // recurrent replay would overwrite its first rows, so save every prefix.
+    snap_places_ = snaps_spread() && opt_.qwen4_dflash.empty() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
     if (snap_places_ > 0)
         snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
     // step() with guesses: every sequence's state after its first row
@@ -5194,12 +5287,8 @@ void Engine::alloc() {
                                 mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(width, q_max),
                                 batch_floats * sizeof(float), work};
     };
-    // Price the same layouts we allocate below, before the expert cache claims the
-    // card. Prefer keeping every expert through KV growth. When even the
-    // smallest layout needs streaming, leave most space for the expert cache.
-    // On 8 GiB Ada the usual eighth cuts IQ2 to 256 rows at 32K. A sixth
-    // allows 512 while still charging the full reserve and future KV growth.
-    if (adaptive_prompt_ && rows_ > 64) {
+    // Price the actual layouts before the expert cache claims the remaining space.
+    if (adaptive_prompt_ && (horizon_auto_ || rows_ > 64)) {
         size_t free_b, total_b;
         ck(cudaMemGetInfo(&free_b, &total_b), "prompt budget");
         const int reserve = opt_.vram_reserve_mib >= 0 ? std::max(256, opt_.vram_reserve_mib)
@@ -5210,8 +5299,13 @@ void Engine::alloc() {
         size_t experts = 0;
         for (const Layer& l : layers_)
             if (l.moe) experts += (l.gu2() + l.d_bytes + kTail) * n_expert_;
-        int hybrid = 0;
-        for (;;) {
+        const int limit = rows_;
+        auto set_rows = [&](int n) {
+            rows_ = n;
+            read_rows_ = n < kStageRows ? n : std::max(n, (int) most / n * n);
+        };
+        auto price = [&](int n) {
+            set_rows(n);
             scratch_at_ = 0;
             buf_rows_ = rows_;
             shared_scratch();
@@ -5221,18 +5315,14 @@ void Engine::alloc() {
                 const auto w = products(rows_);
                 for (size_t b : layout(rows_, 0, w.floats * sizeof(float) + w.halves * 2)) bytes += b;
             }
-            if (experts + bytes <= available) break;
-            if (!hybrid && bytes <= available / (qwen4_auto_cuda_ ? 6 : 8)) hybrid = rows_;
-            if (rows_ <= 64) {
-                if (hybrid) rows_ = hybrid;
-                read_rows_ = std::max(rows_, (int) most / rows_ * rows_);
-                break;
-            }
-            int smaller = 64;
-            while (smaller * 2 < rows_) smaller *= 2;
-            rows_ = smaller;
-            read_rows_ = std::max(rows_, (int) most / rows_ * rows_);
-        }
+            return bytes;
+        };
+        const int chosen = plan_prompt_rows(limit, available, experts, qwen4_auto_cuda_ ? 6 : 8, horizon_auto_, price);
+        if (!chosen) throw std::runtime_error("Horizon scratch does not fit the VRAM budget even at the smallest batch");
+        set_rows(chosen);
+        if (horizon_auto_)
+            std::fprintf(stderr, "Horizon prompt batch=%d limit=%d scratch_budget_mib=%zu reserve_mib=%d\n",
+                         chosen, limit, available >> 20, reserve);
         scratch_at_ = 0;
     }
     const size_t n = (size_t) rows_;
@@ -5497,6 +5587,7 @@ void Engine::reset() {
     ck(cudaMemsetAsync(state_, 0, state_n_ * sizeof(float), cs(st_)), "reset");
     pos_ = 0;
     ahead_pos_ = -1;
+    reset_archive();
     if (next_) next_->reset();
 }
 
@@ -6292,7 +6383,7 @@ bool Engine::batched(const Layer& L, int n) const { return mmq_ && L.mmq && n >=
 // host and waited for the card at every layer.
 int Engine::card_rows() const {
     const int step_rows = (opt_.batch_mtp ? 2 : 1) * (opt_.batch + 1);
-    return std::max({kSumRows, (block_guess_ ? opt_.window : 1) * n_used_, step_rows * n_used_});
+    return std::max({kSumRows, ((block_guess_ || !opt_.qwen4_dflash.empty()) ? opt_.window : 1) * n_used_, step_rows * n_used_});
 }
 
 // The router's scores, and the copies of them and of the experts' input to the host.
@@ -7782,7 +7873,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #else
     if (opt_.metal_optimize && n <= 2 && metal_decode_experts(L, il, n, table)) return true;
 #endif
-    if (n > 2 || !paired_products(L, il, n, table)) card_products(L, il, n, table);
+    if (n > 8 || !paired_products(L, il, n, table)) card_products(L, il, n, table);
     if (sum_in_tail(L, n)) return true;
     if (moe_sum_later(n)) moe_left_ = true;
     else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
@@ -7831,7 +7922,10 @@ bool Engine::bell_on(int n) const {
     (void) n;
     return false;
 #else
-    return (n == 1 || (n == 2 && windowed_ && paired_bells()) || (ecard_ && n >= 1 && n <= kCpuRows)) &&
+    // A DFlash window fits the existing 32 routed slots (four rows of eight).
+    const bool wide = n > 2 && n <= 4 && !opt_.qwen4_dflash.empty() && n * n_used_ <= card_rows();
+    const bool verify = windowed_ && (n == 2 || wide) && paired_bells();
+    return (n == 1 || verify || (ecard_ && n >= 1 && n <= kCpuRows)) &&
            n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
            !card_far_ && (!pool_ || ecard_ || pool_bells_) && !split_ && !block_pass_ && !opt_.dump;
 #endif
@@ -9676,6 +9770,14 @@ bool Engine::step_replay(std::map<std::vector<int>, void*>& in, const std::vecto
     return true;
 }
 
+// Keep proposal graphs under the same memory pressure and invalidation
+// rules as target graphs. The three-element key is distinct from logits.
+void Engine::replay_dflash(int rows, const std::function<void()>& work) {
+    void*& graph = passes_[{0, -rows, 1}];
+    if (!graph) graph = record(work);
+    if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "DFlash2 proposal graph");
+}
+
 // record() for step_replay(), with the step recordings held to a count (step_cap_).  The count, not the VRAM they
 // seem to take: cudaGraphExecDestroy() gives the driver's memory back to no cudaMemGetInfo(), and the recordings
 // made after a drop take the memory it kept, so a fixed number held keeps the VRAM flat where a sum of what
@@ -9842,10 +9944,17 @@ void Engine::run(const int32_t* tokens, int n) {
         if (!made[key]) made[key] = record(work);
         if (made[key]) ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");   // null: run
     };
-    if (replay) {   // a pair a token: a window's tokens may go one by one, each from its own
+    // Linear graphs read position and turn. Tree graphs read the absolute
+    // ancestor depth and packed parent indices, even on a direct fallback.
+    if (replay || tree_shape_) {
         for (int t = 0; t < n; ++t) {
             h_at_[2 * t] = pos_ + t;
             h_at_[2 * t + 1] = turn(pos_ + t);
+            if (tree_shape_) {
+                const int parent = (tree_shape_ >> (3 * t)) & 7;
+                h_at_[2 * t] = t ? h_at_[2 * parent] + 1 : pos_;
+                h_at_[2 * t + 1] = tree_shape_;
+            }
         }
         copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
     }
@@ -9860,7 +9969,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // cannot share h_ids_, so only a whole window can reuse the card picks.
     const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !block_pass_ && !opt_.dump && !split_ &&
                             (windowed_ || (n == 1 && eval_wants_logits_));
-    const bool paired = n == 2 && paired_bells() && bell_on(n);
+    const bool paired = (n == 2 || (n > 2 && !opt_.qwen4_dflash.empty())) && paired_bells() && bell_on(n);
     const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_ && !paired;
     const bool like_alone = n > 1 && windowed_ && !halves && !paired && picks_like_alone();
     bool card_picks = false;   // the layer up() took last is routed on the card for moe()
@@ -10022,9 +10131,10 @@ void Engine::run(const int32_t* tokens, int n) {
     // They must also check that every routed layer can use the card path.
     if (!whole && card && replay && !block_pass_) whole = prepare_dynamic_pass(n);
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
-    if (block_pass_ && !whole) replay = false;
+    if ((block_pass_ || tree_shape_) && !whole) replay = false;
     if (whole) {
         std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : 1) : 0};
+        if (tree_shape_) key.push_back(-0x1000000); // Topology lives in at_, one graph per width.
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
         // Two recordings where the family asks for it: the card starts on the first few layers while this thread
         // still hands it the rest (a launch takes this thread about 0.1 us a kernel).
@@ -10928,12 +11038,15 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             tail();
         }
         if (want_logits) {
+            // The output graph can replay without calling output_rows on the host.
+            begin_decode();
             wait_decode("eval", n == 1 && !draft_);
         }
     }
     // behind the logits: the caller has them while the card does this
     if (draft_) draft_rows(tokens, ahead_pos_ == pos_ && tokens[0] == ahead_tok_ ? 1 : 0, n);
     pos_ += n;
+    if (!opt_.qwen4_dflash.empty()) dflash_commit(n);
     stats_.tokens += n;
 }
 
@@ -11251,6 +11364,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;
     const int64_t pos0 = pos_;
+    struct EndRead {
+        int64_t& end;
+        ~EndRead() { end = 0; }
+    } end_read{dflash_read_end_};
+    if (!opt_.qwen4_dflash.empty()) dflash_read_end_ = pos0 + n;
     const bool host = n_packs > 2;
     if (host) ensure_host_residual(all);
     const auto home = [&](int p) { return h_res_ + (size_t) packs_[(size_t) p].at * r_row; };
@@ -11290,6 +11408,18 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // at the layer, so the card goes on.  They go to pinned memory, at the card's speed, and to their states after
     // the read (stage_marks()).
     const std::vector<uint8_t*> staged = stage_marks(marks, n_marks);
+    const bool pinned = !pool_ && opt_.ram_experts_mib < 0 && !mirror_of_.empty() &&
+                        !card_far_ && !split_ && !all_cached();
+    const bool can_promote = native_dflash() && (pool_bells_ || pinned) && n_swap_ > 0 && !freeze_experts_ && !n_co;
+    const char* warm = can_promote ? std::getenv("STRATA_DF2_PROMPT_EXPERTS") : nullptr;
+    const bool promote = can_promote && (warm ? !std::strcmp(warm, "1") : pool_bells_);
+    if (can_promote && pos0 == 0)
+        std::fprintf(stderr, "DFlash2 prompt expert placement=%s%s\n", promote ? "on" : "off", pinned ? " (pinned)" : "");
+    // The pinned mirror has no pool counters. Snapshot cumulative picks after
+    // follow(0) drained previous device counts. Each read, including a retry,
+    // scores only its own rows and leaves the lifetime profile intact.
+    std::vector<int64_t> before;
+    if (promote && pinned) before = use_;
     shared_ahead_ = all >= opt_.stage_ahead;   // (co-reads of fewer tokens: one pack, its own experts)
     try {
         for (int k = 0; k < turns; ++k) {
@@ -11349,6 +11479,20 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                        "read");
                 if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
             }
+            // Only reuse slots in the finished layer. Its last GPU reader
+            // must finish before the upload stream can overwrite them.
+            if (promote && il < n_layer_ && layers_[il].moe && (pinned || prompt_rows_ > 0)) {
+                ck(cudaStreamSynchronize(cs(st_)), "prompt expert readers");
+                settle_swaps();
+                // Give the completed prompt two decode half-lives of weight.
+                // settle_swaps() collects any picks counted on the card.
+                const float scale = 2.f * swap_half() / (pinned ? n : prompt_rows_);
+                for (int e = 0; e < n_expert_; ++e) {
+                    const size_t i = (size_t) il * n_expert_ + e;
+                    recent_[i] = scale * (pinned ? (float) (use_[i] - before[i]) : prompt_use_[i]);
+                }
+                follow(0, il);
+            }
         }
         if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
         ck(cudaStreamSynchronize(cs(st_)), "read");
@@ -11387,6 +11531,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
     }
     pos_ = pos0 + n;
+    if (dflash_read_end_) dflash_commit(n);
     stats_.tokens += n;
     return true;
 }
@@ -11506,10 +11651,12 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     ck(cudaStreamSynchronize(cs(st_)), "a read's rows");
     const size_t want = up_to(bytes, pool_on_ ? pg_ : grain_) - carry_map_.mapped;
     size_t free_b = 0, total_b = 0;
-    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (!opt_.adaptive_vram) ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
-    if (exp_ && free_b < want + quarter) {
+    if (opt_.adaptive_vram) {
+        if (!reclaim_for_prompt(want, &carry_cut_)) return nullptr;
+    } else if (exp_ && free_b < want + quarter) {
         const size_t had = arena_.mapped;
         shrink_cache(want + quarter - free_b);
         held_is_budget();
@@ -11551,13 +11698,27 @@ unsigned Engine::snap_tokens(int t) const {
 // The recurrent layers are the only ones a wrong guess would spoil: every other layer's row of a position is
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
+int Engine::verification_limit() const {
+    // DFlash with open-group rollback restores the unfinished group on rejection.
+    // Stay in one FP16 tail block until its final row seals it. At the last
+    // position a pair is safe because the sealing anchor is always retained.
+    if (df_open_groups_)
+        return std::min(opt_.window, std::max(2, 16 - int(pos_ % 16)));
+    // The Qwen4 index retains four raw keys. A rejected row must not wrap
+    // and overwrite the unfinished group. A pair can always cross because
+    // its first row is committed. This also protects the 16-row KV tail.
+    if ((opt_.qwen4_mtp || opt_.qwen4_probe || !opt_.qwen4_dflash.empty()) && opt_.window > 2)
+        return std::min(opt_.window, std::max(2, 4 - int(pos_ % 4)));
+    return opt_.window;
+}
+
 void Engine::window(const int32_t* tokens, int t) {
     const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
     fused_draft_ready_ = false;
-    if (t < 1 || t > opt_.window) {
+    if (t < 1 || t > verification_limit()) {
         for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
-        throw std::logic_error("a window takes 1 to max_window() tokens");
+        throw std::logic_error("window exceeds the current verification limit");
     }
     OnCard here(device_, split_);
     end_read();
@@ -11575,7 +11736,9 @@ void Engine::window(const int32_t* tokens, int t) {
     // The halves go through the layers one after the other in order, each at its own rows of r_ (run()), so not
     // where the layers keep rows of their own or do not run in order (reads_by_layer()): Inkling 2's looped core
     // ran once a token in halves, and its answers lost words.
-    if (timed && !freeze_experts_) halves_ = ahead_slots_ == 0 && reads_by_layer() && pick_way(t);
+    // DFlash stages one complete verification window until keep() selects its prefix.
+    if (timed && !freeze_experts_)
+        halves_ = ahead_slots_ == 0 && opt_.qwen4_dflash.empty() && reads_by_layer() && pick_way(t);
     const Clock::time_point t0 = Clock::now();
     windowed_ = true;
     snap_bits_ = snap_tokens(t);
@@ -11617,7 +11780,7 @@ void Engine::window(const int32_t* tokens, int t) {
                                cs(st_)), "logits");
         }
     };
-    if (picks && draft_card_picks() && opt_.graphs && !opt_.dump && !prompt_scratch_) {
+    if (picks && (draft_card_picks() || (native_dflash() && paired_bells())) && opt_.graphs && !opt_.dump && !prompt_scratch_) {
         // Positive lengths are trunk passes. {0, nonnegative} is the draft.
         void*& graph = passes_[{0, -t}];
         if (!graph) graph = record(tail);
@@ -11654,24 +11817,35 @@ void Engine::took_way(int t, double ms) {
 }
 
 int Engine::keep_predict(int n, int32_t anchor, float* prob) {
-    // Only a fully accepted pair with its first KV already present can skip
-    // keep()'s rollback and catch-up. Never grow or move caches mid-window.
-    if (draft_card_picks() && !split_ && !next_ && n == 2 && win_ == n && ahead_pos_ == pos_ &&
-        ahead_tok_ == win_tok_[0] && anchor >= 0 && anchor < n_vocab_ && pos_ + 3 <= opt_.max_context &&
-        (kv_.empty() || pos_ + 3 <= kv_rows_)) {
-        const int32_t tokens[] = {win_tok_[1], anchor};
+    // Row zero already has draft KV. Batch the remaining accepted rows
+    // with the next anchor. A rejected suffix requires an exact checkpoint
+    // because replaying the trunk would overwrite the draft inputs.
+    const bool prefix = n >= 2 && n <= 4 && n <= win_;
+    const unsigned saved = prefix && n < win_ ? snap_tokens(win_) & ((1u << n) - 1u) : 0;
+    if (prefix && (n == win_ || (saved & (1u << (n - 1)))) &&
+        draft_card_picks() && !split_ && !next_ && ahead_pos_ == pos_ &&
+        ahead_tok_ == win_tok_[0] && anchor >= 0 && anchor < n_vocab_ && pos_ + n + 1 <= opt_.max_context &&
+        (kv_.empty() || pos_ + n + 1 <= kv_rows_)) {
+        int32_t tokens[4];
+        std::copy_n(win_tok_ + 1, n - 1, tokens);
+        tokens[n - 1] = anchor;
         ++pos_; // first outstanding draft cell
         bool joined;
         try {
-            joined = joined_draft(tokens);
+            joined = joined_draft(tokens, n);
         } catch (...) {
             --pos_;
             throw;
         }
         if (joined) {
             likeliest(logits_, draft_rows(), h_guess_, st_);
+            // The committed draft residual follows the recurrent state in
+            // memory. Restore only recurrence, preserving that residual.
+            if (saved)
+                ck(cudaMemcpyAsync(state_, snap_ + size_t(std::popcount(saved) - 1) * rec_n_,
+                                   rec_n_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "joined rollback");
             wait_decode("joined draft", true);
-            ++pos_;
+            pos_ += n - 1;
             kv_reach_ = std::max(kv_reach_, pos_ + 1);
             ahead_pos_ = pos_;
             ahead_tok_ = anchor;
@@ -11714,6 +11888,7 @@ void Engine::keep(int n) {
     if (draft_) draft_rows(win_tok_, ahead_pos_ == pos_ && win_tok_[0] == ahead_tok_ ? 1 : 0, n);
     if (next_) next_->keep(n);
     pos_ += n;
+    if (!opt_.qwen4_dflash.empty()) dflash_commit(n);
     stats_.tokens += n;
     win_ = 0;
 }
@@ -11803,11 +11978,11 @@ void Engine::draft_step(int32_t token, int i) {
 
 // A draft is always one row. Zero cannot be a run() pass length. Sharing
 // passes_ also lets graph_room() reclaim this recording under VRAM pressure.
-void Engine::replay_resident_draft(const std::function<void()>& work, int rows) {
+void Engine::replay_resident_draft(const std::function<void()>& work, int rows, bool chained) {
     h_at_[0] = pos_;
     h_at_[1] = turn(pos_);
     copy2(h_at_, at_, 2 * sizeof(long long) / sizeof(float), nullptr, nullptr, 0, st_);
-    void*& graph = passes_[{0, head_key(n_layer_, rows), rows}];
+    void*& graph = passes_[{0, head_key(n_layer_, rows), rows, int(chained)}];
     if (!graph) {
         graph = record(work);
         if (std::getenv("STRATA_POLY_QWEN4_TRACE"))

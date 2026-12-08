@@ -1412,11 +1412,16 @@ def qwen4_fast_setup(parser, a, backend):
         a.host = "127.0.0.1"
 
 
-def qwen4_poly_args(mtp, ple_io):
-    if mtp is None:  # Let the native worker inspect the CUDA device and the actual GGUF.
-        return ["--kv", "fp16", "--lookup", "0", "--ple-io", ple_io]
-    return ["--kv", "fp16", "--lookup", "0", "--ple-io", ple_io,
-            "--window", "2" if mtp else "1"] + (["--qwen4-mtp"] if mtp else [])
+def qwen4_poly_args(mtp, ple_io, *, cuda=False):
+    # Let the CUDA worker choose KV, lookup and the window after probing the model.
+    args = ([] if cuda else ["--kv", "fp16", "--lookup", "0"]) + ["--ple-io", ple_io]
+    if mtp is False:
+        args += ["--window", "1"]
+    elif mtp:
+        if not cuda:
+            args += ["--window", "2"]
+        args.append("--qwen4-mtp")
+    return args
 
 
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
@@ -11314,7 +11319,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     step(7, "writing the start script")
     args = ["--model", str(gguf), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if family == "qwen4-poly":
-        args += qwen4_poly_args(draft_choice, a.ple_io)
+        args += qwen4_poly_args(draft_choice, a.ple_io, cuda=sys.platform != "darwin" and not hip)
         if getattr(a, "qwen4_cuda_fast", False):
             args.append("--qwen4-cuda-fast")
     if draft:

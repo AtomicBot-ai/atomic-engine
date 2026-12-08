@@ -1,0 +1,379 @@
+# Qwen4 learned selection with BasinKV
+
+The CUDA worker uses the BasinKV INT8 archive, QSA selection
+and Horizon by default for compatible Qwen4 text requests. This includes
+`--tokens` and the single-sequence `--serve` worker. The archive requires mapped
+host memory (UVA) and CUDA sparse attention. Changing KV format, attention
+or prompt batch can change generated tokens.
+
+* `--no-horizon` keeps BasinKV and restores the full prefix for attention.
+* `--no-basinkv` uses native KV and also disables Horizon.
+* `--horizon` requests BasinKV QSA with selective staging. The explicit
+  Horizon switches override `STRATA_BASINKV_PREFILL_MODE`.
+* `--basinkv-index quest` and `--basinkv-index sphere` still require
+  `--no-graphs --no-draft`. They do not use Horizon.
+
+Other architectures, images, parallel batches, explicit native `--kv`,
+and a KV ring keep their existing paths. New CUDA
+`qwen4-poly` setup configurations let the worker choose KV. If an older
+configuration passes `--kv fp16`, remove that pair or explicitly request
+`--basinkv`. Check the startup log for `index=qsa quant=int8 UVA=1`.
+Deferred compression is for single requests only.
+
+### Adaptive VRAM
+
+The CUDA worker automatically lets routed experts use spare VRAM between
+prompts on single-GPU Qwen4 BasinKV with virtual memory management (VMM)
+and movable GPU experts. The startup line `Adaptive VRAM: floor=...` shows
+the active limits. Initial placement respects the same growth target.
+
+Use `--no-adaptive-vram` for the original reserve policy. The worker also
+keeps that policy when borrowing is unavailable, including with native KV,
+fixed placement, `--vram-pool`, layer splitting or parallel batches.
+Explicit `--adaptive-vram` requires support and reports an error otherwise.
+
+With `--vram-reserve-mib 2048`, ordinary cache growth still targets
+2048 MiB free. The engine can keep experts down to 1024 MiB free and
+reuse released prompt buffers within that limit. The eviction threshold
+is half the requested reserve, at least 1024 MiB on Windows or 256 MiB
+elsewhere. CUDA graph recovery can raise both thresholds. These are
+allocation targets. Other processes and temporary allocations can
+change free memory between checks.
+
+Before adding experts, the engine checks CUDA free memory and the local
+Windows budget when available. It leaves space for additional KV mappings
+through the next prompt batch. BasinKV buffers allocated at load already
+count against free memory. When Horizon needs its buffers again, the engine
+can evict experts and checks the budget again. A required buffer that still
+does not fit can fail the request. Optional staging can stay smaller.
+Set `STRATA_POLY_QWEN4_TRACE=1` to log requested bytes, projected KV
+growth, the amount allowed for experts and bytes reclaimed on eviction.
+Placement can change rounding and generated tokens.
+
+### Repeated text with MTP
+
+For greedy CUDA Qwen4 with device MTP the worker defaults to
+`--window auto --lookup 8 --draft-vocab 131072`. It prints the effective
+settings at startup. Use `--lookup 0` to skip copies. A numeric window
+of 2, 3 or 4 sets a limit without automatic timing. Use `--window 1`
+or `--no-draft` to skip both MTP and copies.
+
+New CUDA setup configurations inherit these defaults. In older configurations,
+remove saved `--lookup 0`, `--window 2` or `--kv fp16` to inherit them.
+Use `--no-basinkv` for native KV, including native lookup.
+
+The value from 3 to 64 sets the minimum number of matching tokens.
+The worker searches the prompt and accepted output. When it finds a
+continuation, it sends as many proposed tokens as fit the current QSA
+group, window and output limit directly to the full model. Verification
+stops accepting at the first mismatch. The worker keeps only confirmed
+state. Without a match, MTP runs as usual. Copy rounds do not train MTP
+timings. Short matches can waste verification work on unrelated text.
+
+This requires device MTP. Sampling, forced tokens, requests for logits
+and the diagnostic forced-width mode skip BasinKV copies.
+`STRATA_POLY_MTP_TIMING=1` reports copy rounds, accepted and proposed
+tokens and total rounds. The width counts include copies.
+
+### Draft windows
+
+The CUDA worker keeps QSA on the GPU even without drafting. For the
+eager host control set `STRATA_BASINKV_DEVICE=0` and use
+`--no-graphs --no-draft --no-horizon`. Deferred compression needs eager
+host decode. On compatible device QSA layouts the worker selects two rows
+per block for the B6 CUDA kernels. Set `STRATA_B6_MMVQ_ROWS=0` to disable B6.
+
+With device-managed BasinKV, `--window 2` checks one MTP proposal per
+round. Experimental limits of 3 and 4 allow chained proposals. The worker
+can choose fewer rows based on confidence, timing and the current QSA
+group boundary. Set `STRATA_POLY_QWEN4_TRACE=1` to see the actual counts.
+
+The default `--window auto` reserves the same maximum width as
+`--window 4`. It times real greedy decode rounds on CUDA Qwen4 with
+device-managed BasinKV and embedded MTP. Width 1 skips
+drafting. Widths 2 through 4 propose up to three tokens. The full model
+checks each proposal. The QSA boundary still limits every round.
+
+The worker starts with a pair and times two usable rounds per legal
+width. It retries a width once it is legal and at least 96 timed rounds
+have passed since its last sample. Between probes it uses a ready
+proposal, or skips drafting if solo decode is over 3% faster than pairs.
+Before requesting another proposal it estimates how often
+the whole chain will match. It combines the current proposals' confidence
+with observed acceptance at the next depth and compares the expected
+gain with the extra time measured for the wider round. Only proposals through
+the first mismatch contribute to the acceptance estimate.
+
+Older measurements lose weight. Graph recording and incomplete rounds
+do not train the estimate. Probes and graph setup can slow short answers.
+History stays in the worker, separately for resident and partly offloaded
+experts.
+
+Non-greedy requests, forced tokens and requests that read logits use the
+ordinary policy with a maximum width of four. The diagnostic force switch
+takes precedence. Prefill planning is unchanged.
+
+Set `STRATA_POLY_MTP_TIMING=1` to print round counts and recent rate
+estimates after each tuned answer. Zero means no usable timing yet.
+Compare whole-answer decode times when deciding whether to enable this
+mode. The estimates exclude graph setup and pool different QSA positions.
+
+`--draft-vocab 65536` limits proposals to the first 65536 token IDs.
+The verifier still scores the full vocabulary. This saves output projection
+work but may reduce acceptance for text that uses many higher IDs.
+`--draft-vocab 0` restores the full proposal vocabulary.
+The startup log reports both vocabulary sizes.
+
+For automatic expert placement add `--qwen4-cuda-fast` and leave CPU share
+and swaps at their defaults. This flag ignores the expert freeze and count
+environment variables. For a fixed comparison omit it, set
+`STRATA_GPU_EXPERTS` to the same count in both runs, freeze placement with
+`STRATA_FREEZE_EXPERTS=1` and use `--cpu-share 0 --expert-swaps 0`.
+Check generated IDs when changing modes. Automatic placement can give
+different answers even on the same input.
+
+See [deferred compression](BASINKV_DEFERRED.md) for the experimental option
+to preserve FP16 through the last prompt row. The description below covers
+the original path with that option unset.
+
+The reference is PolyStrata c297bf19c, especially Qwen4::attn, q4_qsa_topk_kernel
+and the sigmoid GDN prefill path. Its ordinary BasinKV branch bypasses the
+learned index. This experiment combines the learned index with the BasinKV
+INT8 archive. It does not promise token parity with native FP16 QSA.
+
+* Store one 128-float summary per completed group of four keys and carry
+  unfinished keys across prompt batches. Include a newly completed group in
+  the ranking immediately. Keep up to 512 groups and the remaining causal
+  tail. Equal scores prefer earlier groups.
+* Keep one shared FP16 layer buffer indexed by original position. Batched
+  prompt attention reconstructs the prefix. Sparse single-token attention
+  restores only the selected rows into this buffer. Unselected offsets can
+  contain stale values and must never be read.
+* Where the CUDA GDN MMA build and shape allow it, use the chunked recurrence
+  with Qwen4's sigmoid gate. The ordinary recurrence remains the fallback.
+  Changing reduction order or KV precision can change the generated answer.
+
+For context capacity C, staging uses 2048 C bytes. Each attention layer's
+index uses 512 (4 + floor(C / 4)) bytes. These figures exclude the existing
+pool, score workspace, model, runtime and allocator overhead. The Quest
+transfer cap does not bound QSA traffic. A sparse decode step can read up to
+2051 rows per layer. The admitted-block counter measures Quest lookahead only.
+Do not use it as QSA traffic telemetry.
+
+Focused checks are `poly_qwen4_cells_test --qsa` for chunk boundaries and
+stable selection, `poly_basinkv_test --selected` for archived and open rows,
+and `poly_merge_attn_test --d256` for causal merge statistics. Quality and
+hardware evidence live in the companion research repository under
+`reports/link64`. The worker handles one active request at a time.
+
+## Conversations and session files
+
+Send the full text history with each request as usual. The worker reports
+the number of tokens it can skip in `RESUME`. On an append it keeps the
+accepted prefix, including sealed mirror rows. The last generated token
+may still need evaluation. On an edit it can resume at a matching prompt
+checkpoint. Without a matching checkpoint it rereads the prompt.
+
+The standard prompt and conversation cache settings control checkpoints
+and parking in RAM. A checkpoint keeps the recurrent state, the unfinished
+four-key QSA group and the live FP16 window or tail. With the default
+2048-row window, the latter reserves 40 MiB of host memory per checkpoint
+across the ten attention layers. Saved rows carry the original INT8 codes,
+scales, completed summaries and any embedded draft history. Restoring a
+checkpoint invalidates the device mirror and selected-row tags.
+
+The worker supports `SAVE` and `RESTORE` between requests. Files contain
+conversation data. Keep them private. Native KV and BasinKV sessions use
+different bindings. The file keeps the end state and at most two preceding
+checkpoints. An older edit may require reading the prompt again after a
+restart. A saved session can be much larger than its token list.
+
+The focused `engine/tests/program/basinkv_serve.py` check takes the worker
+path, model path and a varied comma-separated token fixture of at least
+8200 tokens. It exercises continuation, parking, editing, a fresh process,
+cancellation and rejection of a damaged file through the worker protocol.
+
+## Device-managed decode and one draft token
+
+For a single-proposal control use `--window 2 --lookup 0` with QSA and INT8.
+Leave deferred compression unset.
+For speed use `--qwen4-cuda-fast --qwen4-mtp` and omit `--no-graphs`
+and `--no-draft`. The usual graph eligibility checks still apply.
+The draft layer has its own FP16 K/V and native index, about 3 KiB per
+configured position. The main model still reads the BasinKV archive.
+For a fixed control use the placement settings above, `--no-draft`
+and `STRATA_POLY_QWEN4_CUDA_PASS=0`. Changing routing or verification
+batch size can change greedy outputs. Compare actual token IDs.
+
+After prompt ingestion, the live position determines where each row goes.
+At the next request boundary the worker sets the archive length to the
+accepted position before appending more prompt rows. A verification pair reads
+each row before the next row can change the open block. Only the last row
+can be rejected. Its replacement overwrites that position, including the
+four-key summary and the sealed INT8 block when it completes either one.
+The source tail stays in FP16. The normal recurrent checkpoint handles GDN.
+
+QSA retains selected groups across steps by default. Set
+`STRATA_BASINKV_REUSE=0` to disable reuse. Once the
+resident window fills, QSA reuses its earlier FP16 slots and reserves the
+last slot for the live tail. At the standard size this fits 508 groups per
+layer. Sorted tags cost 513 integers per layer. The block containing the
+latest proposal stays ineligible even if provisionally sealed. Selection
+is unchanged. Missing groups are reconstructed from mapped INT8 memory.
+
+Run the individual `--qsa-retry` case in each of `poly_basinkv_test` and
+`poly_qwen4_cells_test` to check K/V and index retries. Leave reuse enabled
+for the K/V check. Optional `STRATA_BASINKV_TIMING=1` prints relative token
+times to stderr for the MTP CLI. See the companion report for measured limits.
+
+## One configuration across input lengths
+
+Use `--basinkv-index qsa` for both short and long requests. Remove the
+experimental `--basinkv-qsa-after` option from older launch commands.
+There is no prompt-length switch between Quest and QSA. QSA still attends
+densely while all keys fit its selection budget.
+
+On CUDA, BasinKV QSA now keeps Q5_K stream mixer weights in their original
+format. Expanding them to BF16 also changes the projection kernels. On the
+Legion linked-record case this choice changed which first digit won at 32K.
+The QSA index, INT8 archive and sigmoid GDN MMA path remain enabled.
+An explicit STRATA_POLY_QWEN4_CUDA_MIX override still takes precedence.
+Leave it unset to reproduce the new default. Other attention modes retain
+their existing mixer settings. See the follow-up in reports/link64/uniform.md
+in the companion research repository.
+
+## INT8 reconstruction in the QSA experiment
+
+For each key and value vector, keep the signed codes obtained with the
+maximum absolute value. Fit the stored scale to those codes by least squares.
+This changes reconstructed history and can change the first generated token.
+The archive still stores one float scale per vector. The fit adds two sums
+when sealing a block. It applies at every length. Quest and Sphere retain
+their original scales.
+
+Run `poly_basinkv_test --fit-scale` for the focused CUDA check of bulk and
+split blocks, zero vectors and the original scale. The linked-record results
+and remaining formatting failure are in the research report
+`reports/link64/format.md`. This path does not enforce an output grammar.
+
+## Experimental selective prompt staging on CUDA
+
+Horizon is on for eligible INT8 UVA QSA requests. Use `--no-horizon` or
+`STRATA_BASINKV_PREFILL_MODE=full` for the control. Compare both modes
+with the same prompt and `--prompt-batch`. Changing batch size can change
+generated tokens even with Horizon disabled.
+
+Automatic prompt sizing caps Horizon at 1024 rows and can shrink further
+under memory pressure. An explicit larger batch can bypass Horizon.
+
+For an eligible chunk of 2 to 1024 queries the engine marks the union of
+the causal row lists and restores those rows once per attention layer.
+Each 64-query tile still uses its own per-query lists and logical offsets.
+A singleton or an oversized chunk uses the original path. This optimization
+does not apply to draft layers, graph recording, device decode, collection
+or deferred staging. Existing restrictions on those paths still apply.
+
+Full staging remains allocated. The extra device scratch in bytes is
+`4 * (2056 * min(allocated_rows, 1024) + max_context)`. A larger batch
+can also change other buffers and the number of resident experts. Check
+the activation message and actual placement before interpreting timings.
+This is experimental single-sequence prefill. Output equivalence across
+batch sizes and performance on other devices are unproven.
+
+### Experimental grouped attention for Horizon
+
+Selective staging uses the CUDA prefill kernel adapted from PolyStrata
+c297bf19c by default. It processes
+eight query heads per KV head in one block. Each query keeps its own
+causal list. The kernel reads only those FP16 rows from the staging buffer.
+
+This path accepts 17 to 1024 queries. Smaller chunks and decode keep their
+existing kernels. An explicit `STRATA_POLY_QWEN4_PROMPT_MMA=1` takes
+precedence. Set `STRATA_BASINKV_PREFILL_G8=0` for the control. Keep selective staging
+and the prompt batch identical in both runs.
+
+G8 changes the order of floating-point sums. Generated tokens can change.
+The focused `--qsa-g8` case in the Qwen4 cells test compares the result
+with scalar FP64 attention and fills unused KV rows with NaNs.
+
+### Reuse sealed INT8 blocks during selective prefill
+
+After placing experts the worker sizes a mirror of the sealed prefix.
+If all experts fit, it uses free VRAM above the reserve and remaining KV
+growth, up to the configured context. It rounds down to whole blocks and
+halves the request on allocation failure. When experts already spill,
+automatic sizing leaves the mirror off. The log reports rows and bytes.
+
+Set `STRATA_BASINKV_PREFILL_PREFIX_ROWS=0` to disable the mirror. A positive
+multiple of 16 requests a fixed size, capped at the context. This overrides
+automatic budgeting and can leave less room for experts.
+
+This option requires selective staging and works with or without G8.
+Horizon still chooses the rows. Each closed block in the prefix is copied
+from the pinned archive once, including its original scales. Later chunks
+unpack selected rows from that GPU copy. Rows beyond the prefix still use
+the host archive and the open block stays in the hot slab. A rewind drops
+the affected blocks. A reset invalidates the whole copy.
+
+The allocation lasts for the life of the pool. For Qwen4 with ten attention
+layers, two KV heads and 256 dimensions it costs 10,400 bytes per token
+across all layers. A 32K prefix adds 325 MiB even for short prompts. The
+host archive and FP16 staging buffers remain allocated. Check expert placement
+when comparing speeds. The focused `poly_basinkv_test --prefill-prefix`
+case checks reconstruction, holes, reuse, rewind and reset.
+
+### Grouped QSA scores on CUDA
+
+Selective staging uses grouped index scores by default. Set
+`STRATA_BASINKV_GROUPED_SCORES=0` for the control run.
+It works independently of G8 and the INT8 prefix mirror.
+
+For eligible prompt chunks larger than 16 queries, each warp reads eight
+group summaries and uses them for up to four queries. The lanes exchange
+partial dot products in the same FP32 addition order as the original
+kernel. The last incomplete group stays outside the score calculation.
+The selector still handles the causal tail and resolves ties.
+
+The kernel uses registers and the existing score buffer. Decode and live
+graph positions keep the original path. The Qwen4 cells test option
+`--qsa-grouped-scores` compares scores, untouched slots, metadata and
+selected IDs byte for byte, including tied scores and partial tiles.
+
+### Smaller i8m tiles on Ada
+
+The desktop RTX 4090 uses its measured tile sizes automatically. Set
+`STRATA_I8M_ADA_TILES=0` for the original dispatch or `1` to try the same
+sizes on another SM 8.9 card. This switch affects
+the shared CUDA matrix multiply path, including runs without BasinKV. It
+requires kernels compiled for SM 8.9.
+
+At 512 and 1024 activation rows, four narrow Q5_K and Q6_K projection
+shapes use smaller blocks so more SMs can work in parallel. For the two
+matching IQ2_XS and IQ2_S expert shapes with 256 matrices and 65 to 1024
+rows in the busiest expert, the tile covers 64 tokens. This limits wasted
+work on less busy experts. The switch reuses existing kernels and buffers.
+It does not change KV storage, routing or QSA selection rules.
+
+### Automatic Horizon batches
+
+With CUDA Horizon, the default `--prompt-batch auto` tries 1024 tokens,
+capped by the context length. The planner sets aside the VRAM reserve,
+staging and future KV growth, then prices the actual scratch buffers.
+If they do not fit, it tries progressively smaller batches down to 64.
+A shorter context can use fewer rows. If even the smallest layout exceeds
+the budget, startup reports an error. The remaining memory goes to
+experts. Other attention paths keep their existing placement policy.
+
+Startup uses the current memory budget on every launch. The worker does
+not benchmark batches or i8m tiles, reload the model to compare placements,
+or read saved prefill tuning profiles. Old profile files can stay on disk.
+Remove prefill tuning switches from older launch commands.
+
+Use `--prompt-batch N` to fix the batch. Check `Horizon prompt batch` on
+stderr for the automatic choice. The built-in i8m dispatch and its Ada
+override still apply. Expert usage profiles remain independent.
+
+For a focused CUDA check, run
+`python engine/tests/program/horizon_batch.py EXE MODEL TOKENS` on a
+machine with room for batch 1024. Supply a CSV of at least 4096 token IDs.
+The check uses a context of 132096 and a reserve of 2048 MiB by default.

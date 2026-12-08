@@ -1,5 +1,9 @@
 #pragma once
 #include "qwen35.hpp"
+#include "qwen4_taps.hpp"
+#ifdef STRATA_ARV_CUDA
+#include "basinkv.hpp"
+#endif
 
 namespace strata::poly {
 class Qwen4 final : public Qwen35 {
@@ -20,6 +24,26 @@ class Qwen4 final : public Qwen35 {
     int streams() const override { return 4; }
     int widest() const override { return 8192; }
     int guess_vocab() const override { return n_vocab_; }
+    std::unique_ptr<Qwen4Taps> taps_;
+    Qwen4Taps* probe_taps() override { return opt_.qwen4_probe ? taps_.get() : nullptr; }
+    struct DFlash;
+    std::shared_ptr<DFlash> df_;
+    bool native_dflash() const override { return bool(df_); }
+    const float* dflash_confidence() const override;
+    void dflash_propose(int,int,int32_t*) override;
+    void dflash_commit(int) override;
+    void restore_dflash_index(int keep);
+#ifdef STRATA_ARV_CUDA
+    bool dflash_tree(DFlashTree&, int, DFlashBudget&, const int32_t*, int) override;
+    void keep_tree(int leaf) override;
+    void tree_attention(int il, int n);
+    void check_tree_paths();
+    int* tree_owner_ = nullptr;
+#endif
+    DFlashTree tree_{};
+    bool reads_by_layer() const override {
+        return !opt_.qwen4_probe && (opt_.qwen4_dflash.empty() || basin_device_);
+    }
     void load_geometry() override;
     void begin_pass() override;
     void load_layer(int) override;
@@ -40,15 +64,41 @@ class Qwen4 final : public Qwen35 {
 #else
     // Only a whole pass runs the shared, routed and residual work together.
     // CPU misses must be added to fo_ before the residual update.
-    bool sum_in_tail(const Layer&, int n) const override { return whole_rec_ && !bell_ && n <= 2; }
+    bool sum_in_tail(const Layer&, int n) const override { return whole_rec_ && !bell_ && verify_rows(n); }
     void moe_shared(const Layer& l, int il, int n) override {
-        shared_with_router(l, il, n, whole_rec_, sum_in_tail(l, n), fuse_quant_ && n <= 2);
+        shared_with_router(l, il, n, whole_rec_, sum_in_tail(l, n), fuse_quant_ && verify_rows(n));
     }
 #endif
+    bool verify_rows(int n) const {
+        return n <= 2 || (basin_device_ && windowed_ && n <= opt_.window && n <= 8);
+    }
     void sparse_attention(int, int, int, bool store_only = false);
+#ifdef STRATA_ARV_CUDA
+    void q4_run(void*, unsigned, struct Q4Args);
+    void stage_exact_prompt(int layer, int pos, int n);
+    void begin_request() override;
+    void begin_decode() override { basin_decode_ = basin_device_; }
+    void reset_archive() override;
+    void finish_placement() override;
+    size_t extra_bytes() const override;
+    void load_extra(const uint8_t*, int64_t) override;
+    void archive_rows(int64_t from, int64_t count, int64_t first, int64_t n, uint8_t* out, const uint8_t* in);
+    std::unique_ptr<BasinKvPool> basin_;
+    std::vector<int> basin_layers_;
+    uint16_t *basin_stage_k_ = nullptr, *basin_stage_v_ = nullptr;
+    int basin_stage_rows_ = 0;
+    int selective_capacity_ = 0;
+    int *prefill_ids_ = nullptr, *prefill_steps_ = nullptr, *prefill_rows_ = nullptr;
+    bool selective_logged_ = false;
+    size_t basin_calls_ = 0;
+    void basin_attention(int il, int pos, int n);
+    void basin_prefill(int layer, int64_t pos, int n, const float* q, float* out);
+#endif
     struct Index {
         Dev q, k, qn, kn;
         float* rows = nullptr;
+        float* branches = nullptr;
+        float* rollback = nullptr; // Four previous raw keys followed by the proposed rows.
     };
     std::vector<Index> index_;
     float* selection_;
@@ -74,8 +124,8 @@ class Qwen4 final : public Qwen35 {
     void draft_step(int32_t, int) override;
     void project_draft(int first, int n, bool store_only, int offset);
     bool resident_draft();
-    bool joined_draft(const int32_t*) override;
-    void run_draft(bool resident, int rows);
+    bool joined_draft(const int32_t*, int) override;
+    void run_draft(bool resident, int rows, bool chained = false);
     void** draft_slots_ = nullptr;
     std::vector<uint8_t*> last_draft_slots_;
     float* joined_ = nullptr;
@@ -89,6 +139,8 @@ class Qwen4 final : public Qwen35 {
     float *norm_, *gate_, *low_, *inject_, *emb_, *value_buf_, *gated_;
     bool parallel_ple_ = false;
     bool batch_ple_ = false;
+    bool df_fast_ = false;
+    bool basin_device_ = false, basin_decode_ = false;
     bool prepare_dynamic_pass(int n) override;
     bool bells() const override { return pass_replay_; }
     bool draft_card_picks() const override {
@@ -107,7 +159,10 @@ class Qwen4 final : public Qwen35 {
 #else
     bool pair_plan_enabled() const { return false; }
 #endif
-    bool paired_bells() const override { return pass_replay_ && draft_ && opt_.defer_rank < 0; }
+    // DFlash uses the same QSA verifier and checkpoint layout as MTP.
+    // Keep host attention off this path since it can synchronize inside a layer.
+    bool df_replay() const { return pass_replay_ && basin_device_ && !opt_.qwen4_dflash.empty(); }
+    bool paired_bells() const override { return pass_replay_ && (draft_ || df_replay()) && opt_.defer_rank < 0; }
     float* staged_ids_ = nullptr;
     bool pass_replay_ = false, fuse_quant_ = false;
     unsigned* mix_counts_ = nullptr;

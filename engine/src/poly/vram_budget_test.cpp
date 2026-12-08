@@ -20,6 +20,27 @@ int failed = 0;
 constexpr uint64_t MiB = uint64_t(1) << 20;
 constexpr uint64_t GiB = uint64_t(1) << 30;
 
+void test_adaptive_prompt_loan() {
+    CHECK(adaptive_vram_floor(2048 * MiB, 64 * MiB, GiB) == 1088 * MiB);
+    CHECK(adaptive_vram_floor(512 * MiB, 0, GiB) == GiB);
+    CHECK(adaptive_vram_floor(4096 * MiB, 0, GiB) == 2 * GiB);
+    VramBudgetSnapshot s{};
+    s.cuda_free_bytes = 3 * GiB;
+    s.dxgi_valid = true;
+    s.dxgi_budget_bytes = 7 * GiB;
+    s.dxgi_usage_bytes = 5500 * MiB;
+    // Desktop room 1668 MiB, less 1024 floor and 128 upcoming KV, rounded to 64.
+    CHECK(prompt_loan_bytes(s, GiB, 128 * MiB, GiB, 64 * MiB) == 512 * MiB);
+    CHECK(prompt_loan_bytes(s, GiB, 0, 256 * MiB, 64 * MiB) == 256 * MiB);
+    s.cuda_free_bytes = 1100 * MiB;
+    CHECK(prompt_loan_bytes(s, GiB, 128 * MiB, GiB, 64 * MiB) == 0);
+    s.dxgi_usage_bytes = 8 * GiB;
+    CHECK(prompt_loan_bytes(s, GiB, 0, GiB, 64 * MiB) == 0);
+    s.dxgi_valid = false;
+    CHECK(prompt_loan_bytes(s, GiB, 0, GiB, 64 * MiB) == 64 * MiB);
+    CHECK(prompt_loan_bytes(s, GiB, UINT64_MAX, GiB, 64 * MiB) == 0);
+}
+
 void test_wddm_floor_and_reserve() {
     VramBudgetConfig wddm_cfg{};
     wddm_cfg.wddm_active = true;
@@ -221,6 +242,7 @@ void test_separate_grow_reserve_honored_over_shrink_cap() {
 }  // namespace
 
 int main() {
+    test_adaptive_prompt_loan();
     test_wddm_floor_and_reserve();
     test_dual_dxgi_and_cuda_constraints_with_vpool();
     test_hysteresis_hold_and_grow();

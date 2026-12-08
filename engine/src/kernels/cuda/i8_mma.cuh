@@ -1261,7 +1261,7 @@ __global__ void i8m_arch_kernel(int* out) {
 #endif
 
 struct I8mCard {
-    bool read = false, on = false;
+    bool read = false, on = false, ada_tiles = false;
     int arch = 0;                       // the architecture of the code it runs (i8m_arch_kernel)
     size_t shared = 0, shared_sm = 0;   // a block's most, a multiprocessor's
 };
@@ -1315,6 +1315,13 @@ I8mCard i8m_card() {
         }
         (void) cudaGetLastError();
         c.arch = arch;
+        if (arch == 890) {
+            const char* override_tiles = std::getenv("STRATA_I8M_ADA_TILES");
+            cudaDeviceProp prop{};
+            c.ada_tiles = override_tiles ? (override_tiles[0] == '1' && !override_tiles[1])
+                : cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+                  !std::strcmp(prop.name, "NVIDIA GeForce RTX 4090");
+        }
         known[dev] = c;
     }
     I8mCard c = known[dev];
@@ -1361,6 +1368,20 @@ bool i8m_launch_type(const I8mCard& card, int dev, cudaStream_t s, const uint8_t
                      const uint8_t* X, const float* XD, const float* XS, const int32_t* bounds, int n_mats, int max_rows,
                      const int32_t* ids, const int32_t* from, const long long* at, float* Y, long long ldy) {
     int nj = max_rows <= 16 ? 1 : max_rows <= 32 ? 2 : max_rows <= 64 ? 4 : 8;
+#if !defined(__HIPCC__)
+    // Measured on RTX 4090. Narrow projections leave most SMs idle at 128 tokens
+    // per block. For routed experts, a busy expert can widen the tile for all 256.
+    if (card.ada_tiles) {
+        if (n_mats == 1 && (max_rows == 512 || max_rows == 1024)) {
+            if (T == 13 && K == 8192 && n_out == 4) nj = 1;      // Q5_K
+            if (T == 13 && K == 8192 && n_out == 256) nj = 2;
+            if (T == 14 && K == 2048 && n_out == 32) nj = 1;     // Q6_K
+            if (T == 14 && K == 2048 && n_out == 512) nj = max_rows == 512 ? 2 : 4;
+        }
+        if ((T == 17 || T == 22) && n_mats == 256 && max_rows > 64 && max_rows <= 1024 &&
+            ((K == 2048 && n_out == 1024) || (K == 512 && n_out == 2048))) nj = 4;
+    }
+#endif
     const int wr = i8m_rows(T, nj) == 128 && n_out >= 128 && i8m_tile_bytes<T>(8, 128, false) <= card.shared ? 128 : 64;
     // The raw stage: whole stages, no piece before the matrices' start, rows of whole pieces for a type read so; and as
     // many blocks a multiprocessor as without it (its shared memory took Qwen3.6's experts, 64 rows of activations, from

@@ -2,8 +2,12 @@
 #include "qwen4_ops.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <cstdint>
 #include <cstdio>
 #include <numeric>
+#include <string>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -32,8 +36,385 @@ static void check_ple() {
     std::puts("Qwen4 parallel PLE matches serial CUDA");
 }
 
-int main() {
-    check_ple();
+static void check_index() {
+    float *raw, *norm, *a, *b;
+    check(cudaMallocManaged(&raw, 13 * 128 * sizeof(float)));
+    check(cudaMallocManaged(&norm, 128 * sizeof(float)));
+    for (auto p : {&a, &b}) check(cudaMallocManaged(p, 7 * 128 * sizeof(float)));
+    for (int i = 0; i < 13 * 128; ++i) raw[i] = float(i % 37 - 18);
+    std::fill_n(norm, 128, 1.f);
+    using strata::poly::q4_index_append;
+    q4_index_append(nullptr, raw, norm, a, 0, 13, .8f, 1e-6f);
+    int pos = 0;
+    for (int n : {2, 1, 6, 3, 1}) {
+        q4_index_append(nullptr, raw + pos * 128, norm, b, pos, n, .8f, 1e-6f);
+        pos += n;
+    }
+    check(cudaDeviceSynchronize());
+    if (!std::equal(a + 512, a + 896, b + 512) || !std::equal(raw + 1536, raw + 1664, b))
+        throw std::runtime_error("QSA summaries or open tail changed across chunks");
+    for (auto p : {raw, norm, a, b}) check(cudaFree(p));
+}
+
+// Reject row one and immediately retry its position. Test all four alignments,
+// including a provisional summary and a provisional start of the next group.
+static void check_live_retry() {
+    using namespace strata::poly;
+    float *raw, *norm, *a, *b, *scores, *reference, *query;
+    long long* live;
+    check(cudaMallocManaged(&live, sizeof(long long)));
+    check(cudaMallocManaged(&raw, 20 * 128 * sizeof(float)));
+    check(cudaMallocManaged(&norm, 128 * sizeof(float)));
+    for (auto p : {&a, &b}) check(cudaMallocManaged(p, 1024 * sizeof(float)));
+    check(cudaMallocManaged(&query, 8 * 512 * sizeof(float)));
+    for (auto p : {&scores, &reference}) check(cudaMallocManaged(p, 8 * 4 * sizeof(float)));
+    for (int i = 0; i < 20 * 128; ++i) raw[i] = float(i % 37 - 18);
+    for (int i = 0; i < 8 * 512; ++i) query[i] = float(i % 13 - 6);
+    std::fill_n(norm, 128, 1.f);
+    for (int pos = 8; pos < 12; ++pos) {
+        *live = pos;
+        std::fill_n(scores, 8, -1.f);
+        std::fill_n(reference, 8, -1.f);
+        q4_index_append(nullptr, raw, norm, a, 0, pos, .8f, 1e-6f);
+        q4_index_append(nullptr, raw, norm, b, 0, pos, .8f, 1e-6f);
+        q4_live_index(nullptr, raw + pos * 128, norm, a, live, 2, .8f, 1e-6f);
+        q4_index_append(nullptr, raw + pos * 128, norm, b, pos, 1, .8f, 1e-6f);
+        check(cudaDeviceSynchronize());
+        *live = pos + 1;
+        q4_live_index(nullptr, raw + 16 * 128, norm, a, live, 2, .8f, 1e-6f);
+        q4_index_append(nullptr, raw + 16 * 128, norm, b, pos + 1, 2, .8f, 1e-6f);
+        q4_live_score(nullptr, query, a, scores, live, 2, 4);
+        q4_index_score(nullptr, query, b, reference, pos + 1, 2, 4);
+        check(cudaDeviceSynchronize());
+        if (!std::equal(a + 512, a + 512 + (pos + 3) / 4 * 128, b + 512) ||
+            !std::equal(a, a + (pos + 3) % 4 * 128, b) ||
+            !std::equal(scores, scores + 8, reference))
+            throw std::runtime_error("QSA retry changed summaries, open group or scores");
+    }
+    // The live launch must cover the second four-query tile too.
+    *live = 8;
+    std::fill_n(scores, 32, -1.f);
+    std::fill_n(reference, 32, -1.f);
+    q4_index_append(nullptr, raw, norm, a, 0, 8, .8f, 1e-6f);
+    q4_live_index(nullptr, raw + 8 * 128, norm, a, live, 8, .8f, 1e-6f);
+    q4_index_append(nullptr, raw, norm, b, 0, 16, .8f, 1e-6f);
+    q4_live_score(nullptr, query, a, scores, live, 8, 4);
+    q4_index_score(nullptr, query, b, reference, 8, 8, 4);
+    check(cudaDeviceSynchronize());
+    if (!std::equal(scores, scores + 32, reference))
+        throw std::runtime_error("wide QSA live scores differ from eager");
+    for (auto p : {raw, norm, a, b, scores, reference, query}) check(cudaFree(p));
+    check(cudaFree(live));
+    std::puts("QSA live index retry matches eager");
+}
+
+// Compare a whole prefill chunk with the original 64-query calls. Tied
+// scores leave holes, and every incomplete group contributes a causal tail.
+static void check_prefill_union() {
+    using namespace strata::poly;
+    constexpr int cap = 2052, stride = 1344, limit = 4 * stride;
+    float* scores;
+    int *ids, *steps, *tile, *meta, *rows;
+    check(cudaMallocManaged(&scores, 1024 * stride * sizeof(float)));
+    check(cudaMallocManaged(&ids, 1024 * cap * sizeof(int)));
+    check(cudaMallocManaged(&steps, 1024 * 4 * sizeof(int)));
+    check(cudaMallocManaged(&tile, 64 * cap * sizeof(int)));
+    check(cudaMallocManaged(&meta, 64 * 4 * sizeof(int)));
+    check(cudaMallocManaged(&rows, limit * sizeof(int)));
+    for (int n : {2, 3, 15, 16, 17, 63, 64, 65, 67, 127, 128, 255, 256, 511, 512, 513, 1023, 1024}) {
+        const int pos = n == 2 ? 2050 : 4096 + n % 16;
+        for (int i = 0; i < n * stride; ++i) scores[i] = n >= 256 ? float(i % 17) : 0.f;
+        check(cudaMemset(rows, 0xff, limit * sizeof(int)));
+        q4_cells(nullptr, scores, stride, nullptr, pos, n, ids, steps, true);
+        q4_mark_selected(nullptr, ids, steps, n, rows);
+        check(cudaDeviceSynchronize());
+        std::vector<int> expected(limit, -1);
+        for (int at = 0; at < n; at += 64) {
+            const int m = std::min(n - at, 64);
+            q4_cells(nullptr, scores + at * stride, stride, nullptr, pos + at, m, tile, meta, true);
+            check(cudaDeviceSynchronize());
+            if (!std::equal(meta, meta + 4 * m, steps + 4 * at))
+                throw std::runtime_error("prefill step metadata changed");
+            for (int i = 0; i < m; ++i) {
+                for (int j = 0; j < meta[4 * i + 3]; ++j) {
+                    const int id = tile[i * cap + j];
+                    if (id < 0 || id > pos + at + i || ids[(at + i) * cap + j] != id)
+                        throw std::runtime_error("prefill causal selection changed");
+                    expected[id] = id;
+                }
+            }
+        }
+        if (!std::equal(expected.begin(), expected.end(), rows))
+            throw std::runtime_error("wrong prefill row union");
+    }
+    for (auto p : {ids, steps, tile, meta, rows}) check(cudaFree(p));
+    check(cudaFree(scores));
+    std::puts("QSA prefill row union matches tiled selection");
+}
+
+// Compare every head against scalar FP64 attention. Odd KV rows are NaNs,
+// unused IDs point to them, and each query has a different causal list.
+static void check_prefill_g8() {
+    constexpr int n = 17, rows = 4112, cap = 2052;
+    constexpr int widths[] = {1, 3, 63, 64, 65, 2048, 2049, 2050, 2051, 2052};
+    float *q, *out;
+    uint16_t *k, *v;
+    int *ids, *steps;
+    check(cudaMallocManaged(&q, n * 4096 * sizeof(float)));
+    check(cudaMallocManaged(&out, n * 4096 * sizeof(float)));
+    check(cudaMallocManaged(&k, rows * 512 * sizeof(uint16_t)));
+    check(cudaMallocManaged(&v, rows * 512 * sizeof(uint16_t)));
+    check(cudaMallocManaged(&ids, n * cap * sizeof(int)));
+    check(cudaMallocManaged(&steps, n * 4 * sizeof(int)));
+    std::mt19937 rng(87);
+    for (int i = 0; i < rows * 512; ++i) {
+        k[i] = (i / 512) % 2 ? 0x7e00 : (rng() & 1 ? 0xbc00 : 0x3c00);
+        v[i] = (i / 512) % 2 ? 0x7e00 : (rng() & 1 ? 0xbc00 : 0x3c00);
+    }
+    for (int i = 0; i < n * 4096; ++i) q[i] = (int(rng() % 129) - 64) / 32.f;
+    std::fill_n(ids, n * cap, 1);
+    std::fill_n(steps, n * 4, 0);
+    for (int i = 0; i < n; ++i) {
+        int count = steps[4 * i + 3] = widths[i % 10];
+        for (int j = 0; j < count; ++j) ids[i * cap + j] = 2 * (j + i % 4);
+    }
+    strata::poly::q4_prefill_g8(nullptr, q, k, v, ids, steps, out, n);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    double worst = 0.;
+    for (int i = 0; i < n; ++i) for (int h = 0; h < 16; ++h) {
+        const int base = (i * 16 + h) * 256;
+        double sum = 0., acc[256] = {};
+        for (int j = 0; j < steps[4 * i + 3]; ++j) {
+            const int off = (2 * ids[i * cap + j] + h / 8) * 256;
+            double dot = 0.;
+            for (int d = 0; d < 256; ++d) dot += (k[off+d] == 0xbc00 ? -1. : 1.) * q[base+d];
+            const double w = std::exp(dot / 16.);
+            sum += w;
+            for (int d = 0; d < 256; ++d) acc[d] += v[off+d] == 0xbc00 ? -w : w;
+        }
+        for (int d = 0; d < 256; ++d) {
+            double err = std::abs(out[base+d] - acc[d] / sum);
+            if (!(err < 1e-5)) throw std::runtime_error("G8 differs from scalar attention");
+            worst = std::max(worst, err);
+        }
+    }
+    check(cudaFree(q));
+    check(cudaFree(out));
+    check(cudaFree(k));
+    check(cudaFree(v));
+    check(cudaFree(ids));
+    check(cudaFree(steps));
+    std::printf("G8 max absolute error %.9g\n", worst);
+}
+
+// Compare raw FP32 scores before top-k, including the untouched suffix.
+// Repeated summaries create ties across warp and block boundaries.
+static void check_grouped_scores() {
+    using namespace strata::poly;
+    constexpr int nmax = 1024, stride = 1027, cap = 2052;
+    float *q, *index, *scores[2];
+    int *ids[2], *steps[2];
+    check(cudaMallocManaged(&q, nmax * 512 * sizeof(float)));
+    check(cudaMallocManaged(&index, (stride + 4) * 128 * sizeof(float)));
+    for (int i = 0; i < 2; ++i) {
+        check(cudaMallocManaged(&scores[i], nmax * stride * sizeof(float)));
+        check(cudaMallocManaged(&ids[i], nmax * cap * sizeof(int)));
+        check(cudaMallocManaged(&steps[i], nmax * 4 * sizeof(int)));
+    }
+    std::mt19937 rng(187);
+    std::uniform_real_distribution<float> sample(-3.f, 3.f);
+    for (int i = 0; i < nmax * 512; ++i) q[i] = sample(rng);
+    for (int i = 0; i < (stride + 4) * 128; ++i)
+        index[i] = i < 41 * 128 ? sample(rng) : index[i - 37 * 128];
+    for (int n : {17, 31, 65, 1024}) {
+        const int pos = 3071 + n % 4;
+        const int pools = (pos + n + 3) / 4;
+        for (auto s : scores) check(cudaMemset(s, 0xff, n * pools * sizeof(float)));
+        q4_index_score(nullptr, q, index, scores[0], pos, n, pools);
+        q4_index_score_grouped(nullptr, q, index, scores[1], pos, n, pools);
+        for (int i = 0; i < 2; ++i)
+            q4_cells(nullptr, scores[i], pools, nullptr, pos, n, ids[i], steps[i], true);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(scores[0], scores[1], n * pools * sizeof(float)) ||
+            std::memcmp(steps[0], steps[1], n * 4 * sizeof(int)))
+            throw std::runtime_error("grouped QSA scores or metadata changed");
+        for (int i = 0; i < n; ++i)
+            if (std::memcmp(ids[0] + i * cap, ids[1] + i * cap, steps[0][4*i+3] * sizeof(int)))
+                throw std::runtime_error("grouped QSA selected different rows");
+    }
+    check(cudaFree(q));
+    check(cudaFree(index));
+    for (int i = 0; i < 2; ++i) {
+        check(cudaFree(scores[i]));
+        check(cudaFree(ids[i]));
+        check(cudaFree(steps[i]));
+    }
+    std::puts("Grouped QSA scores, metadata and selected rows match bytewise");
+}
+
+static void check_wide_retry() {
+    using namespace strata::poly;
+    float *raw, *norm, *a, *b, *backup;
+    long long* live;
+    check(cudaMallocManaged(&live, sizeof(long long)));
+    for (auto p : {&raw, &norm, &a, &b, &backup})
+        check(cudaMallocManaged(p, 32 * 128 * sizeof(float)));
+    for (int i = 0; i < 32 * 128; ++i) raw[i] = float(i % 37 - 18);
+    std::fill_n(norm, 128, 1.f);
+    for (int pos = 4; pos < 8; ++pos) {
+        for (int n = 2; n <= 8; ++n) {
+            for (int keep = 1; keep < n; ++keep) {
+                *live = pos;
+                q4_index_append(nullptr, raw, norm, a, 0, pos, .8f, 1e-6f);
+                check(cudaMemcpyAsync(backup, a, 512 * sizeof(float), cudaMemcpyDeviceToDevice));
+                check(cudaMemcpyAsync(backup + 512, raw + pos * 128, n * 128 * sizeof(float), cudaMemcpyDeviceToDevice));
+                q4_live_index(nullptr, raw + pos * 128, norm, a, live, n, .8f, 1e-6f);
+                const int next = pos + keep;
+                q4_restore_open(next % 4, n, keep, [&](int dst, int src, int rows) {
+                    check(cudaMemcpyAsync(a + dst * 128, backup + src * 128, rows * 128 * sizeof(float),
+                                          cudaMemcpyDeviceToDevice));
+                });
+                q4_index_append(nullptr, raw, norm, b, 0, next, .8f, 1e-6f);
+                for (auto index : {a, b})
+                    q4_index_append(nullptr, raw + 20 * 128, norm, index, next, 4, .8f, 1e-6f);
+                check(cudaDeviceSynchronize());
+                if (!std::equal(a, a + next % 4 * 128, b) ||
+                    !std::equal(a + 512, a + 512 + (next + 4) / 4 * 128, b + 512))
+                    throw std::runtime_error("wide QSA rollback differs from accepted prefix");
+            }
+        }
+    }
+    for (auto p : {raw, norm, a, b, backup}) check(cudaFree(p));
+    check(cudaFree(live));
+    std::puts("Wide QSA rollback matches prefix plus replacement at every alignment");
+}
+
+// Poison unused slots. Replay one graph across partial tiles and ring wrap.
+static void check_draft_ring() {
+    using namespace strata::poly;
+    constexpr int n = 8, heads = n * 16;
+    float *scores, *values, *out, *parts;
+    int* pos;
+    check(cudaMallocManaged(&pos, sizeof(int)));
+    check(cudaMallocManaged(&scores, heads * 2048 * sizeof(float)));
+    check(cudaMallocManaged(&values, 2056 * 256 * sizeof(float)));
+    check(cudaMallocManaged(&out, heads * 128 * sizeof(float)));
+    check(cudaMallocManaged(&parts, heads * 32 * 130 * sizeof(float)));
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamCreate(&stream));
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    q4_run(stream, heads, {{scores, values, out, parts, nullptr, pos}, Q4Op::DfValues, n, -1, 2048});
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int p : {0, 57, 63, 64, 512, 2041, 2047, 2048, 4099}) {
+        *pos = p;
+        std::fill_n(scores, heads * 2048, NAN);
+        std::fill_n(values, 2056 * 256, NAN);
+        double expected[heads];
+        for (int h = 0; h < heads; ++h) {
+            const int end = p + h / 16, start = std::max(0, end - 2047);
+            double sum = 0, den = 0;
+            for (int j = start; j <= end; ++j) {
+                const int slot = j < p ? j % 2048 : 2048 + j - p;
+                const float v = float(j % 19 - 9);
+                std::fill_n(values + slot * 256, 256, v);
+                const float s = scores[h * 2048 + j - start] = float(j % 11 - 5);
+                const double w = std::exp(double(s));
+                sum += w * v;
+                den += w;
+            }
+            expected[h] = sum / den;
+        }
+        check(cudaGraphLaunch(exec, stream));
+        check(cudaStreamSynchronize(stream));
+        for (int i = 0; i < heads * 128; ++i)
+            if (!(std::abs(out[i] - expected[i / 128]) < 2e-5))
+                throw std::runtime_error("draft ring differs from causal reference");
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaGraphDestroy(graph));
+    check(cudaStreamDestroy(stream));
+    for (auto p : {scores, values, out, parts}) check(cudaFree(p));
+    check(cudaFree(pos));
+    std::puts("Draft ring graph matches causal reference through wrap");
+}
+
+static void check_routes() {
+    using namespace strata::poly;
+    Q4PairPlan* plan;
+    int* ids;
+    void** slots;
+    check(cudaMallocManaged(&plan, sizeof(*plan)));
+    check(cudaMallocManaged(&ids, 64 * sizeof(int)));
+    check(cudaMallocManaged(&slots, 256 * sizeof(void*)));
+    for (int i = 0; i < 256; ++i) slots[i] = slots + i;
+    std::mt19937 rng(5090);
+    for (int n = 24; n <= 64; n += 8) {
+        for (int mode = 0; mode < 3; ++mode) {
+            std::vector<int> order(n);
+            std::iota(order.begin(), order.end(), 0);
+            for (int i = 0; i < n; ++i)
+                ids[i] = mode == 0 ? 255 - i : mode == 1 ? (i % 8) * 36 : int(rng() % 256);
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return ids[a] < ids[b]; });
+            q4_plan_pair(nullptr, plan, slots, ids, n);
+            check(cudaDeviceSynchronize());
+            int groups = 0, run = 0;
+            for (int i = 0; i < n; ++i) {
+                const int dst = order[i], id = ids[dst];
+                if (!i || ids[order[i - 1]] != id) run = 0;
+                if (run++ % 4 == 0) {
+                    if (plan->start[groups] != i || plan->ptr[groups] != reinterpret_cast<uintptr_t>(slots[id]))
+                        throw std::runtime_error("expert group boundary or pointer changed");
+                    ++groups;
+                }
+                if (plan->dst[i] != dst || plan->token[i] != dst / 8)
+                    throw std::runtime_error("expert route order changed");
+            }
+            if (plan->count != groups || plan->start[groups] != n)
+                throw std::runtime_error("expert group count or sentinel changed");
+        }
+    }
+    check(cudaFree(slots));
+    check(cudaFree(ids));
+    check(cudaFree(plan));
+    std::puts("Expert routes match stable CPU grouping for 3 through 8 rows");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--routes") {
+        check_routes();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--draft-ring") {
+        check_draft_ring();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-rollback") {
+        check_wide_retry();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-grouped-scores") {
+        check_grouped_scores();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-g8") {
+        check_prefill_g8();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-union") {
+        check_prefill_union();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-retry") {
+        check_live_retry();
+        return 0;
+    }
+    const bool only = argc == 2 && std::string(argv[1]) == "--qsa";
+    if (!only) check_ple();
+    check_index();
     constexpr int max_stride = 17000, cap = 2052;
     float* scores;
     int *ids, *steps;
@@ -42,30 +423,32 @@ int main() {
     check(cudaMallocManaged(&ids, 64 * cap * sizeof(int)));
     check(cudaMallocManaged(&steps, 64 * 4 * sizeof(int)));
     check(cudaMallocManaged(&live, sizeof(long long)));
-    for (int n : {1, 2, 64}) {
-        for (int pos : {2051, 2055, 32767, 65535}) {
-            const int stride = pos < 3000 ? 1024 : pos < 40000 ? 8448 : max_stride;
-            for (int bins : {1, 13, 65521}) {
-                *live = pos;
-                for (int j = 0; j < n * stride; ++j)
-                    scores[j] = float((unsigned(j) * 2654435761u) % bins);
-                strata::poly::q4_cells(nullptr, scores, stride, n <= 2 ? live : nullptr, n <= 2 ? 0 : pos,
-                                       n, ids, steps);
-                check(cudaDeviceSynchronize());
-                for (int r = 0; r < n; ++r) {
-                    const int last = pos + r, pools = last / 4;
-                    std::vector<int> chosen(pools);
-                    std::iota(chosen.begin(), chosen.end(), 0);
-                    const float* row = scores + r * stride;
-                    std::stable_sort(chosen.begin(), chosen.end(), [row](int a, int b) { return row[a] > row[b]; });
-                    chosen.resize(std::min(pools, 512));
-                    std::sort(chosen.begin(), chosen.end());
-                    chosen.push_back(pools);
-                    int k = 0;
-                    for (int p : chosen)
-                        for (int j = 4 * p; j <= std::min(last, 4 * p + 3); ++j)
-                            if (ids[r * cap + k++] != j) throw std::runtime_error("wrong selected cell");
-                    if (steps[4 * r + 3] != k) throw std::runtime_error("wrong attention width");
+    for (bool complete : {false, true}) {
+        for (int n : {1, 2, 64}) {
+            for (int pos : {2051, 2055, 32767, 65535}) {
+                const int stride = pos < 3000 ? 1024 : pos < 40000 ? 8448 : max_stride;
+                for (int bins : {1, 13, 65521}) {
+                    *live = pos;
+                    for (int j = 0; j < n * stride; ++j)
+                        scores[j] = float((unsigned(j) * 2654435761u) % bins);
+                    strata::poly::q4_cells(nullptr, scores, stride, n <= 2 ? live : nullptr, n <= 2 ? 0 : pos,
+                                           n, ids, steps, complete);
+                    check(cudaDeviceSynchronize());
+                    for (int r = 0; r < n; ++r) {
+                        const int last = pos + r, pools = (last + int(complete)) / 4;
+                        std::vector<int> chosen(pools);
+                        std::iota(chosen.begin(), chosen.end(), 0);
+                        const float* row = scores + r * stride;
+                        std::stable_sort(chosen.begin(), chosen.end(), [row](int a, int b) { return row[a] > row[b]; });
+                        chosen.resize(std::min(pools, 512));
+                        std::sort(chosen.begin(), chosen.end());
+                        chosen.push_back(pools);
+                        int k = 0;
+                        for (int p : chosen)
+                            for (int j = 4 * p; j <= std::min(last, 4 * p + 3); ++j)
+                                if (ids[r * cap + k++] != j) throw std::runtime_error("wrong selected cell");
+                        if (steps[4 * r + 3] != k) throw std::runtime_error("wrong attention width");
+                    }
                 }
             }
         }

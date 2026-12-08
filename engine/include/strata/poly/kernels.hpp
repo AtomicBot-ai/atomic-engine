@@ -574,11 +574,15 @@ void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const floa
               bool sigmoid_gate = false);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-// Qwen4 only. One or two rows, optionally checkpointing the first.
+// Qwen4 only. One to eight rows. With snapshots, save each proper prefix, stride floats apart.
 void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* qkv,
                       float* alpha, float* beta, const float* dt, const float* a, float* state,
                       const float* z, const float* norm, float* out, int rows, float eps, void* stream,
-                      float* conv_snap, float* state_snap, void* packed = nullptr);
+                      float* conv_snap, float* state_snap, void* packed = nullptr, size_t stride = 0, unsigned parents = 0,
+                      const long long* live_parents = nullptr);
+void qwen4_stream_q8(float* residual, const float* scale, const float* add, const float* inject,
+                     float* norm, void* packed, int rows, void* stream);
+void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream);
 void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream);
 void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count, void* stream);
 #endif
