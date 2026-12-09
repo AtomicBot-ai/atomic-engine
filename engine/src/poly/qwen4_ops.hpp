@@ -40,6 +40,8 @@ enum class Q4Op : int {
     DenseK = 22,
     DfPack = 23, DfConv, DfRope, DfStore, DfScores, DfValues, DfSilu, DfTop, DfSelect,
 };
+constexpr int kDFlashBf16Codes = 64;  // DfSelect stride flag, shared with qwen4.metal.
+
 struct Q4Args {
 #ifdef STRATA_GPU_METAL
     static constexpr int pointers = 7; // partial attention also binds separate K and V scales

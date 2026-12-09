@@ -307,6 +307,14 @@ include scratch space, recurrent state and the expert cache.
   vocabulary. The trunk verifies it. Rejected rows are discarded. No extra download is needed.
   Direct binary users select `--qwen4-mtp --window 2 --lookup 0` or `--no-draft --window 1 --lookup 0`.
 
+For AtomicChat MTP-v2, keep the GGUF shards together and pass the first shard to
+`--model`. Use `--mtp-hnorm pooled` to normalize the MTP input across four
+streams. The default `stream` keeps the previous calculation.
+
+The native DFlash2 CLI also accepts the RadixArk Q4-K-Mixed GGUF with its
+BF16 selector. Pass it to `--qwen4-dflash2` and use the same target GGUF.
+See the [one-shot DFlash2 example](../README.md#qwen4-dflash2).
+
 Poly keeps four residual streams, the recurrent layers, the two previous token IDs and nine
 convolution rows. The attention index groups four positions at a time. A query sees up to 512
 earlier groups and its own causal tail. The first query that must drop a group is at zero-based

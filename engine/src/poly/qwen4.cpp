@@ -30,6 +30,7 @@ namespace q4_cuda = strata::kernels::qwen4;
 #endif
 #include <cstring>
 #include <cstdlib>
+#include <tuple>
 #include <cmath>
 
 namespace strata::poly {
@@ -203,7 +204,8 @@ void Qwen4::load_geometry() {
 #elif defined(STRATA_USE_HIP)
     opt_.graphs = false;
 #else
-    const auto* down = gg_->find("blk.0.hc_attn_down.weight");
+    const auto* down = gg_->find("blk.0.hc_attn_down_inject.weight");
+    if (!down) down = gg_->find("blk.0.hc_attn_down.weight");
     const bool compatible = q4_cuda::fused_gr_supported(E, 4, 256);
     const bool q5_mix = compatible && down && down->type == uint32_t(quant::Type::Q5_K);
     const bool fast = compatible && down && (q5_mix || down->type == q8);
@@ -375,13 +377,17 @@ void Qwen4::load_layer(int il) {
     };
     auto load = [&](Mix& m, const std::string& prefix, bool inject) {
         m.norm = get(prefix + "norm", H);
+        const auto* merged = inject ? gg_->find(prefix + "down_inject.weight") : nullptr;
         // Charge the expanded IQ2 mixers to the dense arena in both passes,
         // before Poly decides how many expert slots fit. Keep only one copy.
-        const auto* down = expand_mix_ ? gg_->find(prefix + "down.weight") : nullptr;
-        const Want format = down && down->type == uint32_t(quant::Type::Q5_K) ? kFloatMat : kAnyMat;
-        m.down = get(prefix + "down", H, 256, format);
+        const auto* down = merged ? merged : gg_->find(prefix + "down.weight");
+        const Want format = expand_mix_ && down && down->type == uint32_t(quant::Type::Q5_K) ? kFloatMat : kAnyMat;
+        if (merged)
+            std::tie(m.down, m.inject) = upload_row_pair(*merged, H, 256, 4, format);
+        else
+            m.down = get(prefix + "down", H, 256, format);
         m.up = get(prefix + "up", 256, H, format);
-        if (inject)
+        if (inject && !merged)
             m.inject = get(prefix + "inject", H, 4, format);
     };
     load(mixes_[il].attention, blk(il, "hc_attn_"), true);
@@ -959,7 +965,11 @@ void Qwen4::load_drafter() {
 
 void Qwen4::project_draft(int first, int n, bool store_only, int offset) {
     rms_norm(cur_, fp(d_enorm_), emb_, E, n, rms_eps_, st_);
-    q4_run(st_, 4 * n, {{hn_ + size_t(first) * H, fp(d_hnorm_), norm_}, Q4Op::StreamNorm, n});
+    const float* hidden = hn_ + size_t(first) * H;
+    if (opt_.qwen4_mtp_pooled_hnorm)
+        rms_norm(hidden, fp(d_hnorm_), norm_, H, n, rms_eps_, st_);
+    else
+        q4_run(st_, 4 * n, {{hidden, fp(d_hnorm_), norm_}, Q4Op::StreamNorm, n});
     q4_run(st_, 4 * n, {{emb_, norm_, joined_}, Q4Op::JoinDraft, n});
     // Each stream projects independently. Bound each call by the MMQ scratch row count.
     const int batch = staged_ids_ && n == 1 && buf_rows_ >= 4 ? 4 : n;

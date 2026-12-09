@@ -1076,12 +1076,20 @@ kernel void q4_combine(constant Q4Args& a [[buffer(0)]], uint j [[thread_positio
 #endif
 
 // Qwen4 DFlash2. Separate entry point keeps the target kernels unchanged.
-// Gufo selector tables have one Q4_K superblock per token.
+// One row per token: a Q4_K superblock or 256 BF16 selector values.
 #ifdef __METAL_VERSION__
-inline float df_code(device const float* table, unsigned id, unsigned i) {
+inline float df_code(device const float* table, unsigned id, unsigned i, bool bf16) {
 #else
-__device__ float df_code(const float* table, unsigned id, unsigned i) {
+__device__ float df_code(const float* table, unsigned id, unsigned i, bool bf16) {
 #endif
+    if (bf16) {
+        const unsigned bits = unsigned(reinterpret_cast<PTR const unsigned short*>(table)[id * 256 + i]) << 16;
+#ifdef __METAL_VERSION__
+        return as_type<float>(bits);
+#else
+        return __uint_as_float(bits);
+#endif
+    }
     PTR const unsigned char* p = (PTR const unsigned char*)table + id * 144;
     PTR const unsigned char* s = p + 4;
     unsigned g = i / 32;
@@ -1326,6 +1334,7 @@ __global__ void q4_df(Q4Args a) {
             return;
         }
         const bool edges = (a.stride & 2) != 0;
+        const bool bf16 = (a.stride & 64) != 0; // kDFlashBf16Codes
         int first = edges && b ? 1 + int((b - 1) / 16) : 0;
         unsigned prev = unsigned(a.pos);
         if (first) {
@@ -1334,7 +1343,7 @@ __global__ void q4_df(Q4Args a) {
             prev = unsigned(parent);
         }
         for (int t = first; t < (edges ? first + 1 : a.n); ++t) {
-            float h = a.y[t * 256 + i] * df_code(a.z, prev, i);
+            float h = a.y[t * 256 + i] * df_code(a.z, prev, i, bf16);
             float best = -3.40282346e38f, sum = 0;
             unsigned id = 0xffffffffu;
             for (unsigned k = 0; k < 16; ++k) {
@@ -1345,7 +1354,7 @@ __global__ void q4_df(Q4Args a) {
                     return;
                 }
                 unsigned token = unsigned(candidate);
-                tmp[i] = h * df_code(a.w, token, i);
+                tmp[i] = h * df_code(a.w, token, i, bf16);
                 SYNC;
                 for (unsigned d = 128; d; d /= 2) {
                     if (i < d)

@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <tuple>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
@@ -142,21 +143,31 @@ void Qwen35::load_layer(int il) {
         L.attn_norm = f32("attn_norm.weight", n_embd_);
         L.ffn_norm = f32("post_attention_norm.weight", n_embd_);
     }
-    B.gdn = tensor(il, "attn_qkv.weight") != nullptr;
+    const TensorInfo* qkv_gate = hyper_connections() ? tensor(il, "attn_qkv_gate.weight") : nullptr;
+    B.gdn = qkv_gate || tensor(il, "attn_qkv.weight");
     // the attention's launches read the position on the card when they are recorded; a streamed layer's are not
     // recorded (its copies from host RAM are issued from the host, in prefetch_layer() and attn_stream())
     L.fixed = B.gdn || kv_ring() == 0;
     if (B.gdn) {
-        B.wqkv = mat("attn_qkv.weight", n_embd_, conv_dim_);
-        B.wz = mat("attn_gate.weight", n_embd_, d_inner_);
+        if (qkv_gate) {
+            std::tie(B.wqkv, B.wz) = upload_row_pair(*qkv_gate, n_embd_, conv_dim_, d_inner_, kAnyMat);
+        } else {
+            B.wqkv = mat("attn_qkv.weight", n_embd_, conv_dim_);
+            B.wz = mat("attn_gate.weight", n_embd_, d_inner_);
+        }
         B.conv = f32("ssm_conv1d.weight", kConv, conv_dim_);
         B.dt = f32("ssm_dt.bias", v_heads_);
         // a decay rate: llama.cpp's converter stores -exp(A_log), Clover's A_log itself
         B.a = clover_ ? upload(tensor(il, "ssm_a"), blk(il, "ssm_a"), v_heads_, 1, kF32,
                                [](float a) { return -std::exp(a); })
                       : f32("ssm_a", v_heads_);
-        B.alpha = mat("ssm_alpha.weight", n_embd_, v_heads_);
-        B.beta = mat("ssm_beta.weight", n_embd_, v_heads_);
+        const TensorInfo* beta_alpha = hyper_connections() ? tensor(il, "ssm_beta_alpha.weight") : nullptr;
+        if (beta_alpha) {
+            std::tie(B.beta, B.alpha) = upload_row_pair(*beta_alpha, n_embd_, v_heads_, v_heads_, kAnyMat);
+        } else {
+            B.alpha = mat("ssm_alpha.weight", n_embd_, v_heads_);
+            B.beta = mat("ssm_beta.weight", n_embd_, v_heads_);
+        }
         B.o_norm = f32("ssm_norm.weight", s_dim_);
         B.wo = mat("ssm_out.weight", d_inner_, n_embd_);
         if (mask_ >= 0) {

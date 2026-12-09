@@ -2930,6 +2930,18 @@ Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, i
     return d;
 }
 
+std::pair<Dev, Dev> Engine::upload_row_pair(const TensorInfo& t, int n_in, int first_rows, int second_rows, Want want) {
+    const Dev merged = upload(&t, t.name, n_in, first_rows + second_rows, want);
+    Dev first = merged, second = merged;
+    first.n_out = first_rows;
+    second.n_out = second_rows;
+    if (merged.p) {
+        const size_t row = strata::quant::row_bytes((int) merged.type, n_in);
+        second.p = static_cast<uint8_t*>(merged.p) + size_t(first_rows) * row;
+    }
+    return {first, second};
+}
+
 // An NVFP4 matrix converted from NVIDIA's checkpoints has its global scale beside it, "<name>.scale" for
 // "<name>.weight" (llama.cpp's *_s tensors, which multiply the product): about 1e-4, so it cannot go into the
 // blocks' E4M3 scales.  1 for any other matrix.

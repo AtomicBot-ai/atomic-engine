@@ -137,6 +137,7 @@ struct Options {
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
     std::string ple_io = "auto";
     bool qwen4_mtp = false;
+    bool qwen4_mtp_pooled_hnorm = false;
     bool qwen4_probe = false;
     bool qwen4_tree = false;
     std::string qwen4_dflash;
@@ -806,6 +807,8 @@ protected:
     uint32_t guess_type_ = 2;   ///< kTypeQ4_0
     Dev upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                float (*fix)(float) = nullptr);
+    // Two consecutive output row ranges in one GGUF matrix.
+    std::pair<Dev, Dev> upload_row_pair(const TensorInfo& t, int n_in, int first_rows, int second_rows, Want want);
     Dev upload_as(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                   float (*fix)(float));
     float global_scale(const TensorInfo& t) const;

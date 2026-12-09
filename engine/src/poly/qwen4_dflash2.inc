@@ -87,7 +87,6 @@ struct Qwen4::DFlash {
             require(m && m->s == expected, name);
         };
         text("general.architecture", "dflash");
-        text("dflash.target_feature", "hc_mixed");
         number("dflash.block_count", 5);
         number("dflash.block_size", batch);
         number("dflash.embedding_length", width);
@@ -114,33 +113,40 @@ struct Qwen4::DFlash {
                     "mixed inputs and sliding window");
         auto tokens = file.get("tokenizer.ggml.tokens");
         require(tokens && tokens->count == vocab && e.n_vocab_ == vocab, "vocabulary");
-        auto load = [&](const std::string& name, int in, int out = 1, bool floats = false) {
+        enum class Weight { Quantized, Float, Selector };
+        const auto q4_k = uint32_t(quant::Type::Q4_K);
+        const auto bf16 = uint32_t(quant::Type::BF16);
+        auto load = [&](const std::string& name, int in, int out = 1, Weight want = Weight::Quantized) {
             const auto* t = file.find(name);
             require(t && !t->shape.empty() && t->shape[0] == unsigned(in) && t->elements() == uint64_t(in) * out, name);
-            if (floats)
-                require(t->type == uint32_t(quant::Type::F32), name);
-            else
-                require((t->type == uint32_t(quant::Type::Q4_K) || t->type == uint32_t(quant::Type::Q6_K)) &&
-                            kernels::native_mmvq_supported(t->type),
-                        name);
+            const bool quantized = (t->type == q4_k || t->type == uint32_t(quant::Type::Q6_K) || t->type == q8) &&
+                                   kernels::native_mmvq_supported(t->type);
+            require(want == Weight::Float ? t->type == uint32_t(quant::Type::F32)
+                                          : quantized || (want == Weight::Selector && t->type == bf16),
+                    name);
             size_t n = file.payload(*t);
             void* dst = allocate(n + 256);
             ck(cudaMemcpy(dst, file.data(*t), n, cudaMemcpyHostToDevice), "DFlash2 weight");
             return Dev{dst, t->type, in, out};
         };
         fc = load("fc.weight", 5 * width, width);
-        context_norm = load("enc.output_norm.weight", width, 1, true);
-        norm = load("output_norm.weight", width, 1, true);
-        selector = load("selector_hidden.weight", width, 256);
-        predecessor = load("selector_predecessor.weight", 256, vocab);
-        successor = load("selector_successor.weight", 256, vocab);
-        require(predecessor.type == uint32_t(quant::Type::Q4_K) && successor.type == predecessor.type,
-                "Q4_K selector tables");
+        context_norm = load("enc.output_norm.weight", width, 1, Weight::Float);
+        norm = load("output_norm.weight", width, 1, Weight::Float);
+        selector = load("selector_hidden.weight", width, 256, Weight::Selector);
+        predecessor = load("selector_predecessor.weight", 256, vocab, Weight::Selector);
+        successor = load("selector_successor.weight", 256, vocab, Weight::Selector);
+        require((predecessor.type == q4_k || predecessor.type == bf16) && successor.type == predecessor.type,
+                "matching Q4_K or BF16 selector tables");
+        // The RadixArk export uses mixed HC inputs and omits the optional feature tag.
+        if (file.get("dflash.target_feature") || predecessor.type != bf16)
+            text("dflash.target_feature", "hc_mixed");
+        if (file.get("dflash.logit_scale"))
+            number("dflash.logit_scale", 1.0);
         for (int i = 0; i < 5; ++i) {
             auto& l = layers[i];
             std::string p = "blk." + std::to_string(i) + ".";
             auto conv = [&](const char* name, const char* rms) {
-                return Conv{load(p + rms, width, 1, true), load(p + name + "_base", width, 4, true),
+                return Conv{load(p + rms, width, 1, Weight::Float), load(p + name + "_base", width, 4, Weight::Float),
                             load(p + name + "_proj.weight", width, 512)};
             };
             l.attention = conv("attn_conv", "attn_norm.weight");
@@ -149,8 +155,8 @@ struct Qwen4::DFlash {
             l.k = load(p + "attn_k.weight", width, 256);
             l.v = load(p + "attn_v.weight", width, 256);
             l.o = load(p + "attn_output.weight", width, width);
-            l.qn = load(p + "attn_q_norm.weight", 128, 1, true);
-            l.kn = load(p + "attn_k_norm.weight", 128, 1, true);
+            l.qn = load(p + "attn_q_norm.weight", 128, 1, Weight::Float);
+            l.kn = load(p + "attn_k_norm.weight", 128, 1, Weight::Float);
             l.gate = load(p + "ffn_gate.weight", width, 6144);
             l.up = load(p + "ffn_up.weight", width, 6144);
             l.down = load(p + "ffn_down.weight", 6144, width);
@@ -226,8 +232,8 @@ struct Qwen4::DFlash {
         for (int i = 1; i < batch; ++i)
             e.embed(248077, embeddings.data() + i * width);
         std::fprintf(stderr, "DFlash2 proposal vocabulary=%d verifier=%d\n", e.Engine::draft_rows(), vocab);
-        std::fprintf(stderr, "Qwen4 native DFlash2: Gufo Q4_K, GPU ring=%d, allocated=%zu bytes, shared target head\n",
-                     ring, bytes);
+        std::fprintf(stderr, "Qwen4 native DFlash2: %s selector, GPU ring=%d, allocated=%zu bytes, shared target head\n",
+                     predecessor.type == bf16 ? "BF16" : "Q4_K", ring, bytes);
     }
 
     const int joint = [] {
@@ -241,6 +247,8 @@ struct Qwen4::DFlash {
     bool live = false;
     int metadata[2] = {};
     void run(unsigned groups, Q4Args args) {
+        if (args.op == Q4Op::DfSelect && predecessor.type == uint32_t(quant::Type::BF16))
+            args.stride |= kDFlashBf16Codes;
         if (live && ((args.op >= Q4Op::DfRope && args.op <= Q4Op::DfValues) || args.op == Q4Op::DfSelect)) {
             args.pos = -1;
             args.p[5] = live_inputs;
@@ -401,7 +409,10 @@ struct Qwen4::DFlash {
                 mark();
             }
             normalize(hidden + width, norm, normalized, count);
-            linear(selector, normalized, codes, count);
+            if (selector.type == uint32_t(quant::Type::BF16))
+                e.lin(selector, normalized, codes, count);
+            else
+                linear(selector, normalized, codes, count);
             Dev head = e.output_;
             head.n_out = e.Engine::draft_rows();
             const int rows = int(head.n_out), groups = (rows + 1023) / 1024;
