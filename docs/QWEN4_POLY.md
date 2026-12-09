@@ -308,8 +308,11 @@ include scratch space, recurrent state and the expert cache.
   Direct binary users select `--qwen4-mtp --window 2 --lookup 0` or `--no-draft --window 1 --lookup 0`.
 
 For AtomicChat MTP-v2, keep the GGUF shards together and pass the first shard to
-`--model`. Use `--mtp-hnorm pooled` to normalize the MTP input across four
-streams. The default `stream` keeps the previous calculation.
+`--model`. With MTP active, `--mtp-hnorm auto` is the default. It checks the
+embedded head's F32 `nextn.hnorm.weight` against the known Qwen MTP-v2 weights
+and normalizes across all four streams (`pooled`) on a match. Older or
+unrecognized heads use per-stream normalization (`stream`). Startup reports
+the selected mode. Use `--mtp-hnorm pooled` or `--mtp-hnorm stream` to override it.
 
 The native DFlash2 CLI also accepts the RadixArk Q4-K-Mixed GGUF with its
 BF16 selector. Pass it to `--qwen4-dflash2` and use the same target GGUF.

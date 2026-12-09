@@ -285,6 +285,35 @@ void Qwen4::load_geometry() {
         throw std::runtime_error("strata-poly requires Qwen4-35B-A3B geometry");
     if (shape_i("attention.indexer.head_count") != 4 || shape_i("attention.indexer.key_length") != 128)
         throw std::runtime_error("invalid Qwen4 indexer dimensions");
+    if (draft_) {
+        const auto mode = opt_.qwen4_mtp_hnorm;
+        mtp_pooled_hnorm_ = mode == Qwen4MtpHnorm::Pooled;
+        const char* reason = "explicit";
+        if (mode == Qwen4MtpHnorm::Auto) {
+            reason = "auto: unrecognized MTP head";
+            const auto* t = tensor(n_layer_, "nextn.hnorm.weight");
+            if (t && t->type == kTypeF32 && !t->shape.empty() && t->shape.front() == H) {
+                const auto& file = home(*t);
+                const size_t bytes = file.payload(*t);
+                if (bytes == H * sizeof(float)) {
+                    // FNV-1a over the GGUF's F32 bytes. Legacy and the Dec 7
+                    // Qwen MTP update have identical shape and revision metadata.
+                    const auto* data = file.data(*t);
+                    uint64_t hash = 14695981039346656037ull;
+                    for (size_t i = 0; i < bytes; ++i)
+                        hash = (hash ^ data[i]) * 1099511628211ull;
+                    if (hash == 0x741bc256faffd99full) {
+                        mtp_pooled_hnorm_ = true;
+                        reason = "auto: MTP-v2 head";
+                    } else if (hash == 0x5f38ceec531037c0ull) {
+                        reason = "auto: legacy MTP head";
+                    }
+                }
+            }
+        }
+        std::fprintf(stderr, "Qwen4 MTP hidden-input RMS: %s (%s)\n",
+                     mtp_pooled_hnorm_ ? "pooled" : "stream", reason);
+    }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     std::fprintf(stderr, "Qwen4 CUDA: model geometry q4_lite, main build geometry %s\n", core::kGeometryName);
 #endif
@@ -966,7 +995,7 @@ void Qwen4::load_drafter() {
 void Qwen4::project_draft(int first, int n, bool store_only, int offset) {
     rms_norm(cur_, fp(d_enorm_), emb_, E, n, rms_eps_, st_);
     const float* hidden = hn_ + size_t(first) * H;
-    if (opt_.qwen4_mtp_pooled_hnorm)
+    if (mtp_pooled_hnorm_)
         rms_norm(hidden, fp(d_hnorm_), norm_, H, n, rms_eps_, st_);
     else
         q4_run(st_, 4 * n, {{hidden, fp(d_hnorm_), norm_}, Q4Op::StreamNorm, n});

@@ -120,6 +120,7 @@ class Qwen4 final : public Qwen35 {
     int draft_width() const override { return 8192; }
     float* draft_output() override { return xn_; }
     void load_drafter() override;
+    bool mtp_pooled_hnorm_ = false;
     void draft_rows(const int32_t*, int, int) override;
     void draft_step(int32_t, int) override;
     void project_draft(int first, int n, bool store_only, int offset);

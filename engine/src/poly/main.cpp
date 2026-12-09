@@ -70,6 +70,7 @@ using strata::poly::Engine;
 using strata::poly::Guesses;
 using strata::poly::KvFmt;
 using strata::poly::Options;
+using strata::poly::Qwen4MtpHnorm;
 using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -2636,7 +2637,7 @@ void usage() {
                  "                         defaults to adaptive auto8 on CUDA device QSA, capped at 4 elsewhere\n"
                  "  --auto8                shorthand for --window auto8 (requires CUDA device QSA)\n"
                  "  --qwen4-mtp           use the embedded Qwen4 draft block (automatic for compatible single-model CUDA runs)\n"
-                 "  --mtp-hnorm MODE      Qwen4 MTP hidden-input RMS: pooled across four streams, or stream (default)\n"
+                 "  --mtp-hnorm MODE      Qwen4 MTP hidden-input RMS: auto (default), stream or pooled\n"
                  "  --qwen4-dflash2-probe  diagnostic greedy windows with an external proposer (see QWEN4_DFLASH2_TAPS.md)\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
@@ -2929,11 +2930,13 @@ int main(int argc, char** argv) {
         else if (a == "--qwen4-mtp") { o.qwen4_mtp = true; if (!lookup_set) lookup = 0; }
         else if (a == "--mtp-hnorm") {
             const std::string mode = val();
-            if (mode != "pooled" && mode != "stream") {
-                std::fprintf(stderr, "strata-poly: --mtp-hnorm takes pooled or stream\n");
+            if (mode == "auto") o.qwen4_mtp_hnorm = Qwen4MtpHnorm::Auto;
+            else if (mode == "stream") o.qwen4_mtp_hnorm = Qwen4MtpHnorm::Stream;
+            else if (mode == "pooled") o.qwen4_mtp_hnorm = Qwen4MtpHnorm::Pooled;
+            else {
+                std::fprintf(stderr, "strata-poly: --mtp-hnorm takes auto, stream or pooled\n");
                 return 2;
             }
-            o.qwen4_mtp_pooled_hnorm = mode == "pooled";
         }
         else if (a == "--qwen4-dflash2") o.qwen4_dflash = val();
         else if (a == "--qwen4-dflash2-probe") o.qwen4_probe = true;

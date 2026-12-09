@@ -62,6 +62,8 @@ struct KvFull : std::runtime_error {
 /// 2's: E4M3 codes and a float scale a head and row.
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5 };
 
+enum class Qwen4MtpHnorm { Auto, Stream, Pooled };
+
 struct Options {
 #if defined(STRATA_GPU_METAL)
     bool metal_optimize = true;
@@ -137,7 +139,7 @@ struct Options {
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
     std::string ple_io = "auto";
     bool qwen4_mtp = false;
-    bool qwen4_mtp_pooled_hnorm = false;
+    Qwen4MtpHnorm qwen4_mtp_hnorm = Qwen4MtpHnorm::Auto;
     bool qwen4_probe = false;
     bool qwen4_tree = false;
     std::string qwen4_dflash;
