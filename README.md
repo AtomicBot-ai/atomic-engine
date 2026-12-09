@@ -50,13 +50,13 @@ Put both GGUF shards in your `Models` directory under your home folder, or chang
 **Windows (PowerShell)**
 
 ```powershell
-.\build\qwen4-cuda\strata-poly.exe --serve --model "$HOME\Models\Qwen4-35B-A3B-AD-IQ2_XS-00001-of-00002.gguf" --max-context 33792
+.\build\qwen4-cuda\strata-poly.exe --serve --model "$HOME\Models\Qwen4-35B-A3B-AD-IQ2_XS-PLE-00001-of-00002.gguf" --max-context 33792
 ```
 
 **Linux**
 
 ```sh
-./build/qwen4-cuda/strata-poly --serve --model "$HOME/Models/Qwen4-35B-A3B-AD-IQ2_XS-00001-of-00002.gguf" --max-context 33792
+./build/qwen4-cuda/strata-poly --serve --model "$HOME/Models/Qwen4-35B-A3B-AD-IQ2_XS-PLE-00001-of-00002.gguf" --max-context 33792
 ```
 
 The CUDA worker detects the embedded MTP draft when available, chooses prompt batch sizes and adapts expert placement to memory pressure. Leave the expert RAM budget on Auto to start. Add `--no-draft` to disable MTP. See [CUDA settings](docs/QWEN4_POLY.md#automatic-cuda-settings) for manual controls.
@@ -76,7 +76,7 @@ Existing launch scripts keep explicit flags. Remove saved `--kv fp16`, `--window
 Use DFlash2 for a single greedy text request. For the HTTP server, conversations, images or sampling, leave DFlash2 off. MTP is the default CUDA choice when available. Compare both on your own prompts, since a longer draft helps only when enough consecutive tokens match.
 
 1. Use Atomic Engine r4 or newer, or build the CUDA worker above. Check that `strata-poly --help` lists `--qwen4-dflash2`.
-2. Use the main Qwen4 GGUF and download the separate [Gufo Q4_K_M DFlash2 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf) (about 240 MB). The example uses the first shard of AD-IQ3_S. If you have the RadixArk Q4-K-Mixed drafter with the BF16 selector, point `--qwen4-dflash2` to that file instead.
+2. Use the main Qwen4 GGUF and download the separate [Gufo Q4_K_M DFlash2 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf) (about 240 MB). The example uses the first shard of AD-IQ3_S. To use the BF16 selector, download the [RadixArk Q4-K-Mixed drafter](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF/resolve/bb40ef2c0b76d81df43724f2b0e3477badaee437/dflash2/dflash2-Qwen4-35B-A3B-Q4-K-Mixed.gguf) and set the draft path below to that file.
 3. For plain text, install `regex` in your Python 3.10+ environment with `python -m pip install regex`. The helper reads the tokenizer from the main GGUF, formats one turn with reasoning off and decodes the answer. Inference runs in the native worker.
 
 **Linux**
