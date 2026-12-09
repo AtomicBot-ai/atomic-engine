@@ -30,7 +30,7 @@ git clone https://github.com/AtomicBot-ai/atomic-engine.git
 cd atomic-engine
 ```
 
-Download a Qwen4-35B-A3B GGUF from the [AtomicChat model collection](https://huggingface.co/collections/AtomicChat/qwen-4-35b-a3b). For an 8 GB GPU with 16 GB RAM, start with `AD-IQ2_XS` (about 24.2 GB on disk). `AD-IQ3_S` and `AD-Q4_K_M-Compact` have also been run on the 8 GB test laptop. A fast SSD is recommended.
+Download both shards of a Qwen4-35B-A3B quant from the [AtomicChat MTP-v2 downloads](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF#mtp-v2-ggufs). Keep them in one directory and pass the `-00001-of-00002.gguf` file to `--model`. For an 8 GB GPU with 16 GB RAM, start with the smaller `AD-IQ2_XS`. The 8 GB laptop benchmarks below used the original single-file GGUFs. A fast SSD is recommended.
 
 The examples below allow 32,768 input tokens plus 1,024 output tokens. The native worker's `--max-context` and the setup wrapper's `--context` both set the total token limit. Reduce it if your machine is short on memory.
 
@@ -45,21 +45,23 @@ cmake -S engine -B build/qwen4-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_
 cmake --build build/qwen4-cuda --target strata-poly -j 4
 ```
 
-Put the downloaded GGUF in your `Models` directory under your home folder, or change the model path below.
+Put both GGUF shards in your `Models` directory under your home folder, or change the model path below. The same worker also accepts the original single-file GGUFs.
 
 **Windows (PowerShell)**
 
 ```powershell
-.\build\qwen4-cuda\strata-poly.exe --serve --model "$HOME\Models\Qwen4-35B-A3B-AD-IQ2_XS.gguf" --max-context 33792
+.\build\qwen4-cuda\strata-poly.exe --serve --model "$HOME\Models\Qwen4-35B-A3B-AD-IQ2_XS-00001-of-00002.gguf" --max-context 33792
 ```
 
 **Linux**
 
 ```sh
-./build/qwen4-cuda/strata-poly --serve --model "$HOME/Models/Qwen4-35B-A3B-AD-IQ2_XS.gguf" --max-context 33792
+./build/qwen4-cuda/strata-poly --serve --model "$HOME/Models/Qwen4-35B-A3B-AD-IQ2_XS-00001-of-00002.gguf" --max-context 33792
 ```
 
 The CUDA worker detects the embedded MTP draft when available, chooses prompt batch sizes and adapts expert placement to memory pressure. Leave the expert RAM budget on Auto to start. Add `--no-draft` to disable MTP. See [CUDA settings](docs/QWEN4_POLY.md#automatic-cuda-settings) for manual controls.
+
+**MTP-v2.** Atomic Engine r4 and newer choose the MTP input normalization from the embedded head when MTP is active. The known MTP-v2 head uses `pooled` across four streams. Older or unrecognized heads use `stream`. Check the `Qwen4 MTP hidden-input RMS` startup line. You can override the choice with `--mtp-hnorm stream` or `--mtp-hnorm pooled`.
 
 **Automatic CUDA settings.** On compatible single-GPU Qwen4 text runs, both the native worker and new CUDA setup configurations use [BasinKV](docs/BASINKV_QSA.md). It stores the older context in INT8, uses QSA to select relevant history and uses Horizon for prompt processing. On supported CUDA VMM systems, adaptive VRAM lets experts use spare memory between prompt batches. Keep the memory reserve for other GPU work.
 
@@ -73,15 +75,15 @@ Existing launch scripts keep explicit flags. Remove saved `--kv fp16`, `--window
 
 Use DFlash2 for a single greedy text request. For the HTTP server, conversations, images or sampling, leave DFlash2 off. MTP is the default CUDA choice when available. Compare both on your own prompts, since a longer draft helps only when enough consecutive tokens match.
 
-1. Build the CUDA worker above. Use a build from this revision or newer. Check that `strata-poly --help` lists `--qwen4-dflash2`.
-2. Keep the main [Qwen4 GGUF](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF) and download the separate [Gufo Q4_K_M DFlash2 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf) (about 240 MB). Put both in `~/Models`. The example uses Q4 Compact. For a split target, point to the first shard and keep the others beside it.
+1. Use Atomic Engine r4 or newer, or build the CUDA worker above. Check that `strata-poly --help` lists `--qwen4-dflash2`.
+2. Use the main Qwen4 GGUF and download the separate [Gufo Q4_K_M DFlash2 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf) (about 240 MB). The example uses the first shard of AD-IQ3_S. If you have the RadixArk Q4-K-Mixed drafter with the BF16 selector, point `--qwen4-dflash2` to that file instead.
 3. For plain text, install `regex` in your Python 3.10+ environment with `python -m pip install regex`. The helper reads the tokenizer from the main GGUF, formats one turn with reasoning off and decodes the answer. Inference runs in the native worker.
 
 **Linux**
 
 ```sh
 worker=./build/qwen4-cuda/strata-poly
-model="$HOME/Models/Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf"
+model="$HOME/Models/Qwen4-35B-A3B-AD-IQ3_S-00001-of-00002.gguf"
 draft="$HOME/Models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
 prompt="Write a Python duration parser for inputs like 2h30m. Include two tests."
 
@@ -93,7 +95,7 @@ python tools/qwen4_prompt.py "$worker" "$model" "$prompt" --max-context 8192 --m
 
 ```powershell
 $worker = ".\build\qwen4-cuda\strata-poly.exe"
-$model = "$HOME\Models\Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf"
+$model = "$HOME\Models\Qwen4-35B-A3B-AD-IQ3_S-00001-of-00002.gguf"
 $draft = "$HOME\Models\Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
 $promptText = "Write a Python duration parser for inputs like 2h30m. Include two tests."
 
@@ -232,11 +234,11 @@ Our focus is sustained throughput, TTFT and memory behavior on real consumer har
 | `AD-IQ3_S` | 31.09 GB | Tested on both CUDA laptops and M4 Max |
 | `AD-Q4_K_M-Compact` | 36.02 GB | Tested on both CUDA laptops; a larger quantized variant |
 
-The catalog also includes IQ4_XS, Q4_K_M, Q5_K_M, Q6_K and Q8_0. Their presence in the catalog is not proof of equivalent runtime validation. Qwen4 support through the `qwen4-poly` family is currently **experimental, text-only, single-device CUDA or Metal, and one request at a time**. External draft models, HIP and multiple GPUs are outside this Qwen4 port. See the [model guide](docs/models/qwen4.md) and [engine notes](docs/QWEN4_POLY.md).
+The catalog also includes IQ4_XS, Q4_K_M, Q5_K_M, Q6_K and Q8_0. Their presence in the catalog is not proof of equivalent runtime validation. Qwen4 support through the `qwen4-poly` family is currently **experimental, text-only, single-device CUDA or Metal, and one request at a time**. The one-shot CLI also supports a separate DFlash2 drafter. HIP and multiple GPUs are outside this Qwen4 port. See the [model guide](docs/models/qwen4.md) and [engine notes](docs/QWEN4_POLY.md).
 
 ### Model coverage by backend
 
-Atomic Engine r3 packages the native `strata-poly` worker for Apple Silicon Metal and NVIDIA CUDA 13 on Windows and Linux. The CUDA build includes the general model kernels and the Qwen4 35B kernels. The table links the model guides and the available Metal evidence. Measurements refer to the hardware, weights and revision in each report.
+The stable [Atomic Engine release](https://github.com/AtomicBot-ai/atomic-engine/releases/latest) packages the native `strata-poly` worker for Apple Silicon Metal and NVIDIA CUDA 13 on Windows and Linux. The CUDA build includes the general model kernels and the Qwen4 35B kernels. The table links the model guides and the available Metal evidence. Measurements refer to the hardware, weights and revision in each report.
 
 | Model | Apple Silicon Metal evidence |
 | --- | --- |
@@ -250,7 +252,7 @@ Atomic Engine r3 packages the native `strata-poly` worker for Apple Silicon Meta
 
 The native catalog also includes [Flint 40B-A2.5B](docs/models/flint.md), [Clover-35B-A3B-Preview](docs/models/clover.md), [Groot 19B-A3B 261023](docs/models/groot.md), [Kolibri 1](docs/models/kolibri.md) and [Ornith 1.5 122B](docs/ORNITH.md). Consult each guide for its GGUFs, hardware requirements and validation. The separate upstream workers serve [Qwen3.8-Flash-Next](docs/models/qwen38.md) and [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18).
 
-Atomic Chat's Hub lists the documented native models for discovery. Its **Run with Atomic Engine** action is available for three AtomicChat Qwen4 files and two Qwen4 Uncensored files (AD-IQ2_XS and AD-IQ3_S) in r3. The [Atomic Chat manifest](https://github.com/AtomicBot-ai/atomic-chat-conf/blob/main/backends/atomic-engine-manifest.json) specifies the files for each platform.
+Atomic Chat's Hub lists the documented native models for discovery. Its **Run with Atomic Engine** action is available for three AtomicChat Qwen4 files and two Qwen4 Uncensored files (AD-IQ2_XS and AD-IQ3_S). The [Atomic Chat manifest](https://github.com/AtomicBot-ai/atomic-chat-conf/blob/main/backends/atomic-engine-manifest.json) specifies the files for each platform.
 
 <a id="how-much-ram-it-keeps"></a>
 
