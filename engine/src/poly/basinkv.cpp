@@ -98,6 +98,8 @@ void basinkv_validate_config(const BasinKvConfig& cfg) {
         throw std::invalid_argument("BasinKV: max_seq_len must be >= block_size");
     if (cfg.transfer_cap < 1 || cfg.transfer_cap > kMaxTransferCap)
         throw std::invalid_argument("BasinKV: transfer_cap must be in [1, 64]");
+    if (cfg.summary_first_layer < 0 || cfg.summary_first_layer > cfg.n_layers)
+        throw std::invalid_argument("BasinKV: summary_first_layer must be in [0, n_layers]");
     if (cfg.quest_alpha >= 0.0f && (!std::isfinite(cfg.quest_alpha) || cfg.quest_alpha > 1.0f))
         throw std::invalid_argument("BasinKV: quest_alpha must be in [0, 1] or negative (auto)");
     if (!std::isfinite(cfg.sphere_beta) || cfg.sphere_beta < 0.0f)
@@ -125,11 +127,13 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
     // FP16 hot slab: K and V, [W * B, H_kv, D] per layer
     fp.gpu_hot_kv_bytes = L * 2u * W * B * Hk * D * sizeof(uint16_t);
 
-    // GPU block summary index
+    const size_t summary_layers = static_cast<size_t>(cfg.n_layers -
+        std::clamp(cfg.summary_first_layer, int32_t{0}, cfg.n_layers));
     if (cfg.index_mode == BasinIndexMode::kSphereInt4) {
-        fp.gpu_index_bytes = L * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
+        fp.gpu_index_bytes = summary_layers * Hk * M * (D / 2u + sizeof(float) + 2u * sizeof(uint16_t)) + D * sizeof(float);
     } else {
-        fp.gpu_index_bytes = L * Hk * M * (2u * D + 2u * sizeof(float)) + L * 2u * Hk * D * sizeof(float);
+        fp.gpu_index_bytes = summary_layers * (Hk * M * (2u * D + 2u * sizeof(float)) +
+                                                2u * Hk * D * sizeof(float));
     }
 
     // Metadata: page tables, LRS, transfer plans, q_staging, scores scratch

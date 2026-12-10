@@ -75,6 +75,7 @@ struct BasinKvConfig {
     int32_t device_id         = 0;     ///< GPU device index
     uint64_t wht_seed         = 2026ULL;
     bool    fit_int8_scale    = false; ///< Minimize squared reconstruction error for the stored INT8 codes.
+    int32_t summary_first_layer = 0;  ///< Layers below this use external scores and don't keep a block summary.
 
     int32_t resident_blocks() const noexcept { return sink_blocks + sparse_blocks + local_blocks; }
     int32_t local_slot_start() const noexcept { return sink_blocks + sparse_blocks; }
@@ -95,6 +96,7 @@ struct BasinKvConfig {
         if (rope_dim < 0 || rope_dim > head_dim) return head_dim;
         return rope_dim;
     }
+    bool layer_has_summary(int32_t layer) const noexcept { return layer >= summary_first_layer; }
 };
 
 struct BasinKvFootprint {

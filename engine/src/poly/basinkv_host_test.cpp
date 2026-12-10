@@ -150,6 +150,24 @@ void test_footprint() {
     // Total GPU VRAM for 10 layers at 128K is tiny (< 140 MiB Quest, < 70 MiB Sphere)
     expect_true(qfp.gpu_total_bytes < 140ULL * 1024ULL * 1024ULL, "Quest GPU total < 140 MiB at 128K");
     expect_true(sfp.gpu_total_bytes < 70ULL * 1024ULL * 1024ULL, "Sphere GPU total < 70 MiB at 128K");
+
+    q_cfg.summary_first_layer = s_cfg.summary_first_layer = 9;
+    const auto q_draft = basinkv_estimate_footprint(q_cfg);
+    const auto s_draft = basinkv_estimate_footprint(s_cfg);
+    expect_true(q_draft.gpu_index_bytes * 10 == qfp.gpu_index_bytes, "only the final Quest summary remains");
+    const size_t signs = s_cfg.head_dim * sizeof(float);
+    expect_true((s_draft.gpu_index_bytes - signs) * 10 == sfp.gpu_index_bytes - signs,
+                "only the final Sphere summary and shared WHT signs remain");
+    expect_true(q_draft.host_pinned_bytes == qfp.host_pinned_bytes &&
+                q_draft.gpu_hot_kv_bytes == qfp.gpu_hot_kv_bytes, "summary elision does not change KV storage");
+
+    q_cfg.summary_first_layer = s_cfg.summary_first_layer = 10;
+    expect_true(basinkv_estimate_footprint(q_cfg).gpu_index_bytes == 0, "QSA-only pool needs no Quest index");
+    expect_true(basinkv_estimate_footprint(s_cfg).gpu_index_bytes == signs, "QSA-only WHT pool keeps the shared signs");
+    q_cfg.summary_first_layer = -1;
+    expect_throws([&] { basinkv_validate_config(q_cfg); }, "negative first summary layer rejected");
+    q_cfg.summary_first_layer = 11;
+    expect_throws([&] { basinkv_validate_config(q_cfg); }, "summary prefix larger than the pool rejected");
 }
 
 void test_wht_signs() {

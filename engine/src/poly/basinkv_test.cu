@@ -1237,6 +1237,63 @@ void test_truncate_materialize_export_import(bool selected_only = false, bool pr
     cudaFree(d_k);
 }
 
+// Keep a scored layer beside a QSA-style layer. Summary elision must not change its KV,
+// including block sealing on prefill, a rollback into the tail, and one-token decode.
+void test_summary_elision(BasinIndexMode mode) {
+    BasinKvConfig cfg;
+    cfg.n_layers = 2;
+    cfg.n_head_q = 4;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 64;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = 4;
+    cfg.local_blocks = 2;
+    cfg.max_seq_len = 512;
+    cfg.index_mode = mode;
+    cfg.summary_first_layer = 1;
+    BasinKvPool pool;
+    pool.init(cfg);
+
+    constexpr int prefill = 203, rollback = 175, end = 196;
+    const int stride = cfg.n_head_kv * cfg.head_dim;
+    std::vector<float> rows(prefill * stride);
+    for (size_t i = 0; i < rows.size(); ++i)
+        rows[i] = (float(int(i % 134) - 67)) / 64.0f;
+    float* src = nullptr;
+    check_cuda(cudaMalloc(&src, rows.size() * sizeof(float)), "summary test alloc");
+    check_cuda(cudaMemcpy(src, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice), "summary test upload");
+    for (int l = 0; l < 2; ++l) pool.append_prefill_chunk_f32(l, src, src, 0, prefill);
+    pool.truncate_all(rollback);
+    for (int p = rollback; p < end; ++p)
+        for (int l = 0; l < 2; ++l)
+            pool.append_decode_token_f32(l, src + p * stride, src + p * stride, p);
+    pool.submit_lookahead_f32(0, src);
+    std::vector<uint16_t> k0(end * stride), k1(k0.size()), v0(k0.size()), v1(k0.size());
+    pool.export_rows_f16(0, 0, end, k0.data(), v0.data());
+    pool.export_rows_f16(1, 0, end, k1.data(), v1.data());
+    expect_true(k0 == k1 && v0 == v1, "summary-free KV equals KV with summary after truncate and resume");
+
+    const auto read_summary = [&](int layer) {
+        std::vector<float> scales, max_scales;
+        if (mode == BasinIndexMode::kSphereInt4) {
+            std::vector<uint8_t> packed;
+            std::vector<uint16_t> radii;
+            pool.read_sphere_index(layer, packed, scales, radii);
+        } else {
+            std::vector<int8_t> min, max;
+            pool.read_quest_index(layer, min, max, scales, max_scales);
+        }
+        return scales;
+    };
+    bool rejected = false;
+    try { (void) read_summary(0); }
+    catch (const std::logic_error&) { rejected = true; }
+    expect_true(rejected, "diagnostics reject reads from summary-free layer");
+    const auto kept = read_summary(1);
+    expect_true(!kept.empty() && std::isfinite(kept[0]) && kept[0] > 0.f, "final layer still seals its summary");
+    check_cuda(cudaFree(src), "summary test free");
+}
+
 // ---- Test 8: Regression test for #444 (cap_override = 64 > cfg.transfer_cap = 8) ----
 // Qwen4 / Qwen3.5 prime sparse blocks after long-context prefill chunks via submit_lookahead_f32(..., 64)
 // while BasinKvConfig::transfer_cap defaults to 8. Verify zero OOB writes, valid page tables, and exact gather
@@ -1389,6 +1446,11 @@ int main(int argc, char** argv) {
         test_truncate_materialize_export_import(true);
         return g_failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--summary-elision") {
+        test_summary_elision(BasinIndexMode::kQuestInt8);
+        test_summary_elision(BasinIndexMode::kSphereInt4);
+        return g_failures ? 1 : 0;
+    }
     test_int8_scale(false);
     test_int8_scale(true);
     test_quest_index_and_scoring();
@@ -1402,6 +1464,8 @@ int main(int argc, char** argv) {
     test_cuda_graph_replay();
     test_truncate_materialize_export_import();
     test_cap_override_exceeds_transfer_cap();
+    test_summary_elision(BasinIndexMode::kQuestInt8);
+    test_summary_elision(BasinIndexMode::kSphereInt4);
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);
