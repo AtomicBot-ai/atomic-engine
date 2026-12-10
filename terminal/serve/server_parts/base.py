@@ -150,6 +150,46 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
+class OrphanTagLoopGuard:
+    """Stop only a leading run of orphan closers in parsed answer text.
+
+    Once ordinary content starts, these tags might be quoted code or data.
+    Never inspect arguments or raw tool-call tokens.
+    """
+
+    _tags = ("</think>", "</reasoning>", "</thought>", "</tool_call>",
+             "</function>", "</parameter>", "</invoke>")
+
+    def __init__(self):
+        self.pending = ""
+        self.count = 0
+        self.active = True
+
+    def feed(self, text: str) -> bool:
+        rest = (self.pending + text).lower().lstrip()
+        while rest:
+            for tag in self._tags:
+                if rest.startswith(tag):
+                    self.count += 1
+                    rest = rest[len(tag):].lstrip()
+                    break
+            else:
+                if any(tag.startswith(rest) for tag in self._tags):
+                    self.pending = rest
+                else:
+                    self.active = False
+                return False
+        self.pending = ""
+        return self.count >= 8
+
+
+def degenerate_loop_guard_enabled(cfg: dict) -> bool:
+    guard = cfg.get("degenerate_loop_guard", True)
+    if not isinstance(guard, bool):
+        raise ValueError(f'config "degenerate_loop_guard" must be true or false, not {guard!r}')
+    return guard and os.environ.get("STRATA_DEGENERATE_LOOP_GUARD", "1").strip().lower() not in ("0", "off", "false", "no")
+
+
 def reasoning_repeat_coverage(text):
     """Coverage of recent words by 12-word passages seen at least three times.
 

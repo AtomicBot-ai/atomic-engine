@@ -100,6 +100,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOOP_TAIL_CHARS,
     LOOP_TAIL_PERIOD,
     LOW_EFFORT,
+    OrphanTagLoopGuard,
+    degenerate_loop_guard_enabled,
     PAR_COUNTERS,
     PICTURE_FORMATS,
     PP_CHUNK_MAX,
@@ -4897,6 +4899,7 @@ class Service:
         # (a): a reply to a request with tools that ends in tool-call markup that is no call is written again once (default
         # on; STRATA_TOOL_MARKUP_RETRY=0 is the way back to sending it as text)
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
+        self.degenerate_loop_guard = degenerate_loop_guard_enabled({})
         # opt-in "warm_start": the first turn of the last long prompt with tools (an agent's system prompt), kept
         # next to the config and read when the server starts; a request stops that read and goes first
         self.warm_start = False
@@ -7494,6 +7497,8 @@ class Service:
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        orphan_guard = OrphanTagLoopGuard() if self.degenerate_loop_guard and not opening else None
+        orphan_loop = False
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -7708,6 +7713,14 @@ class Service:
                                         reasoning_text += ev.text or ""
                                     if ev.kind in ("content", "tool_start", "tool_call"):
                                         answered = True
+                                    if orphan_guard is not None:
+                                        if ev.kind in ("tool_start", "tool_call"):
+                                            orphan_guard = None
+                                            orphan_loop = False
+                                        elif ev.kind == "content":
+                                            orphan_loop = orphan_guard.feed(ev.text or "")
+                                            if not orphan_guard.active:
+                                                orphan_guard = None
                                     yield "event", ev
                                 if evs:
                                     last_out = now_pc
@@ -7716,6 +7729,9 @@ class Service:
                                     yield "ping", None
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                    break
+                                if orphan_loop:
+                                    finish = "length"
                                     break
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
@@ -7840,7 +7856,7 @@ class Service:
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
-                                and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
+                                and not looped and not orphan_loop and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):
                             # the engine stopped at the hold but the cut is not clean yet (a character split across
                             # tokens, a tag held back) or the reasoning count is short: on from the live session
@@ -7933,6 +7949,9 @@ class Service:
                         prompt = prompt + seg + extra
                     if cancel.is_set():
                         finish = "cancel"
+                    elif orphan_loop:
+                        print(f"[strata] orphan structural-tag loop at {n} tokens; ended as \"length\" "
+                              "(STRATA_DEGENERATE_LOOP_GUARD=0 turns this off)", flush=True)
                     elif looped:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
                               f"{n} tokens: ended as \"length\" (reasoning_loop_recovery: \"stop\" in "
@@ -11426,6 +11445,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if not isinstance(retry, bool):
         raise SystemExit(f"[strata] config \"tool_markup_retry\" must be true or false, not {retry!r}")
     svc.tool_markup_retry = svc.tool_markup_retry and retry
+    try:
+        svc.degenerate_loop_guard = degenerate_loop_guard_enabled(cfg)
+    except ValueError as exc:
+        raise SystemExit(f"[strata] {exc}") from exc
     etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")

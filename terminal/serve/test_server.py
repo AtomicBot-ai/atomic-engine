@@ -3215,6 +3215,45 @@ class RepeatStop(unittest.TestCase):
         self.assertEqual(done["finish"], "stop")
 
 
+class OrphanTagLoopStop(unittest.TestCase):
+    TAGS = "</invoke>" * 12
+
+    def run_reply(self, script, tools=None, *, env="1", cfg=None):
+        tok = ByteTokenizer()
+        with mock.patch.dict(os.environ, {"STRATA_DEGENERATE_LOOP_GUARD": env}):
+            svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            if cfg is not None:
+                from serve.server_parts.base import degenerate_loop_guard_enabled
+                svc.degenerate_loop_guard = degenerate_loop_guard_enabled(cfg)
+            with contextlib.redirect_stdout(io.StringIO()):
+                events = list(svc.run(tok.encode("hi"), False, tools, 3000, {}, threading.Event()))
+        return events[-1][1], [event for kind, event in events if kind == "event"]
+
+    def test_leading_orphan_tags_stop_unless_explicitly_disabled(self):
+        script = self.TAGS + " full answer"
+        done, _ = self.run_reply(script)
+        self.assertEqual((done["finish"], done["completion_tokens"]), ("length", 8 * len("</invoke>")))
+        for kwargs in ({"env": "0"}, {"cfg": {"degenerate_loop_guard": False}}):
+            with self.subTest(kwargs=kwargs):
+                done, events = self.run_reply(script, **kwargs)
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), script)
+
+    def test_literal_code_and_json_are_not_truncated(self):
+        for script in ("```xml\n" + self.TAGS + "\n```", json.dumps({"literal": self.TAGS})):
+            with self.subTest(script=script):
+                done, events = self.run_reply(script)
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), script)
+
+    def test_valid_tool_argument_with_repeated_closers_is_not_truncated(self):
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}]
+        script = "<tool_call>\n<function=write>\n<parameter=text>\n" + self.TAGS + "\n</parameter>\n</function>\n</tool_call>"
+        _, events = self.run_reply(script, tools)
+        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                         [("write", {"text": self.TAGS})])
+
+
 class NonFiniteEngine(MockEngine):
     """#879: each pass ends on the engine's `DONE ... nonfinite` after plan[i] tokens (None, or no plan left: the
     script runs whole), as StrataEngine.generate raises it.  A pass that ends on it had reused all but the last
