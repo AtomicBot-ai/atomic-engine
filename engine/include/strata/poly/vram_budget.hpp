@@ -11,6 +11,7 @@ namespace strata::poly {
 inline constexpr uint64_t kDefaultWddmVramFloorBytes = uint64_t(1) << 30;      // 1 GiB WDDM safety floor
 inline constexpr uint64_t kDefaultArenaHysteresisBytes = uint64_t(64) << 20;  // 64 MiB hysteresis band
 inline constexpr int64_t kDefaultVramPollIntervalMs = 120;                    // rate-limit DXGI/CUDA polls
+inline constexpr int64_t kGenerationVramPollIntervalMs = 500;
 
 inline uint64_t vram_saturating_add(uint64_t a, uint64_t b) {
     return std::numeric_limits<uint64_t>::max() - a < b ? std::numeric_limits<uint64_t>::max() : a + b;
@@ -42,6 +43,7 @@ struct VramBudgetSnapshot {
     uint64_t vpool_bytes = 0;
     uint64_t kv_step_bytes = 0;
     uint64_t extra_need_bytes = 0;
+    uint64_t dxgi_prepaid_bytes = 0;  // already charged handles that this mapping will reuse
 };
 
 // Keep the graph allowance separate. Already allocated BasinKV buffers are
@@ -79,6 +81,22 @@ struct VramPressureDecision {
     bool can_cover_need = true;
 };
 
+inline uint64_t dxgi_mapping_need(const VramBudgetSnapshot& snap) {
+    return vram_saturating_sub(snap.extra_need_bytes, snap.dxgi_prepaid_bytes);
+}
+
+// A KV allocation may dip below the preferred runtime margin but not the hard floor.
+inline bool can_cover_vram_at_hard_floor(const VramBudgetSnapshot& snap, uint64_t margin) {
+    constexpr uint64_t MiB = uint64_t(1) << 20;
+    const uint64_t floor = std::min(margin, 256 * MiB);
+    if (snap.dxgi_valid &&
+        vram_saturating_add(snap.dxgi_usage_bytes, vram_saturating_add(floor, dxgi_mapping_need(snap))) >
+            snap.dxgi_budget_bytes)
+        return false;
+    const uint64_t cuda_need = vram_saturating_sub(snap.extra_need_bytes, snap.vpool_bytes);
+    return snap.cuda_free_bytes >= vram_saturating_add(cuda_need, std::min(floor, 64 * MiB));
+}
+
 inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, const VramBudgetSnapshot& snap) {
     VramPressureDecision d{};
     const uint64_t base_margin =
@@ -88,13 +106,12 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
     d.effective_margin_bytes = base_margin;
     d.grow_margin_bytes = grow_margin;
 
-    // Unmapped vpool_ handles are already allocated from CUDA free VRAM, so only the shortfall beyond vpool_bytes
-    // reduces cuda_free_bytes; however cuMemMap on Windows WDDM commits into DXGI CurrentUsage up to extra_need_bytes.
+    // CUDA already accounts for the pool handles. DXGI may not yet count a handle that has never been mapped.
     const uint64_t from_vpool = std::min(snap.vpool_bytes, snap.extra_need_bytes);
     const uint64_t cuda_new_need = vram_saturating_sub(snap.extra_need_bytes, from_vpool);
 
     const uint64_t dxgi_req = vram_saturating_add(
-        snap.dxgi_usage_bytes, vram_saturating_add(base_margin, snap.extra_need_bytes));
+        snap.dxgi_usage_bytes, vram_saturating_add(base_margin, dxgi_mapping_need(snap)));
     const uint64_t dxgi_over = snap.dxgi_valid ? vram_saturating_sub(dxgi_req, snap.dxgi_budget_bytes) : 0;
 
     const uint64_t cuda_req = vram_saturating_add(base_margin, cuda_new_need);
@@ -116,10 +133,12 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
 
     const uint64_t dxgi_headroom =
         snap.dxgi_valid ? vram_saturating_sub(snap.dxgi_budget_bytes,
-                                              vram_saturating_add(snap.dxgi_usage_bytes, keep_with_slack))
+                                              vram_saturating_add(snap.dxgi_usage_bytes,
+                                                  vram_saturating_add(keep_with_slack, dxgi_mapping_need(snap))))
                         : std::numeric_limits<uint64_t>::max();
     const uint64_t cuda_available = vram_saturating_add(snap.cuda_free_bytes, snap.vpool_bytes);
-    const uint64_t cuda_headroom = vram_saturating_sub(cuda_available, keep_with_slack);
+    const uint64_t cuda_headroom = vram_saturating_sub(cuda_available,
+        vram_saturating_add(keep_with_slack, snap.extra_need_bytes));
     const uint64_t headroom = std::min(dxgi_headroom, cuda_headroom);
 
     if (headroom >= cfg.arena_hysteresis_bytes && cfg.arena_hysteresis_bytes > 0) {
@@ -144,6 +163,11 @@ public:
         if (cur_kv_step_bytes > last_kv_step_bytes_) return true;
         if (now_ms < last_poll_ms_) return true;
         return (now_ms - last_poll_ms_) >= poll_interval_ms_;
+    }
+
+    bool should_poll_generation(int64_t now_ms) const {
+        return last_poll_ms_ < 0 || now_ms < last_poll_ms_ ||
+            now_ms - last_poll_ms_ >= kGenerationVramPollIntervalMs;
     }
 
     void record_poll(int64_t now_ms, size_t cur_kv_step_bytes, const VramBudgetSnapshot& snap) {

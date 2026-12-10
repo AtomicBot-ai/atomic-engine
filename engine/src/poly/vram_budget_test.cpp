@@ -131,6 +131,45 @@ void test_dual_dxgi_and_cuda_constraints_with_vpool() {
     CHECK(d4.vpool_release_bytes == 38 * MiB);     // preserves 64 MiB in vpool_ for extra_need_bytes
 }
 
+void test_wddm_recycled_vpool_kv_growth() {
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = cfg.wddm_floor_bytes = 256 * MiB;
+    cfg.grow_reserve_bytes = 512 * MiB;
+    VramBudgetSnapshot snap{};
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = 7131 * MiB;
+    snap.dxgi_usage_bytes = 6620 * MiB;
+    snap.cuda_free_bytes = 1100 * MiB;
+    snap.extra_need_bytes = 384 * MiB;
+    snap.vpool_bytes = 386 * MiB;
+    snap.dxgi_prepaid_bytes = 384 * MiB;
+    CHECK(evaluate_vram_budget(cfg, snap).can_cover_need);
+    CHECK(can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+
+    // Handles created but not mapped yet satisfy CUDA, not the DXGI budget.
+    snap.dxgi_prepaid_bytes = 128 * MiB;
+    CHECK(evaluate_vram_budget(cfg, snap).shrink_target_bytes == MiB);
+    CHECK(evaluate_vram_budget(cfg, snap).vpool_release_bytes == MiB);
+    CHECK(!can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+    CHECK(can_cover_vram_at_hard_floor(snap, 192 * MiB));
+
+    // A genuinely short pool, and then no pool at all.
+    snap.vpool_bytes = 128 * MiB;
+    CHECK(evaluate_vram_budget(cfg, snap).shrink_target_bytes == MiB);
+    CHECK(evaluate_vram_budget(cfg, snap).vpool_release_bytes == 0);
+    snap.vpool_bytes = snap.dxgi_prepaid_bytes = 0;
+    CHECK(evaluate_vram_budget(cfg, snap).shrink_target_bytes == 129 * MiB);
+    CHECK(!can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+
+    // Unavailable DXGI is not a blank check: CUDA still needs the actual allocation and a hard floor.
+    snap.dxgi_valid = false;
+    snap.cuda_free_bytes = 447 * MiB;
+    CHECK(!can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+    snap.cuda_free_bytes += MiB;
+    CHECK(can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+}
+
 void test_hysteresis_hold_and_grow() {
     VramBudgetConfig cfg{};
     cfg.wddm_active = true;
@@ -167,6 +206,12 @@ void test_rate_limiter() {
     CHECK(lim.should_poll(220, 64 * MiB, false));    // elapsed == 120 ms
     CHECK(lim.should_poll(150, 96 * MiB, false));    // kv_step grew (new batch sequence joined)
     CHECK(lim.should_poll(150, 64 * MiB, true));     // forced poll
+    CHECK(!lim.should_poll_generation(150));
+    CHECK(!lim.should_poll_generation(599));
+    CHECK(lim.should_poll_generation(600));
+    CHECK(lim.should_poll_generation(99));   // monotonic clock source reset
+    lim.reset();
+    CHECK(lim.should_poll_generation(100));
 }
 
 void test_kv_step_and_overflow_safety() {
@@ -245,6 +290,7 @@ int main() {
     test_adaptive_prompt_loan();
     test_wddm_floor_and_reserve();
     test_dual_dxgi_and_cuda_constraints_with_vpool();
+    test_wddm_recycled_vpool_kv_growth();
     test_hysteresis_hold_and_grow();
     test_rate_limiter();
     test_kv_step_and_overflow_safety();

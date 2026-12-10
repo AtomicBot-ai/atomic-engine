@@ -1004,6 +1004,7 @@ protected:
     bool vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed);
     bool vpool_release(size_t target_bytes, size_t* released_out = nullptr);
     size_t vpool_bytes() const { return vpool_.size() * pg_; }
+    size_t vpool_dxgi_prepaid(size_t need) const;
     size_t kv_step_bytes() const;
     size_t total_kv_mapped_bytes() const;
     size_t pool_bytes_total() const;
@@ -1040,7 +1041,7 @@ protected:
     void narrow_stage();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
-    bool mind_card_vram();
+    bool mind_card_vram(bool allow_grow);
     size_t trim_card_kv(int64_t end);
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
@@ -1279,7 +1280,11 @@ protected:
     bool pool_claimed_ = false;  ///< fill_expert_cache() has claimed the pool
     size_t pg_ = 0;              ///< the pool's handle size
     size_t pool_cap_bytes_ = 0;  ///< max pool budget at load for recovery after external pressure
-    std::vector<unsigned long long> vpool_;   ///< the pool's handles that are not mapped
+    struct PoolHandle {
+        unsigned long long handle;
+        bool was_mapped = false;
+    };
+    std::vector<PoolHandle> vpool_;   ///< unmapped handles, reused from the back
     int device_ = 0;
     bool luid_valid_ = false;
     uint8_t luid_[8] = {};
