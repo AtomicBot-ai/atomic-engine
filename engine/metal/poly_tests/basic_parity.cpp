@@ -57,6 +57,24 @@ int main() {
         ck(g::stream_synchronize(stream)); auto y=dy.read(n);
         for(int i=0;i<n;++i) fails+=!near(y[i],2*std::tanh((.75*x[i]+bias[i])/2));
     }
+    // Run with and without STRATA_METAL_MOE_SUM_V4=1 to cover both dispatches.
+    for (int n : {17, 256, 2048}) for (int used : {1, 4, 8, 10}) {
+        constexpr int rows = 3;
+        std::vector<float> x(size_t(rows) * used * n), w(rows * used), initial(rows * n);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(i * .23 + used);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = std::cos(i * .51) * .07f + .1f;
+        for (size_t i = 0; i < initial.size(); ++i) initial[i] = std::cos(i * .13) * .5f;
+        Dev dx(x.size() * 4), dw(w.size() * 4), acc(initial.size() * 4);
+        dx.put(x.data(), x.size() * 4); dw.put(w.data(), w.size() * 4); acc.put(initial.data(), initial.size() * 4);
+        p::moe_sum(dx.f(), dw.f(), acc.f(), n, used, rows, stream);
+        ck(g::stream_synchronize(stream));
+        const auto got = acc.read(initial.size());
+        for (int r = 0; r < rows; ++r) for (int c = 0; c < n; ++c) {
+            double ref = initial[r * n + c];
+            for (int k = 0; k < used; ++k) ref += double(w[r * used + k]) * x[(r * used + k) * n + c];
+            fails += !near(got[r * n + c], ref);
+        }
+    }
     ck(g::stream_destroy(stream));
     std::printf("poly basic CPU-reference mismatches: %d\n",fails);
     return fails ? 1 : 0;

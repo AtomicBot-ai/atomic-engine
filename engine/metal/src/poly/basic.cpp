@@ -4,10 +4,13 @@
 #include "quantized.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -298,6 +301,23 @@ void expert_weights(float* w,const float* scale,const int32_t* ids,int rows,void
     expert_rows(nullptr,w,1,rows,sc,1,0,s);
 }
 void moe_sum(const float* x,const float* w,float* acc,int n,int used,int rows,void* s) {
+    static const bool vectorize = [] {
+        const char* value = std::getenv("STRATA_METAL_MOE_SUM_V4");
+        return value && std::string_view(value) == "1";
+    }();
+    if (vectorize && n > 0 && rows > 0 && used > 0 && (n & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(acc)) & 15u) == 0) {
+        BasicArgs a{{x, w, acc}};
+        a.n = n / 4; a.stride = used; a.count = uint64_t(a.n) * rows;
+        using A = gpu::metal::Access;
+        const A modes[] = {A::R, A::R, A::RW};
+        const size_t out_bytes = sizeof(float) * size_t(n) * rows;
+        const size_t sizes[] = {out_bytes * used, sizeof(float) * size_t(rows) * used, out_bytes};
+        constexpr uint32_t threads = 64;
+        launch("poly_moe_sum_v4", a, s, {uint32_t((a.count + threads - 1) / threads), 1, 1}, threads,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
     BasicArgs a{{x,w,acc}}; a.n=n; a.stride=used; a.count=uint64_t(n)*rows; a.kind=7; element(a,s);
 }
 void mul_sigmoid(float* acc,const float* g,int n,int rows,int stride,bool one,void* s) {

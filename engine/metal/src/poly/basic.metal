@@ -90,6 +90,23 @@ kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[threa
 
 }
 
+kernel void poly_moe_sum_v4(constant BasicArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.count) return;
+    const uint n4 = uint(a.n);
+    const ulong row = ulong(i) / n4, col = ulong(i) % n4;
+    device const float4* x = reinterpret_cast<device const float4*>(a.p[0]) + row * a.stride * n4 + col;
+    device const float* w = a.p[1] + row * a.stride;
+    device float4* acc = reinterpret_cast<device float4*>(a.p[2]);
+    float4 sum = 0.0f;
+    if (a.stride == 8) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) sum = fma(float4(w[k]), x[ulong(k) * n4], sum);
+    } else {
+        for (int k = 0; k < a.stride; ++k) sum = fma(float4(w[k]), x[ulong(k) * n4], sum);
+    }
+    acc[i] += sum;
+}
+
 struct ConvArgs {
     device const float* x;
     device float* state;
