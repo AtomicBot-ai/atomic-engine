@@ -76,10 +76,10 @@ python3 tools/bench_m4_ops.py \
   --regression-pct 5.0
 ```
 
-Run only NEON and Metal `k1` checks after a targeted kernel change:
+For an upstream build, run only NEON and Metal `k1` checks after a targeted kernel change:
 
 ```sh
-python3 tools/bench_m4_ops.py --checks neon,metal_k1
+python3 tools/bench_m4_ops.py --upstream --checks neon,metal_k1
 ```
 
 ---
