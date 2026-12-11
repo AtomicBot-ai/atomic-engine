@@ -17,6 +17,7 @@
 #include "dflash_tree.hpp"
 #include "cpu_experts.hpp"
 #include "host_budget.hpp"
+#include "host_res_alloc.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -1183,6 +1184,7 @@ protected:
     std::map<void*, size_t> host_sizes_;
     void require_host(HostUse category, size_t bytes);
     void ensure_host_residual(int rows);
+    void free_host_residual() noexcept;
     std::vector<void*> graphs_;   ///< every recorded graph, to destroy
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
@@ -1248,8 +1250,7 @@ protected:
     bool carry_lent_ = false;
     float* carry_take(size_t bytes, size_t most);
     void carry_give();
-    float* h_res_ = nullptr;  ///< h_res_rows_ tokens' rows, pinned: as many as the longest read so far that needed it
-    int h_res_rows_ = 0;
+    HostResBuffer h_res_;  ///< pinned when possible, charged to the scratch budget either way
     void* rs_ = nullptr;      ///< the stream of those copies
     void* ev_in_[2] = {};     ///< marks a call's rows in each half of r_
     void* ev_out_[2] = {};    ///< marks the card done with a call in each half

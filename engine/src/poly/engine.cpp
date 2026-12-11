@@ -975,6 +975,7 @@ Engine::~Engine() {
     vmm_free(work_map_);
     for (const PoolHandle& h : vpool_) cuMemRelease(h.handle);   // the pool goes back to the card with the engine
     vpool_.clear();
+    free_host_residual();
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
                     ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_})
@@ -1025,15 +1026,17 @@ std::string Engine::host_status(const char* outcome, const char* reason, size_t 
         process_commit = std::to_string(pm.PrivateUsage);
     }
 #endif
+    const size_t pageable = h_res_.pinned ? 0 : h_res_.bytes;
     return "host_budget_bytes=" + std::to_string(v.limit) + " physical_free_bytes=" + value(v.os.physical) +
         " commit_free_bytes=" + value(v.os.commit) + " physical_reserve_bytes=" + std::to_string(v.physical_floor) +
         " commit_reserve_bytes=" + std::to_string(v.commit_floor) + " expert_private_bytes=" + std::to_string(v.bytes(HostUse::experts)) +
-        " mapped_target_bytes=" + std::to_string(v.bytes(HostUse::mapped_target)) + " pinned_scratch_bytes=" + std::to_string(v.bytes(HostUse::scratch)) +
+        " mapped_target_bytes=" + std::to_string(v.bytes(HostUse::mapped_target)) + " pinned_scratch_bytes=" + std::to_string(v.bytes(HostUse::scratch) - pageable) +
+        " pageable_scratch_bytes=" + std::to_string(pageable) +
         " conversation_heap_bytes=" + std::to_string(v.bytes(HostUse::conversations)) + " pool_bytes=" + std::to_string(pool_bytes_) +
         " expert_locked_bytes=" + std::to_string(locked) + " gguf_mapped_bytes=" + std::to_string((gg_ ? gg_->bytes() : 0) + (dg_ ? dg_->bytes() : 0)) +
         " process_ws_bytes=" + process_ws + " process_private_commit_bytes=" + process_commit +
         " reclaimable_scratch_bytes=" + std::to_string(h_marks_.size() * h_mark_bytes_ +
-            size_t(h_res_rows_) * streams() * size_t(n_embd_) * sizeof(float)) +
+            h_res_.bytes) +
         " requested_bytes=" + std::to_string(requested) + " outcome=" + outcome + " reason=" + reason;
 }
 
@@ -5662,6 +5665,7 @@ void Engine::save_state(uint8_t* dst) {
     if (h_state_bytes_ < bytes) {
         hfree(h_state_);
         h_state_ = nullptr;
+        h_state_bytes_ = 0;
         h_state_ = (uint8_t*) hmalloc(bytes, "pinned memory");
         h_state_bytes_ = bytes;
     }
@@ -6031,9 +6035,7 @@ void Engine::trim() {
                     drop_pages);
         }
     }
-    hfree(h_res_);
-    h_res_ = nullptr;
-    h_res_rows_ = 0;
+    free_host_residual();
 #if !defined(STRATA_GPU_METAL)
     if (h_bell_ && n_swap_ == 0 && d_use_) {   // the doorbell's picks into the profile, which follow() does with swaps
         const size_t count = layers_.size() * (size_t) n_expert_;
@@ -6106,11 +6108,9 @@ size_t Engine::shrink_host_ram(uint64_t recover_bytes, size_t* advised_file_byte
         }
         h_marks_.clear();
         marks_wanted_ = 0;
-        if (h_res_ && (!host_budget_ || between_requests)) {
-            freed += (size_t) h_res_rows_ * (size_t) streams() * (size_t) n_embd_ * sizeof(float);
-            hfree(h_res_);
-            h_res_ = nullptr;
-            h_res_rows_ = 0;
+        if (h_res_.ptr && (!host_budget_ || between_requests)) {
+            freed += h_res_.bytes;
+            free_host_residual();
         }
     }
     const size_t ne = (size_t) n_expert_;
@@ -8753,6 +8753,7 @@ void Engine::build_mirror() {
         // portable: a worker has no card of its own (cudaSetDevice())
         if (m.registered && cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
                                 cudaSuccess) {
+            cudaGetLastError();
             host_free(m.base);
             failed = true;
             return;
@@ -8991,10 +8992,17 @@ void Engine::lock_loop() {
             if (slots[c].empty() && !failed) {
                 const size_t n = std::max<size_t>(1, (size_t(32) << 20) / stride);
                 MirrorPiece m{nullptr, n * stride, mirror_registered_};
+                const size_t floor = std::max<size_t>(host_min_free_bytes_, HostBudget::reserve);
+                if (!lock_loop_has_headroom(ram_available(), floor, m.bytes)) {
+                    left += stride;
+                    continue;
+                }
                 if (m.registered) {
                     m.base = host_alloc(m.bytes);
-                    if (m.base && cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
-                                      cudaSuccess) {
+                    if (m.base && (host_range_overlaps_registered(mirror_blocks_, m.base, m.bytes) ||
+                                   host_range_overlaps_registered(lock_blocks_, m.base, m.bytes) ||
+                                   cudaHostRegister(m.base, m.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped)
+                                       != cudaSuccess)) {
                         host_free(m.base);
                         m.base = nullptr;
                     }
@@ -11077,9 +11085,11 @@ float* Engine::pass_rows(int n) {
     if (h_pass_rows_ < n) {
         hfree(h_pass_);
         h_pass_ = nullptr;
-        h_pass_rows_ = std::max(n, rows_);
-        h_pass_ = (float*) hmalloc((size_t) h_pass_rows_ * (streams() + carry_rows()) * n_embd_ * sizeof(float),
+        h_pass_rows_ = 0;
+        const int want = std::max(n, rows_);
+        h_pass_ = (float*) hmalloc((size_t) want * (streams() + carry_rows()) * n_embd_ * sizeof(float),
                                    "pinned memory");
+        h_pass_rows_ = want;
     }
     return h_pass_;
 }
@@ -11281,14 +11291,47 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
     tok_ = last.tok;
 }
 
+static void free_residual_pinned(void* ptr) noexcept {
+    if (cudaFreeHost(ptr) != cudaSuccess) cudaGetLastError();
+}
+
+void Engine::free_host_residual() noexcept {
+    h_res_.release(free_residual_pinned, std::free);
+}
+
 void Engine::ensure_host_residual(int rows) {
-    if (rows <= h_res_rows_) return;
-    hfree(h_res_);
-    h_res_ = nullptr;
-    h_res_rows_ = 0;
-    const int capacity = int(std::min<int64_t>(read_rows_, (int64_t(rows) + 4095) / 4096 * 4096));
-    h_res_ = (float*) hmalloc(size_t(capacity) * streams() * n_embd_ * sizeof(float), "prefill host residual");
-    h_res_rows_ = capacity;
+    if (rows <= h_res_.rows) return;
+    try {
+        h_res_.ensure(rows, read_rows_, size_t(streams()) * n_embd_ * sizeof(float),
+            [](void** p, size_t bytes) {
+                cudaError_t err = cudaMallocHost(p, bytes);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                // Keep the existing transient invalid-argument retry under container pressure.
+                for (int attempt = 1; err == cudaErrorInvalidValue && attempt < 4; ++attempt) {
+                    cudaGetLastError();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    err = cudaMallocHost(p, bytes);
+                }
+#endif
+                if (err != cudaSuccess) {
+                    cudaGetLastError();
+                    *p = nullptr;
+                    // Do not swallow asynchronous launch errors or a lost device.
+                    if (err != cudaErrorMemoryAllocation
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                        && err != cudaErrorAlreadyMapped
+#endif
+                    ) ck(err, "prefill host residual");
+                }
+                return int(err);
+            }, free_residual_pinned, std::malloc, std::free,
+            [](size_t bytes, int err) {
+                std::fprintf(stderr, "strata-poly: prefill host residual (%zu bytes): %s, using pageable RAM\n",
+                             bytes, cudaGetErrorString((cudaError_t) err));
+            }, host_budget_.get());
+    } catch (const HostResDenied& denied) {
+        throw std::runtime_error(host_status("rejected", denied.reason, denied.requested));
+    }
 }
 
 void Engine::prepare_host_request(int tokens) {
@@ -11511,8 +11554,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     } end_read{dflash_read_end_};
     if (!opt_.qwen4_dflash.empty()) dflash_read_end_ = pos0 + n;
     const bool host = n_packs > 2;
-    if (host) ensure_host_residual(all);
-    const auto home = [&](int p) { return h_res_ + (size_t) packs_[(size_t) p].at * r_row; };
+    if (host) {
+        ensure_host_residual(all);
+        if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "strata-poly: prefill residual rows=%d bytes=%zu pinned=%d budget=%d\n",
+                         h_res_.rows, h_res_.bytes, int(h_res_.pinned), int(bool(host_budget_)));
+    }
+    const auto home = [&](int p) { return h_res_.ptr + (size_t) packs_[(size_t) p].at * r_row; };
     const auto half = [&](int p) { return r0 + (size_t) (host ? p % 2 : p) * part; };
     // pack p's rows back into its half of r_, behind whatever the stream has there of the half's last pack
     const auto fetch = [&](int p) {
@@ -11664,7 +11712,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     r_ = r0;
     pos_ = pos0;
     if (next_) {
-        next_->pass_ = host ? h_res_ : h_pass_;
+        next_->pass_ = host ? h_res_.ptr : h_pass_;
         next_->pass_at_ = pos0;
         std::vector<Mark> on(marks, marks + n_marks);   // the next card's part of each state is after this one's
         for (Mark& m : on)
