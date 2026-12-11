@@ -36,6 +36,29 @@ public:
         layers_.resize(1);
         alloc_caches(); cover(1); seqs_.resize(1);
     }
+    void check_abi() const {
+        using namespace strata::poly;
+        check_options_abi(opt_, "memory_growth");
+        check_tu_abi(this, opt_, &dg_, &split_, "memory_growth");
+        auto layout = core_abi_layout();
+        const auto rejects = [&] {
+            try {
+                verify_poly_engine_abi<sizeof(Options), sizeof(Layer), sizeof(Stats), sizeof(Engine),
+                                       kPolyEngineAbiRev>(this, layout, "stale_test");
+            } catch (const std::logic_error& e) {
+                return std::string(e.what()).find("ABI mismatch in stale_test") != std::string::npos;
+            }
+            return false;
+        };
+        ++layout.opt.draft_model_off;
+        require(rejects(), "shifted draft options were accepted");
+        layout = core_abi_layout();
+        ++layout.opt.basin_off;
+        require(rejects(), "shifted Atomic BasinKV options were accepted");
+        layout = core_abi_layout();
+        ++layout.eng_split_off;
+        require(rejects(), "shifted Engine fields were accepted");
+    }
     void grow(int64_t rows) { cover(rows); }
     size_t capacity() const { return bufs_[0].capacity; }
     size_t allocations() const { return dev_allocs_.size(); }
@@ -200,6 +223,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "resize") {
             check_cache_resize();
             std::puts("Metal expert cache resize: OK");
+            return 0;
+        }
+        { MemoryEngine e; e.check_abi(); }
+        if (argc == 2 && std::string(argv[1]) == "abi") {
+            std::puts("Metal cross-TU ABI and shifted layouts: OK");
             return 0;
         }
         { MemoryEngine e; e.piece_test(); }

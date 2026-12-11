@@ -134,6 +134,7 @@ Qwen4::~Qwen4() {
 }
 
 void Qwen4::load_geometry() {
+    check_tu_abi(this, opt_, &dg_, &split_, "qwen4");
     if (!opt_.layer_split.empty() || !opt_.draft_model.empty())
         throw std::runtime_error("Qwen4 supports one GPU and the embedded draft only");
     if (opt_.batch && (!opt_.basinkv || opt_.basin_index != "qsa" || opt_.basin_quant != "int8" ||

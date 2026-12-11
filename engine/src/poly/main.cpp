@@ -3314,6 +3314,7 @@ int main(int argc, char** argv) {
     }
     std::unique_ptr<Engine> loaded;
     try {
+        check_options_abi(o, "main");
         const Clock::time_point t0 = Clock::now();
         o.cli_kernel_defaults = true;
         loaded = Engine::open(o, auto_basin);
