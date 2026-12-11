@@ -9434,10 +9434,11 @@ def update_install(have: list, a) -> int:
                 "numpy, jinja2, regex, pyyaml, tqdm, requests, pillow, psutil, textual (the screens)")
     update_installed_engine(a.prebuilt, rebuild=bool(a.build))      # --update --build compiles it (#5214); it used to skip the engine step
     mtp_done: set = set()
+    poly_missed: set = set()
     for cfg_path in have:
         cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
         if poly_config(cfg):
-            update_poly_engine(cfg, cfg_path=cfg_path, rebuild=bool(a.build))
+            update_poly_engine(cfg, cfg_path=cfg_path, rebuild=bool(a.build), missed=poly_missed)
             poly_tail_skip(cfg, cfg_path)
             poly_kv_whole(cfg, cfg_path)
         if not own_path_config(cfg):
@@ -9453,6 +9454,10 @@ def update_install(have: list, a) -> int:
              f"{'.'.join(map(str, MIN_ENGINE))} or newer. The model still starts with the old engine.")
         say(f"  Next step: check the internet connection (and that the model window is closed), then run {'START-HERE.bat --update' if WIN else './setup.sh --update'} again; "
             "the line above this one says why the engine was not fetched.")
+        return 0
+    if poly_missed:                                      # #516: do not say "updated" when strata-poly stayed on an older release
+        warn("PolyStrata's files are updated, but strata-poly was NOT updated (no ready-made build for this "
+             "checkout's source yet); the previously installed engine still starts.")
         return 0
     ok("PolyStrata is updated" + (f" (engine {'.'.join(map(str, ver))})" if any(ver) else "") +
        f". Start the model with {start} when you want it.")
@@ -10482,6 +10487,45 @@ def poly_will_not_start(folder: Path) -> str:
     return ""
 
 
+def poly_latest_release_tag(base: str) -> str | None:
+    """#516: tag name (e.g. 'v0.2.20-poly.12') of the GitHub release `base` points at, or None if unavailable."""
+    where = release_of(base)
+    if where is None:
+        return None
+    releases, tag = where
+    if tag:
+        return "v" + tag
+    try:
+        req = urllib.request.Request(f"{releases}/latest", headers={"User-Agent": "strata-setup",
+                                                                    "Accept": "application/vnd.github+json"})
+        with _urlopen(req, timeout=15) as r:
+            rel = json.loads(r.read().decode("utf-8"))
+        name = str(rel.get("tag_name") or "").strip()
+        return name or None
+    except Exception:
+        return None
+
+
+def poly_prebuilt_miss_note(base: str, err: BaseException) -> None:
+    """Point to the selected GitHub release when it has no engine for this checkout."""
+    if not (isinstance(err, urllib.error.HTTPError) and err.code == 404):
+        return
+    if release_of(base) is None:
+        return
+    tag = poly_latest_release_tag(base)
+    run_cmd = "START-HERE.bat" if WIN else "./setup.sh"
+    if tag:
+        say(f"  Release {tag} has no matching engine for this checkout.")
+        say("  To use the ready-made engine instead of compiling locally, switch to that release and re-run setup:")
+        say(f"    git checkout {tag}")
+        say(f"    {run_cmd}")
+    else:
+        releases = base.split("/releases/", 1)[0] + "/releases/latest"
+        say("  The latest release has no matching engine for this checkout.")
+        say("  To use the ready-made engine instead of compiling locally, check out the latest release tag")
+        say(f"  ({releases}) and re-run {run_cmd}.")
+
+
 def get_poly_prebuilt(gpu) -> bool:
     """The ready-made strata-poly and image encoder of this checkout's source in engine-poly/, with NVIDIA's CUDA 13
     libraries from pip: on Windows the release's zip, on x86-64 Linux its tarball (#181).  False when the release has
@@ -10511,6 +10555,7 @@ def get_poly_prebuilt(gpu) -> bool:
             urllib.request.urlopen(req, timeout=60).close()
     except OSError as e:
         say(f"  No ready-made strata-poly for this checkout ({e})")
+        poly_prebuilt_miss_note(base, e)
         return False
     eng.mkdir(exist_ok=True)
     z = eng / asset
@@ -10640,6 +10685,7 @@ def get_poly_prebuilt_hip(gpu) -> bool:
             urllib.request.urlopen(req, timeout=60).close()
     except OSError as e:
         say(f"  No ready-made HIP strata-poly for {fam} / this checkout ({e})")
+        poly_prebuilt_miss_note(base, e)
         return False
     eng.mkdir(exist_ok=True)
     z = eng / asset
@@ -10887,7 +10933,8 @@ def build_engine_poly_hip_win(gpu, llama, portable=False, force_build=False) -> 
     return eng
 
 
-def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebuild=False) -> None:
+def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebuild=False,
+                       missed: set | None = None) -> None:
     """Before a model of strata-poly starts: the engine setup installed is replaced when its source changed (a `git
     pull`) or the card is another generation, a ready-made one by the release's for the new source, one compiled here
     by a compile.  A ready-made one stays while no release has the new source: a compile would first install the
@@ -10923,8 +10970,13 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
             changed = renamed
             if rebuild or not (meta.get("src") == source_hash(ENGINE_SOURCES) and (eng / POLY_EXE).exists() and fits):
                 if not rebuild and meta.get("source") == "release-hip":
+                    miss_key = (str(eng), "hip", tuple(hip_archs))
+                    if fits and missed is not None and miss_key in missed:
+                        return
                     if not get_poly_prebuilt_hip(hip_gpu):
                         if fits:
+                            if missed is not None:
+                                missed.add(miss_key)
                             warn("the latest release has no ready-made HIP strata-poly of this source: the one installed starts "
                                  f"({'START-HERE.bat' if WIN else './setup.sh'} --setup --build compiles this source)")
                             return
@@ -10951,10 +11003,16 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
         if rebuild or not (meta.get("src") == source_hash(ENGINE_SOURCES) and (eng / POLY_EXE).exists() and fits
                            and (vision == "none" or meta.get("vision_src") == source_hash(VISION_SOURCES))):
             # one compiled here (--build, a CPU without AVX2) stays so
-            if not rebuild and meta.get("source") == "release" and not get_poly_prebuilt(gpu) and fits:
-                warn("the latest release has no ready-made strata-poly of this source: the one installed starts "
-                     f"({'START-HERE.bat' if WIN else './setup.sh'} --setup --build compiles this source)")
-                return
+            if not rebuild and meta.get("source") == "release":
+                miss_key = (str(eng), "cuda", tuple(gpu["archs"]))
+                if fits and missed is not None and miss_key in missed:
+                    return
+                if not get_poly_prebuilt(gpu) and fits:
+                    if missed is not None:
+                        missed.add(miss_key)
+                    warn("the latest release has no ready-made strata-poly of this source: the one installed starts "
+                         f"({'START-HERE.bat' if WIN else './setup.sh'} --setup --build compiles this source)")
+                    return
             build_engine_poly(gpu, yes, get_llama_cpp(), vision, int(meta.get("toolkit", 13)),
                               bool(meta.get("portable")), **({"force_build": True} if rebuild else {}))
             # a ready-made engine loads CUDA from pip, one compiled here from the toolkit it was compiled with
