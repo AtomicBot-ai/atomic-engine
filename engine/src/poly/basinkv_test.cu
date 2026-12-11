@@ -1321,7 +1321,7 @@ void test_async_rebuild_io(BasinHostQuant quant) {
     cudaStream_t stream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "rebuild stream");
     float *dk = nullptr, *dv = nullptr;
-    std::vector<float> k(size_t(total) * width), v(k.size());
+    std::vector<float> k(size_t(total + 2 * cfg.block_size) * width), v(k.size());
     for (size_t i = 0; i < k.size(); ++i) {
         k[i] = float(int((i * 13 + i / width) % 69) - 34) / 32;
         v[i] = float(int((i * 17 + 3 * (i / width)) % 59) - 29) / 16;
@@ -1363,15 +1363,39 @@ void test_async_rebuild_io(BasinHostQuant quant) {
                                       short_len, total - short_len, stream);
     }
     compare(0, total);
+    // Repeated append preserves only archive-backed prefix blocks; the open
+    // block and all ring slots still follow the full-reseed reference.
+    const int extended = total + cfg.block_size;
+    for (auto* pool : {&uva, &staged})
+        pool->append_prefill_chunk_f32(0, dk + size_t(total) * width, dv + size_t(total) * width,
+                                      total, cfg.block_size, stream);
+    compare(0, extended);
     for (auto* pool : {&uva, &staged}) {
-        pool->truncate_layer(0, total - 2, stream); // same open block
+        pool->submit_lookahead_f32(0, dk, stream);
+        pool->append_prefill_chunk_f32(0, dk + size_t(extended) * width, dv + size_t(extended) * width,
+                                      extended, 1, stream);
+    }
+    compare(0, extended + 1);
+    for (auto* pool : {&uva, &staged}) {
+        pool->append_decode_token_f32(0, dk + size_t(extended + 1) * width, dv + size_t(extended + 1) * width,
+                                      extended + 1, stream);
+        pool->mark_device_state_dirty();
+        pool->append_prefill_chunk_f32(0, dk + size_t(extended + 2) * width, dv + size_t(extended + 2) * width,
+                                      extended + 2, 2, stream);
+    }
+    compare(0, extended + 4);
+    for (auto* pool : {&uva, &staged}) {
+        pool->truncate_layer(0, extended + 3, stream); // same open block
         pool->truncate_layer(0, total - cfg.block_size - 1, stream); // reopen sealed block
     }
     compare(0, total - cfg.block_size - 1);
     for (auto* pool : {&uva, &staged}) pool->truncate_layer(0, short_len, stream);
     auto rows = compare(0, short_len);
+    cudaStream_t other = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&other, cudaStreamNonBlocking), "I/O reuse stream");
     for (auto* pool : {&uva, &staged})
-        pool->import_rows_f16(1, rows.first.data(), rows.second.data(), 0, short_len, stream);
+        pool->import_rows_f16(1, rows.first.data(), rows.second.data(), 0, short_len, other);
+    check_cuda(cudaStreamDestroy(other), "I/O reuse stream destroy");
     // Export again after growing scratch for import to exercise both layouts.
     compare(1, short_len);
     cudaFree(dv);
