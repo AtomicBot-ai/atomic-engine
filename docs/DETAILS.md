@@ -566,7 +566,7 @@ key, MCP and program keys are not editable there.
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
-| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
+| `effort_position` | `"start"` | `"end"` puts a non-default effort in a short system turn before the answer on Qwen ChatML models. Qwen4 moves `low` and `xhigh`. Qwen3.8 moves `low` and `medium`. This lets the engine reuse the earlier conversation when the effort changes. How well the model follows a level in that place is not measured. |
 | `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
 | `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
 | `undeclared_tool_calls` | `"text"` | A well-formed call of a tool the request did not declare stays the text the model wrote, with `strata_rejected_tool_calls` beside it (the default, as since 0.2.2). `"call"` returns it as a tool call instead, for a client with its own policy for unknown names: it can answer the model with the tool names it has and ask again, which a call kept as text never lets it do. The environment variable `STRATA_UNDECLARED_TOOL_CALLS` sets the same; the config wins. Only a call the parser reads as a whole call is returned; prose and quoted examples stay text (#4622). |
@@ -1127,6 +1127,14 @@ On Linux or macOS, use the same Python as the server to run `python terminal/too
 Start the server with `STRATA_FAST_BPE=1` to try the C++ BPE encoder. Python still splits the text and handles special
 tokens. The tokenizer falls back to Python if the extension is missing or its startup token comparison fails.
 Clear `STRATA_FAST_BPE` to use the Python encoder.
+
+### Optional streaming batches
+
+On Linux or macOS, run `python terminal/serve/build_fast_stream.py` with the server's Python.
+Set `STRATA_FAST_SSE_BATCH=1` to send up to 16 ready tokens in one write for streaming Chat Completions.
+Each token keeps its own SSE frame. The server does not wait for a batch to fill.
+Tool markup, incomplete UTF-8 characters and possible stop strings go through the regular parser.
+Structured output, MCP and logprobs use the regular stream. Clear the variable to turn batching off.
 
 ### Prefill during batch decode
 

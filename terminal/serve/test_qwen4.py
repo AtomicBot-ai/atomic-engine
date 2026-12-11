@@ -117,6 +117,41 @@ class Qwen4TemplateAndTokenizer(unittest.TestCase):
     def tearDown(self):
         frontend.use_family(None)
 
+    def test_poly_effort_position_requires_opt_in_and_no_tail_role_flag(self):
+        from serve.server import resolve_effort_end
+        cfg = {"arch": "qwen4exp", "exe": "strata-poly.exe", "args": ["--conversation-cache-mib", "512"]}
+        for pos, expected in ((None, False), ("start", False), ("end", True)):
+            opts = {**cfg, "effort_position": pos} if pos else cfg
+            self.assertEqual(resolve_effort_end(opts, cfg["exe"], self.tok), (expected, None))
+
+    def test_effort_end_keeps_qwen4_turn_checkpoint(self):
+        from serve.server import StrataEngine
+        eng = StrataEngine("strata-poly", [], lazy=True)
+        tok = ByteTokenizer()  # The subset vocabulary omits merges in the effort sentences.
+        svc = Service(eng, tok, self.tpl)
+        svc.effort_end = True
+        msgs = [{"role": "system", "content": "Policy rule. " * 40}, {"role": "user", "content": "hi"}]
+        tools = WEATHER_SCHEMA
+        ids = svc.encode_prompt(msgs, tools, {})
+        at = int(eng.turn_key(ids).split("=")[1])
+        self.assertGreater(at, 128)
+        head = svc._head_prefix_ids(msgs[:1], tools, {})
+        for effort in ("high", "medium", "low", "xhigh", "none"):
+            with self.subTest(effort=effort):
+                kw = {"reasoning_effort": effort}
+                other = svc.encode_prompt(msgs, tools, kw)
+                self.assertEqual(eng.turn_key(other), f" turn_at={at}")
+                self.assertEqual(ids[:at], other[:at])
+                self.assertEqual(head, svc._head_prefix_ids(msgs[:1], tools, kw))
+                if effort in ("high", "medium"):
+                    self.assertEqual(ids, other)
+                elif effort == "none":
+                    self.assertTrue(svc.render_prompt(msgs, tools, kw).endswith("<think></think>"))
+                else:
+                    self.assertIn("Reasoning effort is set to " + effort + ".", tok.decode(other[at:]))
+        svc.effort_end = False
+        self.assertFalse(eng.effort_turns)
+
     def test_template_capabilities_and_compact_think_detection(self):
         self.assertTrue(self.tpl.compact_think)
         self.assertTrue(self.tpl._is_qwen4)

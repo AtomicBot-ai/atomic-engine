@@ -924,6 +924,7 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    effort_turns: tuple[tuple[int, ...], ...] = ()
     turn_ids = frozenset()               # Service: the tokens that open a chat turn (turn_key()); survives restart()
     # Service: the tokens the engine itself ends a reply on (its default --eos-ids); survives restart().  A slot request
     # whose last token is one of them has its BDONE right behind it.  EOS_IDS is ChatML's: a Gemma reply ending at
@@ -1714,6 +1715,13 @@ class StrataEngine:
         checkpoint there, which the chat's next request goes on from; the Qwen3.8 engine skips the key and finds the
         place itself."""
         at = next((i for i in range(len(ids) - 1, 0, -1) if ids[i] in self.turn_ids), None)
+        # Keep the optional effort turn outside the conversation checkpoint.
+        # Match the entire generated turn so ordinary messages that mention effort remain cached.
+        if at is not None:
+            for turn in getattr(self, "effort_turns", ()):
+                if at > len(turn) and tuple(ids[at - len(turn):at]) == turn:
+                    at -= len(turn)
+                    break
         return f" turn_at={at}" if at is not None else ""
 
     def _send(self, text: str, proc0=None):
@@ -4257,6 +4265,16 @@ class Vision:
             pass
 
 
+def _poly_effort(cfg: dict, exe: str) -> bool:
+    return poly_engine(cfg) or poly_engine({"exe": exe})
+
+
+def resolve_effort_end(cfg: dict, exe: str, tok) -> tuple[bool, list[str] | None]:
+    """strata-poly receives turn_at in the request. Strata needs a command-line flag."""
+    cli = effort_end_args(cfg, exe, tok)
+    return bool(cli) or (cfg.get("effort_position") == "end" and _poly_effort(cfg, exe)), cli
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -4265,7 +4283,7 @@ def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     pos = cfg.get("effort_position", "start")
     if pos not in ("start", "end"):
         raise ValueError(f'"effort_position" must be "start" (the default) or "end", not {pos!r}')
-    if pos == "start":
+    if pos == "start" or _poly_effort(cfg, exe):
         return None
     try:
         with open(engine_binary(exe, cfg), "rb") as f:
@@ -5082,7 +5100,7 @@ class Service:
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
         # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
-        self.effort_end = False
+        self._effort_end = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
@@ -5203,6 +5221,31 @@ class Service:
         self._tpl_const_cache: dict = {}
         self._read_tokenizer(tokenizer)
 
+    @property
+    def effort_end(self) -> bool:
+        return self._effort_end
+
+    @effort_end.setter
+    def effort_end(self, value: bool) -> None:
+        self._effort_end = bool(value)
+        self._sync_effort_turns()
+
+    def _sync_effort_turns(self) -> None:
+        turns = ()
+        if self.effort_end and self.call_format == "function" and not self.hy4:
+            turns = tuple(tuple(self.tok.encode(EFFORT_TURN.format(text), parse_special=True))
+                          for text in EFFORT_TEXT.values())
+        eng = self.engine
+        targets = getattr(eng, "engines", None) or (
+            (eng.prefill, eng.decode) if hasattr(eng, "prefill") and hasattr(eng, "decode") else (eng,))
+        for target in targets:
+            target.turn_ids = self.turn_ids
+            target.effort_turns = turns
+
+    def _effort_at_end(self, effort, off: bool) -> bool:
+        defaults = (None, "", "high", "medium") if self.qwen4 else (None, "", "high", "xhigh")
+        return self.effort_end and self.call_format == "function" and not self.hy4 and (off or effort not in defaults)
+
     def _read_tokenizer(self, tokenizer) -> None:
         """What the model's tokenizer says of the model: the texts that stay text inside a message, the tokens that
         end a reply, and how it writes a tool call."""
@@ -5255,7 +5298,8 @@ class Service:
         self.openai_tools = self.call_format in ("gemma", "dsml") or pre == "laguna"
         self.turn_ids = frozenset(t[0] for t in (tokenizer.encode(s, parse_special=True)
                                                  for s in openers) if len(t) == 1)
-        self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
+        self.engine.turn_ids = self.turn_ids
+        self._sync_effort_turns()
         self.think_open_ids = []
         if self.call_format == "gemma":
             # after its calls Gemma opens the tools' answer, which is the client's to give: the reply ends there.
@@ -5612,7 +5656,7 @@ class Service:
             self.engine, self.tok, self.template, self.vision = engine, tok, template, vision
             self.model = cfg.get("model_name", target["id"])
             self.sampling_defaults = dict(sampling_defaults or {})
-            self.effort_end = bool(effort_end)
+            self._effort_end = bool(effort_end)
             self._read_tokenizer(tok)
             self.apply_settings(settings)                 # #37: the new model's own settings, not the earlier one's
             self.read_shared(target["config"])
@@ -5694,7 +5738,7 @@ class Service:
         other.apply_settings(settings)
         other.read_shared(target["config"])
         try:
-            other.effort_end = bool(effort_end_args(cfg, engine_exe(cfg), tok))
+            other.effort_end = resolve_effort_end(cfg, engine_exe(cfg), tok)[0]
         except ValueError as e:
             raise ValueError(f"{target['id']} cannot be loaded: its config: {e}") from None
         self.counter = (key, other)
@@ -6992,7 +7036,7 @@ class Service:
             and getattr(self.template, "_has_last_query", False)
             and (not getattr(self.template, "_has_add_vision_id", False) or not kwargs.get("add_vision_id"))
         )
-        if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
+        if not self._effort_at_end(effort, off):
             if qwen_inc_ok:
                 return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
             prompt = self.template.render(messages, tools=tools, **kwargs)
@@ -7356,12 +7400,15 @@ class Service:
                                                             keep_tool_wrap=not self.qwen4)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
+        effort_at_end = self._effort_at_end(effort, off)
         kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
-              if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
+              if effort_at_end else dict(kwargs))
         if self.call_format == "inkling":
             kw = inkling_template_kwargs(kwargs, default=self.inkling_default_effort())
         elif self.hy4:
             kw = hy4_dialect.template_kwargs(kwargs)
+        elif effort_at_end:
+            kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw}
         else:
             kw = {**self.template_tokens, **({"preserve_thinking": True} if self.preserve_thinking else {}), **kw,
                   "enable_thinking": not off}
@@ -11361,7 +11408,7 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     try:
-        effort_end = effort_end_args(cfg, exe, tok)  # #458
+        effort_enabled, effort_end = resolve_effort_end(cfg, exe, tok)  # #458
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     from serve import replicas as rp
@@ -11388,7 +11435,7 @@ def start_model(cfg: dict, tok, lazy: bool = False):
                              linux_desktop()) if not groups and not split else None
     if note:                                        # #560 #516: before --open starts a browser on that card
         print(note, flush=True)
-    return engine, vision, sampling_defaults, effort_end, groups
+    return engine, vision, sampling_defaults, effort_end or (True if effort_enabled else None), groups
 
 
 def shutdown(svc: Service, httpd, hub=None) -> None:
