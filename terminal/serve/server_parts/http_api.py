@@ -376,9 +376,11 @@ def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False) -> dict:
                         raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
                 elif value not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
                     raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
-            elif value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
-                raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
-                                 else "reasoning_effort: none, low, medium or high")
+            elif hy4:
+                if value not in ("none", "low", "medium", "high", "max"):
+                    raise ValueError("reasoning_effort: none, low, medium, high or max")
+            elif value not in ("none", "low", "medium", "high", "xhigh"):
+                raise ValueError("reasoning_effort: none, low, medium, high or xhigh")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
