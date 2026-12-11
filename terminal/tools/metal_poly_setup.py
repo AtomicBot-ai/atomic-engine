@@ -110,7 +110,71 @@ def read_headers(paths):
         return [], f"GGUF header unavailable ({type(e).__name__})"
 
 
-def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=None, draft=True):
+def _estimate_inkling(result, meta, context, kv, memory, slots, prompt_batch):
+    """Match Inkling2::load_geometry and alloc_caches. The separate drafter is excluded."""
+    arch = result["architecture"]
+    result["reason"] = "Inkling 2 KV geometry incomplete"
+
+    def number(*keys):
+        for key in keys:
+            if arch + "." + key in meta:
+                value = meta[arch + "." + key]
+                return value if type(value) is int and value > 0 else None
+        return None
+
+    blocks = number("block_count")
+    start = number("loop.start", "loop.core_start")
+    end = number("loop.end", "loop.core_end")
+    passes = number("loop.count", "num_loops")
+    window = number("attention.sliding_window")
+    dim = number("attention.key_length")
+    pattern = meta.get(arch + ".attention.sliding_window_pattern")
+    if (not all((blocks, start, end, passes, window)) or not 2 <= passes <= 8 or start >= end
+            or dim not in (64, 128) or number("attention.value_length") != dim
+            or type(prompt_batch) is not int or prompt_batch <= 0
+            or not isinstance(pattern, list) or len(pattern) != blocks
+            or not all(isinstance(v, int) for v in pattern)):
+        return result
+
+    # Unsloth records visits, the original format records layers. Each pass has its own cache.
+    core = end - start
+    expanded = arch == "inkling2"
+    layers = blocks - (passes - 1) * core if expanded else blocks
+    if end > layers:
+        return result
+    sliding = [bool(v) for v in pattern]
+    if expanded:
+        if sliding[start:start + core * passes] != sliding[start:end] * passes:
+            return result
+    else:
+        sliding = sliding[:start] + sliding[start:end] * passes + sliding[end:]
+
+    heads = meta.get(arch + ".attention.head_count_kv")
+    if isinstance(heads, list):
+        if len(heads) < layers or any(type(h) is not int or h != heads[0] for h in heads):
+            return result
+        heads = heads[0]
+    fmt = "fp16" if kv == "auto" else kv
+    if type(heads) is not int or heads <= 0 or fmt not in ("fp16", "q8_0"):
+        return result
+    if fmt == "q8_0":
+        slots = 1  # Inkling2::one_sequence
+    row = 2 * heads * (2 * dim if fmt == "fp16" else dim + 2 * (dim // 32))
+    rings = sum(sliding)
+    full = len(sliding) - rings
+    fixed_rows = rings * min(context, window + prompt_batch)
+    initial = min(context, 4096) if memory == "balanced" else context
+    result.update(kv_initial_bytes=(fixed_rows + full * initial) * row * slots,
+                  kv_max_bytes=(fixed_rows + full * context) * row * slots,
+                  kv_format=fmt, attention_layers=len(sliding), sliding_layers=rings,
+                  sequence_count=slots, draft_enabled=False, reason=None)
+    taps, embd = number("shortconv.l_cache"), number("embedding_length")
+    if taps and 2 <= taps <= 8 and embd:
+        result["recurrent_bytes"] = len(sliding) * (taps - 1) * (2 * heads * dim + 2 * embd) * 4 * slots
+    return result
+
+
+def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=None, draft=True, prompt_batch=1024):
     result = {"kv_initial_bytes": None, "kv_max_bytes": None, "recurrent_bytes": None,
               "working_bytes": None, "reason": "architecture geometry not estimated"}
     if not headers:
@@ -119,7 +183,7 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
     meta = headers[0].metadata
     arch = meta.get("general.architecture")
     result["architecture"] = arch
-    if arch not in ("qwen35moe", "qwen4exp"):
+    if arch not in ("qwen35moe", "qwen4exp", "inkling2_loop", "inkling2"):
         return result
     if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 1 or (
             batch is not None and (not isinstance(batch, int) or isinstance(batch, bool) or batch < 0)):
@@ -127,6 +191,8 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
         return result
     # The engine has one base sequence plus N batch slots when parallel > 1.
     slots = 1 + (batch if batch is not None else parallel if parallel > 1 else 0)
+    if arch in ("inkling2_loop", "inkling2"):
+        return _estimate_inkling(result, meta, context, kv, memory, slots, prompt_batch)
     names = {t.name for header in headers for t in header.tensors}
     def number(key, default=None):
         n = meta.get(arch + "." + key, default)
@@ -191,7 +257,10 @@ def report(result, say):
             f"at maximum context {size(result['index_max_bytes'])}")
     if result.get("kv_format"):
         say(f"  effective KV format: {result['kv_format']}")
-    if result.get("sequence_count"):
+    if "sliding_layers" in result:
+        say(f"  {result['sequence_count']} sequence buffer(s), {result['sliding_layers']} sliding-window "
+            f"visits out of {result['attention_layers']}. Separate drafter caches excluded.")
+    elif result.get("sequence_count"):
         say(f"  includes {result['sequence_count']} sequence buffer(s) and "
             f"{'an enabled' if result['draft_enabled'] else 'no'} draft block")
     say(f"  recurrent sequence state: {size(result['recurrent_bytes'])}; "

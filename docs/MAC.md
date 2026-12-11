@@ -144,6 +144,10 @@ For Qwen4-35B-A3B on `qwen4-poly`, setup estimates the key and value cache and t
 separately from the GGUF headers. The recurrent state includes PLE history. Enabling embedded MTP
 adds an attention layer. These estimates exclude weights, scratch buffers and speculative snapshots.
 
+For Inkling 2, each pass through the repeated layers uses a separate cache. Setup counts the
+sliding windows separately from layers that retain the full context. The estimate excludes
+a separate draft model.
+
 Setup uses explicit command-line choices first, then saved explicit settings, then these defaults.
 Saved opt-outs survive setup reruns. A normal start does not rewrite the config; omitted controls use the
 new engine defaults. The original `strata` and separate `strata-q36` engines

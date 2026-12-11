@@ -199,6 +199,40 @@ class Options(unittest.TestCase):
         self.assertTrue(any(P.flag_value(command, '--kv') == 'q8_0' for command in captured))
 
 
+def inkling_header(arch='inkling2_loop', *, key_length=128, value_length=None, heads=None):
+    vlen = key_length if value_length is None else value_length
+    pattern24 = [i % 6 != 5 for i in range(24)]
+    if arch == 'inkling2':
+        # Unsloth top-level inkling2: block_count=48 visits, expanded pattern of 48 entries
+        pattern = pattern24[:6] + pattern24[6:18] * 3 + pattern24[18:]
+        meta = {
+            'general.architecture': 'inkling2',
+            'inkling2.block_count': 48,
+            'inkling2.attention.head_count_kv': [8] * 48 if heads is None else heads,
+            'inkling2.attention.key_length': key_length,
+            'inkling2.attention.value_length': vlen,
+            'inkling2.attention.sliding_window': 1024,
+            'inkling2.attention.sliding_window_pattern': pattern,
+            'inkling2.loop.core_start': 6,
+            'inkling2.loop.core_end': 18,
+            'inkling2.num_loops': 3,
+        }
+    else:
+        meta = {
+            'general.architecture': 'inkling2_loop',
+            'inkling2_loop.block_count': 24,
+            'inkling2_loop.attention.head_count_kv': [8] * 24 if heads is None else heads,
+            'inkling2_loop.attention.key_length': key_length,
+            'inkling2_loop.attention.value_length': vlen,
+            'inkling2_loop.attention.sliding_window': 1024,
+            'inkling2_loop.attention.sliding_window_pattern': pattern24,
+            'inkling2_loop.loop.start': 6,
+            'inkling2_loop.loop.end': 18,
+            'inkling2_loop.loop.count': 3,
+        }
+    return SimpleNamespace(metadata=meta, tensors=[])
+
+
 def qwen4_header():
     meta = {
         'general.architecture': 'qwen4exp',
@@ -225,6 +259,36 @@ def qwen4_header():
 
 
 class Estimates(unittest.TestCase):
+    def test_inkling_visits_and_sliding_cache(self):
+        for arch in ('inkling2_loop', 'inkling2'):
+            h = inkling_header(arch)
+            h.metadata[arch + '.shortconv.l_cache'] = 4
+            h.metadata[arch + '.embedding_length'] = 2048
+            e = P.estimate([h], 32768, kv='auto', memory='balanced', parallel=2)
+            self.assertEqual(e['kv_format'], 'fp16')
+            self.assertEqual(e['attention_layers'], 48)
+            self.assertEqual(e['sliding_layers'], 40)
+            self.assertEqual(e['kv_initial_bytes'], (40 * 2048 + 8 * 4096) * 4096 * 3)
+            self.assertEqual(e['kv_max_bytes'], (40 * 2048 + 8 * 32768) * 4096 * 3)
+            self.assertEqual(e['recurrent_bytes'], 48 * 3 * (2 * 8 * 128 + 2 * 2048) * 4 * 3)
+            lines = []
+            P.report(e, lines.append)
+            self.assertIn('40 sliding-window visits out of 48', ' '.join(lines))
+
+    def test_inkling_quantized_rows_and_short_context(self):
+        h = inkling_header(heads=8)
+        e = P.estimate([h], 8192, kv='q8_0', parallel=4, prompt_batch=512)
+        self.assertEqual(e['sequence_count'], 1)
+        self.assertEqual(e['kv_initial_bytes'], (40 * 1536 + 8 * 8192) * 2176)
+        self.assertEqual(P.estimate([h], 512)['kv_max_bytes'], 48 * 512 * 4096)
+
+    def test_inkling_rejects_inconsistent_visits_and_missing_geometry(self):
+        h = inkling_header('inkling2')
+        h.metadata['inkling2.attention.sliding_window_pattern'][18] = False
+        for bad in (h, inkling_header(heads=[8] * 23 + [4]), inkling_header(value_length=64)):
+            self.assertIsNone(P.estimate([bad], 8192)['kv_max_bytes'])
+        self.assertIsNone(P.estimate([inkling_header()], 8192, prompt_batch=0)['kv_max_bytes'])
+
     def test_qwen4_index_and_ple_with_embedded_mtp(self):
         h = qwen4_header()
         auto = P.estimate([h], 16384, kv='auto', memory='balanced')
