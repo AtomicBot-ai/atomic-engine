@@ -2310,6 +2310,7 @@ struct FreePromptPage {
     void operator()(unsigned char* p) const noexcept { cudaFreeHost(p); }
 };
 using PromptPage = std::unique_ptr<unsigned char, FreePromptPage>;
+constexpr int kQsaTagWords = 513;
 
 struct LayerState {
     std::vector<PromptPage> prompt_pages[2];
@@ -3181,7 +3182,7 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
 
             const char* cache = std::getenv("STRATA_BASINKV_REUSE");
             if (cfg.fit_int8_scale && (!cache || !std::strcmp(cache, "1")) && W > 1) {
-                bck(cudaMalloc(&st.qsa_tags, 513 * sizeof(int)), "QSA tags");
+                bck(cudaMalloc(&st.qsa_tags, kQsaTagWords * sizeof(int)), "QSA tags");
                 bck(cudaMemset(st.qsa_tags, 0, sizeof(int)), "QSA empty cache");
             }
             bck(cudaMalloc(&st.d_seq_len, sizeof(int32_t)), "d_seq_len");
@@ -4403,6 +4404,131 @@ void BasinKvPool::import_rows_f16(int32_t layer, const uint16_t* src_k_host, con
             append_prefill_chunk_f32(layer, fk, fv, first + off, m, main_stream);
             bck(cudaStreamSynchronize(ms), "import sync");
         }
+    } catch (...) {
+        (void) cudaStreamSynchronize(ms);
+        throw;
+    }
+}
+
+void BasinKvPool::copy_from(BasinKvPool& source, void* main_stream) {
+    if (&source == this) return;
+    if (!is_initialized() || !source.is_initialized() || collecting() || source.collecting())
+        throw std::logic_error("BasinKV clone requires two initialized pools outside deferred prompt collection");
+    const auto& c = impl_->cfg;
+    const auto& s = source.impl_->cfg;
+    if (c.n_layers != s.n_layers || c.n_head_q != s.n_head_q || c.n_head_kv != s.n_head_kv ||
+        c.head_dim != s.head_dim || c.effective_rope_dim() != s.effective_rope_dim() ||
+        c.block_size != s.block_size || c.sink_blocks != s.sink_blocks ||
+        c.sparse_blocks != s.sparse_blocks || c.local_blocks != s.local_blocks ||
+        c.max_seq_len != s.max_seq_len || c.summary_first_layer != s.summary_first_layer ||
+        c.index_mode != s.index_mode || c.host_quant != s.host_quant || c.wht_seed != s.wht_seed ||
+        c.fit_int8_scale != s.fit_int8_scale || c.device_id != s.device_id)
+        throw std::invalid_argument("BasinKV clone geometry or format mismatch");
+    if (c.fit_int8_scale && std::any_of(source.impl_->layers.begin(), source.impl_->layers.end(),
+                                       [](const LayerState& layer) { return layer.device_state_dirty; }))
+        throw std::logic_error("BasinKV clone needs a committed QSA position");
+
+    ScopedDevice dev(c.device_id);
+    auto ms = to_stream(main_stream);
+    source.join_all_pending(main_stream);
+    join_all_pending(main_stream);
+    source.sync_host_state(main_stream);
+    // Archive planes are written by the device through UVA as well as by the host.
+    bck(cudaStreamSynchronize(ms), "BasinKV clone wait for archive");
+
+    const size_t h = c.n_head_kv, d = c.head_dim, b = c.block_size, m = c.max_blocks();
+    const size_t slots = h * c.resident_blocks();
+    const auto device_copy = [ms](auto* dst, const auto* src, size_t count) {
+        if (count) bck(cudaMemcpyAsync(dst, src, count * sizeof(*dst), cudaMemcpyDeviceToDevice, ms),
+                       "BasinKV clone device state");
+    };
+    for (int l = 0; l < c.n_layers; ++l) {
+        const auto& from = source.impl_->layers[l];
+        auto& to = impl_->layers[l];
+        if (!from.seq_len) {
+            reset_layer(l, main_stream);
+            continue;
+        }
+        to.publish_mirror(0, ms);
+        const size_t hot = h * d * std::min(from.seq_len, c.resident_tokens());
+        device_copy(to.hot_k, from.hot_k, hot);
+        device_copy(to.hot_v, from.hot_v, hot);
+        device_copy(to.gpu_to_cpu, from.gpu_to_cpu, slots);
+        device_copy(to.cpu_to_gpu, from.cpu_to_gpu, h * m);
+        device_copy(to.last_selected_step, from.last_selected_step, slots);
+        device_copy(to.d_seq_len, from.d_seq_len, 1);
+        device_copy(to.d_step, from.d_step, 1);
+        device_copy(to.d_eff_pos, from.d_eff_pos, 1);
+        device_copy(to.admitted_counter, from.admitted_counter, 1);
+        if (to.qsa_tags) {
+            if (from.qsa_tags) device_copy(to.qsa_tags, from.qsa_tags, kQsaTagWords);
+            else bck(cudaMemsetAsync(to.qsa_tags, 0, sizeof(int), ms), "BasinKV clone clear QSA tags");
+        }
+        const size_t blocks = from.flushed_blks;
+        const size_t width = b * c.host_kv_dim();
+        const auto host_copy = [blocks](auto* dst, const auto* src, size_t base, size_t stride) {
+            if (blocks) std::memcpy(dst + base * stride, src + base * stride, blocks * stride * sizeof(*dst));
+        };
+        for (size_t head = 0; head < h; ++head) {
+            const size_t base = head * m;
+            host_copy(to.host_k_i8, from.host_k_i8, base, width);
+            host_copy(to.host_v_i8, from.host_v_i8, base, width);
+            host_copy(to.host_k_scale, from.host_k_scale, base, b);
+            host_copy(to.host_v_scale, from.host_v_scale, base, b);
+            if (!c.layer_has_summary(l) || !blocks) continue;
+            if (c.index_mode == BasinIndexMode::kSphereInt4) {
+                device_copy(to.sphere_packed + base * d / 2, from.sphere_packed + base * d / 2, blocks * d / 2);
+                device_copy(to.sphere_scale + base, from.sphere_scale + base, blocks);
+                device_copy(to.sphere_radii + base * 2, from.sphere_radii + base * 2, blocks * 2);
+            } else {
+                device_copy(to.idx_k_min + base * d, from.idx_k_min + base * d, blocks * d);
+                device_copy(to.idx_k_max + base * d, from.idx_k_max + base * d, blocks * d);
+                device_copy(to.idx_smin + base, from.idx_smin + base, blocks);
+                device_copy(to.idx_smax + base, from.idx_smax + base, blocks);
+            }
+        }
+        if (to.tail_k_min) {
+            device_copy(to.tail_k_min, from.tail_k_min, h * d);
+            device_copy(to.tail_k_max, from.tail_k_max, h * d);
+        }
+    }
+    bck(cudaStreamSynchronize(ms), "BasinKV clone commit");
+    for (int l = 0; l < c.n_layers; ++l) {
+        const auto& from = source.impl_->layers[l];
+        auto& to = impl_->layers[l];
+        to.seq_len = from.seq_len;
+        to.flushed_blks = from.flushed_blks;
+        to.step = from.step;
+        to.device_state_dirty = false;
+        to.archive_prefix_valid = false;
+    }
+}
+
+void BasinKvPool::pad_zeros_to(int32_t layer, int32_t target_seq_len, void* main_stream) {
+    impl_->validate_layer(layer);
+    if (target_seq_len < 0 || target_seq_len > impl_->cfg.max_seq_len)
+        throw std::out_of_range("BasinKV zero pad target out of bounds");
+    auto& st = impl_->layers[layer];
+    if (!st.device_state_dirty && st.seq_len >= target_seq_len) return;
+    if (collecting() || (impl_->cfg.fit_int8_scale && st.device_state_dirty))
+        throw std::logic_error("BasinKV zero pad needs a committed sequence");
+    ScopedDevice dev(impl_->cfg.device_id);
+    auto ms = to_stream(main_stream);
+    wait_layer_ready(layer, main_stream);
+    impl_->sync_layer_if_dirty(layer, ms);
+    const int32_t rows = std::min<int32_t>(target_seq_len - st.seq_len, 2048);
+    if (rows <= 0) return;
+    const size_t bytes = size_t(rows) * impl_->cfg.n_head_kv * impl_->cfg.head_dim * sizeof(float);
+    auto* zero = static_cast<float*>(impl_->ensure_io_scratch(bytes));
+    try {
+        if (st.qsa_tags) bck(cudaMemsetAsync(st.qsa_tags, 0, sizeof(int), ms), "BasinKV zero pad clear QSA tags");
+        bck(cudaMemsetAsync(zero, 0, bytes, ms), "BasinKV zero pad staging");
+        for (int pos = st.seq_len; pos < target_seq_len;) {
+            const int count = std::min(rows, target_seq_len - pos);
+            append_prefill_chunk_f32(layer, zero, zero, pos, count, main_stream);
+            pos += count;
+        }
+        bck(cudaStreamSynchronize(ms), "BasinKV zero pad commit");
     } catch (...) {
         (void) cudaStreamSynchronize(ms);
         throw;

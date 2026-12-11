@@ -1404,6 +1404,127 @@ void test_async_rebuild_io(BasinHostQuant quant) {
     std::printf("Async rebuild parity exercised: host quant=%d\n", static_cast<int>(quant));
 }
 
+void test_clone_padding(BasinHostQuant quant, bool qsa, bool staged) {
+    BasinKvConfig c;
+    c.n_layers = 2;
+    c.n_head_q = 4;
+    c.n_head_kv = 2;
+    c.head_dim = qsa ? 256 : 64;
+    c.block_size = 16;
+    c.sink_blocks = 1;
+    c.sparse_blocks = 3;
+    c.local_blocks = 3;
+    c.max_seq_len = 4096;
+    c.summary_first_layer = 1;
+    c.host_quant = quant;
+    c.index_mode = quant == BasinHostQuant::kWhtInt4 ? BasinIndexMode::kSphereInt4 : BasinIndexMode::kQuestInt8;
+    c.fit_int8_scale = qsa;
+    c.disable_uva = staged;
+    BasinKvPool a, b;
+    a.init(c);
+    b.init(c);
+    if (qsa && !a.is_using_uva()) {
+        std::puts("BasinKV clone QSA coverage skipped: no UVA");
+        return;
+    }
+    if (qsa) {
+        expect_true(a.enable_prefill_prefix(256) != 0, "source prefix mirror allocated");
+        expect_true(b.enable_prefill_prefix(256) != 0, "destination prefix mirror allocated");
+    }
+    cudaStream_t stream = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "clone test stream");
+    const int width = c.n_head_kv * c.head_dim;
+    const int aligned = c.resident_tokens() + 2 * c.block_size;
+    const int open = aligned + 3;
+    std::vector<float> x(size_t(open) * width), y(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = float(int((i * 13 + i / width) % 69) - 34) / 32;
+        y[i] = float(int((i * 17 + 3 * (i / width)) % 59) - 29) / 16;
+    }
+    float *dk = nullptr, *dv = nullptr;
+    const size_t bytes = x.size() * sizeof(float);
+    check_cuda(cudaMalloc(&dk, bytes), "clone input K");
+    check_cuda(cudaMalloc(&dv, bytes), "clone input V");
+    check_cuda(cudaMemcpyAsync(dk, x.data(), bytes, cudaMemcpyHostToDevice, stream), "clone input K");
+    check_cuda(cudaMemcpyAsync(dv, y.data(), bytes, cudaMemcpyHostToDevice, stream), "clone input V");
+    a.append_prefill_chunk_f32(0, dk, dv, 0, open, stream);
+    a.append_prefill_chunk_f32(1, dv, dk, 0, aligned, stream);
+    b.append_prefill_chunk_f32(0, dv, dk, 0, aligned, stream);
+    const auto mirror_head = [&](BasinKvPool& pool) {
+        int32_t* map = nullptr;
+        uint16_t *keys = nullptr, *values = nullptr;
+        const size_t row = size_t(width) * sizeof(uint16_t);
+        std::vector<uint16_t> result(size_t(2) * width);
+        check_cuda(cudaMalloc(&map, sizeof(int32_t)), "clone prefix map");
+        check_cuda(cudaMemsetAsync(map, 0, sizeof(int32_t), stream), "clone prefix map");
+        check_cuda(cudaMalloc(&keys, row), "clone prefix keys");
+        check_cuda(cudaMalloc(&values, row), "clone prefix values");
+        pool.stage_prefill_map_f16(0, map, 1, keys, values, stream);
+        check_cuda(cudaMemcpyAsync(result.data(), keys, row, cudaMemcpyDeviceToHost, stream), "clone prefix K");
+        check_cuda(cudaMemcpyAsync(result.data() + width, values, row, cudaMemcpyDeviceToHost, stream), "clone prefix V");
+        check_cuda(cudaStreamSynchronize(stream), "clone prefix sync");
+        cudaFree(map);
+        cudaFree(keys);
+        cudaFree(values);
+        return result;
+    };
+    const auto expected_mirror = qsa ? mirror_head(a) : std::vector<uint16_t>{};
+    if (qsa) expect_true(mirror_head(b) != expected_mirror, "destination has stale mirror data before cloning");
+    if (!qsa) a.submit_lookahead_f32(1, dk, stream);
+    b.copy_from(a, stream);
+
+    auto read = [&](BasinKvPool& pool, int layer, int first, int count) {
+        std::vector<uint16_t> k(size_t(count) * width), v(k.size());
+        pool.export_rows_f16(layer, first, count, k.data(), v.data(), stream);
+        return std::make_pair(std::move(k), std::move(v));
+    };
+    const auto exact_open = read(a, 0, 0, open);
+    const auto exact_aligned = read(a, 1, 0, aligned);
+    expect_true(b.seq_len(0) == open && b.seq_len(1) == aligned, "clone preserves both sequence lengths");
+    expect_true(read(b, 0, 0, open) == exact_open, "clone preserves summaryless packed rows and exact open tail");
+    expect_true(read(b, 1, 0, aligned) == exact_aligned, "clone preserves aligned archive K/V");
+    if (qsa) expect_true(mirror_head(b) == expected_mirror, "clone invalidates and refreshes the destination mirror");
+    std::vector<int32_t> g, cg, bg, bcg;
+    a.read_page_tables(1, g, cg, stream);
+    b.read_page_tables(1, bg, bcg, stream);
+    expect_true(g == bg && cg == bcg, "clone waits for lookahead and keeps its page mapping");
+
+    auto different = c;
+    --different.sparse_blocks;
+    ++different.sink_blocks; // same total resident rows; different slot semantics
+    BasinKvPool wrong;
+    wrong.init(different);
+    bool rejected = false;
+    try { b.copy_from(wrong, stream); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    expect_true(rejected && read(b, 0, 0, open) == exact_open, "incompatible clone leaves destination data intact");
+
+    const int end = open + 2048 + 5;
+    b.pad_zeros_to(0, end, stream);
+    b.pad_zeros_to(0, end - 16, stream);
+    const auto pad = read(b, 0, open, end - open);
+    const auto zeros = [](const auto& rows) {
+        return std::all_of(rows.begin(), rows.end(), [](uint16_t h) { return (h & 0x7fff) == 0; });
+    };
+    expect_true(b.seq_len(0) == end && zeros(pad.first) && zeros(pad.second), "zero padding covers archive and open tail");
+    expect_true(read(a, 0, 0, open) == exact_open && read(b, 1, 0, aligned) == exact_aligned,
+                "padding one layer cannot change the other pool or layer");
+    b.reset_layer(0, stream);
+    b.copy_from(b, stream);
+    expect_true(b.seq_len(0) == 0 && read(a, 0, 0, open) == exact_open,
+                "reset of a cloned sequence cannot erase the source");
+    check_cuda(cudaFree(dk), "clone free K");
+    check_cuda(cudaFree(dv), "clone free V");
+    check_cuda(cudaStreamDestroy(stream), "clone stream destroy");
+    std::printf("BasinKV clone coverage exercised: quant=%d qsa=%d uva=%d\n", int(quant), int(qsa), int(a.is_using_uva()));
+}
+
+void test_clone_padding_cases() {
+    test_clone_padding(BasinHostQuant::kInt8, false, false);
+    test_clone_padding(BasinHostQuant::kWhtInt4, false, true);
+    test_clone_padding(BasinHostQuant::kInt8, true, false);
+}
+
 // ---- Test 8: Regression test for #444 (cap_override = 64 > cfg.transfer_cap = 8) ----
 // Qwen4 / Qwen3.5 prime sparse blocks after long-context prefill chunks via submit_lookahead_f32(..., 64)
 // while BasinKvConfig::transfer_cap defaults to 8. Verify zero OOB writes, valid page tables, and exact gather
@@ -1566,6 +1687,10 @@ int main(int argc, char** argv) {
         test_async_rebuild_io(BasinHostQuant::kWhtInt4);
         return g_failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--clone-padding") {
+        test_clone_padding_cases();
+        return g_failures ? 1 : 0;
+    }
     test_int8_scale(false);
     test_int8_scale(true);
     test_quest_index_and_scoring();
@@ -1583,6 +1708,7 @@ int main(int argc, char** argv) {
     test_cap_override_exceeds_transfer_cap();
     test_summary_elision(BasinIndexMode::kQuestInt8);
     test_summary_elision(BasinIndexMode::kSphereInt4);
+    test_clone_padding_cases();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);
