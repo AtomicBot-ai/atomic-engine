@@ -140,7 +140,7 @@ SplitJobs expected_split(const DeferRig& g, int il, int rows, int defer_from) {
         for (int k = 0; k < kUsed; ++k) {
             const size_t idx = ((size_t) il * rows + t) * kUsed + k;
             const int e = g.h_ids[idx];
-            if (g.missing[(size_t) il * kExperts + e]) all.push_back({e, t, k, g.h_w[idx]});
+            if (e >= 0 && e < kExperts && g.missing[(size_t) il * kExperts + e]) all.push_back({e, t, k, g.h_w[idx]});
         }
     }
     SplitJobs s;
@@ -254,7 +254,9 @@ bool serve_legacy(DeferRig& g, int round, int* answered) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool sentinel_only = argc == 2 && std::strcmp(argv[1], "--sentinel") == 0;
+    if (argc != 1 && !sentinel_only) return 2;
     int devices = 0;
     const cudaError_t de = cudaGetDeviceCount(&devices);
 #if defined(STRATA_USE_HIP)
@@ -297,6 +299,52 @@ int main() {
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.f, 1.f);
 
+    // #418 / #483: bell_ring_defer ignores sentinel expert ids (kExperts and -1) without reading slots[kExperts]
+    //    or enqueuing invalid jobs into either immediate or deferred shares.
+    const auto check_sentinel = [&] {
+        make_layers(g, rng, 1, 0.0f);   // all real experts resident
+        const int last = kLayers - 1;
+        for (int k = 0; k < kUsed; ++k) {
+            g.h_ids[(size_t) last * kUsed + k] = (k < 4) ? kExperts : -1;
+            g.h_w[(size_t) last * kUsed + k] = 0.25f;
+        }
+        ck(cudaMemcpy(g.ids, g.h_ids.data(), g.h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.w, g.h_w.data(), g.h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+        std::vector<float> h_x((size_t) kLayers * kEmbd, 1.f), acc0(kEmbd, 0.5f);
+        ck(cudaMemcpy(g.x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.imm_acc, acc0.data(), kEmbd * sizeof(float), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(g.def_acc, acc0.data(), kEmbd * sizeof(float), cudaMemcpyHostToDevice));
+        std::vector<int> defer_at(kLayers, 4);
+        bell_ring_defer(g.slots + (size_t) last * kExperts, g.ids + (size_t) last * kUsed, g.w + (size_t) last * kUsed,
+                        kExperts, kUsed, kUsed, 4, last, g.x + (size_t) last * kEmbd, g.hx_def[0], g.hx_def[1], kEmbd,
+                        g.bell, g.seq, g.st);
+        bell_add_defer(g.bell, g.seq, g.hy_imm, g.imm_acc, g.hy_def[0], g.hy_def[1], g.def_acc, kEmbd, g.st);
+        int ans = 0, dr = 0;
+        bool jobs_ok = true;
+        const bool fin = serve_defer(g, h_x, 1, 11, defer_at, 0, &ans, &dr, &jobs_ok);
+        expect(fin && ans == 0 && dr == 0 && down(g.imm_acc, kEmbd) == acc0 && down(g.def_acc, kEmbd) == acc0,
+               "bell_ring_defer: sentinel expert ids (n_expert / -1) ignored with 0 rings");
+        // Keep valid misses on both sides of the invalid entries.
+        const size_t base = (size_t) last * kUsed;
+        g.h_ids[base + 1] = 0;
+        g.h_ids[base + kUsed - 1] = kExperts - 1;
+        ck(cudaMemcpy(g.ids + base, g.h_ids.data() + base, kUsed * sizeof(int32_t), cudaMemcpyHostToDevice));
+        std::fill(g.missing.begin(), g.missing.end(), uint8_t(1));
+        ck(cudaMemset(g.slots, 0, (size_t) kLayers * kExperts * sizeof(void*)));
+        ck(cudaDeviceSynchronize());
+        bell_ring_defer(g.slots + (size_t) last * kExperts, g.ids + base, g.w + base, kExperts, kUsed, kUsed,
+                        4, last, g.x + (size_t) last * kEmbd, g.hx_def[0], g.hx_def[1], kEmbd, g.bell, g.seq, g.st);
+        bell_add_defer(g.bell, g.seq, g.hy_imm, g.imm_acc, g.hy_def[0], g.hy_def[1], g.def_acc, kEmbd, g.st);
+        expect(serve_defer(g, h_x, 1, 12, defer_at, 0, &ans, &dr, &jobs_ok) && jobs_ok && ans == 1 && dr == 1,
+               "mixed sentinel ids: valid immediate and deferred jobs preserved");
+    };
+    if (sentinel_only) {
+        check_sentinel();
+        ck(cudaGetLastError());
+        std::printf("%d checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
+
     // 1. Disabled deferral (defer_from == kUsed) matches legacy bell_ring/bell_add bit-for-bit.
     {
         make_layers(g, rng, 1, 0.4f);
@@ -306,8 +354,8 @@ int main() {
         ck(cudaMemcpy(g.x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
         ck(cudaMemcpy(g.imm_acc, acc0.data(), kEmbd * sizeof(float), cudaMemcpyHostToDevice));
         for (int il = 0; il < kLayers; ++il) {
-            bell_ring(g.slots + (size_t) il * kExperts, g.ids + (size_t) il * kUsed, g.w + (size_t) il * kUsed, kUsed,
-                      kUsed, il, g.x + (size_t) il * kEmbd, g.hx_legacy, kEmbd, g.bell, g.seq, g.st);
+            bell_ring(g.slots + (size_t) il * kExperts, g.ids + (size_t) il * kUsed, g.w + (size_t) il * kUsed,
+                      kExperts, kUsed, kUsed, il, g.x + (size_t) il * kEmbd, g.hx_legacy, kEmbd, g.bell, g.seq, g.st);
             bell_add(g.bell, g.seq, g.hy_imm, g.imm_acc, kEmbd, g.st);
         }
         int ans_leg = 0;
@@ -319,8 +367,8 @@ int main() {
         std::vector<int> defer_at(kLayers, kUsed);
         for (int il = 0; il < kLayers; ++il) {
             bell_ring_defer(g.slots + (size_t) il * kExperts, g.ids + (size_t) il * kUsed, g.w + (size_t) il * kUsed,
-                            kUsed, kUsed, kUsed, il, g.x + (size_t) il * kEmbd, g.hx_def[0], g.hx_def[1], kEmbd,
-                            g.bell, g.seq, g.st);
+                            kExperts, kUsed, kUsed, kUsed, il, g.x + (size_t) il * kEmbd, g.hx_def[0], g.hx_def[1],
+                            kEmbd, g.bell, g.seq, g.st);
             bell_add_defer(g.bell, g.seq, g.hy_imm, g.imm_acc, g.hy_def[0], g.hy_def[1],
                            il > 0 ? g.def_acc : nullptr, kEmbd, g.st);
         }
@@ -353,7 +401,7 @@ int main() {
             rec = cudaStreamBeginCapture(g.st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
             for (int il = part ? 4 : 0; il < (part ? kLayers : 4) && rec; ++il) {
                 bell_ring_defer(g.slots + (size_t) il * kExperts, g.ids + (size_t) il * kUsed,
-                                g.w + (size_t) il * kUsed, kUsed, kUsed, defer_at[(size_t) il], il,
+                                g.w + (size_t) il * kUsed, kExperts, kUsed, kUsed, defer_at[(size_t) il], il,
                                 g.x + (size_t) il * kEmbd, g.hx_def[0], g.hx_def[1], kEmbd, g.bell, g.seq, g.st);
                 for (int k = 0; k < 15; ++k) filler_kernel<<<1, 64, 0, g.st>>>(b);
                 bell_add_defer(g.bell, g.seq, g.hy_imm, g.imm_acc, g.hy_def[0], g.hy_def[1],
@@ -438,7 +486,7 @@ int main() {
         defer_at[3] = kUsed;
         for (int il = 0; il < 4; ++il) {
             bell_ring_defer(g.slots + (size_t) il * kExperts, g.ids + (size_t) il * R * kUsed,
-                            g.w + (size_t) il * R * kUsed, kUsed, kUsed, defer_at[(size_t) il], il,
+                            g.w + (size_t) il * R * kUsed, kExperts, kUsed, kUsed, defer_at[(size_t) il], il,
                             g.x + (size_t) il * R * kEmbd, g.hx_def[0], g.hx_def[1], kEmbd, g.bell, g.seq, g.st, R);
             bell_add_defer(g.bell, g.seq, g.hy_imm, g.imm_acc, g.hy_def[0], g.hy_def[1],
                            il > 0 ? g.def_acc : nullptr, R * kEmbd, g.st);
@@ -616,11 +664,12 @@ int main() {
 
         std::vector<int> defer_at(kLayers, kUsed);
         defer_at[0] = 0;   // layer 0 defers all misses; layer 1 merges into def_acc with prev_w + prev_state
-        bell_ring_defer(g.slots, g.ids, g.w, kUsed, kUsed, 0, 0, g.x, g.hx_def[0], g.hx_def[1], C, g.bell, g.seq, g.st);
+        bell_ring_defer(g.slots, g.ids, g.w, kExperts, kUsed, kUsed, 0, 0, g.x, g.hx_def[0], g.hx_def[1], C, g.bell,
+                        g.seq, g.st);
         bell_add_ink_defer(g.bell, g.seq, g.hy_imm, g.imm_acc, g.hy_def[0], g.hy_def[1], nullptr, nullptr, nullptr, C,
                            kTaps, 1, g.st);
-        bell_ring_defer(g.slots + kExperts, g.ids + kUsed, g.w + kUsed, kUsed, kUsed, kUsed, 1, g.x + C, g.hx_def[0],
-                        g.hx_def[1], C, g.bell, g.seq, g.st);
+        bell_ring_defer(g.slots + kExperts, g.ids + kUsed, g.w + kUsed, kExperts, kUsed, kUsed, kUsed, 1, g.x + C,
+                        g.hx_def[0], g.hx_def[1], C, g.bell, g.seq, g.st);
         bell_add_ink_defer(g.bell, g.seq, g.hy_imm, g.imm_acc, g.hy_def[0], g.hy_def[1], g.def_acc, d_w, d_st, C, kTaps,
                            1, g.st);
 
@@ -643,6 +692,8 @@ int main() {
         cudaFree(d_w);
         cudaFree(d_st);
     }
+
+    check_sentinel();
 
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess && e != cudaErrorNotReady) {
         std::printf("CUDA: %s\n", cudaGetErrorString(e));
