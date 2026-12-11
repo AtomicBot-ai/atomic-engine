@@ -559,6 +559,22 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
         return v && std::strcmp(v, "1") == 0;
     }();
+    const bool use_multirow_down = multirow_down && rows > 1 && td.dots;
+    const auto down_rows = [&](const uint8_t* weight, float* out, int i0, int i1, int nr) {
+        for (int q = 0; q < nr; ++q) {
+            const uint8_t* drow = weight + (size_t) q * d_row;
+            float* dst = out + (size_t) q * n;
+            for (int i = i0; i < i1;) {
+                const int m = std::min(kUses, i1 - i);
+                const void* a[kUses];
+                float o[kUses];
+                for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                td.dots(n_ff, m, o, drow, a);
+                for (int k = 0; k < m; ++k) dst[byp[i + k]] = o[k];
+                i += m;
+            }
+        }
+    };
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
     const int d_tasks = (n_embd + d_per - 1) / d_per;
     workers.run(d_tasks, [&](int t) {
@@ -597,6 +613,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     for (int r = r0; r < r1;) {
                         const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                         const uint8_t* down = e.down + (size_t) r * d_row;
+                        if (use_multirow_down && i1 - i0 > 1) {
+                            down_rows(down, tile_one.data() + (size_t) (r - r0) * n, i0, i1, nr);
+                            r += nr;
+                            continue;
+                        }
                         for (int i = i0; i < i1; ++i) {
                             const int j = byp[i];
                             const uint8_t* hj = hqp + (size_t) j * h_bytes;
@@ -636,16 +657,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                 const uint8_t* down = down_base + (size_t) r * d_row;
                 float* s = one.data() + (size_t) (r - r0) * n;
-                if (multirow_down && rows > 1 && nr == 1 && td.dots && i1 - i0 > 1) {
-                    for (int i = i0; i < i1;) {
-                        const int m = std::min(kUses, i1 - i);
-                        const void* a[kUses];
-                        float o[kUses];
-                        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                        td.dots(n_ff, m, o, down, a);
-                        for (int k = 0; k < m; ++k) s[byp[i + k]] = o[k];
-                        i += m;
-                    }
+                if (use_multirow_down && i1 - i0 > 1) {
+                    down_rows(down, s, i0, i1, nr);
                 } else {
                     for (int i = i0; i < i1; ++i) {
                         const int j = byp[i];

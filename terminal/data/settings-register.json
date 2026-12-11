@@ -26475,6 +26475,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NEON_DOT_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/quant/arm/dot_neon.cpp",
+     "line": 705,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:467"
+   ],
+   "status": "opt-in",
+   "owner": "quant/arm",
+   "note": "1 enables ARM64 NEON dot-product kernels for IQ2 and IQ3 CPU experts across several activation rows. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NIB_GU_PROTO",
    "backends": [
     "cuda-hip"
