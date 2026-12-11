@@ -5266,6 +5266,8 @@ class Service:
     def _system_turn_end(self, ids) -> int | None:
         """Index in `ids` where leading system/tools turns end (before `Thinking effort level:` on Inkling 2 and
         before the first non-system turn)."""
+        if self.qwen4:
+            return self._qwen4_system_turn_end(ids)
         opens = [i for i, t in enumerate(ids) if t in self.turn_ids]
         if not opens:
             return None
@@ -5280,6 +5282,27 @@ class Service:
             head = self.tok.decode(ids[p:min(nxt, p + 64)])
             if "Thinking effort level:" in head:
                 return p
+        return None
+
+    def _qwen4_system_turn_end(self, ids) -> int | None:
+        # Qwen4 renders the effort and tools in its own system turn, followed by any supplied system turns.
+        # Decode only a short role header at each opener; the rest of the prompt can be a large user message.
+        def next_open(start, end):
+            if len(self.turn_ids) == 1 and isinstance(ids, (list, tuple)):
+                try:
+                    return ids.index(next(iter(self.turn_ids)), start, end)
+                except ValueError:
+                    return None
+            return next((i for i in range(start, end) if ids[i] in self.turn_ids), None)
+
+        pos = next_open(0, len(ids))
+        first = pos
+        while pos is not None:
+            limit = min(len(ids), pos + 16)
+            nxt = next_open(pos + 1, limit)
+            if not self.tok.decode(ids[pos + 1:nxt if nxt is not None else limit]).startswith("system\n"):
+                return pos if pos != first else None
+            pos = nxt if nxt is not None else next_open(limit, len(ids))
         return None
 
     def keep_start(self, ids, seed: bool = False) -> None:

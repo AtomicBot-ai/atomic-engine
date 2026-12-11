@@ -786,6 +786,46 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         # No extra <|im_start|> was injected into the rendered prompt
         self.assertEqual(unmarked2.count("<|im_start|>"), 5)  # system, u1, a1, u2, gen
 
+    def test_system_turn_end_stops_at_first_non_system_turn_on_128k_prompt(self):
+        """_system_turn_end() scans only up to the first non-system turn (+16-token role header) instead of
+        walking a 128K token list."""
+        svc = self._make_qwen4_svc()
+        sys_msgs = [{"role": "system", "content": "Policy " * 30}, {"role": "user", "content": "Hello"}]
+        base_ids = svc.encode_prompt(sys_msgs, None, {"reasoning_effort": "high"})
+        want_end = svc._system_turn_end(base_ids)
+        self.assertIsNotNone(want_end)
+        self.assertIn("Policy", svc.tok.decode(base_ids[:want_end]))
+        self.assertTrue(svc.tok.decode(base_ids[want_end:]).startswith("<|im_start|>user\n"))
+        # Append 128K plain user body tokens after the user turn opener (no further turn tokens needed)
+        huge_plain = base_ids[:want_end + 32] + ([ord("a")] * 131072) + base_ids[want_end + 32:]
+        self.assertEqual(svc._system_turn_end(huge_plain), want_end)
+
+        # Custom sequence verifies no element past want_end + 32 is ever touched (even without list.index C path)
+        class BoundedSeq:
+            def __init__(self, data, limit):
+                self._data = data
+                self._limit = limit
+                self.max_idx = -1
+
+            def __len__(self):
+                return len(self._data)
+
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    stop = key.stop if key.stop is not None else len(self._data)
+                    if stop > self._limit:
+                        raise AssertionError(f"scanned past limit {self._limit}: slice {key}")
+                    self.max_idx = max(self.max_idx, stop - 1)
+                    return self._data[key]
+                if key >= self._limit:
+                    raise AssertionError(f"scanned past limit {self._limit}: index {key}")
+                self.max_idx = max(self.max_idx, key)
+                return self._data[key]
+
+        seq = BoundedSeq(huge_plain, limit=want_end + 32)
+        self.assertEqual(svc._system_turn_end(seq), want_end)
+        self.assertLess(seq.max_idx, want_end + 32)
+
     def test_strata_poly_qwen4_config_keeps_model_card_sampling_and_efforts(self):
         """strata-poly running Qwen4 (`arch: qwen4exp`) keeps MODEL_CARD_SAMPLING['qwen4exp'] and accepts
         Qwen4's `off` / `xhigh` reasoning_effort values, while other strata-poly models stay `model_arch=None`."""
