@@ -56,6 +56,64 @@ class Options(unittest.TestCase):
         P.apply_options(command, args('--family', 'tiel', '--metal-optimize'), {})
         self.assertEqual(command, ['--metal-optimize', '--metal-memory', 'balanced'])
 
+    def test_auto_kv_provenance(self):
+        old = {'poly_auto_kv': True, 'args': ['--kv', 'q8_0'], 'args_written': ['--kv=q8_0']}
+        def rerun(config, *extra):
+            command = []
+            P.apply_options(command, args('--family', 'tiel', *extra), config)
+            return P.flag_value(command, '--kv')
+        self.assertIsNone(rerun(old))
+        self.assertEqual(rerun(old, '--poly-kv', 'fp16'), 'fp16')
+        self.assertEqual(rerun(dict(old, args=['--kv', 'fp16'])), 'fp16')
+        self.assertEqual(rerun(dict(old, poly_auto_kv=False)), 'q8_0')
+        self.assertEqual(rerun(dict(old, user_args=old['args'])), 'q8_0')
+        self.assertEqual(rerun(dict(old, user_args=['--kv=fp16'])), 'fp16')
+        for written in (None, [], [True], 'invalid'):
+            self.assertEqual(rerun(dict(old, args_written=written)), 'q8_0')
+
+    def test_q8_header_guard_matches_engine_geometry(self):
+        self.assertIsNone(P.kv_header_error([header()], 'q8_0'))
+        self.assertIsNone(P.kv_header_error([], 'fp16'))
+        self.assertTrue(P.kv_header_error([], 'q8_0'))
+        for key, value in [('head_count_kv', 0), ('key_length', 48), ('value_length', 128),
+                           ('head_count_kv', True), ('key_length', None)]:
+            h = header()
+            h.metadata['qwen35moe.attention.' + key] = value
+            if value == 48:
+                h.metadata['qwen35moe.attention.value_length'] = value
+            self.assertTrue(P.kv_header_error([h], 'q8_0'))
+
+    def test_kv_round_trip_through_setup_writer(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(M.S, 'ok'), mock.patch.object(M.S, 'say'):
+            path = Path(d) / 'strata-test.json'
+            original = ['--kv', 'q8_0']
+            path.write_text(json.dumps({'args': original, 'args_written': original, 'poly_auto_kv': True}))
+
+            def rerun(*extra):
+                old = P.read_config(path)
+                a = args('--family', 'tiel', *extra)
+                cfg = {'args': []}
+                P.apply_options(cfg['args'], a, old)
+                M.write_poly_config(path, cfg, a, 'fixture')
+                result = P.read_config(path)
+                self.assertNotIn('poly_auto_kv', result)
+                self.assertEqual(result['args_written'], result['args'])
+                return P.flag_value(result['args'], '--kv')
+
+            self.assertIsNone(rerun())
+            path.write_text(json.dumps({'args': ['--kv=q8_0'], 'args_written': original, 'poly_auto_kv': True}))
+            self.assertIsNone(rerun())
+            path.write_text(json.dumps({'args': original, 'args_written': original, 'user_args': ['--kv=q8_0']}))
+            self.assertEqual(rerun('--poly-kv', 'fp16'), 'fp16')
+            self.assertEqual(P.read_config(path)['user_args'], ['--kv', 'fp16'])
+            self.assertEqual(rerun('--poly-kv', 'q8_0'), 'q8_0')
+            self.assertEqual(rerun(), 'q8_0')
+            edited = P.read_config(path)
+            edited['args'][-1] = 'fp16'
+            path.write_text(json.dumps(edited))
+            self.assertEqual(rerun(), 'fp16')
+            self.assertEqual(rerun('--poly-kv', 'q8_0'), 'q8_0')
+
     def test_saved_opt_outs_and_explicit_overrides(self):
         old = {'args': ['--no-metal-optimize', '--metal-memory', 'legacy', '--kv', 'fp16']}
         command = []

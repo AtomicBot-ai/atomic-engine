@@ -442,6 +442,31 @@ def start(cfg_path: Path, port: int | None, open_browser: bool = True) -> int:
     return subprocess.call(cmd)
 
 
+def write_poly_config(cfg_path, cfg, a, model):
+    # The generic writer treats --kv=x and --kv x as different flags. Resolve
+    # both forms before carry_over can restore an obsolete generated value.
+    kv = P.flag_value(cfg["args"], "--kv")
+
+    def finish_poly_config(done: dict) -> None:
+        # Atomic leaves automatic KV selection to the engine.
+        done.pop("poly_auto_kv", None)
+        for key in ("args", "user_args"):
+            groups = S.user_args.groups(done.get(key))
+            keep = [g for g in groups if g[0].split("=", 1)[0] != "--kv"]
+            if len(keep) == len(groups):
+                continue
+            if kv is not None:
+                keep.append(["--kv", kv])
+            if keep or key == "args":
+                done[key] = S.user_args.flat(keep)
+            else:
+                done.pop(key, None)
+        if a.family == "inkling" and "reasoning_effort" not in done:
+            done["reasoning_effort"] = S.inkling_default_effort(model)
+
+    S.write_setup_config(cfg_path, cfg, after_carry=finish_poly_config)
+
+
 def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     """Shared GGUF catalog and server, with native strata-poly Metal kernels."""
     fam = S.FAMILIES[a.family]
@@ -611,9 +636,9 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     S.poly_kv_whole(cfg)
     P.apply_options(cfg["args"], a, previous)
     headers, why = P.read_headers([*files, *([draft] if draft and draft.suffix.lower() == ".gguf" else [])])
-    if getattr(a, "poly_kv", None) == "q8_0" and (
-            not headers or headers[0].metadata.get("general.architecture") != "qwen35moe"):
-        S.fail("--poly-kv q8_0 requires a verified Qwen35MoE GGUF header")
+    error = P.kv_header_error(headers, getattr(a, "poly_kv", None))
+    if error:
+        S.fail(error)
     estimate = P.estimate(headers, ctx, kv=P.flag_value(cfg["args"], "--kv", "auto"),
                           memory=P.flag_value(cfg["args"], "--metal-memory", "balanced"),
                           parallel=cfg.get("parallel", previous.get("parallel", 1)), draft=draft_on)
@@ -622,11 +647,7 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     P.report(estimate, S.say)
     if P.flag_value(cfg["args"], "--metal-memory") == "balanced":
         S.say("  balanced KV grows in 4096-token steps with 1024 tokens ahead, up to the chosen context")
-    def inkling_effort_default(done: dict) -> None:
-        if a.family == "inkling" and "reasoning_effort" not in done:
-            done["reasoning_effort"] = S.inkling_default_effort(model)
-
-    S.write_setup_config(cfg_path, cfg, after_carry=inkling_effort_default)
+    write_poly_config(cfg_path, cfg, a, model)
     script = S.write_run_script(tag, cfg_path, cfg["port"], cfg.get("open_browser") is True)
     S.ok(f"start script: {script.name}")
     return 0 if a.no_start else start(cfg_path, a.port, a.browser is not False)

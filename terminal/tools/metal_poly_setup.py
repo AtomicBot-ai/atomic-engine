@@ -52,6 +52,36 @@ def flag_value(args, flag, default=None):
     return default
 
 
+def saved_kv(previous, old):
+    """Discard only an unchanged setup-generated KV flag. Metal chooses from the GGUF at load."""
+    kv = flag_value(previous, "--kv")
+    written = old.get("args_written")
+    user = old.get("user_args", [])
+    if not isinstance(user, list) or not all(isinstance(v, str) for v in user):
+        return kv
+    user_kv = flag_value(user, "--kv")
+    if not isinstance(written, list) or not all(isinstance(v, str) for v in written):
+        return user_kv or kv
+    if kv != flag_value(written, "--kv"):
+        return kv  # hand-edited or removed
+    if user_kv is not None:
+        return user_kv
+    return None if old.get("poly_auto_kv") is True else kv
+
+
+def kv_header_error(headers, kv):
+    """Match the Q8 layout accepted by the Atomic Metal auto selector in Engine::load()."""
+    if kv != "q8_0":
+        return None
+    meta = headers[0].metadata if headers else {}
+    if meta.get("general.architecture") == "qwen35moe":
+        heads, key, value = (meta.get("qwen35moe.attention." + field)
+                             for field in ("head_count_kv", "key_length", "value_length"))
+        if all(type(v) is int and v > 0 for v in (heads, key, value)) and key % 32 == 0 and key == value:
+            return None
+    return "--poly-kv q8_0 requires a verified Qwen35MoE GGUF header with equal K/V lengths divisible by 32"
+
+
 def apply_options(args, a, old):
     """Only these new controls survive a setup rerun; other setup rules stay unchanged."""
     previous = old.get("args", [])
@@ -67,7 +97,7 @@ def apply_options(args, a, old):
     for attr, flag in (("metal_memory", "--metal-memory"), ("poly_kv", "--kv")):
         value = getattr(a, attr, None)
         if value is None:
-            value = flag_value(previous, flag, "balanced" if attr == "metal_memory" else None)
+            value = saved_kv(previous, old) if attr == "poly_kv" else flag_value(previous, flag, "balanced")
         if value is not None:
             args.extend((flag, str(value)))
 
