@@ -485,6 +485,57 @@ __host__ __device__ __forceinline__ int32_t canonical_ring_slot(
     return lstart + off;
 }
 
+// Keep the old sparse entries in place until the other mappings have been
+// installed. Only thread zero reads or writes those entries during rebuild.
+__global__ void rebuild_page_tables_kernel(int32_t* g2c, int32_t* c2g, int64_t* lrs,
+                                           int32_t W, int32_t M, int32_t n_blks,
+                                           int32_t sink, int32_t local, int32_t lstart,
+                                           bool linear, bool preserve_sparse, int64_t step) {
+    g2c += static_cast<int64_t>(blockIdx.x) * W;
+    c2g += static_cast<int64_t>(blockIdx.x) * M;
+    lrs += static_cast<int64_t>(blockIdx.x) * W;
+    const int32_t tid = threadIdx.x;
+    const int32_t stride = blockDim.x;
+    for (int32_t s = tid; s < W; s += stride) lrs[s] = step;
+    if (linear) {
+        for (int32_t s = tid; s < W; s += stride) g2c[s] = s < n_blks ? s : -1;
+        for (int32_t b = tid; b < M; b += stride) c2g[b] = b < n_blks ? b : -1;
+        return;
+    }
+
+    for (int32_t b = tid; b < M; b += stride) c2g[b] = -1;
+    __syncthreads();
+    const int32_t last = n_blks - 1;
+    const int32_t ring_first = last - (local - 1);
+    for (int32_t b = tid; b < sink; b += stride) {
+        g2c[b] = b;
+        c2g[b] = b;
+    }
+    for (int32_t b = ring_first + tid; b < last; b += stride) {
+        const int32_t slot = canonical_ring_slot(b, lstart, local);
+        g2c[slot] = b;
+        c2g[b] = slot;
+    }
+    if (tid == 0) {
+        g2c[W - 1] = last;
+        c2g[last] = W - 1;
+        // All candidates here are strictly outside the disjoint sink and ring.
+        for (int32_t s = sink; s < lstart; ++s) {
+            const int32_t b = preserve_sparse ? g2c[s] : -1;
+            if (b >= sink && b < ring_first && c2g[b] < 0) c2g[b] = s;
+            else g2c[s] = -1;
+        }
+        int32_t b = ring_first - 1;
+        for (int32_t s = sink; s < lstart; ++s) {
+            if (g2c[s] >= 0) continue;
+            while (b >= sink && c2g[b] >= 0) --b;
+            if (b < sink) break;
+            g2c[s] = b;
+            c2g[b--] = s;
+        }
+    }
+}
+
 // ---- Tiny stream-ordered scalar / q-staging kernels ----
 
 __global__ void set_scalars_kernel(int32_t* d_seq_len, int32_t seq_val,
@@ -2342,6 +2393,35 @@ struct BasinKvPool::Impl {
     int32_t* stage_s_dev  = nullptr;
     int32_t  stage_cap_blks = 0;
 
+    // Export and import drain their caller stream before releasing this pool-
+    // owned scratch, so sequential I/O can reuse it even on a different stream.
+    void* io_scratch = nullptr;
+    size_t io_scratch_bytes = 0;
+
+    void* ensure_io_scratch(size_t bytes) {
+        if (bytes > io_scratch_bytes) {
+            if (io_scratch) {
+                bck(cudaFree(io_scratch), "free BasinKV I/O scratch");
+                io_scratch = nullptr;
+                io_scratch_bytes = 0;
+            }
+            bck(cudaMalloc(&io_scratch, bytes), "allocate BasinKV I/O scratch");
+            io_scratch_bytes = bytes;
+        }
+        return io_scratch;
+    }
+
+    void rebuild_device_page_tables(LayerState& st, int32_t len, bool preserve_sparse,
+                                    cudaStream_t stream) const {
+        const int32_t B = cfg.block_size;
+        const int32_t W = cfg.resident_blocks();
+        rebuild_page_tables_kernel<<<static_cast<unsigned>(cfg.n_head_kv), 256, 0, stream>>>(
+            st.gpu_to_cpu, st.cpu_to_gpu, st.last_selected_step, W, cfg.max_blocks(),
+            (len + B - 1) / B, cfg.sink_blocks, cfg.local_blocks, cfg.local_slot_start(),
+            len <= W * B, preserve_sparse, st.step);
+        bck(cudaGetLastError(), "rebuild BasinKV page tables");
+    }
+
     int8_t* prefix = nullptr;
     int prefix_rows = 0;
     size_t prefix_bytes = 0;
@@ -2736,24 +2816,29 @@ struct BasinKvPool::Impl {
         const int32_t tslot  = cfg.tail_slot();
         const int32_t row_elems = H * D;
 
-        // Read existing page table if preserving sparse hits across rollback/prefill
-        std::vector<int32_t> old_g2c;
-        if (preserve_sparse && new_seq_len > W * B) {
-            old_g2c.resize(static_cast<size_t>(H) * static_cast<size_t>(W), -1);
-            bck(cudaMemcpyAsync(old_g2c.data(), st.gpu_to_cpu, old_g2c.size() * sizeof(int32_t),
-                                cudaMemcpyDeviceToHost, stream), "reseed read g2c");
-            bck(cudaStreamSynchronize(stream), "reseed sync g2c");
-        }
-
-        // Preserve unsealed open-tail tokens if they sit in a slot that might be overwritten
+        // Preserve unsealed open-tail tokens if they sit in a slot that might be overwritten.
         const int32_t full_blks  = new_seq_len / B;
         const int32_t open_valid = new_seq_len % B;
         const int32_t n_blks     = (new_seq_len + B - 1) / B;
         const int32_t last_blk   = (new_seq_len > 0) ? ((new_seq_len - 1) / B) : -1;
         const int32_t target_tail_slot = (new_seq_len <= W * B) ? last_blk : tslot;
 
+        if (use_uva && open_valid > 0 && preserve_open_tail_from_slot >= 0 &&
+            preserve_open_tail_from_slot != target_tail_slot) {
+            const size_t slot_elems = static_cast<size_t>(B) * row_elems;
+            const size_t bytes = static_cast<size_t>(open_valid) * row_elems * sizeof(half);
+            const size_t src = slot_elems * preserve_open_tail_from_slot;
+            const size_t dst = slot_elems * target_tail_slot;
+            bck(cudaMemcpyAsync(st.hot_k + dst, st.hot_k + src, bytes, cudaMemcpyDeviceToDevice, stream), "move open tail k");
+            bck(cudaMemcpyAsync(st.hot_v + dst, st.hot_v + src, bytes, cudaMemcpyDeviceToDevice, stream), "move open tail v");
+        }
+
+        if (use_uva) rebuild_device_page_tables(st, new_seq_len, preserve_sparse, stream);
+
+        std::vector<int32_t> g2c, c2g;
+        std::vector<int64_t> lrs;
         std::vector<uint16_t> saved_tail_k, saved_tail_v;
-        if (open_valid > 0 && preserve_open_tail_from_slot >= 0) {
+        if (!use_uva && open_valid > 0 && preserve_open_tail_from_slot >= 0) {
             const size_t n_h = static_cast<size_t>(open_valid) * static_cast<size_t>(row_elems);
             saved_tail_k.resize(n_h);
             saved_tail_v.resize(n_h);
@@ -2763,72 +2848,84 @@ struct BasinKvPool::Impl {
             bck(cudaStreamSynchronize(stream), "save open tail sync");
         }
 
-        std::vector<int32_t> g2c(static_cast<size_t>(H) * static_cast<size_t>(W), -1);
-        std::vector<int32_t> c2g(static_cast<size_t>(H) * static_cast<size_t>(M), -1);
-        std::vector<int64_t> lrs(static_cast<size_t>(H) * static_cast<size_t>(W), st.step);
+        if (!use_uva) {
+            std::vector<int32_t> old_g2c;
+            if (preserve_sparse && new_seq_len > W * B) {
+                old_g2c.resize(static_cast<size_t>(H) * W);
+                bck(cudaMemcpyAsync(old_g2c.data(), st.gpu_to_cpu, old_g2c.size() * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, stream), "reseed read g2c");
+                bck(cudaStreamSynchronize(stream), "reseed sync g2c");
+            }
+            g2c.assign(static_cast<size_t>(H) * W, -1);
+            c2g.assign(static_cast<size_t>(H) * M, -1);
+            lrs.assign(static_cast<size_t>(H) * W, st.step);
 
-        if (new_seq_len > 0) {
-            if (new_seq_len <= W * B) {
-                // Linear 1:1 mapping for short context (bit-identical to dense FP16!)
-                for (int32_t h = 0; h < H; ++h) {
-                    for (int32_t b = 0; b < n_blks; ++b) {
-                        g2c[static_cast<size_t>(h) * W + b] = b;
-                        c2g[static_cast<size_t>(h) * M + b] = b;
-                    }
-                }
-            } else {
-                // Sparse steady state: zero-hole canonical slot map
-                //   [0, sink)          <- sink blocks 0..sink-1
-                //   [lstart, W-1)      <- local ring: [last_blk - (local - 1) .. last_blk - 1]
-                //   W - 1              <- last_blk (full if new_seq_len % B == 0, else open_valid rows)
-                //   [sink, lstart)     <- preserved eligible sparse blocks + backfilled most-recent eligible blocks
-                const int32_t ring_start_blk = last_blk - (local - 1);   // > sink + sparse - 1 >= sink
-                for (int32_t h = 0; h < H; ++h) {
-                    int32_t* g_row = g2c.data() + static_cast<size_t>(h) * W;
-                    int32_t* c_row = c2g.data() + static_cast<size_t>(h) * M;
-                    for (int32_t b = 0; b < sink; ++b) {
-                        g_row[b] = b;
-                        c_row[b] = b;
-                    }
-                    for (int32_t b = ring_start_blk; b < last_blk; ++b) {
-                        int32_t rs = canonical_ring_slot(b, lstart, local);
-                        g_row[rs] = b;
-                        c_row[b]  = rs;
-                    }
-                    g_row[tslot]    = last_blk;
-                    c_row[last_blk] = tslot;
-
-                    // Preserve valid sparse slots first
-                    if (!old_g2c.empty()) {
-                        const int32_t* og = old_g2c.data() + static_cast<size_t>(h) * W;
-                        for (int32_t s = sink; s < lstart; ++s) {
-                            int32_t b = og[s];
-                            if (b >= sink && b < ring_start_blk && c_row[b] < 0) {
-                                g_row[s] = b;
-                                c_row[b] = s;
-                            }
+            if (new_seq_len > 0) {
+                if (new_seq_len <= W * B) {
+                    // Linear 1:1 mapping for short context (bit-identical to dense FP16!)
+                    for (int32_t h = 0; h < H; ++h) {
+                        for (int32_t b = 0; b < n_blks; ++b) {
+                            g2c[static_cast<size_t>(h) * W + b] = b;
+                            c2g[static_cast<size_t>(h) * M + b] = b;
                         }
                     }
-                    // Backfill any unfilled sparse slots with most recent non-resident eligible blocks
-                    int32_t cand = ring_start_blk - 1;
-                    for (int32_t s = sink; s < lstart; ++s) {
-                        if (g_row[s] >= 0) continue;
-                        while (cand >= sink && c_row[cand] >= 0) --cand;
-                        if (cand >= sink) {
-                            g_row[s] = cand;
-                            c_row[cand] = s;
-                            --cand;
+                } else {
+                    // Sparse steady state: zero-hole canonical slot map
+                    //   [0, sink)          <- sink blocks 0..sink-1
+                    //   [lstart, W-1)      <- local ring: [last_blk - (local - 1) .. last_blk - 1]
+                    //   W - 1              <- last_blk (full if new_seq_len % B == 0, else open_valid rows)
+                    //   [sink, lstart)     <- preserved eligible sparse blocks + backfilled most-recent eligible blocks
+                    const int32_t ring_start_blk = last_blk - (local - 1);   // > sink + sparse - 1 >= sink
+                    for (int32_t h = 0; h < H; ++h) {
+                        int32_t* g_row = g2c.data() + static_cast<size_t>(h) * W;
+                        int32_t* c_row = c2g.data() + static_cast<size_t>(h) * M;
+                        for (int32_t b = 0; b < sink; ++b) {
+                            g_row[b] = b;
+                            c_row[b] = b;
+                        }
+                        for (int32_t b = ring_start_blk; b < last_blk; ++b) {
+                            int32_t rs = canonical_ring_slot(b, lstart, local);
+                            g_row[rs] = b;
+                            c_row[b]  = rs;
+                        }
+                        g_row[tslot]    = last_blk;
+                        c_row[last_blk] = tslot;
+
+                        // Preserve valid sparse slots first
+                        if (!old_g2c.empty()) {
+                            const int32_t* og = old_g2c.data() + static_cast<size_t>(h) * W;
+                            for (int32_t s = sink; s < lstart; ++s) {
+                                int32_t b = og[s];
+                                if (b >= sink && b < ring_start_blk && c_row[b] < 0) {
+                                    g_row[s] = b;
+                                    c_row[b] = s;
+                                }
+                            }
+                        }
+                        // Backfill any unfilled sparse slots with most recent non-resident eligible blocks
+                        int32_t cand = ring_start_blk - 1;
+                        for (int32_t s = sink; s < lstart; ++s) {
+                            if (g_row[s] >= 0) continue;
+                            while (cand >= sink && c_row[cand] >= 0) --cand;
+                            if (cand >= sink) {
+                                g_row[s] = cand;
+                                c_row[cand] = s;
+                                --cand;
+                            }
                         }
                     }
                 }
             }
+
+            bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "reseed g2c");
+            bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "reseed c2g");
+            bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, stream), "reseed lrs");
         }
 
-        bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "reseed g2c");
-        bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "reseed c2g");
-        bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, stream), "reseed lrs");
-
-        // Populate all resident full blocks from host KV
+        // A matching block ID does not imply matching bytes: decode can keep
+        // exact FP16 in a slot whose archive copy has already been quantized.
+        // Reseed all full blocks, retaining the existing archive semantics.
+        // The open slot is excluded and remains exact FP16.
         if (full_blks > 0) {
             if (use_uva) {
                 const dim3 grid(static_cast<unsigned>(W), static_cast<unsigned>(H));
@@ -3144,6 +3241,9 @@ void BasinKvPool::destroy() {
     if (impl_->stage_sv_dev) { cudaFree(impl_->stage_sv_dev); impl_->stage_sv_dev = nullptr; }
     if (impl_->stage_h_dev) { cudaFree(impl_->stage_h_dev); impl_->stage_h_dev = nullptr; }
     if (impl_->stage_s_dev) { cudaFree(impl_->stage_s_dev); impl_->stage_s_dev = nullptr; }
+    if (impl_->io_scratch) cudaFree(impl_->io_scratch);
+    impl_->io_scratch = nullptr;
+    impl_->io_scratch_bytes = 0;
     if (impl_->shared_scores) { cudaFree(impl_->shared_scores); impl_->shared_scores = nullptr; }
     if (impl_->d_wht_signs) { cudaFree(impl_->d_wht_signs); impl_->d_wht_signs = nullptr; }
     if (impl_->capture_join_event) { cudaEventDestroy(impl_->capture_join_event); impl_->capture_join_event = nullptr; }
@@ -3160,6 +3260,7 @@ BasinKvFootprint BasinKvPool::footprint() const noexcept {
     auto fp = basinkv_estimate_footprint(impl_->cfg);
     fp.gpu_hot_kv_bytes += impl_->prefix_bytes;
     fp.gpu_total_bytes += impl_->prefix_bytes;
+    fp.gpu_total_bytes += impl_->io_scratch_bytes;
     return fp;
 }
 
@@ -3315,19 +3416,23 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
                 st.hot_k, st.hot_v, static_cast<int64_t>(new_full_blks) * B + new_open, rem, row_elems);
             bck(cudaGetLastError(), "truncate(short) zero tail");
         }
-        const int32_t n_blks = (new_seq_len + B - 1) / B;
-        std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
-        std::vector<int32_t> c2g(static_cast<size_t>(H) * M, -1);
-        std::vector<int64_t> lrs(static_cast<size_t>(H) * W, st.step);
-        for (int32_t h = 0; h < H; ++h) {
-            for (int32_t b = 0; b < n_blks; ++b) {
-                g2c[static_cast<size_t>(h) * W + b] = b;
-                c2g[static_cast<size_t>(h) * M + b] = b;
+        if (impl_->use_uva) {
+            impl_->rebuild_device_page_tables(st, new_seq_len, false, ms);
+        } else {
+            const int32_t n_blks = (new_seq_len + B - 1) / B;
+            std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
+            std::vector<int32_t> c2g(static_cast<size_t>(H) * M, -1);
+            std::vector<int64_t> lrs(static_cast<size_t>(H) * W, st.step);
+            for (int32_t h = 0; h < H; ++h) {
+                for (int32_t b = 0; b < n_blks; ++b) {
+                    g2c[static_cast<size_t>(h) * W + b] = b;
+                    c2g[static_cast<size_t>(h) * M + b] = b;
+                }
             }
+            bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "trunc short g2c");
+            bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "trunc short c2g");
+            bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ms), "trunc short lrs");
         }
-        bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "trunc short g2c");
-        bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "trunc short c2g");
-        bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ms), "trunc short lrs");
         if (st.tail_k_min != nullptr) {
             const int32_t last_blk = (new_seq_len - 1) / B;
             const int32_t valid_in_last = new_open > 0 ? new_open : B;
@@ -3476,20 +3581,24 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
     if (end_pos <= W * B) {
         // Short context: hot_k/hot_v already has EXACT FP16 rows `[0 .. end_pos)` without any lossy roundtrip!
         // Just update page tables, tail extrema, and device scalars.
-        const int32_t n_blks = (end_pos + B - 1) / B;
-        const int32_t M = impl_->cfg.max_blocks();
-        std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
-        std::vector<int32_t> c2g(static_cast<size_t>(H) * M, -1);
-        std::vector<int64_t> lrs(static_cast<size_t>(H) * W, st.step);
-        for (int32_t h = 0; h < H; ++h) {
-            for (int32_t b = 0; b < n_blks; ++b) {
-                g2c[static_cast<size_t>(h) * W + b] = b;
-                c2g[static_cast<size_t>(h) * M + b] = b;
+        if (impl_->use_uva) {
+            impl_->rebuild_device_page_tables(st, end_pos, false, ms);
+        } else {
+            const int32_t n_blks = (end_pos + B - 1) / B;
+            const int32_t M = impl_->cfg.max_blocks();
+            std::vector<int32_t> g2c(static_cast<size_t>(H) * W, -1);
+            std::vector<int32_t> c2g(static_cast<size_t>(H) * M, -1);
+            std::vector<int64_t> lrs(static_cast<size_t>(H) * W, st.step);
+            for (int32_t h = 0; h < H; ++h) {
+                for (int32_t b = 0; b < n_blks; ++b) {
+                    g2c[static_cast<size_t>(h) * W + b] = b;
+                    c2g[static_cast<size_t>(h) * M + b] = b;
+                }
             }
+            bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "short g2c");
+            bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "short c2g");
+            bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ms), "short lrs");
         }
-        bck(cudaMemcpyAsync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "short g2c");
-        bck(cudaMemcpyAsync(st.cpu_to_gpu, c2g.data(), c2g.size() * sizeof(int32_t), cudaMemcpyHostToDevice, ms), "short c2g");
-        bck(cudaMemcpyAsync(st.last_selected_step, lrs.data(), lrs.size() * sizeof(int64_t), cudaMemcpyHostToDevice, ms), "short lrs");
         if (st.tail_k_min != nullptr) {
             const int32_t last_blk = (end_pos - 1) / B;
             const int32_t valid_in_last = (end_pos % B == 0) ? B : (end_pos % B);
@@ -4083,10 +4192,11 @@ void BasinKvPool::export_rows_f16(int32_t layer, int32_t first, int32_t count,
     const size_t row_bytes = static_cast<size_t>(row_elems) * sizeof(uint16_t);
     const int32_t chunk_cap = std::min<int32_t>(count, 2048);
 
-    uint16_t *tmp_k = nullptr, *tmp_v = nullptr;
-    bck(cudaMalloc(&tmp_k, static_cast<size_t>(chunk_cap) * row_bytes), "export tmp_k");
+    const size_t bytes = static_cast<size_t>(chunk_cap) * row_bytes;
+    auto* raw = static_cast<unsigned char*>(impl_->ensure_io_scratch(2 * bytes));
+    auto* tmp_k = reinterpret_cast<uint16_t*>(raw);
+    auto* tmp_v = reinterpret_cast<uint16_t*>(raw + bytes);
     try {
-        bck(cudaMalloc(&tmp_v, static_cast<size_t>(chunk_cap) * row_bytes), "export tmp_v");
         for (int32_t off = 0; off < count; off += chunk_cap) {
             const int32_t m = std::min(count - off, chunk_cap);
             materialize_range_f16(layer, first + off, m, tmp_k, tmp_v, main_stream);
@@ -4097,12 +4207,9 @@ void BasinKvPool::export_rows_f16(int32_t layer, int32_t first, int32_t count,
             bck(cudaStreamSynchronize(ms), "export sync");
         }
     } catch (...) {
-        if (tmp_v) cudaFree(tmp_v);
-        if (tmp_k) cudaFree(tmp_k);
+        (void) cudaStreamSynchronize(ms);
         throw;
     }
-    cudaFree(tmp_v);
-    cudaFree(tmp_k);
 }
 
 // During prompt evaluation the unused INT8 arrays are byte storage. Only
@@ -4224,13 +4331,14 @@ void BasinKvPool::import_rows_f16(int32_t layer, const uint16_t* src_k_host, con
     const size_t row_f32_bytes = static_cast<size_t>(row_elems) * sizeof(float);
     const int32_t chunk_cap = std::min<int32_t>(count, 2048);
 
-    half *hk = nullptr, *hv = nullptr;
-    float *fk = nullptr, *fv = nullptr;
+    const size_t half_bytes = static_cast<size_t>(chunk_cap) * row_f16_bytes;
+    const size_t float_bytes = static_cast<size_t>(chunk_cap) * row_f32_bytes;
+    auto* raw = static_cast<unsigned char*>(impl_->ensure_io_scratch(2 * (float_bytes + half_bytes)));
+    auto* fk = reinterpret_cast<float*>(raw);
+    auto* fv = reinterpret_cast<float*>(raw + float_bytes);
+    auto* hk = reinterpret_cast<half*>(raw + 2 * float_bytes);
+    auto* hv = reinterpret_cast<half*>(raw + 2 * float_bytes + half_bytes);
     try {
-        bck(cudaMalloc(&hk, static_cast<size_t>(chunk_cap) * row_f16_bytes), "import hk");
-        bck(cudaMalloc(&hv, static_cast<size_t>(chunk_cap) * row_f16_bytes), "import hv");
-        bck(cudaMalloc(&fk, static_cast<size_t>(chunk_cap) * row_f32_bytes), "import fk");
-        bck(cudaMalloc(&fv, static_cast<size_t>(chunk_cap) * row_f32_bytes), "import fv");
         for (int32_t off = 0; off < count; off += chunk_cap) {
             const int32_t m = std::min(count - off, chunk_cap);
             const int64_t elems = static_cast<int64_t>(m) * row_elems;
@@ -4245,16 +4353,9 @@ void BasinKvPool::import_rows_f16(int32_t layer, const uint16_t* src_k_host, con
             bck(cudaStreamSynchronize(ms), "import sync");
         }
     } catch (...) {
-        if (fv) cudaFree(fv);
-        if (fk) cudaFree(fk);
-        if (hv) cudaFree(hv);
-        if (hk) cudaFree(hk);
+        (void) cudaStreamSynchronize(ms);
         throw;
     }
-    cudaFree(fv);
-    cudaFree(fk);
-    cudaFree(hv);
-    cudaFree(hk);
 }
 
 // ---- Test & diagnostic helpers ----

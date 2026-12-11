@@ -1294,6 +1294,92 @@ void test_summary_elision(BasinIndexMode mode) {
     check_cuda(cudaFree(src), "summary test free");
 }
 
+void test_async_rebuild_io(BasinHostQuant quant) {
+    BasinKvConfig cfg;
+    cfg.n_layers = 2;
+    cfg.n_head_q = 4;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 64;
+    cfg.block_size = 16;
+    cfg.sink_blocks = 1;
+    cfg.sparse_blocks = 3;
+    cfg.local_blocks = 3;
+    cfg.max_seq_len = 8192; // inverse map exceeds the rebuild CTA width
+    cfg.host_quant = quant;
+    const int width = cfg.n_head_kv * cfg.head_dim;
+    const int resident = cfg.resident_tokens();
+    const int total = resident + 4 * cfg.block_size + 3;
+    BasinKvPool uva, staged;
+    uva.init(cfg);
+    if (!uva.is_using_uva()) {
+        std::printf("Async rebuild parity skipped: mapped host memory unavailable\n");
+        return;
+    }
+    cfg.disable_uva = true;
+    staged.init(cfg);
+
+    cudaStream_t stream = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "rebuild stream");
+    float *dk = nullptr, *dv = nullptr;
+    std::vector<float> k(size_t(total) * width), v(k.size());
+    for (size_t i = 0; i < k.size(); ++i) {
+        k[i] = float(int((i * 13 + i / width) % 69) - 34) / 32;
+        v[i] = float(int((i * 17 + 3 * (i / width)) % 59) - 29) / 16;
+    }
+    check_cuda(cudaMalloc(&dk, k.size() * sizeof(float)), "rebuild dk");
+    check_cuda(cudaMalloc(&dv, v.size() * sizeof(float)), "rebuild dv");
+    check_cuda(cudaMemcpyAsync(dk, k.data(), k.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "rebuild k");
+    check_cuda(cudaMemcpyAsync(dv, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "rebuild v");
+
+    auto compare = [&](int layer, int len) {
+        std::vector<int32_t> g, c, ref_g, ref_c;
+        uva.read_page_tables(layer, g, c, stream);
+        staged.read_page_tables(layer, ref_g, ref_c, stream);
+        expect_true(g == ref_g && c == ref_c, "UVA rebuild matches staged canonical mappings");
+        std::vector<uint16_t> uk(size_t(len) * width), uv(uk.size()), sk(uk.size()), sv(uk.size());
+        uva.export_rows_f16(layer, 0, len, uk.data(), uv.data(), stream);
+        staged.export_rows_f16(layer, 0, len, sk.data(), sv.data(), stream);
+        expect_true(uk == sk && uv == sv, "UVA rebuild preserves archive and open-tail K/V");
+        const int hot_elems = std::min(len, resident) * width;
+        std::vector<uint16_t> hot_u(hot_elems), hot_s(hot_elems);
+        for (auto side : {false, true}) {
+            check_cuda(cudaMemcpyAsync(hot_u.data(), side ? uva.hot_v(layer) : uva.hot_k(layer),
+                                       hot_u.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "rebuild hot UVA");
+            check_cuda(cudaMemcpyAsync(hot_s.data(), side ? staged.hot_v(layer) : staged.hot_k(layer),
+                                       hot_s.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream), "rebuild hot staged");
+            check_cuda(cudaStreamSynchronize(stream), "rebuild hot sync");
+            expect_true(hot_u == hot_s, "UVA reseed matches staged resident K/V");
+        }
+        return std::make_pair(std::move(uk), std::move(uv));
+    };
+    const int short_len = resident - 3;
+    for (auto* pool : {&uva, &staged}) {
+        pool->append_prefill_chunk_f32(0, dk, dv, 0, resident, stream);
+        pool->truncate_layer(0, short_len, stream);
+    }
+    compare(0, short_len);
+    for (auto* pool : {&uva, &staged}) {
+        pool->append_prefill_chunk_f32(0, dk + size_t(short_len) * width, dv + size_t(short_len) * width,
+                                      short_len, total - short_len, stream);
+    }
+    compare(0, total);
+    for (auto* pool : {&uva, &staged}) {
+        pool->truncate_layer(0, total - 2, stream); // same open block
+        pool->truncate_layer(0, total - cfg.block_size - 1, stream); // reopen sealed block
+    }
+    compare(0, total - cfg.block_size - 1);
+    for (auto* pool : {&uva, &staged}) pool->truncate_layer(0, short_len, stream);
+    auto rows = compare(0, short_len);
+    for (auto* pool : {&uva, &staged})
+        pool->import_rows_f16(1, rows.first.data(), rows.second.data(), 0, short_len, stream);
+    // Export again after growing scratch for import to exercise both layouts.
+    compare(1, short_len);
+    cudaFree(dv);
+    cudaFree(dk);
+    check_cuda(cudaStreamDestroy(stream), "rebuild stream destroy");
+    std::printf("Async rebuild parity exercised: host quant=%d\n", static_cast<int>(quant));
+}
+
 // ---- Test 8: Regression test for #444 (cap_override = 64 > cfg.transfer_cap = 8) ----
 // Qwen4 / Qwen3.5 prime sparse blocks after long-context prefill chunks via submit_lookahead_f32(..., 64)
 // while BasinKvConfig::transfer_cap defaults to 8. Verify zero OOB writes, valid page tables, and exact gather
@@ -1451,6 +1537,11 @@ int main(int argc, char** argv) {
         test_summary_elision(BasinIndexMode::kSphereInt4);
         return g_failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--async-rebuild-io") {
+        test_async_rebuild_io(BasinHostQuant::kInt8);
+        test_async_rebuild_io(BasinHostQuant::kWhtInt4);
+        return g_failures ? 1 : 0;
+    }
     test_int8_scale(false);
     test_int8_scale(true);
     test_quest_index_and_scoring();
@@ -1463,6 +1554,8 @@ int main(int argc, char** argv) {
     test_long_context_gather(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, true);
     test_cuda_graph_replay();
     test_truncate_materialize_export_import();
+    test_async_rebuild_io(BasinHostQuant::kInt8);
+    test_async_rebuild_io(BasinHostQuant::kWhtInt4);
     test_cap_override_exceeds_transfer_cap();
     test_summary_elision(BasinIndexMode::kQuestInt8);
     test_summary_elision(BasinIndexMode::kSphereInt4);
