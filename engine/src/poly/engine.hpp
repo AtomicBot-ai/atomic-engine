@@ -1550,6 +1550,7 @@ protected:
     bool bell_job(uint32_t seq);
     void bell_job_defer(uint32_t seq);
     void bell_unwind();
+    void drain_model_stream() noexcept;
     uint8_t* stage_ = nullptr;                    ///< experts that are not cached, on their way through VRAM
     uint8_t* h_stage_[2] = {};                    ///< pinned; filled in turn
     void* ev_stage_[2] = {};                      ///< marks the upload out of each

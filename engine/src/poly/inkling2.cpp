@@ -1052,7 +1052,7 @@ void Inkling2::ds_load2() {
             const int64_t n_scr = ds2_short_n_ ? ds2_short_n_ : (int64_t) n_unpadded_;
             ds_head_sc_ = dmalloc(ds_screen_bytes(n_embd_, n_scr), "the drafter");
             ds_screen_pack(output_.p, n_embd_, n_scr, ds_head_sc_, st_, output_.type, ds2_shortlist_);
-            ck(cudaStreamSynchronize(cs(st_)), "the drafter's screen");
+            sync_st("the drafter's screen");
         }
     }
     ds_load_single_sync();
@@ -1272,7 +1272,7 @@ void Inkling2::ds_load() {
         ds_screen_pack(output_.p, n_embd_, n, ds_head_sc_, st_, output_.type);
         ds_screen_pack(ds_fold_.p, ds_rank_, n, ds_fold_sc_, st_, 8u);
         ds_screen_order(ds_fold_b_, n, ds_fold_bp_, st_);
-        ck(cudaStreamSynchronize(cs(st_)), "the drafter's screen");
+        sync_st("the drafter's screen");
     }
     ds_load_single_sync();
 }
@@ -1540,7 +1540,7 @@ void Inkling2::guess_block(int32_t token) {
         input(ds2_mask_id_, -1, h_ds_row_);
         ck(cudaMemcpyAsync(ds_y_, h_ds_row_, (size_t) n_embd_ * 4, cudaMemcpyHostToDevice, cs(st_)), "the drafter");
         rms_norm(ds_y_, fp(tok_norm_), ds_mask_, n_embd_, 1, rms_eps_, st_);
-        ck(cudaStreamSynchronize(cs(st_)), "the drafter");
+        sync_st("the drafter");
         ds2_mask_ready_ = true;
     }
     input(token, pos_, h_ds_row_);
@@ -1572,7 +1572,7 @@ void Inkling2::guess_block(int32_t token) {
     } else {
         ds_block(nb);
     }
-    ck(cudaStreamSynchronize(cs(st_)), "the drafter");
+    sync_st("the drafter");
     block_n_ = nb - 1;
 }
 
@@ -2104,6 +2104,7 @@ void Inkling2::assign_scratch() {
 Inkling2::Inkling2() = default;
 
 Inkling2::~Inkling2() {
+    drain_model_stream();
     if (side_) cudaStreamSynchronize(cs(side_));
     for (void* e : {side_go_, side_done_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -3558,7 +3559,7 @@ void Inkling2::slots_moved() {
         if (layers_[(size_t) il].moe) cached_bias(layers_[(size_t) il], il, b.data() + (size_t) il * ne);
     if (!cache_b_) cache_b_ = (float*) dmalloc(b.size() * sizeof(float), "scratch");
     h2d(cache_b_, b.data(), b.size() * sizeof(float));
-    ck(cudaStreamSynchronize(cs(st_)), "cache bias");
+    sync_st("cache bias");
 }
 
 void Inkling2::route_by(const float* logits, const float* bias, int* ids, float* w, float* probs) const {
@@ -3713,7 +3714,7 @@ size_t Inkling2::card_row_bytes() const {
 void Inkling2::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
-    ck(cudaStreamSynchronize(cs(st_)), "save rows");
+    sync_st("save rows");
     const size_t row = kv_row();
     for (const Slot& s : slots_) {
         if (blocks_[(size_t) s.il].swa || !s.keys || n == 0) continue;
@@ -3740,7 +3741,7 @@ void Inkling2::load_card_rows(const uint8_t* src, int64_t from, int64_t count, i
                 ck(cudaMemsetAsync((uint8_t*) c + (size_t) first * cell, 0, (size_t) n * cell, cs(st_)), "load rows");
         }
 #endif
-    ck(cudaStreamSynchronize(cs(st_)), "load rows");
+    sync_st("load rows");
     const size_t row = kv_row();
     for (const Slot& s : slots_) {
         if (blocks_[(size_t) s.il].swa || !s.keys || n == 0) continue;

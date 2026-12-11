@@ -112,6 +112,7 @@ void Qwen4::stage_exact_prompt(int layer, int pos, int n) {
 #endif
 
 Qwen4::~Qwen4() {
+    drain_model_stream();
 #ifdef STRATA_ARV_CUDA
     if (basin_ && basin_calls_) {
         try {
@@ -770,7 +771,7 @@ float* Qwen4::prepare_ple(int n, float* ids, float* staging) {
     {
         // Layer-major calls can bypass run. Also wait for prior host_ reads at position zero.
         if (pos_) ck(cudaMemcpyAsync(prev, ids, sizeof(prev), cudaMemcpyDeviceToHost, cs(st_)), "PLE history");
-        ck(cudaStreamSynchronize(cs(st_)), "PLE history");
+        sync_st("PLE history");
     }
     if (!staging) host_.resize(size_t(n) * (E + 2));
     float* rows = staging ? staging : host_.data();
@@ -902,7 +903,7 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
     if (df_) df_->capture(il,n);
     if (taps_) {
         taps_->capture(il, pos_, n, [&](float* dst, size_t count) {
-            ck(cudaStreamSynchronize(cs(st_)), "DFlash2 tap sync");
+            sync_st("DFlash2 tap sync");
             ck(cudaMemcpy(dst, xn_, count * sizeof(float), cudaMemcpyDeviceToHost), "DFlash2 tap read");
         }, opt_.qwen4_probe && windowed_);
     }
@@ -1439,7 +1440,7 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
     }
     basin_->resume_qsa(int(pos), st_);
     basin_decode_ = false;
-    ck(cudaStreamSynchronize(cs(st_)), "restore QSA checkpoint");
+    sync_st("restore QSA checkpoint");
 }
 
 // The fourth row owns its complete group summary. This keeps slices valid
@@ -1449,7 +1450,7 @@ void Qwen4::archive_rows(int64_t from, int64_t count, int64_t first, int64_t n, 
         first > opt_.max_context - n || first + n > from + count)
         throw std::logic_error("QSA session range outside context");
     if (!n) return;
-    ck(cudaStreamSynchronize(cs(st_)), "QSA session rows");
+    sync_st("QSA session rows");
     const size_t codes = 2 * n_kv_ * (head_dim_ + sizeof(float));
     constexpr size_t summary = 128 * sizeof(float);
     for (int il = 0; il < n_layer_; ++il) {
@@ -1672,7 +1673,7 @@ void Qwen4::check_tree_paths() {
     auto read = [&](const float* src, size_t count) {
         std::vector<float> result(count);
         ck(cudaMemcpyAsync(result.data(), src, count * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "tree check");
-        ck(cudaStreamSynchronize(cs(st_)), "tree check");
+        sync_st("tree check");
         return result;
     };
     const auto initial = read(state_, rec_n_);
@@ -1686,7 +1687,7 @@ void Qwen4::check_tree_paths() {
         write(state_, initial);
         for (size_t i = 0; i < raw.size(); ++i)
             if (!raw[i].empty()) write(index_[i].rows, raw[i]);
-        ck(cudaStreamSynchronize(cs(st_)), "tree reset");
+        sync_st("tree reset");
         win_ = 0;
     };
     eval_picks();

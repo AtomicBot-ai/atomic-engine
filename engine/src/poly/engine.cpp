@@ -913,9 +913,19 @@ struct Engine::Swap {
 
 Engine::Engine() = default;
 
-Engine::~Engine() {
-    next_.reset();
+// Derived destructors own buffers and side streams that disappear before ~Engine runs.
+void Engine::drain_model_stream() noexcept {
+    if (!st_) return;
     OnCard here(device_, split_);
+    if (bell_pending_) bell_unwind();
+    (void) cudaStreamSynchronize(cs(st_));
+}
+
+Engine::~Engine() {
+    OnCard here(device_, split_);
+    // A transfer can depend on the stream waiting for the host. Cancel before joining either.
+    if (bell_pending_) bell_unwind();
+    next_.reset();
     map_quit_.store(true);
     if (mapper_.joinable()) mapper_.join();
     {
@@ -940,8 +950,6 @@ Engine::~Engine() {
         lock_cv_.notify_all();
         lock_thread_.join();
     }
-    // A transfer can depend on the stream waiting for the host. Cancel before joining either.
-    if (bell_pending_) bell_unwind();
     if (swap_st_) cudaStreamSynchronize(cs(swap_st_));
     if (up_) cudaStreamSynchronize(cs(up_));
     if (rs_) cudaStreamSynchronize(cs(rs_));
