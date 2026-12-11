@@ -1119,6 +1119,13 @@ shows a language for one visit.
 Tests: `serve/test_web_*.py` and `serve/test_web_i18n.js` (Node), and a browser run against a stand-in server with no model:
 `WEBTEST_MODULES=<folder with puppeteer-core> node terminal/tools/webtest/browser_test.mjs`.
 
+### Optional native tokenizer
+
+On Linux or macOS, use the same Python as the server to run `python terminal/tools/build_fast_bpe.py`.
+Start the server with `STRATA_FAST_BPE=1` to try the C++ BPE encoder. Python still splits the text and handles special
+tokens. The tokenizer falls back to Python if the extension is missing or its startup token comparison fails.
+Clear `STRATA_FAST_BPE` to use the Python encoder.
+
 ### API request monitor
 
 Off by default, because it keeps prompts and answers in memory. Turn it on with `"api_monitor": true` or
