@@ -1218,9 +1218,13 @@ void Qwen4::alloc_caches() {
         basinkv_partition_window(opt_.basin_resident, 16, cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks);
         cfg.transfer_cap = opt_.basin_cap;
         const bool qsa = opt_.basin_index == "qsa";
-        // QSA ranks trunk history itself, including the Direct-slot and deferred paths. The draft's
-        // native FP16 history is outside this pool and still has its own QSA keys below.
-        cfg.summary_first_layer = qsa ? cfg.n_layers : 0;
+        // QSA ranks trunk history itself. Eliding unused summaries gives the expert cache more
+        // VRAM, which can change greedy tokens. Keep the existing placement by default.
+        const char* elide = std::getenv("STRATA_BASINKV_SUMMARY_ELISION");
+        if (qsa && elide && std::strcmp(elide, "1") == 0) {
+            cfg.summary_first_layer = cfg.n_layers;
+            std::fprintf(stderr, "BasinKV QSA: unused trunk summaries disabled\n");
+        }
         cfg.index_mode = basinkv_parse_index_mode(qsa ? "quest" : opt_.basin_index);
         cfg.host_quant = basinkv_parse_host_quant(opt_.basin_quant);
         basin_ = std::make_unique<BasinKvPool>();

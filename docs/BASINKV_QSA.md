@@ -50,6 +50,10 @@ Set `STRATA_POLY_QWEN4_TRACE=1` to log requested bytes, projected KV
 growth, the amount allowed for experts and bytes reclaimed on eviction.
 Placement can change rounding and generated tokens.
 
+`STRATA_BASINKV_SUMMARY_ELISION=1` is experimental. It skips the unused
+trunk summaries in QSA, without changing Quest, Sphere or the draft's
+index. The VRAM it frees can change expert placement and generated tokens.
+
 ### Repeated text with MTP
 
 For greedy CUDA Qwen4 with device MTP the worker defaults to
