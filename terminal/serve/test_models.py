@@ -619,7 +619,8 @@ class Start(unittest.TestCase):
 
         def serve_it(svc, host="127.0.0.1", port=0):
             served.append(svc)
-            return real_serve(svc, host=host, port=port)
+            self.listener = real_serve(svc, host=host, port=port)
+            return self.listener
 
         def start_model(cfg, tok, lazy=False):
             self.started.append(cfg)
@@ -641,6 +642,7 @@ class Start(unittest.TestCase):
 
     def test_main_reaches_ready(self):
         out, _ = self.start()
+        self.assertEqual(self.listener.fileno(), -1)
         self.assertRegex(out, r"ready: http://127\.0\.0\.1:\d+/v1")      # (--port 0: the port the OS gave)
 
     def test_the_config_settings_are_as_before(self):
