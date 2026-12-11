@@ -126,6 +126,7 @@ struct Options {
     bool cold_lut = false;        ///< repack RAM-resident cold experts to T-MAC bit-plane LUT format (--cold-lut)
     bool cold_q2_lut = false;     ///< quantize and repack RAM-resident cold experts to 2-bit T-MAC LUT (--cold-q2-lut)
     bool stay_near = true;       ///< with several NUMA nodes, keep the CPU threads on the one that holds the experts
+    bool trace_events = false;    ///< measure expert transfers and emit TTRACE in serve mode
     bool graphs = true;           ///< a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
@@ -260,7 +261,9 @@ struct Stats {
     int64_t deferred_experts = 0;  ///< CPU-missed experts deferred to the next MoE step by Options::defer_rank
     int64_t ahead_sent = 0, ahead_used = 0;   ///< experts uploaded ahead of their layer (vram_ahead()), and run so
     int64_t tmac_cpu_experts = 0;  ///< CPU experts computed through T-MAC bit-plane LUT kernels
-    double cpu_ms = 0, route_wait_ms = 0;
+    int64_t htod_bytes = 0;        ///< expert weight bytes transferred host-to-device (staging, ahead, swaps)
+    int64_t htod_count = 0;        ///< number of expert HtoD transfer batches/uploads
+    double cpu_ms = 0, route_wait_ms = 0, stage_wait_ms = 0;
 };
 
 /// The most likely token of n logits: the first of the largest.
@@ -270,7 +273,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA7000002;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000003;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1620,6 +1623,8 @@ protected:
     int n_swap_ = 0, n_trade_ = 0;
     size_t slot_max_ = 0;            ///< the largest expert of the cache
     void* swap_st_ = nullptr;        ///< the stream of their uploads
+    std::atomic<int64_t> swap_htod_bytes_{0};
+    std::atomic<int64_t> swap_htod_count_{0};
     std::thread follower_;
     static constexpr int kSwapPins = 2;
     uint8_t* swap_pin_[kSwapPins] = {};   ///< the follower's pinned buffers (follow_loop())

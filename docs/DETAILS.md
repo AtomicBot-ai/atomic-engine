@@ -503,11 +503,19 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
 | What the model is doing now | `GET /status`, `GET /slots` (busy or idle, with `n_prompt_tokens`; one entry per slot with `--batch`) |
 | Save or restore the conversation to a file | `POST /slots/0?action=save\|restore` ([session files](#session-files-disk)) |
+| Recent inference timings | `GET /v1/trace` (optional `since_ms` and `until_ms` in Unix milliseconds) |
 | Everything the Monitor tab shows | `GET /metrics` (JSON) |
 | The same for Prometheus with vLLM's metric names | `GET /metrics` with `Accept: text/plain` or `?format=prometheus` |
 | Request totals in llama-server's metric names | `GET /metrics/prometheus` |
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
 | API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
+
+For detailed timings, start `strata-poly` with `--trace-events` or set `STRATA_TRACE_EVENTS=1` before server startup.
+Open `#ttrace` in the Monitor. The server keeps up to 4096 recent engine events in memory. They cover prefix reuse,
+prompt chunks, decode windows and request totals. A batch window counts tokens across active slots.
+Transfer counts cover instrumented expert uploads. They do not measure all PCIe traffic.
+Without events, the endpoint shows recent request totals marked `history_fallback`.
+It uses the same access checks as `/v1/telemetry`.
 
 On NVIDIA, the `hardware` object in `GET /metrics` reports `gpu_mem_used` in bytes and `gpu_mem_util` as a
 percentage of time the GPU memory was active. NVML can include driver reservations in the byte count.

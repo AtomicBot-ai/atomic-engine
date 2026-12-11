@@ -88,6 +88,7 @@ public:
     }
 
     bool enabled() const { return cfg_.enabled; }
+    const PrefillSliceConfig& config() const { return cfg_; }
     bool active(bool all_cached) const { return cfg_.enabled && all_cached; }
     double ewma_chunk_ms() const { return ewma_chunk_ms_; }
 

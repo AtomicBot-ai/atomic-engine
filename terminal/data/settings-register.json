@@ -51781,6 +51781,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TRACE_EVENTS",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3026,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [
+    "terminal/serve/server.py"
+   ],
+   "launch_sets": [],
+   "launch_reads": [
+    "terminal/serve/server.py"
+   ],
+   "doc_mentions": [
+    "docs/DETAILS.md"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Opt-in structured TTRACE control lines (pin_restore, prefill_chunk, decode_window, request_done) in strata-poly for GET /v1/trace and external profilers. Default off (engine/src/poly/main.cpp, terminal/serve/server.py)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TSUM",
    "backends": [
     "cuda-hip",
