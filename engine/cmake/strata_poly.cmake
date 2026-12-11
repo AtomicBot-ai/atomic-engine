@@ -266,6 +266,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(poly_qwen4_mix_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
                           ${_strata_gpu_blas_target} CUDA::cudart CUDA::cuda_driver Threads::Threads)
     if(STRATA_GEOMETRY STREQUAL "q4_lite")
+      add_executable(poly_qwen4_kv_nvfp4_test EXCLUDE_FROM_ALL src/poly/qwen4_kv_nvfp4_test.cu)
+      target_link_libraries(poly_qwen4_kv_nvfp4_test PRIVATE CUDA::cudart)
       add_executable(poly_qwen4_cells_test EXCLUDE_FROM_ALL src/poly/qwen4_cells_test.cpp src/poly/qwen4_ops.cu)
       target_include_directories(poly_qwen4_cells_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
       target_link_libraries(poly_qwen4_cells_test PRIVATE strata_kernels CUDA::cudart)
