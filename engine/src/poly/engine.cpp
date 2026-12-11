@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 #include "device_pick.hpp"
+#include "expert_layout.hpp"
 #include "prompt_budget.hpp"
 #include "stage_copy.hpp"
 
@@ -2691,11 +2692,8 @@ void Engine::load_moe(int il, bool shared) {
                                      + std::to_string(L.gu_bytes) + " bytes, not a multiple of 8");
     }
     L.gu_step = L.gu2();
-    if (L.mixed()) {   // Flint NanoPlus: 335,872 + 270,336 bytes, whole blocks of neither IQ2_S (82) nor IQ2_XXS (66)
-        const size_t unit = std::lcm(std::lcm(type_block_bytes(L.gu_type), type_block_bytes(L.u_type)),
-                                     size_t(8));
-        L.gu_step = (L.gu_step + unit - 1) / unit * unit;
-    }
+    if (L.mixed() || L.gu_step % 16 != 0)
+        L.gu_step = expert_stride(L.gu_step, type_block_bytes(L.gu_type), type_block_bytes(L.u_type));
     // NVFP4 experts converted from NVIDIA's checkpoints carry each expert's global scale of gate, up and down
     // (llama.cpp's ffn_*_exps_s).  Gate's and up's go on their products ahead of the activation (ExpertScales),
     // down's on the expert's weight in its token's sum.  Only NVFP4's: Gemma 4's ffn_down_exps.scale is its own.
@@ -3146,14 +3144,8 @@ void Engine::fill_expert_cache() {
         if (!L.moe || !kernels::native_mmvq_supported((int) L.gu_type) ||
             !kernels::native_mmvq_supported((int) L.u_type) || !kernels::native_mmvq_supported((int) L.d_type))
             continue;
-        // A slot is a whole number of blocks of each of the experts' types, so the slots of a layer that lie one
-        // behind the other are the matrices of one launch (moe_rows()), and of 8 bytes, which keeps every block
-        // where its type may be read.
-        const size_t unit = std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type),
-                                                       type_block_bytes(L.u_type)),
-                                              type_block_bytes(L.d_type)),
-                                     size_t(8));
-        const size_t bytes = (L.gu2() + L.d_bytes + kTail + unit - 1) / unit * unit;
+        const size_t bytes = expert_stride(L.gu2() + L.d_bytes + kTail, type_block_bytes(L.gu_type),
+                                           type_block_bytes(L.u_type), type_block_bytes(L.d_type));
         L.slot_bytes = bytes;
         if (std::find(sizes.begin(), sizes.end(), bytes) == sizes.end()) sizes.push_back(bytes);
         L.trade = (int) (std::find(sizes.begin(), sizes.end(), bytes) - sizes.begin());
@@ -3523,21 +3515,30 @@ void Engine::resize_card_cache(int mib) {
     // requests; unfreeze_experts() ends the freeze before one begins).  STRATA_GPU_EXPERTS holds it for the run.
     if (freeze_experts_ || expert_cap_ >= 0) return;
     OnCard here(device_, split_);
+    const auto before = stats_.swapped_experts;
 #if defined(STRATA_GPU_METAL)
     // Every Metal graph retains its indirect resources, including in the legacy memory mode.
     metal_sync_memory();
     metal_invalidate_graphs();
-#endif
+#else
     ck(cudaStreamSynchronize(cs(st_)), "resize");
-    const auto failed = [&] {
-        std::lock_guard<std::mutex> l(swap_m_);
-        return !swap_error_.empty();
-    };
-    for (int j = 0; j < n_swap_; ++j)   // one that is asked for is the follower's, now or in a moment
-        while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
-    if (failed()) throw std::runtime_error("expert upload: " + swap_error_);
-    if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "resize");
-    for (int j = 0; j < n_swap_; ++j) swap_[(size_t) j].at.store(Swap::kFree);
+    // Retire pool pins and mirror spares via follow(0) before unmapping the old slots.
+    settle_swaps();
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
+#endif
+    for (int j = 0; j < n_swap_; ++j) {
+        Swap& s = swap_[(size_t) j];
+        if (s.at.load() != Swap::kFree) throw std::runtime_error("expert upload still active during resize");
+        s.slot = nullptr;
+        s.mirror = nullptr;
+        s.spare = nullptr;
+        s.out = s.gets = s.takes = -1;
+        s.from = -1;
+        s.adds = s.wait_freed = false;
+    }
+    if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+        std::fprintf(stderr, "strata-poly: resize swap_slots=%d drained=%lld upload_stream=%d\n",
+                     n_swap_, (long long) (stats_.swapped_experts - before), int(up_ != nullptr));
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
 #if defined(STRATA_GPU_METAL)
     if (!metal_piecewise_) metal_cache_bytes_ = 0;
@@ -3563,7 +3564,6 @@ void Engine::resize_card_cache(int mib) {
     }
     opt_.vram_reserve_mib = mib < 0 ? asked_reserve_mib_ : mib;
     if (stage_trims_ && stage_ && stage_full_ > stage_bytes_) {   // the whole layer again, cut for the new cache below
-        if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
         vmm_map(stage_map_, stage_map_.reserved, kArenaPiece, "the expert staging buffer");
         stage_bytes_ = stage_narrow_ = stage_wide_ = stage_full_;
     }
@@ -4257,6 +4257,10 @@ void Engine::follow(int written, int prompt_layer) {
         s.e = r.e;
         s.slot = r.slot;
         s.adds = true;
+        // A refill has no outgoing expert and cannot inherit a trade's mirror or event.
+        s.spare = nullptr;
+        s.out = s.gets = -1;
+        s.wait_freed = false;
         from_pool(s);
         s.mirror = mirror(s.il, s.e);
         s.mapped = ((!pool_ && opt_.ram_experts_mib < 0) || (!kept_.empty() && kept_[(size_t) s.il * ne + (size_t) s.e])) &&
@@ -9387,9 +9391,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (by_at) {
         for (int g = 0; g < n_cached; ++g) {
             const uint8_t* p = L.slot[(size_t) group_[(size_t) g]];
+            if (!p) { slot0 = nullptr; break; }
             if (!slot0 || p < slot0) slot0 = p;
         }
-        for (int g = 0; g < n_cached; ++g) {
+        by_at = aligned_expert_base(reinterpret_cast<uintptr_t>(slot0), gu2);
+        for (int g = 0; by_at && g < n_cached; ++g) {
             h_slot_at_[g] = L.slot[(size_t) group_[(size_t) g]] - slot0;
             by_at = by_at && h_slot_at_[g] % 16 == 0;
         }

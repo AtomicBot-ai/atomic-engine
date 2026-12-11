@@ -1,5 +1,6 @@
 // src/poly/expert_card.cpp - the second card's routed experts (expert_card.hpp) and Engine::fill_expert_card().
 #include "expert_card.hpp"
+#include "expert_layout.hpp"
 
 #include "engine.hpp"
 #include "gguf_types.hpp"
@@ -10,7 +11,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -219,11 +219,8 @@ void Engine::fill_expert_card() {
         if (!L.moe || !kernels::native_mmvq_supported((int) L.gu_type) ||
             !kernels::native_mmvq_supported((int) L.u_type) || !kernels::native_mmvq_supported((int) L.d_type))
             continue;
-        // a slot as fill_expert_cache() sizes it: whole blocks of each type, and the zero tail the kernels may read
-        const size_t unit = std::lcm(std::lcm(std::lcm(type_block_bytes(L.gu_type), type_block_bytes(L.u_type)),
-                                              type_block_bytes(L.d_type)),
-                                     size_t(8));
-        const size_t bytes = (L.gu2() + L.d_bytes + kTail + unit - 1) / unit * unit;
+        const size_t bytes = expert_stride(L.gu2() + L.d_bytes + kTail, type_block_bytes(L.gu_type),
+                                           type_block_bytes(L.u_type), type_block_bytes(L.d_type));
         for (int e = 0; e < n_expert_; ++e) {
             if (L.slot[(size_t) e]) continue;
             const size_t i = (size_t) il * n_expert_ + e;

@@ -225,7 +225,7 @@ struct Layer {
     size_t u_bytes = 0, u_stride = 0;
     bool mixed() const { return u_type != gu_type; }
     size_t gu2() const { return gu_bytes + u_bytes; }   ///< an expert's gate and up: where its down starts in a slot
-    size_t gu_step = 0;   ///< from a staged expert's gate|up to the next one's: gu2(), and in a mixed layer whole
+    size_t gu_step = 0;   ///< from a staged expert's gate|up to the next one's: 16-byte aligned, in whole
                           ///< blocks of both types, since MMQ takes the stride in blocks (Mmq::mul)
     // NVFP4 experts converted from NVIDIA's checkpoints: each expert's global scale of gate, up and down (the
     // GGUF's ffn_*_exps.scale), on the card and here; none in any other file

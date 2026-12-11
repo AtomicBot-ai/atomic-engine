@@ -186,9 +186,22 @@ protected:
     void save_layer(int, int64_t, uint8_t*) override {}
 };
 
+static void check_cache_resize() {
+    MemoryEngine legacy(false), whole(true, true);
+    require(legacy.capacity() == 12288 * 8 && whole.capacity() == 12288 * 8, "legacy/whole KV changed");
+    const auto before = g::metal::testing::allocated_bytes();
+    legacy.legacy_cache_fixture(); legacy.resize_cache(-1); legacy.check_graphs_empty();
+    require(g::metal::testing::allocated_bytes() == before, "legacy cache resize retained the retired arena");
+}
+
 int main(int argc, char** argv) {
     try {
         g::metal::set_scoped_residency(true);
+        if (argc == 2 && std::string(argv[1]) == "resize") {
+            check_cache_resize();
+            std::puts("Metal expert cache resize: OK");
+            return 0;
+        }
         { MemoryEngine e; e.piece_test(); }
         if (argc == 2 && std::string(argv[1]) == "pieces") return 0;
         {
@@ -259,13 +272,7 @@ int main(int argc, char** argv) {
             e.freeze_policy(); e.host = 0;
             require(!e.mind() && e.resizes == 2, "memory pressure resized frozen experts");
         }
-        {
-            MemoryEngine legacy(false), whole(true, true);
-            require(legacy.capacity() == 12288 * 8 && whole.capacity() == 12288 * 8, "legacy/whole KV changed");
-            const auto before = g::metal::testing::allocated_bytes();
-            legacy.legacy_cache_fixture(); legacy.resize_cache(-1); legacy.check_graphs_empty();
-            require(g::metal::testing::allocated_bytes() == before, "legacy cache resize retained the retired arena");
-        }
+        check_cache_resize();
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
 }
