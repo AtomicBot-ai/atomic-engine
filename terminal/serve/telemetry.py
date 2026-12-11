@@ -75,6 +75,13 @@ class _Nvml:
         except (AttributeError, OSError):
             return None
 
+    def _ulonglong(self, fn, *args):
+        v = ctypes.c_ulonglong()
+        try:
+            return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
+        except (AttributeError, OSError):
+            return None
+
     def name(self):
         buf = ctypes.create_string_buffer(96)
         try:
@@ -90,6 +97,7 @@ class _Nvml:
         try:
             if self.lib.nvmlDeviceGetUtilizationRates(self.dev, ctypes.byref(u)) == 0:
                 out["util"] = u.gpu
+                out["mem_util"] = u.memory
         except (AttributeError, OSError):
             pass
         m = self.Mem()
@@ -111,6 +119,9 @@ class _Nvml:
         out["pcie_width_max"] = self._uint("nvmlDeviceGetMaxPcieLinkWidth")
         out["pcie_rx_mb"] = self._pcie_mb(1)                                             # NVML_PCIE_UTIL_RX_BYTES
         out["pcie_tx_mb"] = self._pcie_mb(0)
+        out["sm_clock_mhz"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(1))     # NVML_CLOCK_SM
+        out["mem_clock_mhz"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(2))    # NVML_CLOCK_MEM
+        out["throttle_reasons"] = self._ulonglong("nvmlDeviceGetCurrentClocksThrottleReasons")
         return out
 
     def _pcie_mb(self, counter):
@@ -1857,7 +1868,7 @@ class Telemetry:
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
-        PCIe traffic), mean (load) or hottest (temperature), the PCIe link fields stay card 0's, gpu_pcie_bottleneck names the
+        PCIe traffic), mean (load) or hottest (temperature), PCIe, clocks and throttle reasons stay card 0's. gpu_pcie_bottleneck names the
         card with the slowest link (pcie_bottleneck), and "gpus" has each card's own, its link and its power limit included.  `amd`: the
         AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301)."""
         self.extra = extra
@@ -1939,8 +1950,10 @@ class Telemetry:
                 for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
                     v = vals(k)
                     g[k] = sum(v) if v else None
-                u = vals("util")
-                g["util"] = sum(u) / len(u) if u else None
+                for k in ("util", "mem_util"):
+                    u = vals(k)
+                    if u or k == "util":
+                        g[k] = sum(u) / len(u) if u else None
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
@@ -1948,6 +1961,8 @@ class Telemetry:
                 s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),
                               "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
                               "power_limit": r.get("power_limit"),
+                              **{k: r[k] for k in ("mem_util", "sm_clock_mhz", "mem_clock_mhz", "throttle_reasons")
+                                 if k in r},
                               "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
                               "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
                               "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),

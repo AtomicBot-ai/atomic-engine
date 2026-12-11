@@ -509,6 +509,12 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
 | API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
 
+On NVIDIA, the `hardware` object in `GET /metrics` reports `gpu_mem_used` in bytes and `gpu_mem_util` as a
+percentage of time the GPU memory was active. NVML can include driver reservations in the byte count.
+`gpu_sm_clock_mhz` and `gpu_mem_clock_mhz` give current clock rates. `gpu_throttle_reasons` is the NVML bit mask.
+With several GPUs, memory activity is the mean of available readings. Clocks and the mask describe the first
+card. See `hardware.gpus` for individual readings.
+
 ```python
 from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
