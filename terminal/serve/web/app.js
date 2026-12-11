@@ -416,8 +416,11 @@ function render(m) {
   }
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
-  if (tab === "monitor") renderConvCache(m.conversation_cache);
+  if (tab === "monitor") {
+    renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
+    renderBottleneck(m.bottleneck);
+    renderConvCache(m.conversation_cache);
+  }
   if (tab === "about") renderAbout(eng, hw, st);
 }
 
@@ -796,6 +799,16 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
   $("req-wrap").classList.toggle("all", reqShowAll);
   $("req-totals").textContent = renderTotals(totals);
+}
+
+function renderBottleneck(reading) {
+  const banner = $("bottleneck-banner");
+  if (!banner) return;
+  const severity = reading?.severity;
+  const show = (severity === "warn" || severity === "critical") && typeof reading.summary === "string" && reading.summary;
+  banner.hidden = !show;
+  banner.dataset.severity = show ? severity : "";
+  banner.textContent = show ? reading.summary : "";
 }
 
 function renderSwap(hw) {
