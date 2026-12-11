@@ -140,6 +140,10 @@ Compatible Qwen35MoE models automatically use Q8 KV caching. No optimization fla
   Q8 is supported for the Qwen35MoE families `qwen36`, `ornith`, `tiel` and `minicpmv`.
   Other architectures reject Q8 rather than silently substituting a format.
 
+For Qwen4-35B-A3B on `qwen4-poly`, setup estimates the key and value cache and the QSA index
+separately from the GGUF headers. The recurrent state includes PLE history. Enabling embedded MTP
+adds an attention layer. These estimates exclude weights, scratch buffers and speculative snapshots.
+
 Setup uses explicit command-line choices first, then saved explicit settings, then these defaults.
 Saved opt-outs survive setup reruns. A normal start does not rewrite the config; omitted controls use the
 new engine defaults. The original `strata` and separate `strata-q36` engines

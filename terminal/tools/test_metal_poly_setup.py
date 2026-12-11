@@ -199,7 +199,57 @@ class Options(unittest.TestCase):
         self.assertTrue(any(P.flag_value(command, '--kv') == 'q8_0' for command in captured))
 
 
+def qwen4_header():
+    meta = {
+        'general.architecture': 'qwen4exp',
+        'qwen4exp.block_count': 41,
+        'qwen4exp.nextn_predict_layers': 1,
+        'qwen4exp.embedding_length': 2048,
+        'qwen4exp.attention.indexer.head_count': 4,
+        'qwen4exp.attention.indexer.key_length': 128,
+        'qwen4exp.attention.head_count_kv': 2,
+        'qwen4exp.attention.key_length': 256,
+        'qwen4exp.attention.value_length': 256,
+        'qwen4exp.ssm.state_size': 128,
+        'qwen4exp.ssm.group_count': 16,
+        'qwen4exp.ssm.time_step_rank': 32,
+        'qwen4exp.ssm.inner_size': 4096,
+    }
+    names = [
+        f'blk.{i}.attn_k.weight' if i % 4 == 3 or i == 40 else f'blk.{i}.attn_qkv_gate.weight'
+        for i in range(41)
+    ]
+    names.append('blk.40.nextn.eh_proj.weight')
+    names.append('per_layer_token_embd.weight')
+    return SimpleNamespace(metadata=meta, tensors=[SimpleNamespace(name=n) for n in names])
+
+
 class Estimates(unittest.TestCase):
+    def test_qwen4_index_and_ple_with_embedded_mtp(self):
+        h = qwen4_header()
+        auto = P.estimate([h], 16384, kv='auto', memory='balanced')
+        self.assertEqual(auto['kv_format'], 'fp16')
+        self.assertTrue(auto['draft_enabled'])
+        self.assertEqual(auto['kv_initial_bytes'], 11 * 2048 * 4096)
+        self.assertEqual(auto['kv_max_bytes'], 11 * 2048 * 16384)
+        self.assertEqual(auto['index_initial_bytes'], 11 * 1024 * 4096)
+        self.assertEqual(auto['index_max_bytes'], 11 * 1024 * 16384)
+        self.assertEqual(auto['recurrent_bytes'], (30 * (3 * 8192 + 32 * 128 * 128) + 9 * 8192 + 2) * 4)
+        lines = []
+        P.report(auto, lines.append)
+        self.assertIn('additional QSA index', lines[1])
+
+    def test_qwen4_no_draft_and_incomplete_shards(self):
+        h = qwen4_header()
+        h.tensors = [t for t in h.tensors if not t.name.startswith('blk.40.')]
+        self.assertIsNone(P.estimate([h], 8192, draft=True)['kv_max_bytes'])
+        e = P.estimate([h], 8192, kv='q8_0', draft=False, parallel=2)
+        self.assertEqual(e['kv_initial_bytes'], 10 * 1088 * 8192 * 3)
+        self.assertEqual(e['index_max_bytes'], 10 * 1024 * 8192 * 3)
+        del h.metadata['qwen4exp.attention.indexer.key_length']
+        self.assertIsNone(P.estimate([h], 8192, draft=False)['kv_max_bytes'])
+
+
     def test_auto_format_uses_geometry_and_unknown_stays_unknown(self):
         h = header()
         auto = P.estimate([h], 256000, kv='auto', memory='balanced')

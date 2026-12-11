@@ -119,7 +119,7 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
     meta = headers[0].metadata
     arch = meta.get("general.architecture")
     result["architecture"] = arch
-    if arch != "qwen35moe":
+    if arch not in ("qwen35moe", "qwen4exp"):
         return result
     if not isinstance(parallel, int) or isinstance(parallel, bool) or parallel < 1 or (
             batch is not None and (not isinstance(batch, int) or isinstance(batch, bool) or batch < 0)):
@@ -133,11 +133,13 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
         return n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else None
     count, nextn = number("block_count"), number("nextn_predict_layers", 0)
     heads, dim = number("attention.head_count_kv"), number("attention.key_length")
+    qwen4 = arch == "qwen4exp"
+    label = "Qwen4" if qwen4 else "Qwen35MoE"
     if not count or nextn is None or nextn >= count or not heads or not dim or number("attention.value_length") != dim:
-        result["reason"] = "Qwen35MoE KV geometry incomplete"
+        result["reason"] = f"{label} KV geometry incomplete"
         return result
     if kv == "auto":
-        kv = "q8_0" if dim % 32 == 0 else "fp16"
+        kv = "q8_0" if not qwen4 and dim % 32 == 0 else "fp16"
     result["kv_format"] = kv
     base = count - nextn
     draft_name = f"blk.{base}.nextn.eh_proj.weight"
@@ -145,20 +147,37 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
         f"blk.{base}.{key}" in names for key in ("nextn.embed_tokens.weight", "nextn.shared_head_head.weight"))
     layers = range(base + int(enabled))
     attn = [i for i in layers if f"blk.{i}.attn_k.weight" in names]
-    gdn = [i for i in layers if f"blk.{i}.attn_qkv.weight" in names]
+    gdn = [i for i in layers if f"blk.{i}.attn_qkv.weight" in names
+           or (qwen4 and f"blk.{i}.attn_qkv_gate.weight" in names)]
+    if qwen4:
+        # Match Qwen4::load_geometry before using the fixed index and history dimensions.
+        if (base != 40 or nextn != 1 or heads != 2 or dim != 256 or number("embedding_length") != 2048
+                or number("attention.indexer.head_count") != 4 or number("attention.indexer.key_length") != 128
+                or "per_layer_token_embd.weight" not in names or (draft and not enabled)
+                or attn != list(range(3, 40, 4)) + ([40] if enabled else [])
+                or gdn != [i for i in range(40) if i % 4 != 3]):
+            result["reason"] = "Qwen4 layer, draft or index geometry incomplete"
+            return result
     if len(attn) + len(gdn) != len(layers) or kv not in ("fp16", "q8_0") or (kv == "q8_0" and dim % 32):
-        result["reason"] = "Qwen35MoE layer or KV geometry incomplete"
+        result["reason"] = f"{label} layer or KV geometry incomplete"
         return result
     row = 2 * heads * (dim * 2 if kv == "fp16" else dim + (dim // 32) * 2)
     initial = min(context, 4096) if memory == "balanced" else context
     result.update(kv_initial_bytes=len(attn) * row * initial * slots,
                   kv_max_bytes=len(attn) * row * context * slots,
                   attention_layers=len(attn), sequence_count=slots, draft_enabled=enabled, reason=None)
+    if qwen4:
+        # Qwen4::card_row_bytes includes 256 floats per attention layer in addition to K and V.
+        index_row = len(attn) * 256 * 4 * slots
+        result.update(index_initial_bytes=index_row * initial, index_max_bytes=index_row * context)
     state, groups, rank, inner = (number(k) for k in ("ssm.state_size", "ssm.group_count", "ssm.time_step_rank", "ssm.inner_size"))
     if not gdn:
         result["recurrent_bytes"] = 0
     elif all(v is not None and v > 0 for v in (state, groups, rank, inner)):
         result["recurrent_bytes"] = len(gdn) * (3 * (2 * groups * state + inner) + rank * state * state) * 4 * slots
+        if qwen4:
+            # Qwen4::recurrent_floats also keeps nine PLE convolution rows and two token IDs.
+            result["recurrent_bytes"] += (9 * 4 * 2048 + 2) * 4 * slots
     return result
 
 
@@ -167,6 +186,9 @@ def report(result, say):
         return "unknown" if value is None else f"{value / (1 << 30):.3f} GiB"
     say(f"  KV allocation estimate: initially {size(result['kv_initial_bytes'])}; "
         f"at maximum context {size(result['kv_max_bytes'])}")
+    if "index_max_bytes" in result:
+        say(f"  additional QSA index: initially {size(result['index_initial_bytes'])}, "
+            f"at maximum context {size(result['index_max_bytes'])}")
     if result.get("kv_format"):
         say(f"  effective KV format: {result['kv_format']}")
     if result.get("sequence_count"):
