@@ -306,6 +306,7 @@ API on `http://127.0.0.1:8080/v1`, the Anthropic API on `/v1/messages`, and the 
 | `--context N`, `--port`, `--host`, `--api-key` | Server settings. |
 | `--draft-vocab`, `--no-browser` | Draft vocabulary; do not open the browser. |
 | `--data-dir`, `--models-dir`, `--gguf-dir` | Where files go, or where yours are. |
+| `--custom-gguf PATH` | Use a local GGUF or a folder with all shards of one recognized strata-poly model. Setup reads the headers and skips model downloads. For vision, put the matching mmproj next to the model. Omit `--gguf-dir`. |
 | `--setup`, `--no-start`, `--check`, `--build`, `--update` | Choose another model or settings; install only; only check the Mac; build the engine again; update without starting. |
 
 The model list and the recommendation judge a Mac by its unified memory with the rules of

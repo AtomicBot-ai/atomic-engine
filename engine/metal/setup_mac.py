@@ -471,6 +471,7 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     """Shared GGUF catalog and server, with native strata-poly Metal kernels."""
     fam = S.FAMILIES[a.family]
     sizes = S.family_models(a.family)
+    custom = getattr(a, "_custom_shards", None)
     if a.model and a.model not in sizes:
         S.fail(f"{fam['title']} has no {a.model} file", "choose one of: " + ", ".join(sizes))
     # Unified memory is shared by the mapped weights, GPU buffers and macOS.
@@ -491,9 +492,16 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         S.warn(f"{model} has not been measured on a Mac ({' and '.join(measured)} have)")
     d = sizes[model]
     S.warn("strata-poly on Metal is experimental: kernel parity checks pass; broader full-model validation is pending (docs/MAC.md)")
-    if d["download_gb"] + OVERHEAD_GB > info["ram_gb"] * GIB_GB:
+    size_gb = sum(f.stat().st_size for f in custom) / 1e9 if custom else d["download_gb"]
+    if size_gb + OVERHEAD_GB > info["ram_gb"] * GIB_GB:
         S.warn("the model plus working memory may exceed this Mac's unified memory")
-    tag = fam["tag"] + model
+    # Remove the shard suffix without treating a decimal point in the model name as an extension.
+    base_name = S.SHARD_NAME.sub(".gguf", custom[0].name)[:-5] if custom else None
+    tag = fam["tag"] + (base_name or model)
+    # The tag also names the generated shell script and the config it invokes.
+    if custom and (base_name.lower() in {m.lower() for m in sizes}
+                   or not all(c.isalnum() or c in "._- " for c in base_name)):
+        tag = fam["tag"] + "local-" + hashlib.sha256(base_name.encode()).hexdigest()[:16]
     ctx = a.context or 8192
     if ctx <= 0:
         S.fail("--context must be positive")
@@ -512,9 +520,13 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         S.fail(f"{fam['title']} has no image encoder")
     vision_gpu = vision and not cpu_tower and a.vision != "cpu"
     models_root = Path(a.models_dir) if a.models_dir else data / "models"
-    folder = Path(a.gguf_dir) if a.gguf_dir else models_root / tag
-    files = [folder / S.model_file(fam, model, i) for i in range(1, S.model_shards(fam, model)+1)]
-    if a.gguf_dir and not a.update:
+    if custom:
+        files = custom
+        folder = files[0].parent
+    else:
+        folder = Path(a.gguf_dir) if a.gguf_dir else models_root / tag
+        files = [folder / S.model_file(fam, model, i) for i in range(1, S.model_shards(fam, model)+1)]
+    if (custom or a.gguf_dir) and not a.update:
         for file in files:
             if not file.is_file():
                 S.fail(f"missing local model: {file}")
@@ -557,19 +569,33 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     if a.family == "qwen4-poly":
         draft_on = a.mtp == "on" and not getattr(a, "no_draft", False)
     use_draft = draft_on and not (a.family == "inkling" and eff_parallel >= 2)
-    base = d.get("hf", fam["hf"]).format(q=model)
-    for file in files:
-        asset(file, base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
+    if custom:
+        for file in files:
+            S.ok(f"using custom GGUF: {file}")
+    else:
+        base = d.get("hf", fam["hf"]).format(q=model)
+        for file in files:
+            asset(file, base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
     S.check_shards(files)
     draft = None
     if use_draft and d.get("draft_model"):
         draft_name = Path(d["draft_model"]).name
         draft = folder / draft_name
-        if a.gguf_dir and not draft.is_file() and not getattr(a, "no_download_models", False):
-            draft = models_root / tag / draft_name
-        draft_base = (d.get("draft_hf") or (d["hf"] if "hf" in d else fam.get("draft_hf", fam["hf"]))).format(q=model)
-        draft = asset(draft, draft_base + d["draft_model"])
-    if use_draft and d.get("draft") != "own" and fam.get("draft"):
+        if custom:
+            if draft.is_file():
+                S.verify_sha256(draft, *fam["sha256"][draft.name], own=True)
+            else:
+                draft = None
+                draft_on = False
+                S.warn(f"No local {draft_name}. Running without drafting.")
+        else:
+            if a.gguf_dir and not draft.is_file() and not getattr(a, "no_download_models", False):
+                draft = models_root / tag / draft_name
+            draft_base = (d.get("draft_hf") or (d["hf"] if "hf" in d else fam.get("draft_hf", fam["hf"]))).format(q=model)
+            draft = asset(draft, draft_base + d["draft_model"])
+    if custom and d.get("draft") != "own" and fam.get("draft"):
+        draft_on = False
+    elif use_draft and d.get("draft") != "own" and fam.get("draft"):
         draft = S.find_in([data, *elsewhere], fam["draft"]) or data / fam["draft"]
         if not draft.is_file():
             if a.no_download_models:
@@ -578,7 +604,16 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         S.run([sys.executable, str(ROOT.parent / "terminal" / "tools" / "glm_draft_fetch.py"), "verify", "--out", str(draft)])
     mmproj = vexe = None
     if vision:
-        mmproj = asset(folder / fam["mmproj"], fam["mmproj_hf"] + fam["mmproj"])
+        if custom:
+            mmproj = folder / fam["mmproj"]
+            if not mmproj.is_file():
+                candidates = [p for p in folder.glob("*.gguf") if p.is_file() and "mmproj" in p.name.lower()]
+                if len(candidates) != 1:
+                    S.fail(f"provide one local mmproj file beside {files[0].name} or use --vision no")
+                mmproj = candidates[0]
+            S.check_shards([mmproj])
+        else:
+            mmproj = asset(folder / fam["mmproj"], fam["mmproj_hf"] + fam["mmproj"])
         vexe = build_vision(llama)
 
     S.step(6, "preparing the tokenizer")
@@ -610,8 +645,9 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             if value < 0:
                 S.fail(f"{flag} cannot be negative")
             args += [flag, str(value)]
-    cfg = mac_config(exe, args, pack, f"{fam['name']}-{model.lower()}", tag, a.port or 8080)
-    cfg["display_name"] = f"{fam['title']} {model}"
+    model_name = base_name.lower() if base_name else f"{fam['name']}-{model.lower()}"
+    cfg = mac_config(exe, args, pack, model_name, tag, a.port or 8080)
+    cfg["display_name"] = base_name or f"{fam['title']} {model}"
     if not draft_on:
         cfg["mtp"] = False
     elif a.family == "qwen4-poly":
@@ -755,7 +791,7 @@ def _feed_models(argv, interactive: bool) -> None:
     peek = lambda flag: next((v.split("=", 1)[1] if v.startswith(flag + "=") else args[i + 1] if i + 1 < len(args) else None   # noqa: E731
                               for i, v in enumerate(args) if v == flag or v.startswith(flag + "=")), None)
     family, model = peek("--family"), peek("--model")
-    if family == "qwen4":
+    if family == "qwen4" or peek("--custom-gguf") is not None:
         return
     if (family and family not in ("qwen", "unsloth", "gyro")) or (model and model not in MAC_MODELS) or interactive:
         S.feed_models_setup(peek("--feed"))
@@ -789,6 +825,8 @@ def main(argv=None) -> int:
     ap.add_argument("--set-default-data-dir", action="store_true", help="with --data-dir: remember the new folder without moving anything")
     ap.add_argument("--models-dir")
     ap.add_argument("--gguf-dir")
+    ap.add_argument("--custom-gguf", metavar="PATH",
+                    help="use a local strata-poly GGUF or directory of shards without downloading model files")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--source", choices=S.SOURCES, default=None,
                     help="where model files come from: auto (huggingface), huggingface, modelscope; "
@@ -805,6 +843,16 @@ def main(argv=None) -> int:
     a, rest = ap.parse_known_args(argv)
     if "--qwen4-cuda-fast" in rest:
         ap.error("use --qwen4-metal-fast on a Mac")
+    if a.custom_gguf is not None:
+        if not a.custom_gguf or a.gguf_dir is not None:
+            ap.error("--custom-gguf needs a path and cannot be combined with --gguf-dir")
+        family, model, shards = S.resolve_custom_gguf(a.custom_gguf, check=a.check)
+        if family not in MAC_POLY_FAMILIES:
+            S.fail(f"--custom-gguf detected {family}, which is not supported by strata-poly on Mac")
+        if (a.family and a.family != family) or (a.model and a.model != model):
+            ap.error(f"--custom-gguf resolves to --family {family} --model {model}, conflicting with your selection")
+        a.family, a.model = family, model
+        a._custom_shards = [f.absolute() for f in shards]
     S.qwen4_fast_setup(ap, a, "metal")
     if a.family in ("qwen4", "qwen4-poly") and a.model == "Q8_0":
         a.model = "Q8_0-Qwen4"
