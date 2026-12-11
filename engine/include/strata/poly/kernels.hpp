@@ -580,6 +580,15 @@ void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* 
                       const float* z, const float* norm, float* out, int rows, float eps, void* stream,
                       float* conv_snap, float* state_snap, void* packed = nullptr, size_t stride = 0, unsigned parents = 0,
                       const long long* live_parents = nullptr);
+// Two contiguous activation rows, one token per independent sequence.
+struct Qwen4GdnPair {
+    float* past[2];
+    float* state[2];
+};
+void qwen4_gdn_decode_two_seqs(const float* proj, Qwen4GdnPair slots, const float* conv, float* qkv,
+                              float* alpha, float* beta, const float* dt, const float* a,
+                              const float* z, const float* norm, float* out, float eps, void* stream,
+                              void* packed = nullptr);
 void qwen4_stream_q8(float* residual, const float* scale, const float* add, const float* inject,
                      float* norm, void* packed, int rows, void* stream);
 void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream);

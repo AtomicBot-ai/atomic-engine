@@ -175,6 +175,11 @@ void Qwen4::load_geometry() {
         throw std::invalid_argument("STRATA_BASINKV_DEVICE requires QSA");
     if (opt_.basinkv && opt_.qwen4_mtp && !basin_device_)
         throw std::invalid_argument("BasinKV MTP requires STRATA_BASINKV_DEVICE=1");
+    if (opt_.batch) {
+        const char* batch_gdn = std::getenv("STRATA_POLY_QWEN4_BATCH_GDN");
+        batch_gdn_ = batch_gdn && std::strcmp(batch_gdn, "1") == 0;
+        batch_gdn_trace_ = batch_gdn_ && std::getenv("STRATA_POLY_QWEN4_TRACE");
+    }
 #endif
     const char* fast_df = std::getenv("STRATA_DF2_FAST");
     df_fast_ = basin_device_ && !opt_.qwen4_dflash.empty() && fast_df && !std::strcmp(fast_df, "1");
@@ -880,6 +885,13 @@ void Qwen4::ple(int n) {
     }
 }
 
+#ifdef STRATA_ARV_CUDA
+bool Qwen4::batch_step_head(int il, int n) const {
+    // PLE reads the bound sequence's history, and QSA needs its own archive.
+    return batch_gdn_ && n == 2 && il != 1 && blocks_[il].gdn;
+}
+#endif
+
 void Qwen4::layer_head(Layer& l, int il, int n) {
     if (il == 1) {
         ple(n);
@@ -916,17 +928,34 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
     {
         if (!attn_quantized) kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-        // The loader checks Qwen4 geometry. Split sequences and more general
-        // snapshot masks still use the ordinary recurrence.
-        if (b.gdn && !rows_of_ && ((n <= 2 && snap_bits_ <= 1) ||
-            (n >= 3 && verify_rows(n) && snap_bits_ == (1u << (n - 1)) - 1))) {
+        // The only multi-sequence caller supplies one row per slot, without a draft.
+        const bool pair = rows_of_ && n == 2 && opt_.batch;
+        if (b.gdn && (pair || (!rows_of_ && ((n <= 2 && snap_bits_ <= 1) ||
+            (n >= 3 && verify_rows(n) && snap_bits_ == (1u << (n - 1)) - 1))))) {
             lin_pair(b.wqkv, b.wz, xn_, proj_, z_, n, xq_);
             lin_pair(b.alpha, b.beta, xn_, alpha_, beta_, n, xq_);
             void* packed = fuse_quant_ && b.wo.type == q8 ? q8_ : nullptr;
-            qwen4_gdn_decode(proj_, b.past, fp(b.conv), qkv_, alpha_, beta_, fp(b.dt), fp(b.a), b.s,
-                             z_, fp(b.o_norm), gated_, n, rms_eps_, st_,
-                             snap_bits_ ? snap_at_ + (b.past - state_) : nullptr,
-                             snap_bits_ ? snap_at_ + (b.s - state_) : nullptr, packed, rec_n_, 0, tree_shape_ ? at_ + 1 : nullptr);
+            if (pair) {
+                Qwen4GdnPair slots{};
+                for (int row = 0; row < 2; ++row) {
+                    slots.past[row] = seq_state(rows_of_[row].seq, b.past);
+                    slots.state[row] = seq_state(rows_of_[row].seq, b.s);
+                }
+                qwen4_gdn_decode_two_seqs(proj_, slots, fp(b.conv), qkv_, alpha_, beta_, fp(b.dt), fp(b.a),
+                                          z_, fp(b.o_norm), gated_, rms_eps_, st_, packed);
+#ifdef STRATA_ARV_CUDA
+                if (batch_gdn_trace_ && il == 0)
+                    std::fprintf(stderr, "Qwen4 fused GDN: seq=%d pos=%lld seq=%d pos=%lld\n",
+                                 rows_of_[0].seq, (long long) rows_of_[0].pos,
+                                 rows_of_[1].seq, (long long) rows_of_[1].pos);
+#endif
+            } else {
+                qwen4_gdn_decode(proj_, b.past, fp(b.conv), qkv_, alpha_, beta_, fp(b.dt), fp(b.a), b.s,
+                                 z_, fp(b.o_norm), gated_, n, rms_eps_, st_,
+                                 snap_bits_ ? snap_at_ + (b.past - state_) : nullptr,
+                                 snap_bits_ ? snap_at_ + (b.s - state_) : nullptr,
+                                 packed, rec_n_, 0, tree_shape_ ? at_ + 1 : nullptr);
+            }
             lin(b.wo, gated_, ao_, n, packed);
         } else
 #endif

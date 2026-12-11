@@ -5578,7 +5578,7 @@ __global__ void q4_norm_pack(const float* out, const float* z, const float* norm
 // One block owns a complete 128-channel Q/K/V head. Normalize Q and K
 // immediately after convolution. The last block prepares the independent gates.
 template<int Rows>
-__global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv, float* qkv,
+__device__ __forceinline__ void q4_gdn_inputs_body(const float* proj, float* past, const float* conv, float* qkv,
                               float* alpha, float* beta, const float* dt, const float* a, float eps,
                               float* snap, size_t stride, unsigned parents, const long long* live_parents) {
     if (blockIdx.x == 64) {
@@ -5601,6 +5601,20 @@ __global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv,
     }
 }
 
+template<int Rows>
+__global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv, float* qkv,
+                              float* alpha, float* beta, const float* dt, const float* a, float eps,
+                              float* snap, size_t stride, unsigned parents, const long long* live_parents) {
+    q4_gdn_inputs_body<Rows>(proj, past, conv, qkv, alpha, beta, dt, a, eps, snap, stride, parents, live_parents);
+}
+
+__global__ void q4_gdn_inputs_two_seqs(const float* proj, Qwen4GdnPair slots, const float* conv, float* qkv,
+                                       float* alpha, float* beta, const float* dt, const float* a, float eps) {
+    const int row = blockIdx.y;
+    q4_gdn_inputs_body<1>(proj + row * 8192, slots.past[row], conv, qkv + row * 8192,
+                          alpha + row * 32, beta + row * 32, dt, a, eps, nullptr, 0, 0, nullptr);
+}
+
 // Eight warps per block instead of 32 distribute the 4096 columns across
 // more SMs. Keep the same per-column reduction and rollback arithmetic.
 template<int Rows>
@@ -5609,6 +5623,13 @@ __global__ void q4_gdn_state(const float* qkv, const float* alpha, const float* 
     gdn_state_reg_body<4>(qkv, alpha, beta, state, out, 128, 32, 16, Rows, snap, stride,
                       snap ? ((1u << (Rows > 1 ? Rows - 1 : 1)) - 1) : 0u,
                       live_parents ? unsigned(*live_parents) : parents);
+}
+
+__global__ void q4_gdn_state_two_seqs(const float* qkv, const float* alpha, const float* beta, Qwen4GdnPair slots,
+                                      float* out) {
+    const int row = blockIdx.y;
+    gdn_state_reg_body<4>(qkv + row * 8192, alpha + row * 32, beta + row * 32, slots.state[row],
+                          out + row * 4096, 128, 32, 16, 1, nullptr, 0, 0);
 }
 } // namespace
 
@@ -5651,6 +5672,17 @@ void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* 
     else launch.template operator()<1>();
     if (packed) q4_norm_pack<<<rows * 32, 128, 0, st>>>(out, z, norm, eps, packed);
     else gdn_out_kernel<<<rows * 32, 128, 0, st>>>(out, z, norm, 128, eps, true);
+}
+
+void qwen4_gdn_decode_two_seqs(const float* proj, Qwen4GdnPair slots, const float* conv, float* qkv,
+                              float* alpha, float* beta, const float* dt, const float* a,
+                              const float* z, const float* norm, float* out, float eps, void* stream,
+                              void* packed) {
+    auto st = cs(stream);
+    q4_gdn_inputs_two_seqs<<<dim3(65, 2), 128, 0, st>>>(proj, slots, conv, qkv, alpha, beta, dt, a, eps);
+    q4_gdn_state_two_seqs<<<dim3(512, 2), 256, 0, st>>>(qkv, alpha, beta, slots, out);
+    if (packed) q4_norm_pack<<<64, 128, 0, st>>>(out, z, norm, eps, packed);
+    else gdn_out_kernel<<<64, 128, 0, st>>>(out, z, norm, 128, eps, true);
 }
 #endif
 

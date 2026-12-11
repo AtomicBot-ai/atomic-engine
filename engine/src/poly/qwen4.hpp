@@ -75,6 +75,8 @@ class Qwen4 final : public Qwen35 {
     }
     void sparse_attention(int, int, int, bool store_only = false);
 #ifdef STRATA_ARV_CUDA
+    bool batch_step_head(int il, int n) const override;
+    bool batch_gdn_ = false, batch_gdn_trace_ = false;
     void q4_run(void*, unsigned, struct Q4Args);
     void stage_exact_prompt(int layer, int pos, int n);
     void begin_request() override;

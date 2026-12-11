@@ -124,6 +124,31 @@ int main(int argc, char** argv) {
     qwen4_gate_q8(b.z, b.proj + 256, packed, channels, stream);
     mul_sigmoid(b.z, b.proj + 256, 256, 32, 512, false, stream);
     compare(b.z, channels, "packed attention differs");
+    // Neither row is the continuation of the other: use unrelated histories
+    // and compare both updated states and both outputs with separate calls.
+    b = *original;
+    for (int i = 0; i < 3 * channels; ++i) b.saved_conv[i] = sample(rng);
+    for (int i = 0; i < state_size; ++i) b.saved_state[i] = sample(rng);
+    *original = b;
+    constexpr int width = 32 * 128;
+    const size_t row_bytes = strata::kernels::native_q8_1_bytes(width);
+    for (bool quantized : {false, true}) {
+        b = *expected = *original;
+        auto& e = *expected;
+        Qwen4GdnPair ref{{e.past, e.saved_conv}, {e.state, e.saved_state}};
+        for (int i = 0; i < 2; ++i)
+            qwen4_gdn_decode(e.proj + i * channels, ref.past[i], e.conv, e.qkv + i * channels,
+                             e.alpha + i * 32, e.beta + i * 32, e.dt, e.decay, ref.state[i],
+                             e.z + i * width, e.norm, e.out + i * width, 1, 1.e-6f, stream,
+                             nullptr, nullptr, quantized ? static_cast<char*>(plain) + i * row_bytes : nullptr);
+        Qwen4GdnPair pair{{b.past, b.saved_conv}, {b.state, b.saved_state}};
+        qwen4_gdn_decode_two_seqs(b.proj, pair, b.conv, b.qkv, b.alpha, b.beta, b.dt, b.decay,
+                                 b.z, b.norm, b.out, 1.e-6f, stream, quantized ? packed : nullptr);
+        check(cudaStreamSynchronize(stream));
+        if (std::memcmp(expected, actual, sizeof(Buffers)) || (quantized && std::memcmp(packed, plain, bytes)))
+            throw std::runtime_error("two-slot GDN differs from independent state and outputs");
+    }
+    std::puts("Qwen4 two-slot GDN matches separate CUDA calls (state, FP32 and Q8_1)");
     check(cudaFree(plain));
     check(cudaFree(packed));
     check(cudaStreamDestroy(stream));

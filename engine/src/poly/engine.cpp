@@ -10437,8 +10437,11 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const bool like_alone = R > 1 && !guesses && picks_like_alone();
     // an architecture that takes the rows in one head: their sequences and positions while it does
     std::vector<Row> rows;
-    if (batch_heads())
+    const auto prepare_rows = [&] {
+        rows.reserve(R);
         for (int i = 0; i < R; ++i) rows.push_back({rseq[(size_t) i], at[(size_t) i], rsnap[(size_t) i]});
+    };
+    if (batch_heads()) prepare_rows();
     struct Clear {
         const Row*& p;
         ~Clear() { p = nullptr; }
@@ -10646,7 +10649,13 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     int step_prev_il = -1, step_prev_pass = 0;
     for (int il = lo_; il < hi_ && !halved && !whole; il = next_layer(il)) {
         Layer& L = layers_[(size_t) il];
-        if (batch_heads()) {
+        if (!replay && !guesses && batch_step_head(il, R)) {
+            if (rows.empty()) prepare_rows();
+            rows_of_ = rows.data();
+            n_rows_of_ = R;
+            layer_head(L, il, R);
+            rows_of_ = nullptr;
+        } else if (batch_heads()) {
             const int64_t keep = pos_;
             key.assign(1, R);
             for (int i = 0; i < R; ++i) {
