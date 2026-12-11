@@ -1092,7 +1092,8 @@ outside address. It has no chat: chat with the model in an app ([Linger](https:/
 app from [Connecting apps](#connecting-apps)) or in the terminal (`python polystrata.py --model <name>`). Its tabs:
 
 - **Monitor:** what the model is doing (reading the prompt, with progress, or writing, at how many tokens/s); GPU load,
-  VRAM, temperature, power and PCIe traffic; CPU and disk; the conversation cache and the MCP servers.
+  VRAM, temperature, power and PCIe traffic; CPU, disk, RAM, swap and memory pressure when available; the conversation
+  cache and the MCP servers.
 - **Requests:** always there. With the [API request monitor](#api-request-monitor) on, it has a button that opens
   `/api-monitor` in a browser tab of its own (the page's security policy allows no frames); with the monitor off, it says
   how to turn it on.
