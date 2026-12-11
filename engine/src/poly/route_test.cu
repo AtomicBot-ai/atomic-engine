@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -110,6 +111,49 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
     return ok ? 0 : 1;
 }
 
+int check_nonfinite(int gate) {
+    constexpr int experts = 37, used = 4, rows = 2;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> logits(rows * experts, -INFINITY), scales(experts, 1.0f);
+    logits[0] = logits[experts] = nan;
+    if (gate == 3) {
+        logits[experts + 36] = INFINITY;
+        logits[experts + 34] = 1.0f;
+    }
+    float *d_logits = nullptr, *d_scales = nullptr, *d_weights = nullptr;
+    int32_t* d_ids = nullptr;
+    int32_t ids[rows][used]{};
+    float weights[rows][used]{};
+    bool copied = cudaMalloc(&d_logits, logits.size() * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&d_scales, scales.size() * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&d_weights, sizeof weights) == cudaSuccess && cudaMalloc(&d_ids, sizeof ids) == cudaSuccess &&
+                  cudaMemcpy(d_logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(d_scales, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (copied) {
+        route_rows(d_logits, experts, used, rows, gate, 1.0f, nullptr, d_scales, false, 0.0f,
+                   d_ids, d_weights, nullptr);
+        copied = cudaMemcpy(ids, d_ids, sizeof ids, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                 cudaMemcpy(weights, d_weights, sizeof weights, cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    cudaFree(d_logits), cudaFree(d_scales), cudaFree(d_weights), cudaFree(d_ids);
+    bool ok = copied;
+    for (int row = 0; row < rows; ++row) {
+        bool seen[experts]{};
+        for (int i = 0; i < used; ++i) {
+            const int id = ids[row][i];
+            if (id < 0 || id >= experts || seen[id]) { ok = false; continue; }
+            seen[id] = true;
+            const float expected = row == 1 && gate == 3 && id == 36 ? 1.0f
+                                 : row == 1 && gate == 3 && id == 34 ? 1.0f / (1.0f + std::exp(-1.0f))
+                                 : 0.0f;
+            ok &= std::abs(weights[row][i] - expected) < 1e-6f;
+        }
+        if (row == 1 && gate == 3) ok &= seen[34] && seen[36];
+    }
+    std::printf("gate %d nonfinite scores, distinct IDs and safe weights: %s\n", gate, ok ? "ok" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -121,6 +165,8 @@ int main() {
     bad += check(2, 256, 6, 1.f, true, false, true, 1.5f, rng);                    // DeepSeek V4
     bad += check(1, 64, 4, 1.f, true, false, true, 0.f, rng);                      // LFM2.5-24B-A2B
     bad += check(3, 384, 6, 1.f, true, false, false, 0.f, rng);                    // Kolibri 1
+    bad += check_nonfinite(0);
+    bad += check_nonfinite(3);
     if (cudaGetLastError() != cudaSuccess) {
         std::printf("CUDA error\n");
         return 2;

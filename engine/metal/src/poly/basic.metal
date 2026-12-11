@@ -198,6 +198,15 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
         int e=lane+32*k;
         pick[k]=e<a.experts ? p[k]+(a.bias?a.bias[e]:0): -INFINITY;
     }
+    // Keep an invalid expert below the finite scores but above the unused slots. The picker can then
+    // return distinct valid IDs even when it runs out of usable scores. Such experts carry zero weight.
+    for (int k = 0; k < per; ++k) {
+        const int e = int(lane) + 32 * k;
+        if (e < a.experts && (!isfinite(p[k]) || !(pick[k] > -INFINITY))) {
+            pick[k] = -FLT_MAX;
+            p[k] = 0.0f;
+        }
+    }
     float sum=0, mine=0; int my_id=0;
     for(int j=0;j<a.used;++j) {
         float best=-INFINITY; int at=a.experts;

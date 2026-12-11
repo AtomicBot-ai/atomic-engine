@@ -23,6 +23,7 @@
 #endif
 
 #include <algorithm>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -1400,6 +1401,15 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         for (int k = 0; k < PER; ++k) {
             const int e = lane + k * WARP;
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
+        }
+    }
+    // Keep valid indices selectable when the row has too few usable scores.
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        if (e < n_expert && (!isfinite(p[k]) || !(pick[k] > -INFINITY))) {
+            pick[k] = -FLT_MAX;
+            p[k] = 0.0f;
         }
     }
     float sum = 0.0f, mine = 0.0f;
