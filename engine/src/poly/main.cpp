@@ -414,10 +414,15 @@ public:
     }
     /// The lines waiting that start with `head`, out of the queue, the others left in their order.
     std::vector<std::string> take(const char* head) {
+        return take_if(head, [](const std::string&) { return true; });
+    }
+
+    template <class Pred>
+    std::vector<std::string> take_if(const char* head, Pred&& pred) {
         std::lock_guard<std::mutex> l(m_);
         std::vector<std::string> out;
         for (auto it = q_.begin(); it != q_.end();) {
-            if (it->line.rfind(head, 0) == 0) {
+            if (it->line.rfind(head, 0) == 0 && pred(it->line)) {
                 out.push_back(std::move(it->line));
                 it = q_.erase(it);
             } else {
@@ -1925,11 +1930,21 @@ int serve(Session& ss) {
         ss.piece_calls = writing() ? 1 : kPiece;
         ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), adaptive_slice());
     };
+    const auto stop_slot = [&](const std::string& command) {
+        const char* end = command.data() + command.size();
+        int slot = -1;
+        const auto result = std::from_chars(command.data() + 6, end, slot);
+        return result.ec == std::errc{} && result.ptr == end && slot >= 0 && slot < (int) slots.size() ? slot : -1;
+    };
+    const auto stop_active_slot = [&](int slot) {
+        if (slot >= 0 && slots[(size_t) slot].active) slots[(size_t) slot].stop = true;
+    };
     const auto drain_batch_stops = [&] {
-        for (const std::string& l : lines.take("BSTOP ")) {
-            const int b = std::atoi(l.c_str() + 6);
-            if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-        }
+        // Keep a stop for the current admission until BADM; discard stale stops for idle slots.
+        for (const std::string& line : lines.take_if("BSTOP ", [&](const std::string& command) {
+                 return admit < 0 || stop_slot(command) != admit;
+             }))
+            stop_active_slot(stop_slot(line));
     };
     const std::function<bool(int64_t)> between = [&](int64_t at) {
         drain_batch_stops();
@@ -1982,8 +1997,7 @@ int serve(Session& ss) {
         // BSTOP <slot>: the slot ends with its next token.  BYIELD: a long read gives way to a shorter one in the
         // other engine only; this one reads it to its end.
         if (line.rfind("BSTOP ", 0) == 0) {
-            const int b = std::atoi(line.c_str() + 6);
-            if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+            stop_active_slot(stop_slot(line));
             continue;
         }
         if (line.rfind("BYIELD", 0) == 0) continue;
@@ -2468,6 +2482,8 @@ int serve(Session& ss) {
             }
             std::printf("BADM %d %d\n", admit, goes_on ? 1 : 0);
             std::fflush(stdout);
+            admit = -1;
+            drain_batch_stops();
         }
         // The BCO prompts read with this one: their last tokens in one step, so that each slot holds its whole prompt
         // and the logits of its first token (Slot::first).  Each on its own in its BGEN took 14 ms of Qwen3.6 at
