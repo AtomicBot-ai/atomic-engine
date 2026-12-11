@@ -35075,6 +35075,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DECODE_SHARE",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 71,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1137"
+   ],
+   "status": "opt-in",
+   "owner": "poly/serve",
+   "note": "Fraction of the last prefill slice to budget for the next decode burst. Default 0.5.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_EXPERT_TILES",
    "backends": [
     "cuda-hip"
@@ -35215,6 +35246,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_MIXED_BATCH",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 53,
+     "backend": "cuda-hip",
+     "fn": "env_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1132"
+   ],
+   "status": "opt-in",
+   "owner": "poly/serve",
+   "note": "1 enables adaptive mixed prefill and decode for fully cached text requests in --batch mode.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_NV4_TILE",
    "backends": [
     "cuda-hip"
@@ -35244,6 +35306,99 @@
    "status": "rollback",
    "owner": "",
    "note": "0: NVFP4 rows of 128 values (Inkling 2's downs) go to a dequantized copy and cuBLAS again instead of the grouped prompt tiles",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_MAX_CHUNK",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 64,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1137"
+   ],
+   "status": "opt-in",
+   "owner": "poly/serve",
+   "note": "Largest adaptive prefill slice, in 64-token steps. Default 512.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_MIN_CHUNK",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 59,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1136"
+   ],
+   "status": "opt-in",
+   "owner": "poly/serve",
+   "note": "Smallest adaptive prefill slice, in 64-token steps. Default 64.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_SLICE_MS",
+   "backends": [
+    "cuda-hip",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/prefill_slice.hpp",
+     "line": 54,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1136"
+   ],
+   "status": "opt-in",
+   "owner": "poly/serve",
+   "note": "Prefill and decode burst target in ms when mixed batch prefill is enabled. Default 20.",
    "retire_after": "",
    "retired_in": ""
   },

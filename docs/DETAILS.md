@@ -1127,6 +1127,16 @@ Start the server with `STRATA_FAST_BPE=1` to try the C++ BPE encoder. Python sti
 tokens. The tokenizer falls back to Python if the extension is missing or its startup token comparison fails.
 Clear `STRATA_FAST_BPE` to use the Python encoder.
 
+### Prefill during batch decode
+
+For `strata-poly --batch`, set `STRATA_POLY_MIXED_BATCH=1` to try smaller prefill chunks while another request decodes.
+It applies to text requests when the GPU cache holds all routed experts. The regular schedule applies when the cache is
+partial. Different chunk boundaries can change floating-point rounding in the prompt.
+
+`STRATA_POLY_PREFILL_SLICE_MS` defaults to 20 ms. `STRATA_POLY_PREFILL_MIN_CHUNK` and
+`STRATA_POLY_PREFILL_MAX_CHUNK` default to 64 and 512 tokens, in steps of 64. `STRATA_POLY_DECODE_SHARE` defaults to 0.5
+and controls the share of the preceding prefill time available for the next decode burst.
+
 ### API request monitor
 
 Off by default, because it keeps prompts and answers in memory. Turn it on with `"api_monitor": true` or

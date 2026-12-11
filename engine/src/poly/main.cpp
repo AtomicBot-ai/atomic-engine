@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "guesses.hpp"
 #include "mtp_window.hpp"
+#include "prefill_slice.hpp"
 #include "qwen4_taps.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -570,6 +571,8 @@ struct Session {
     strata::spec::DraftPolicy policy;
     Guesses usual_guesses, hybrid_guesses;
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
+    int64_t piece_max_tokens = 0;
+    strata::poly::PrefillSliceController prefill_slice{strata::poly::PrefillSliceConfig::from_env()};
     std::string pinned;                   // --pinned-session: the file serve() pins before its first request
     std::string pin_dir;                  // --pin-dir: folder of persisted <name>.bin named prefix pins
     std::vector<Engine::CoRead> co_read;  // BCO: prompts for generate()'s first read() to take along
@@ -700,7 +703,8 @@ struct Session {
                 break;
             }
             const bool last = i == n - 1;
-            const int64_t most = between ? (int64_t) piece_calls * engine.max_rows() : INT64_MAX;
+            int64_t most = between ? (int64_t) piece_calls * engine.max_rows() : INT64_MAX;
+            if (between && piece_max_tokens > 0) most = std::min(most, piece_max_tokens);
             // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
             // alone.  read() takes no row of a picture, so only a run of text can go through it.  A run shorter
             // than a call keeps to eval(): its pieces are the calls it would take anyway.
@@ -1912,29 +1916,50 @@ int serve(Session& ss) {
     long long ids_n = 0;
     bool text = true, failed = false;
     Clock::time_point piece_t0;
-    const std::function<bool(int64_t)> between = [&](int64_t at) {
+    int64_t piece_start = 0;
+    const auto adaptive_slice = [&] {
+        return ss.prefill_slice.enabled() && text && engine.max_rows() >= 64 && engine.total_experts() > 0 &&
+               engine.cached_experts() == engine.total_experts();
+    };
+    const auto update_piece = [&] {
+        ss.piece_calls = writing() ? 1 : kPiece;
+        ss.piece_max_tokens = ss.prefill_slice.next_chunk(engine.max_rows(), writing(), adaptive_slice());
+    };
+    const auto drain_batch_stops = [&] {
         for (const std::string& l : lines.take("BSTOP ")) {
             const int b = std::atoi(l.c_str() + 6);
             if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
         }
+    };
+    const std::function<bool(int64_t)> between = [&](int64_t at) {
+        drain_batch_stops();
+        const bool adaptive = adaptive_slice();
         int to = -1;
         for (const std::string& l : lines.take("BYIELD")) to = l.size() > 7 ? std::atoi(l.c_str() + 7) : -1;
+        const auto yield_limit = ss.prefill_slice.byield_min_remaining(
+            ss.piece_max_tokens > 0 ? ss.piece_max_tokens : engine.max_rows(), adaptive);
         if (to >= 0 && to < (int) slots.size() && !slots[(size_t) to].active && (admit < 0 || to == admit) && text &&
-            ids_n - at > (long long) engine.max_rows()) {
+            ids_n - at > yield_limit) {
             gives_to = to;
             return false;
         }
         const double piece_ms = ms_since(piece_t0);
+        if (adaptive && ss.piece_max_tokens > 0 && writing())
+            ss.prefill_slice.observe_chunk(at - piece_start, piece_ms, engine.max_rows(), true);
         const Clock::time_point t0 = Clock::now();
-        while (writing() && ms_since(t0) < 0.5 * piece_ms) {
+        int burst_steps = 0;
+        while (writing() && ss.prefill_slice.decode_burst_continue(burst_steps, ms_since(t0), piece_ms, adaptive)) {
+            if (adaptive && burst_steps > 0) drain_batch_stops();
             if (!step()) {
                 failed = true;
                 throw std::runtime_error("a batch step failed");
             }
+            ++burst_steps;
             ss.maybe_shrink_host_ram(false);
         }
         ss.maybe_shrink_host_ram(false);
-        ss.piece_calls = writing() ? 1 : kPiece;
+        update_piece();
+        piece_start = at;
         piece_t0 = Clock::now();
         return true;
     };
@@ -2343,6 +2368,7 @@ int serve(Session& ss) {
                 ids_n = n;
                 text = pictures.at.empty();
                 ss.piece_calls = writing() ? 1 : kPiece;
+                ss.piece_max_tokens = 0;
                 piece_t0 = Clock::now();
                 const int had = engine.cached_experts();
                 if (engine.mind_vram())
@@ -2350,6 +2376,10 @@ int serve(Session& ss) {
                                          "now, %lld MiB left\n",
                                  had, engine.cached_experts(), engine.cached_gib(), (long long) engine.vram_free_mib());
                 ss.maybe_shrink_host_ram(false);
+                if (adaptive_slice() && ss.co_read.empty()) {
+                    update_piece();
+                    piece_t0 = Clock::now();
+                }
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
@@ -2360,6 +2390,7 @@ int serve(Session& ss) {
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         if (first) {
                             resume = at;
+                            piece_start = at;
                             std::printf("RESUME %lld\n", (long long) at);
                         } else {
                             std::printf("PP %lld %lld %.0f %.1f\n", (long long) at, (long long) total, ms,
