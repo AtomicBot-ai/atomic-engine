@@ -36,6 +36,13 @@ public:
         layers_.resize(1);
         alloc_caches(); cover(1); seqs_.resize(1);
     }
+    void check_stage_tags() {
+        staged_il_ = ring_il_ = 3;
+        for (auto& group : ahead_) group.il = 3;
+        invalidate_stage();
+        require(staged_il_ == -1 && ring_il_ == -1, "staged prompt survived a remap");
+        for (const auto& group : ahead_) require(group.il == -1, "prefetched expert survived a remap");
+    }
     void check_abi() const {
         using namespace strata::poly;
         check_options_abi(opt_, "memory_growth");
@@ -223,6 +230,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "resize") {
             check_cache_resize();
             std::puts("Metal expert cache resize: OK");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "stage-tags") {
+            MemoryEngine e;
+            e.check_stage_tags();
+            std::puts("Metal prompt, ring and prefetch tags: OK");
             return 0;
         }
         { MemoryEngine e; e.check_abi(); }

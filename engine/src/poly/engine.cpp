@@ -986,6 +986,9 @@ Engine::~Engine() {
     for (const PoolHandle& h : vpool_) cuMemRelease(h.handle);   // the pool goes back to the card with the engine
     vpool_.clear();
     free_host_residual();
+    if (std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+        std::fprintf(stderr, "stage-ring prefetch: slots=%d sent=%lld used=%lld\n", ahead_slots_,
+                     (long long) stats_.ahead_sent, (long long) stats_.ahead_used);
     if (h_bell_ && std::getenv("STRATA_POLY_QWEN4_TRACE"))
         std::fprintf(stderr, "strata-poly: expert doorbell last sequence=%u\n", (unsigned) bell_seen_);
     for (void* p : host_allocs_) cudaFreeHost(p);
@@ -1494,8 +1497,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
                 const size_t before = vpool_bytes();
                 vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
                 stage_bytes_ = stage_narrow_;
-                staged_il_ = -1;
-                ring_il_ = -1;
+                invalidate_stage();
                 stage_lent_ = false;
                 const size_t freed = vpool_bytes() > before ? vpool_bytes() - before : 0;
                 const size_t used = more > before ? std::min(more - before, freed) : 0;
@@ -1551,8 +1553,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             sync_st("the expert staging buffer");
             vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
             stage_bytes_ = stage_narrow_;
-            staged_il_ = -1;
-            ring_il_ = -1;
+            invalidate_stage();
             stage_lent_ = false;
             budget_ += stage_cut_;
             stage_cut_ -= std::min(stage_cut_, more);
@@ -2502,6 +2503,7 @@ void Engine::shrink_cache(size_t bytes) {
     });
     fill_now();
     sync_st("the expert cache");
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
     struct Held {
         float recent;
         int64_t prior;
@@ -3860,8 +3862,7 @@ void Engine::widen_stage() {
         return;
     }
     stage_bytes_ = stage_wide_;
-    staged_il_ = -1;
-    ring_il_ = -1;
+    invalidate_stage();
 }
 
 // The read is done: the staging buffer goes back to stage_narrow_, and the expert cache takes back what it gave
@@ -3873,8 +3874,7 @@ void Engine::narrow_stage() {
         sync_st("the expert staging buffer");
         vmm_unmap(stage_map_, stage_narrow_ + 256 + kTail);
         stage_bytes_ = stage_narrow_;
-        staged_il_ = -1;
-        ring_il_ = -1;
+        invalidate_stage();
         stage_lent_ = false;
     }
     if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_, true);
@@ -3930,8 +3930,7 @@ void Engine::trim_stage() {
     vmm_unmap(stage_map_, want + 256 + kTail);   // whole pieces: what it keeps covers `want`
     const size_t was = stage_bytes_, freed = had - stage_map_.mapped;
     stage_bytes_ = stage_narrow_ = stage_wide_ = std::min(was, stage_map_.mapped - 256 - kTail);   // whole pieces' worth
-    staged_il_ = -1;
-    ring_il_ = -1;
+    invalidate_stage();
     const int before = cached_;
     // STRATA_GPU_EXPERTS holds the cache to its N: the buffer is cut all the same, and the VRAM stays free.  A freeze
     // (STRATA_FREEZE_EXPERTS) holds the cache still from the first request on, not during the load.
@@ -6550,7 +6549,7 @@ void Engine::moe_router(const Layer& L, int n) {
     size_t part = 0;
     for (size_t q = 0; q < 8; ++q)
         if (ev_ == ev_row_[q]) part = q;
-    const bool ahead = prefetch_k_ > 0 && !block_pass_ && n <= 16 && j < n_layer_;
+    const bool ahead = prefetch_k_ > 0 && !block_pass_ && !shared_ahead_ && n <= 16 && j < n_layer_;
 #if !defined(STRATA_GPU_METAL)
     // vram_ahead(): both routers in one launch where the router reads xn_, and the guesses' scores go to the host in
     // the router's copy, a kernel's as the router's own: a copy engine's copy on st_ waits for the launches around it
@@ -6674,6 +6673,7 @@ void Engine::vram_ahead(int j, int n, size_t part) {
     ahead_turn_ = (ahead_turn_ + 1) % kAheadGroups;
     staged_il_ = -1;   // the staging buffer holds other experts now
     ring_il_ = -1;
+    if (ev_free_) ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "upload ahead");
     ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) g.read, 0), "upload ahead");
     uint8_t* at = stage_ + (size_t) me * ahead_slots_ * ahead_stride_;
     for (int i = 0; i < g.n; ++i, at += ahead_stride_) {
@@ -7134,8 +7134,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     }
     int ahead_j = -1;   // vram_ahead()'s layer: launch() sends its guesses
     size_t ahead_part = 0;
-    const bool aheads = ahead_slots_ > 0 && !freeze_experts_;   // a frozen answer's experts go where its first's did
-    if (prefetch_k_ > 0 && !block_pass_ && n <= 16) {   // as moe_router() asked for it
+    const bool aheads = ahead_slots_ > 0 && !freeze_experts_ && !shared_ahead_;   // a frozen answer's experts go where its first's did
+    if (prefetch_k_ > 0 && !block_pass_ && !shared_ahead_ && n <= 16) {   // as moe_router() asked for it
         size_t part = 0;
         for (size_t q = 0; q < 8; ++q)
             if (ev_ == ev_row_[q]) part = q;
@@ -7285,6 +7285,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             if (most > 0) {
                 Ahead& g = ahead_[kAheadGroups];
                 uint8_t* slot = stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_;
+                staged_il_ = -1;
+                ring_il_ = -1;
                 g.il = il;
                 g.n = 1;
                 g.e[0] = best;
@@ -7328,6 +7330,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             if (first && at == 0) (*first)();
             if (own >= 0) {   // the miss this call took for the card, up before its experts run
                 const Ahead& g = ahead_[kAheadGroups];
+                if (ev_free_) ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "upload ahead");
                 ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) g.read, 0), "upload ahead");
                 ck(cudaMemcpyAsync(stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_, mirror(il, own),
                                    L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cs(up_)),
@@ -7534,8 +7537,8 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
     }
     int ahead_j = -1;
     size_t ahead_part = 0;
-    const bool aheads = ahead_slots_ > 0 && !freeze_experts_;
-    if (prefetch_k_ > 0 && !block_pass_ && n <= 16) {
+    const bool aheads = ahead_slots_ > 0 && !freeze_experts_ && !shared_ahead_;
+    if (prefetch_k_ > 0 && !block_pass_ && !shared_ahead_ && n <= 16) {
         size_t part = 0;
         for (size_t q = 0; q < 8; ++q)
             if (ev_ == ev_row_[q]) part = q;
@@ -7672,6 +7675,8 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         if (most > 0) {
             Ahead& g = ahead_[kAheadGroups];
             uint8_t* slot = stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_;
+            staged_il_ = -1;
+            ring_il_ = -1;
             g.il = il;
             g.n = 1;
             g.e[0] = best;
@@ -7733,6 +7738,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         if (split_) cudaSetDevice(device_);
         if (own >= 0) {
             const Ahead& g = ahead_[kAheadGroups];
+            if (ev_free_) ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "upload ahead");
             ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) g.read, 0), "upload ahead");
             ck(cudaMemcpyAsync(stage_ + (size_t) kAheadGroups * ahead_slots_ * ahead_stride_, mirror(il, own),
                                L.gu2() + L.d_bytes, cudaMemcpyHostToDevice, cs(up_)),
@@ -8029,6 +8035,8 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         if (!recording_ || direct_) bell_pending_ = true;
         table = d_zslots_ + (size_t) il * n_expert_;
     } else if (!all_cached()) {   // card_far_: the experts it lacks, from the mirror into the staging buffer first
+        staged_il_ = -1;
+        ring_il_ = -1;
         far_plan(table, d_far_ + (size_t) il * n_expert_, d_ids_, rr, n_expert_, stage_, ahead_stride_, d_tab_,
                  d_fetch_, d_nfetch_, st_);
         far_pull(d_fetch_, d_nfetch_, rr, (L.gu2() + L.d_bytes + 15) / 16 * 16, st_);
@@ -8112,6 +8120,22 @@ bool Engine::picks_like_alone(const Layer& L) const {
     return L.card == 1 || (L.card == -1 && kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                            kernels::native_mmvq_ids_supported((int) L.u_type) &&
                            kernels::native_mmvq_ids_supported((int) L.d_type));
+}
+
+// Prompt staging and single-token prefetch alias the same memory (#444).
+// Discard all tags after a mapping change, even if the virtual address did not move.
+void Engine::invalidate_stage() {
+    staged_il_ = -1;
+    ring_il_ = -1;
+    for (Ahead& g : ahead_) g.il = -1;
+}
+
+void Engine::sync_read_streams() {
+    sync_st("read");
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+    if (std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+        std::fprintf(stderr, "stage-ring read: shared=%d sent=%lld staged=%lld\n", int(shared_ahead_),
+                     (long long) stats_.ahead_sent, (long long) stats_.batch_staged);
 }
 
 // A plain wait can deadlock if the card is waiting for a CPU expert on this thread (#419).
@@ -8369,9 +8393,11 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
     uint8_t* const sb = stage_ + at;   // stage_ring: the half of the buffer the round goes to
     staged_il_ = -1;   // whatever the buffer held
     if (!ring_staging_) ring_il_ = -1;   // (the ring's own copies keep what the halves hold)
-    for (Ahead& g : ahead_) {   // vram_ahead()'s groups go, once the calls that read them are done
+    // A speculative upload can outlive its last reader (including a group never picked).
+    for (Ahead& g : ahead_) {
         if (g.il < 0) continue;
-        ck(cudaStreamWaitEvent(cs(stream), (cudaEvent_t) g.read, 0), "expert staging");
+        if (stream != up_ && g.up) ck(cudaStreamWaitEvent(cs(stream), (cudaEvent_t) g.up, 0), "expert staging");
+        if (g.read) ck(cudaStreamWaitEvent(cs(stream), (cudaEvent_t) g.read, 0), "expert staging");
         g.il = -1;
     }
     const size_t step = L.gu_step, down_at = pad((size_t) m * step);
@@ -9182,7 +9208,11 @@ void Engine::lock_settle() {
 void Engine::mirror_give(int il, int e) {
     uint8_t*& m = mirror_of_[(size_t) il * (size_t) n_expert_ + (size_t) e];
     const int c = layers_[(size_t) il].trade;
-    if (m && c >= 0) mirror_spare_[(size_t) c].push_back(m);
+    if (m && c >= 0) {
+        // A prefetch may still be reading the old expert from this host address.
+        if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert cache");
+        mirror_spare_[(size_t) c].push_back(m);
+    }
     m = nullptr;
 }
 
@@ -11684,7 +11714,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
 
-    sync_st("read");
+    sync_read_streams();
     lock_settle();
     if (n_swap_ > 0) follow(0);
     if (groups) return read_groups(marks, n_marks, turn, n);
@@ -11761,7 +11791,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             // their state and the others have not: the sequence cannot go on from here, nor from where it was.
             if (turn && k > 0 && !(*turn)(k, turns)) {
                 if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
-                sync_st("read");
+                sync_read_streams();
                 shared_ahead_ = false;
                 rebind.now(false);
                 r_ = r0;
@@ -11828,7 +11858,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
         if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
-        sync_st("read");
+        sync_read_streams();
         for (int m = 0; m < n_marks; ++m)
             if (staged[(size_t) m]) state_out(staged[(size_t) m], marks[m].state);
         if (next_ && !host) {   // the rows are in r_, a pack's in each half
@@ -11937,7 +11967,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
             for (int v = 0; v < visits; ++v, il = next_layer(il)) {
                 const int step = k * visits + v;
                 if (turn && step > 0 && !(*turn)(step, steps)) {
-                    sync_st("read");
+                    sync_read_streams();
                     restore();
                     return false;
                 }
@@ -11961,7 +11991,7 @@ bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<boo
                 save_last(to);
             }
         }
-        sync_st("read");
+        sync_read_streams();
         for (int m = 0; m < n_marks; ++m)
             if (staged[(size_t) m]) state_out(staged[(size_t) m], marks[m].state);
     } catch (...) {

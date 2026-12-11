@@ -1545,6 +1545,8 @@ protected:
     // routed on the card at all; the second: whether layer L is (moe_card() would find its kernels).
     bool picks_like_alone() const;
     bool picks_like_alone(const Layer& L) const;
+    void invalidate_stage();
+    void sync_read_streams();
     void sync_st(const char* what);
     void bell_serve();
     bool bell_job(uint32_t seq);

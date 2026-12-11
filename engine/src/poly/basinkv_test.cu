@@ -1763,6 +1763,10 @@ int main(int argc, char** argv) {
     check_cuda(cudaGetDeviceProperties(&prop, 0), "getDeviceProperties");
     std::printf("poly_basinkv_test: running on GPU 0 (%s, CC %d.%d)\n", prop.name, prop.major, prop.minor);
 
+    if (argc == 2 && std::string(argv[1]) == "--transfer-cap") {
+        test_cap_override_exceeds_transfer_cap();
+        return g_failures ? 1 : 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--qsa-window") {
         test_qsa_window();
         return 0;
