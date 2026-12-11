@@ -126,29 +126,35 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
 // metadata, and a tensor is in the file that lists it.
 class Shards {
 public:
-    explicit Shards(const std::string& path, bool include_qwen4_draft = false) {
+    explicit Shards(const std::string& path, bool include_qwen4_draft = false,
+                    const std::vector<std::string>& extras = {}) {
         files_.push_back(std::make_unique<GgufFile>(path, include_qwen4_draft));
         paths_.push_back(path);
-        const MetaValue* no = files_[0]->get("split.no");
-        const MetaValue* count = files_[0]->get("split.count");
-        if (no && no->is_num() && no->u != 0)
-            throw std::runtime_error(path + " is not the first file of its model: give the one whose name ends in "
-                                            "-00001-of-...");
-        const int n = count && count->is_num() ? (int) count->u : 1;
-        if (n > 1) {
-            char tail[40];
-            std::snprintf(tail, sizeof(tail), "-00001-of-%05d.gguf", n);
-            const size_t len = std::strlen(tail);
-            if (path.size() < len || path.compare(path.size() - len, len, tail) != 0)
-                throw std::runtime_error(path + " is the first of " + std::to_string(n) +
-                                         " files, and the others are found by its name: it must end in " + tail);
-            const std::string base = path.substr(0, path.size() - len);
-            for (int i = 2; i <= n; ++i) {
-                std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, n);
-                files_.push_back(std::make_unique<GgufFile>(base + tail, include_qwen4_draft, files_.front().get()));
-                paths_.push_back(base + tail);
+        if (extras.empty()) {
+            const MetaValue* no = files_[0]->get("split.no");
+            const MetaValue* count = files_[0]->get("split.count");
+            if (no && no->is_num() && no->u != 0)
+                throw std::runtime_error(path + " is not the first file of its model: give the one whose name ends in "
+                                                "-00001-of-...");
+            const int n = count && count->is_num() ? (int) count->u : 1;
+            if (n > 1) {
+                char tail[40];
+                std::snprintf(tail, sizeof(tail), "-00001-of-%05d.gguf", n);
+                const size_t len = std::strlen(tail);
+                if (path.size() < len || path.compare(path.size() - len, len, tail) != 0)
+                    throw std::runtime_error(path + " is the first of " + std::to_string(n) +
+                                             " files, and the others are found by its name: it must end in " + tail);
+                const std::string base = path.substr(0, path.size() - len);
+                for (int i = 2; i <= n; ++i) {
+                    std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, n);
+                    paths_.push_back(base + tail);
+                }
             }
+        } else {
+            paths_.insert(paths_.end(), extras.begin(), extras.end());
         }
+        for (size_t i = 1; i < paths_.size(); ++i)
+            files_.push_back(std::make_unique<GgufFile>(paths_[i], include_qwen4_draft, files_.front().get()));
         for (const auto& f : files_)
             for (const TensorInfo& t : f->tensors())
                 if (!where_.emplace(t.name, Where{&t, f.get()}).second)

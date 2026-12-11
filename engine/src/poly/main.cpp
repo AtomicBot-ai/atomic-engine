@@ -2710,6 +2710,7 @@ void usage() {
 #endif
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
+                 "  --shard FILE          additional model GGUF shard, repeat in order when names differ from the standard split\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
@@ -2965,6 +2966,7 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model") o.model = val();
+        else if (a == "--shard") o.model_shards.push_back(val());
         else if (a == "--serve") want_serve = true;
 #if defined(STRATA_POLY_QWEN4) && !defined(STRATA_GPU_METAL)
         else if (a == "--qwen4-cuda-fast") o.qwen4_cuda_fast = true;

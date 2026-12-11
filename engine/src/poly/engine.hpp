@@ -72,6 +72,7 @@ struct Options {
     bool qwen4_metal_fast = false;
 #endif
     std::string model;
+    std::vector<std::string> model_shards;    ///< Explicit companion files for renamed GGUF shards.
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     int vram_reserve_mib = -1;    ///< left free after the expert cache is filled; below 0: by the card's size

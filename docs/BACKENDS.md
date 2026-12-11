@@ -368,6 +368,9 @@ All three ways go through `Service.switch_model()` in the server. A switch:
 
 Measured: 8 to 16 s a switch between the four models on the machine above, with their files in the page cache.
 
+When launching `strata-poly` directly with renamed GGUF shards, give the first shard to `--model` and add a `--shard FILE`
+for each remaining file in order. With the standard numbered filenames, `--model` on its own finds the other shards.
+
 With `"memory_debug": true` in a run config, or `STRATA_MEMORY_DEBUG=1`, a switch prints the free VRAM before it,
 after the old engine ended and with the new one:
 

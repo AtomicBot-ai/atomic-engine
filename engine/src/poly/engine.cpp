@@ -2736,7 +2736,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
 }
 
 std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
-    const Shards file(o.model);
+    const Shards file(o.model, false, o.model_shards);
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
     if (o.basinkv) {
@@ -4435,7 +4435,7 @@ void Engine::load(const Options& o) {
     if (requested_stream_stage)
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
-    gg_ = std::make_unique<Shards>(opt_.model, opt_.qwen4_mtp);
+    gg_ = std::make_unique<Shards>(opt_.model, opt_.qwen4_mtp, opt_.model_shards);
     const auto is_safetensors = [](const std::string& p) {
         return p.size() >= 12 && p.compare(p.size() - 12, 12, ".safetensors") == 0;
     };

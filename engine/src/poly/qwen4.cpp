@@ -72,7 +72,7 @@ bool Qwen4::cuda_defaults(const Shards& file, Options& o) {
     // The architecture probe hides draft tensors. Some exports keep the
     // metadata but omit the block. Only an explicit MTP request should fail.
     if (!o.qwen4_mtp) {
-        const Shards with_draft(o.model, true);
+        const Shards with_draft(o.model, true, o.model_shards);
         if (!with_draft.find("blk.40.nextn.eh_proj.weight") ||
             with_draft.find("blk.40.nextn.embed_tokens.weight") ||
             with_draft.find("blk.40.nextn.shared_head_head.weight")) return true;
