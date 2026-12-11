@@ -3229,6 +3229,18 @@ class OrphanTagLoopStop(unittest.TestCase):
                 events = list(svc.run(tok.encode("hi"), False, tools, 3000, {}, threading.Event()))
         return events[-1][1], [event for kind, event in events if kind == "event"]
 
+    def test_abort_metric_distinguishes_guard_from_token_limit(self):
+        for limit, aborted in ((4, False), (3000, True)):
+            with self.subTest(limit=limit), mock.patch.dict(os.environ, {"STRATA_DEGENERATE_LOOP_GUARD": "1"}):
+                tok = ByteTokenizer()
+                svc = Service(MockEngine(tok, self.TAGS, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    list(svc.run(tok.encode("hi"), False, None, limit, {}, threading.Event()))
+                row = svc.history[-1]
+                self.assertEqual(row["finish"], "length")
+                self.assertEqual(row.get("degenerate_loop_guard"), "orphan_structural_tags" if aborted else None)
+                self.assertIn(f"strata:degenerate_loop_aborts_total {int(aborted)}\n", svc.prometheus())
+
     def test_leading_orphan_tags_stop_unless_explicitly_disabled(self):
         script = self.TAGS + " full answer"
         done, _ = self.run_reply(script)
