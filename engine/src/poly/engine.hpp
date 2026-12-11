@@ -116,6 +116,7 @@ struct Options {
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
                                   ///< from it or the disk when a token routes to them.  -1: all of them; below
                                   ///< that, all of them when they fit in the RAM that is free, else a budget
+    bool pool_uncached = false;  ///< spend the bounded pool budget on slots whose reads bypass the file cache
     uint64_t host_budget_bytes = 0;
     uint64_t host_physical_floor = HostBudget::reserve;
     bool lock_experts = false;    ///< the experts outside VRAM kept in RAM, so the system cannot give it to another
@@ -498,6 +499,7 @@ public:
     /// The RAM held for the experts outside VRAM, in MiB, as load() settled Options::ram_experts_mib (-1: all of
     /// them), and those experts' GiB.
     int64_t ram_experts_mib() const { return opt_.ram_experts_mib; }
+    bool explicit_uncached_pool() const { return opt_.pool_uncached && bool(pool_); }
     double outside_gib() const { return double(outside_bytes_) / double(1ull << 30); }
     bool cold_lut_active() const { return !cold_lut_entries_.empty(); }
     int cold_lut_experts() const { return cold_lut_count_; }

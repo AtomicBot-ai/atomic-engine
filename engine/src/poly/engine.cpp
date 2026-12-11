@@ -4396,6 +4396,18 @@ void Engine::load(const Options& o) {
     gpu::metal::set_scoped_residency(o.metal_balanced);
 #endif
     opt_ = o;
+    if (const char* value = std::getenv("STRATA_POOL_UNCACHED"); value && *value) {
+        std::string mode(value);
+        for (char& c : mode) c = (char) std::tolower((unsigned char) c);
+        if (mode == "1" || mode == "true" || mode == "on") opt_.pool_uncached = true;
+        else if (mode == "0" || mode == "false" || mode == "off") opt_.pool_uncached = false;
+        else throw std::runtime_error(std::string("invalid STRATA_POOL_UNCACHED (expected 0/1/on/off): ") + value);
+    }
+#if defined(_WIN32) || (!defined(O_DIRECT) && !defined(F_NOCACHE))
+    if (opt_.pool_uncached)
+        std::fprintf(stderr, "strata-poly: --pool-uncached is unavailable here; using the ordinary file cache\n");
+    opt_.pool_uncached = false;
+#endif
     if (o.host_budget_bytes) {
 #if defined(_WIN32) && !defined(STRATA_USE_HIP)
         if (split_) throw std::runtime_error("--host-budget-mib requires a single GPU");
@@ -4791,6 +4803,8 @@ void Engine::load(const Options& o) {
             opt_.ram_experts_mib = std::max<int64_t>(1024, (int64_t) (budget >> 20));
         }
     }
+    if (opt_.pool_uncached && opt_.ram_experts_mib < 0 && outside_bytes_)
+        std::fprintf(stderr, "strata-poly: --pool-uncached needs a bounded pool; use --ram-experts-mib N\n");
     // Under a budget the experts swapped into VRAM come from the pool or the disk, as the CPU's own do, and the one
     // that goes out is read back for the CPU.  The cache that follows the answer is worth those reads all the same.
     // On lab-241 (RTX 4090 D, RAM held by a scope, the file's pages dropped first), the answers after four long
@@ -4903,14 +4917,14 @@ void Engine::load(const Options& o) {
             // Under a cgroup's limit (pool_uncached_) the whole budget, so that kept_ (ram_keep()) has none of it.
             // Elsewhere a quarter, and kept_ the rest.
             size_t want = (size_t) opt_.ram_experts_mib << 20;
-            if (!pool_uncached_) want /= 4;
+            if (!pool_uncached_ && !opt_.pool_uncached) want /= 4;
             size_t all = 0;
             for (size_t b : outside_bytes_cls) all += b;
             for (size_t c = 0; c < pool_sizes_.size(); ++c) {
                 PoolSize& z = pool_sizes_[c];
                 const double part = all ? (double) outside_bytes_cls[c] / (double) all : 0.0;
                 z.n = std::max<size_t>((size_t) ((double) want * part) / z.bytes, 64);
-                if (host_budget_)
+                if (host_budget_ || opt_.pool_uncached)
                     z.n = fitting_slots(z.n, outside_cnt_cls[c], z.bytes, want - pool_bytes_);
                 const size_t turn = std::min(z.n, (size_t) 2 * kCpuRows * kMaxUsed);
                 z.prot_max = z.n - std::max(turn, z.n / 4);
@@ -4926,6 +4940,9 @@ void Engine::load(const Options& o) {
         if (slots > 0 && pool_bytes_ > 0) {
             require_host(HostUse::experts, pool_bytes_);
             pool_.reset(new uint8_t[pool_bytes_]);
+            if (opt_.pool_uncached)
+                std::fprintf(stderr, "strata-poly: uncached expert pool: %zu bytes, %zu slots (budget %lld MiB)\n",
+                             pool_bytes_, slots, (long long) opt_.ram_experts_mib);
             pool_of_.assign(layers_.size() * (size_t) n_expert_, -1);
             pool_who_.assign(slots, -1);
             pool_tick_.assign(slots, 0);
@@ -5038,7 +5055,8 @@ void Engine::load(const Options& o) {
                 if (!layers_[il].slot[(size_t) e] && !has_cold_lut((int) il, e)) outside.emplace_back((int) il, e);
     }
     // nothing is read from the files when every expert is in VRAM, nor through the mapping for the mirror, bounded pinned, or cold LUT
-    if (!all_cached() && mirror_of_.empty() && !bounded_pinned_ && (!cold_lut_active() || !outside.empty())) {
+    if (!all_cached() && mirror_of_.empty() && !bounded_pinned_ && !explicit_uncached_pool() &&
+        (!cold_lut_active() || !outside.empty())) {
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_balanced) {
             if (metal_warm_bytes_ > 0) {
@@ -6220,7 +6238,7 @@ bool Engine::read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy) co
     // a cgroup's limit too.  Through it, the copy's pages were charged twice while it was made: on an RTX 5090 pod held
     // to 90 GiB, DeepSeek V4 Flash's 56.8 GiB copy took the container to its limit and the pod ended the engine with
     // SIGKILL at each of four starts (no OOM kill counted), where with no copy it started.
-    if ((pool_ || copy) && pool_uncached_) {
+    if (((pool_ || copy) && pool_uncached_) || explicit_uncached_pool()) {
         thread_local Fds raw;
         auto it = raw.fd.find(v->path);
         if (it == raw.fd.end()) it = raw.fd.emplace(v->path, open_uncached(v->path.c_str())).first;
@@ -6644,6 +6662,7 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     std::vector<uint8_t> keep(layers_.size() * ne, 1);
     if (opt_.ram_experts_mib < 0) return keep;
     std::fill(keep.begin(), keep.end(), 0);
+    if (explicit_uncached_pool()) return keep;
     struct Cand {
         float recent;
         int64_t used;

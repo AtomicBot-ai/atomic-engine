@@ -2796,6 +2796,9 @@ void usage() {
                  "                         used most lately; the rest stay in the file cache for other programs to take,\n"
                  "                         and are read back when a token needs them (default: all of them when they\n"
                  "                         fit in the RAM that is free, else what is free less 4 GiB; -1: all of them)\n"
+                 "  --pool-uncached        try F_NOCACHE (macOS) or O_DIRECT (Linux) for cold expert pool reads;\n"
+                 "                         pair with --ram-experts-mib N; --no-pool-uncached disables this opt-in;\n"
+                 "                         STRATA_POOL_UNCACHED=0 or 1 overrides both flags\n"
                  "  --lock-experts         keep the experts outside VRAM in RAM, so the system cannot give it to other\n"
                  "                         programs: with --ram-experts-mib N, pins up to N MiB (clamped to safe RAM)\n"
                  "                         into --cold-lut / pool; else pins into pinned memory or locked file pages\n"
@@ -3074,6 +3077,8 @@ int main(int argc, char** argv) {
             o.host_budget_bytes = mib << 20;
         }
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
+        else if (a == "--pool-uncached") o.pool_uncached = true;
+        else if (a == "--no-pool-uncached") o.pool_uncached = false;
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
         else if (a == "--defer-rank") {
             const std::string v = val();
@@ -3326,7 +3331,7 @@ int main(int argc, char** argv) {
                          strata::quant::tmac_isa_name(strata::quant::tmac_best_isa()), engine.cold_lut_experts(),
                          engine.cold_lut_repack_s(), engine.cold_lut_orig_gib(), engine.cold_lut_gib(), saved_pct);
         }
-        if (engine.ram_experts_mib() >= 0)
+        if (engine.ram_experts_mib() >= 0 && !engine.explicit_uncached_pool())
             std::fprintf(stderr, "strata-poly: %lld MiB of RAM for the %.1f GiB of experts outside VRAM; the others "
                                  "come from the file cache when a token needs them (--ram-experts-mib, -1 for all)\n",
                          (long long) engine.ram_experts_mib(), engine.outside_gib());
