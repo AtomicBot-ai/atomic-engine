@@ -5139,9 +5139,8 @@ void Engine::shared_scratch() {
     xn_ = fbuf(e);
     ao_ = fbuf(e);
     fo_ = fbuf(e);
-    // Wide device verification routes up to eight experts for every row
-    // even when using the small decode scratch layout.
-    const size_t routed = !opt_.qwen4_dflash.empty() && opt_.window > 4 ? size_t(card_rows()) * n_ff_exp_ : 0;
+    // On-device routing can use card_rows() even when the small decode scratch is bound.
+    const size_t routed = size_t(card_rows()) * n_ff_exp_;
     g_ = fbuf(std::max(ff, 2 * routed)); // gate and up, back to back
     u_ = fbuf(ff);
     h_ = fbuf(std::max(ff, routed));
@@ -5278,7 +5277,7 @@ void Engine::alloc() {
     if (tiles) mmq_ = std::make_unique<Mmq>();
 
     const int most_step = (opt_.batch + 1) * (opt_.batch_mtp ? 2 : 1);
-    const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), 256});
+    const int q_max = std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), d_proj_.n_in, 256});
     const auto products = [&](int width) {
         const size_t rr = (size_t) width * n_used_;
         (void) rr;
@@ -5397,7 +5396,9 @@ void Engine::alloc() {
     }
 
     xq_ = dmalloc(n * kernels::native_q8_1_bytes(n_embd_), "scratch");
-    q8_ = dmalloc(n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256), "scratch");
+    const size_t q8_bytes = n * kernels::native_q8_1_bytes((q_max + 255) / 256 * 256);
+    const size_t routed_q8 = n_ff_exp_ ? size_t(card_rows()) * kernels::native_q8_1_bytes(n_ff_exp_) : 0;
+    q8_ = dmalloc(std::max(q8_bytes, routed_q8), "scratch");
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
@@ -5470,8 +5471,9 @@ void Engine::alloc() {
         mmq_->give(need.floats ? (float*) w : nullptr, need.floats, need.halves ? w + floats_bytes : nullptr,
                    need.halves, blas_);
 #endif
-        d_ids_ = (int32_t*) dmalloc(rr * sizeof(int32_t), "scratch");
-        d_wts_ = (float*) dmalloc(rr * sizeof(float), "scratch");
+        const size_t routed_rows = std::max(rr, size_t(card_rows()));
+        d_ids_ = (int32_t*) dmalloc(routed_rows * sizeof(int32_t), "scratch");
+        d_wts_ = (float*) dmalloc(routed_rows * sizeof(float), "scratch");
 #if !defined(STRATA_GPU_METAL)
         d_grp_ = dmalloc(kernels::kMmvqIdsGroupBytes, "scratch");
 #endif
