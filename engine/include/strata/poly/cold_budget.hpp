@@ -210,6 +210,51 @@ inline void plan_pool_classes(size_t budget_bytes, const std::vector<PoolClassSp
 
 }  // namespace detail
 
+// #650: share the usual 64-slot floor across mixed sizes. Atomic's explicit
+// uncached pool must fit even when one slot of every size would exceed the cap.
+// Reserve only for experts outside VRAM. A class with no slot uses the file map.
+inline void plan_uncached_pool(size_t budget_bytes, std::vector<PoolClassSpec> classes, size_t turn_cap,
+                               std::vector<PoolClassPlan>& out, size_t& slots, size_t& bytes) {
+    const size_t active = std::count_if(classes.begin(), classes.end(), [](const PoolClassSpec& c) {
+        return c.slot_bytes && c.outside_count;
+    });
+    size_t floor = active ? std::max<size_t>(4, 64 / active) : 0;
+    size_t remaining = budget_bytes;
+    for (; floor; --floor) {
+        remaining = budget_bytes;
+        bool fits = true;
+        for (const auto& c : classes) {
+            if (!c.slot_bytes) continue;
+            const size_t count = std::min(floor, c.outside_count);
+            if (count > remaining / c.slot_bytes) {
+                fits = false;
+                break;
+            }
+            remaining -= count * c.slot_bytes;
+        }
+        if (fits) break;
+    }
+    if (!floor) remaining = budget_bytes;
+    std::vector<size_t> reserved(classes.size());
+    for (size_t i = 0; i < classes.size(); ++i) {
+        auto& c = classes[i];
+        reserved[i] = c.slot_bytes ? std::min(floor, c.outside_count) : 0;
+        c.outside_count -= reserved[i];
+    }
+    // Allocate the rest by exact byte share, then pack the classes contiguously.
+    detail::plan_pool_classes(remaining, classes, turn_cap, out, slots, bytes);
+    slots = bytes = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        auto& z = out[i];
+        z.slots += reserved[i];
+        z.prot_max = z.slots - std::max(std::min(z.slots, turn_cap), z.slots / 4);
+        z.first_slot = slots;
+        z.byte_offset = bytes;
+        slots += z.slots;
+        bytes += z.slots * z.slot_bytes;
+    }
+}
+
 inline BoundedPinnedPlan compute_bounded_pinned_plan(size_t pinned_budget_bytes, bool cold_lut_enabled,
                                                      const std::vector<PoolClassSpec>& classes,
                                                      std::vector<ColdExpertCand>& cands,

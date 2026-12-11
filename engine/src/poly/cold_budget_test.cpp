@@ -2,6 +2,7 @@
 #include "host_budget.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -185,6 +186,34 @@ void test_plan_pool_classes_no_wrap_or_hang() {
     CHECK(p3.pool_alloc_bytes == p3.pool_total_slots * size_t(4096));
 }
 
+void test_mixed_uncached_pool() {
+    std::vector<PoolClassPlan> plan;
+    size_t slots = 0, bytes = 0;
+    // The tiny Metal fixture has four Q8_0 and four Q4_0 experts. First-fit gave 4 + 1.
+    plan_uncached_pool(MiB, {{208896, 4}, {110592, 4}}, 32, plan, slots, bytes);
+    CHECK(plan[0].slots == 3 && plan[1].slots == 3 && slots == 6);
+    CHECK(plan[1].first_slot == 3 && plan[1].byte_offset == 3 * 208896);
+    CHECK(bytes == 958464);
+    plan_uncached_pool(MiB, {{110592, 4}, {208896, 4}}, 32, plan, slots, bytes);
+    CHECK(plan[0].slots == 3 && plan[1].slots == 3 && bytes == 958464);
+    // No floor may overrun a tiny cap. The large class can fall back to mapped reads.
+    plan_uncached_pool(MiB, {{2 * MiB, 8}, {MiB, 4}}, 32, plan, slots, bytes);
+    CHECK(!plan[0].slots && plan[1].slots == 1 && bytes == MiB);
+    plan_uncached_pool(MiB, {{MiB, 0}, {2 * MiB, 0}}, 32, plan, slots, bytes);
+    CHECK(!slots && !bytes);
+    // #650: many size classes and a budget below the old 64-per-class minimum.
+    std::vector<PoolClassSpec> classes;
+    for (size_t i = 0; i < 32; ++i) classes.push_back({(1400 + 4 * i) * 1024, 200});
+    plan_uncached_pool(128 * MiB, classes, 32, plan, slots, bytes);
+    CHECK(bytes <= 128 * MiB && slots >= 64);
+    for (const auto& z : plan) CHECK(z.slots >= 2 && z.slots <= 200 && z.prot_max <= z.slots);
+    plan_uncached_pool(0, classes, 32, plan, slots, bytes);
+    CHECK(!bytes && !slots);
+    const size_t max = std::numeric_limits<size_t>::max();
+    plan_uncached_pool(max, {{max, 2}, {max, 3}}, 32, plan, slots, bytes);
+    CHECK(bytes == max && slots == 1);
+}
+
 void test_host_budget() {
     CHECK(fitting_slots(64, 800, 3 * MiB, 8 * MiB) == 2);
     CHECK(fitting_slots(64, 800, 3 * MiB, MiB) == 0);
@@ -223,7 +252,13 @@ void test_host_budget() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--mixed-uncached") == 0) {
+        test_mixed_uncached_pool();
+        return failed ? 1 : 0;
+    }
+    if (argc != 1) return 2;
+    test_mixed_uncached_pool();
     test_host_budget();
     test_bounded_pinned_coexistence_no_quarter_split();
     test_clamping_against_tighter_safe_avail_phys();

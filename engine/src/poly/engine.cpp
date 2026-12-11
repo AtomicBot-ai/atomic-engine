@@ -4940,12 +4940,22 @@ void Engine::load(const Options& o) {
             }
         }
         size_t slots = 0;
-        if (bounded_pinned_) {
-            std::vector<PoolClassSpec> specs;
+        const bool mixed_uncached = opt_.pool_uncached && pool_sizes_.size() > 1;
+        std::vector<PoolClassSpec> specs;
+        if (bounded_pinned_ || mixed_uncached) {
             specs.reserve(pool_sizes_.size());
-            for (size_t c = 0; c < pool_sizes_.size(); ++c) {
+            for (size_t c = 0; c < pool_sizes_.size(); ++c)
                 specs.push_back({pool_sizes_[c].bytes, outside_cnt_cls[c]});
+        }
+        auto apply_classes = [&](const std::vector<PoolClassPlan>& planned) {
+            for (size_t c = 0; c < planned.size(); ++c) {
+                pool_sizes_[c].n = planned[c].slots;
+                pool_sizes_[c].prot_max = planned[c].prot_max;
+                pool_sizes_[c].first = planned[c].first_slot;
+                pool_sizes_[c].at = planned[c].byte_offset;
             }
+        };
+        if (bounded_pinned_) {
             const bool want_lut = opt_.cold_lut || opt_.cold_q2_lut;
             const bool force_q2 = opt_.cold_q2_lut;
             auto align64 = [](size_t n) { return (n + 63u) & ~size_t(63); };
@@ -4984,12 +4994,7 @@ void Engine::load(const Options& o) {
             if (host_budget_ && o.ram_experts_mib == -1 &&
                 plan.pool_total_slots + plan.selected_lut_indices.size() < cands.size())
                 throw std::runtime_error(host_status("rejected", "all_experts_do_not_fit", outside_bytes_));
-            for (size_t c = 0; c < pool_sizes_.size() && c < plan.pool_classes.size(); ++c) {
-                pool_sizes_[c].n = plan.pool_classes[c].slots;
-                pool_sizes_[c].prot_max = plan.pool_classes[c].prot_max;
-                pool_sizes_[c].first = plan.pool_classes[c].first_slot;
-                pool_sizes_[c].at = plan.pool_classes[c].byte_offset;
-            }
+            apply_classes(plan.pool_classes);
             slots = plan.pool_total_slots;
             pool_bytes_ = plan.pool_alloc_bytes;
             lut_budget_bytes = plan.cold_lut_budget_bytes;
@@ -5005,6 +5010,11 @@ void Engine::load(const Options& o) {
                          plan.pinned_budget_bytes >> 20, ram_b.clamped ? " (clamped)" : "",
                          plan.pool_alloc_bytes >> 20, plan.pool_total_slots,
                          plan.cold_lut_alloc_bytes >> 20, selected_lut_experts.size(), cands.size());
+        } else if (mixed_uncached) {
+            std::vector<PoolClassPlan> planned;
+            const size_t want = saturating_mul_sz((size_t) opt_.ram_experts_mib, size_t(1) << 20);
+            plan_uncached_pool(want, std::move(specs), (size_t) 2 * kCpuRows * kMaxUsed, planned, slots, pool_bytes_);
+            apply_classes(planned);
         } else {
             // Under a cgroup's limit (pool_uncached_) the whole budget, so that kept_ (ram_keep()) has none of it.
             // Elsewhere a quarter, and kept_ the rest.
