@@ -17,6 +17,25 @@ Qwen3.6-35B-A3B also runs on the Strata project's own engine (setup's `--family 
 same option there (`"parallel": N`, `--batch N`, `--batch-mtp`, up to 8 slots, the same engine protocol and the
 same server): its numbers, what a slot costs and where setup recommends it are in [QWEN36.md](QWEN36.md).
 
+## Limit how many slots generate at once
+
+The server can keep four conversations in memory while only two generate tokens.
+Start it with `--parallel 4 --max-active-decode 2` or set `"parallel": 4` and
+`"max_active_decode": 2` in the config. All four slots still need memory.
+The default is off. With `auto`, the server limits generation to two slots unless
+the engine reports that all experts fit on the card. Pipelined batch groups
+keep their own scheduling.
+
+When another slot is waiting, an active slot can give it a turn after 64 tokens.
+Set `--decode-quantum` (config `decode_quantum`) to 8 through 4096 to change that
+interval, or 0 to let each reply finish. A few tokens may already be on the way
+when the engine receives the stop request. Short tails, prompts with embeddings
+and sampled requests with a positive seed finish without a mid-reply switch.
+
+The environment defaults are `STRATA_MAX_ACTIVE_DECODE` and `STRATA_DECODE_QUANTUM`.
+With the cap enabled on a single engine, the live section of `/metrics` shows
+`max_active_decode`, `active_decode` and which slots are paused.
+
 ## The strata-poly models
 
 `"parallel": N` in the model's config (`strata-<model>.json`), or `--parallel N` when you run setup, works for
