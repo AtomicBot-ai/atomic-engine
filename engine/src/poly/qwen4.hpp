@@ -83,6 +83,7 @@ class Qwen4 final : public Qwen35 {
     void begin_decode() override { basin_decode_ = basin_device_; }
     void reset_archive() override;
     void copy_sequence_cache(int from, int to, int64_t pos) override;
+    BasinKvPool* packed_session_pool() override { return basin_; }
     void finish_placement() override;
     size_t extra_bytes() const override;
     void load_extra(const uint8_t*, int64_t) override;

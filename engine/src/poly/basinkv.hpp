@@ -32,6 +32,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -278,6 +279,18 @@ public:
                          uint16_t* dst_k_host, uint16_t* dst_v_host, void* main_stream = nullptr);
     void import_rows_f16(int32_t layer, const uint16_t* src_k_host, const uint16_t* src_v_host,
                          int32_t first, int32_t count, void* main_stream = nullptr);
+
+    /// Stream a native Quest/Sphere snapshot (packed archive plus exact live FP16 state).
+    /// Trusted little-endian v1; identity and checksum detect mismatches and accidental damage.
+    /// No QSA, deferred prompts, or outstanding graph state. The stream orders all pool access.
+    using PackedWrite = std::function<bool(const void*, size_t)>;
+    using PackedRead = std::function<bool(void*, size_t)>;
+    /// Bytes for a committed archive whose layers all hold `pos`, or zero if it cannot be saved.
+    size_t packed_bytes(int32_t pos) const;
+    bool save_packed(const PackedWrite& put, void* main_stream = nullptr);
+    /// Publish only after the entire snapshot validates. Budget room for a second pool until
+    /// commit; success replaces the pool's device addresses, so no graph may retain the old ones.
+    bool restore_packed(size_t bytes, const PackedRead& get, void* main_stream = nullptr, int32_t pos = -1);
 
     /// Clone committed KV state into a compatible pool on the same device.
     /// Caller orders both pools on main_stream and has committed/discarded any QSA verification window.

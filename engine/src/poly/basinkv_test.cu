@@ -1525,6 +1525,121 @@ void test_clone_padding_cases() {
     test_clone_padding(BasinHostQuant::kInt8, true, false);
 }
 
+void test_packed_snapshot(BasinHostQuant quant, bool staged) {
+    BasinKvConfig c;
+    c.n_layers = 2;
+    c.n_head_q = 4;
+    c.n_head_kv = 2;
+    c.head_dim = 256;
+    c.sink_blocks = 1;
+    c.sparse_blocks = 3;
+    c.local_blocks = 3;
+    c.max_seq_len = 2048;
+    c.summary_first_layer = 1;
+    c.host_quant = quant;
+    c.index_mode = quant == BasinHostQuant::kWhtInt4 ? BasinIndexMode::kSphereInt4 : BasinIndexMode::kQuestInt8;
+    c.disable_uva = staged;
+
+    BasinKvPool a, b;
+    a.init(c);
+    b.init(c);
+    cudaStream_t stream = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "snapshot stream");
+    const int width = c.n_head_kv * c.head_dim;
+    const int aligned = 1024, steps = c.block_size + 3;
+    const int dense = c.block_size + 3;
+    std::vector<float> x(size_t(aligned + steps) * width), y(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = float(int((13 * i + i / width) % 103) - 51) / 37;
+        y[i] = float(int((19 * i + i / width) % 83) - 41) / 29;
+    }
+    float *dk = nullptr, *dv = nullptr;
+    const size_t bytes = x.size() * sizeof(float);
+    check_cuda(cudaMalloc(&dk, bytes), "snapshot K");
+    check_cuda(cudaMalloc(&dv, bytes), "snapshot V");
+    check_cuda(cudaMemcpyAsync(dk, x.data(), bytes, cudaMemcpyHostToDevice, stream), "snapshot K input");
+    check_cuda(cudaMemcpyAsync(dv, y.data(), bytes, cudaMemcpyHostToDevice, stream), "snapshot V input");
+    a.append_prefill_chunk_f32(0, dk, dv, 0, dense, stream);
+    a.append_prefill_chunk_f32(1, dv, dk, 0, aligned - 1, stream);
+    a.append_decode_token_f32(1, dv + size_t(aligned - 1) * width, dk + size_t(aligned - 1) * width,
+                              aligned - 1, stream);  // full tail, not yet sealed
+    a.submit_lookahead_f32(1, dk, stream);
+    b.append_prefill_chunk_f32(0, dv, dk, 0, dense + 5, stream);
+
+    const auto save = [&](BasinKvPool& pool) {
+        std::vector<uint8_t> image;
+        const auto put = [&](const void* src, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(src);
+            image.insert(image.end(), p, p + n);
+            return true;
+        };
+        if (!pool.save_packed(put, stream)) throw std::runtime_error("native packed snapshot was refused");
+        return image;
+    };
+    const auto load = [&](BasinKvPool& pool, const std::vector<uint8_t>& image, size_t declared, int pos = -1) {
+        size_t at = 0;
+        return pool.restore_packed(declared, [&](void* dst, size_t n) {
+            if (n > image.size() - at) return false;
+            std::memcpy(dst, image.data() + at, n);
+            at += n;
+            return true;
+        }, stream, pos);
+    };
+    const auto original = save(a);
+    const auto before = save(b);
+    auto invalid = original;
+    invalid.back() ^= 1;
+    expect_true(!load(b, invalid, invalid.size()) && save(b) == before,
+                "checksum refusal preserves live archive after reading a staged replacement");
+    expect_true(!load(b, original, original.size() - 3) && save(b) == before,
+                "truncated snapshot leaves live archive untouched");
+    expect_true(!load(b, original, original.size(), dense) && save(b) == before,
+                "mismatched KV and recurrent positions leave the active pool untouched");
+    auto other = c;
+    ++other.wht_seed;
+    BasinKvPool incompatible;
+    incompatible.init(other);
+    expect_true(!load(incompatible, original, original.size()) && incompatible.seq_len(0) == 0,
+                "snapshot identity binds the WHT seed");
+    incompatible.destroy();
+    expect_true(load(b, original, original.size()) && save(b) == original,
+                "snapshot round trip preserves packed bytes, resident planes and exact lazy tail");
+    std::vector<int32_t> g, cg, bg, bcg;
+    a.read_page_tables(1, g, cg, stream);
+    b.read_page_tables(1, bg, bcg, stream);
+    expect_true(g == bg && cg == bcg, "restore reconstructs the exact sparse inverse mappings");
+    expect_true(original.size() < size_t(aligned + dense) * width * 2 * sizeof(half),
+                "packed archive plus live state is smaller than the full FP16 record on this fixture");
+
+    for (int i = 0; i < steps; ++i) {
+        for (auto* pool : {&a, &b}) {
+            pool->append_decode_token_f32(1, dv + size_t(aligned + i) * width, dk + size_t(aligned + i) * width,
+                                          aligned + i, stream);
+            pool->submit_lookahead_f32(1, dk + size_t(i) * width, stream);
+        }
+    }
+    const auto export_last = [&](BasinKvPool& pool) {
+        std::vector<uint16_t> tail(size_t(steps) * width * 2);
+        pool.export_rows_f16(1, aligned, steps, tail.data(), tail.data() + size_t(steps) * width, stream);
+        return tail;
+    };
+    expect_true(export_last(a) == export_last(b) && save(a) == save(b),
+                "restored prefix advances identically through two seals, lookahead and an open tail");
+    a.mark_device_state_dirty();
+    expect_true(!a.save_packed([](const void*, size_t) { return true; }, stream),
+                "uncommitted device state cannot be snapshotted");
+    check_cuda(cudaFree(dk), "snapshot free K");
+    check_cuda(cudaFree(dv), "snapshot free V");
+    check_cuda(cudaStreamDestroy(stream), "snapshot stream destroy");
+    std::printf("Packed snapshot coverage exercised: quant=%d uva=%d bytes=%zu fp16_rows=%zu\n",
+                int(quant), int(b.is_using_uva()), original.size(), size_t(aligned + dense) * width * 2 * sizeof(half));
+}
+
+void test_packed_snapshot_cases() {
+    test_packed_snapshot(BasinHostQuant::kInt8, false);
+    test_packed_snapshot(BasinHostQuant::kWhtInt4, true);
+}
+
 // ---- Test 8: Regression test for #444 (cap_override = 64 > cfg.transfer_cap = 8) ----
 // Qwen4 / Qwen3.5 prime sparse blocks after long-context prefill chunks via submit_lookahead_f32(..., 64)
 // while BasinKvConfig::transfer_cap defaults to 8. Verify zero OOB writes, valid page tables, and exact gather
@@ -1691,6 +1806,10 @@ int main(int argc, char** argv) {
         test_clone_padding_cases();
         return g_failures ? 1 : 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--packed-snapshot") {
+        test_packed_snapshot_cases();
+        return g_failures ? 1 : 0;
+    }
     test_int8_scale(false);
     test_int8_scale(true);
     test_quest_index_and_scoring();
@@ -1709,6 +1828,7 @@ int main(int argc, char** argv) {
     test_summary_elision(BasinIndexMode::kQuestInt8);
     test_summary_elision(BasinIndexMode::kSphereInt4);
     test_clone_padding_cases();
+    test_packed_snapshot_cases();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_test: %d failure(s)\n", g_failures);

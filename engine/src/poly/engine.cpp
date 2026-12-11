@@ -2748,6 +2748,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
             throw std::runtime_error("--basinkv needs Qwen4, default KV and either --no-draft or QSA");
 #endif
     }
+    if (o.basin_packed_sessions && (!o.basinkv || o.basin_index == "qsa" || o.graphs || o.draft ||
+                                   o.batch || o.batch_mtp || o.qwen4_mtp || o.qwen4_probe || o.dump ||
+                                   !o.layer_split.empty() || !o.qwen4_dflash.empty() || !o.draft_model.empty()))
+        throw std::invalid_argument("native BasinKV sessions require one CUDA Qwen4 sequence with --no-graphs and --no-draft");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
 #ifdef STRATA_GPU_METAL
@@ -5733,6 +5737,60 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     ahead_pos_ = -1;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
 }
+
+#ifdef STRATA_ARV_CUDA
+size_t Engine::packed_session_bytes() {
+    return packed_session_pool()->packed_bytes(int32_t(pos_));
+}
+
+bool Engine::save_packed_session(const std::function<bool(const void*, size_t)>& put) {
+    OnCard here(device_, split_);
+    return packed_session_pool()->save_packed(put, st_);
+}
+
+bool Engine::restore_packed_session(size_t bytes, int32_t pos, const std::function<bool(void*, size_t)>& get) {
+    OnCard here(device_, split_);
+    auto& pool = *packed_session_pool();
+    const auto fp = pool.footprint();
+    const auto& c = pool.config();
+    const size_t h = c.n_head_kv, slots = c.resident_blocks();
+    const size_t host = fp.host_pinned_bytes +
+        size_t(c.resident_tokens()) * h * c.head_dim * sizeof(uint16_t) +
+        h * (slots + c.max_blocks()) * sizeof(int32_t);
+    size_t gpu = fp.gpu_total_bytes;
+    if (!pool.is_using_uva()) {
+        // The extra pool also owns the non-UVA prefill/gather staging buffers.
+        const size_t stage = h * std::max({size_t(c.transfer_cap), size_t(64), std::min(size_t(c.max_blocks()), size_t(256))});
+        gpu += stage * (2 * c.block_size * (c.host_kv_dim() + sizeof(float)) + 2 * sizeof(int32_t));
+    }
+    if (!evaluate_vram_budget(vram_budget_config(), query_vram_snapshot(gpu, /*force=*/true)).can_cover_need)
+        throw KvFull("not enough VRAM beside the configured reserve for a staged BasinKV restore");
+
+    if (host_budget_) {
+        const char* reason = nullptr;
+        if (!host_budget_->acquire(HostUse::scratch, host, &reason))
+            throw KvFull(host_status("rejected", reason, host));
+    } else {
+        const size_t floor = std::max<uint64_t>(host_min_free_bytes_, HostBudget::reserve);
+        const size_t free = ram_available();
+        if (free < floor || host > free - floor)
+            throw KvFull("not enough free host RAM for a staged BasinKV restore");
+#ifdef _WIN32
+        MEMORYSTATUSEX m{};
+        m.dwLength = sizeof(m);
+        if (!GlobalMemoryStatusEx(&m) || m.ullAvailPageFile < HostBudget::reserve ||
+            host > m.ullAvailPageFile - HostBudget::reserve)
+            throw KvFull("not enough host commit for a staged BasinKV restore");
+#endif
+    }
+    struct Release {
+        HostBudget* budget;
+        size_t bytes;
+        ~Release() { if (budget) budget->release(HostUse::scratch, bytes); }
+    } release{host_budget_.get(), host};
+    return pool.restore_packed(bytes, get, st_, pos);
+}
+#endif
 
 void Engine::save_rows(int64_t first, int64_t n, uint8_t* dst) {
     OnCard here(device_, split_);

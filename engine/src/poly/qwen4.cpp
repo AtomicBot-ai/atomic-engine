@@ -1200,7 +1200,8 @@ bool Qwen4::paired_products(const Layer& l, int il, int n, const void* const* sl
 
 #ifdef STRATA_ARV_CUDA
 void Qwen4::init_basin(BasinSequence& seq, const BasinKvConfig& cfg) {
-    if (opt_.batch) require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
+    if (opt_.batch || opt_.basin_packed_sessions)
+        require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
     seq.pool = std::make_unique<BasinKvPool>();
     seq.pool->init(cfg);
 }

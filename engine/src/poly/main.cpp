@@ -1312,7 +1312,8 @@ uint64_t session_binds(const Engine& engine) {
         b.bytes("tail", data + (size - edge), edge);
     }
     b.i64("kv", engine.kv_format());
-    if (engine.basinkv_enabled()) b.str("archive", "qsa-int8-v1");
+    if (engine.basinkv_enabled())
+        b.str("archive", engine.packed_sessions_enabled() ? "basinkv-native-packed-v1" : "qsa-int8-v1");
     b.u64("row", engine.row_bytes());
     b.u64("state", engine.state_bytes());
     return b.digest();
@@ -1350,6 +1351,10 @@ std::string pin_session_named(Session& ss, const std::string& slot_name, bool re
                               strata::core::SessionError& kind) {
     namespace fs = std::filesystem;
     using Restored = Conversations<Engine>::Restored;
+    if (ss.engine.packed_sessions_enabled()) {
+        kind = strata::core::SessionError::invalid;
+        return "native BasinKV sessions support SAVE and RESTORE, not prefix pins";
+    }
     const Clock::time_point t0 = Clock::now();
     const auto no = [&](const std::string& why) {
         ss.kept.unpin_named(slot_name);
@@ -1500,6 +1505,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     using strata::core::SessionError;
     using Restored = Conversations<Engine>::Restored;
     Engine& engine = ss.engine;
+    const bool packed = engine.packed_sessions_enabled();
     const Clock::time_point t0 = Clock::now();
     const auto refuse = [&](SessionError kind, std::string why) {
         for (char& c : why)
@@ -1523,9 +1529,19 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     };
 
     if (save) {
-        const uint64_t body = ss.kept.save_bytes();
-        if (body == 0 || engine.pos() != (int64_t) ss.kept.seq().size())
+        const auto ids = ss.kept.seq();
+        const uint64_t count = ids.size();
+        if (!count || engine.pos() != int64_t(count))
             return refuse(SessionError::invalid, "no complete conversation to save");
+        uint64_t body = ss.kept.save_bytes();
+#ifdef STRATA_ARV_CUDA
+        if (packed) {
+            const size_t archive = engine.packed_session_bytes();
+            if (!archive) return refuse(SessionError::invalid, "native BasinKV archive is not committed");
+            body = sizeof count + count * sizeof(int32_t) + engine.state_bytes() + archive;
+        }
+#endif
+        if (!body) return refuse(SessionError::invalid, "no complete conversation to save");
         total = frame + body;
         const fs::path dir = path.has_parent_path() ? path.parent_path() : fs::path(".");
         const fs::space_info room = fs::space(dir, ec);
@@ -1550,7 +1566,20 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
         std::string why;
         bool ok = out.is_open() && put(kSessionMagic, sizeof kSessionMagic) && put(&binds, 8), no_memory = false;
         try {
-            if (ok && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
+#ifdef STRATA_ARV_CUDA
+            if (ok && packed) {
+                strata::poly::Spill state(engine.state_bytes(), engine.host_budget());
+                if (auto* buf = state.data()) {
+                    engine.save_state(buf);
+                    ok = put(&count, sizeof count) && put(ids.data(), count * sizeof(int32_t)) &&
+                         put(buf, state.bytes()) && engine.save_packed_session(put) && done + sizeof(uint64_t) == total;
+                } else {
+                    ok = false;
+                    no_memory = true;
+                }
+            }
+#endif
+            if (ok && !packed && !ss.kept.save(kSessionPiece, put)) ok = false, no_memory = out.good();
         } catch (const std::exception& e) {
             ok = false;
             why = e.what();
@@ -1572,14 +1601,14 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
         }
         done = total;
         moved();
-        std::fprintf(stderr, "strata-poly: session saved: %zu tokens, %llu MiB in %.0f ms\n", ss.kept.seq().size(),
+        std::fprintf(stderr, "strata-poly: session saved: %zu tokens, %llu MiB in %.0f ms\n", ids.size(),
                      (unsigned long long) (total >> 20), ms_since(t0));
-        std::printf("SAVED %zu %llu %.1f\n", ss.kept.seq().size(), (unsigned long long) total, ms_since(t0));
+        std::printf("SAVED %zu %llu %.1f\n", ids.size(), (unsigned long long) total, ms_since(t0));
         std::fflush(stdout);
         return true;
     }
 
-    ss.maybe_shrink_host_ram(true);
+    if (!packed) ss.maybe_shrink_host_ram(true);
     total = fs::file_size(path, ec);
     if (ec) return refuse(SessionError::io, "the file cannot be read: " + ec.message());
     std::ifstream in(path, std::ios::binary);
@@ -1596,6 +1625,57 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     if (const std::string why = session_starts(total, binds, get); !why.empty())
         return refuse(SessionError::invalid, why);
     Restored r = Restored::other;
+#ifdef STRATA_ARV_CUDA
+    if (packed) {
+        try {
+            uint64_t count = 0;
+            if (!get(&count, sizeof count) || !count || count > uint64_t(engine.max_context()))
+                return refuse(SessionError::invalid, "native session has an invalid token count");
+            const uint64_t prefix = frame + sizeof count + count * sizeof(int32_t) + engine.state_bytes();
+            if (total <= prefix || total - prefix > SIZE_MAX)
+                return refuse(SessionError::invalid, "native session has no complete archive");
+            std::vector<int32_t> ids(count);
+            strata::poly::Spill state(engine.state_bytes(), engine.host_budget());
+            auto* buf = state.data();
+            if (!buf) return refuse(SessionError::memory, "no memory for the recurrent state");
+            if (!get(ids.data(), ids.size() * sizeof(int32_t)) ||
+                std::any_of(ids.begin(), ids.end(), [&](int32_t t) { return t < 0 || t >= engine.n_vocab(); }) ||
+                !get(buf, state.bytes()))
+                return refuse(SessionError::invalid, "damaged native session tokens or recurrent state");
+
+            size_t remaining = size_t(total - prefix);
+            // Validate the outer hash as the inner codec receives its last bytes,
+            // before it is allowed to replace the live pool.
+            const auto checked = [&](void* dst, size_t n) {
+                if (n > remaining || !get(dst, n)) return false;
+                remaining -= n;
+                if (remaining) return true;
+                in.read((char*) &want, sizeof want);
+                return in.gcount() == sizeof want && want == hash.digest();
+            };
+            const bool valid = engine.restore_packed_session(remaining, int32_t(count), checked);
+            if (!valid)
+                return refuse(SessionError::invalid, "damaged or incompatible native BasinKV archive");
+            try {
+                engine.load_state(buf, int64_t(count));
+                ss.kept.adopt(std::move(ids));
+            } catch (const std::exception& e) {
+                // A device failure after publishing the archive cannot safely continue a request.
+                std::fprintf(stderr, "strata-poly: native session commit: %s\n", e.what());
+                std::printf("FATAL native session state could not be committed\n");
+                std::fflush(stdout);
+                return false;
+            }
+            r = Restored::ok;
+        } catch (const strata::poly::KvFull& e) {
+            return refuse(SessionError::memory, e.what());
+        } catch (const std::bad_alloc&) {
+            return refuse(SessionError::memory, "no memory for a staged native session restore");
+        } catch (const std::exception& e) {
+            return refuse(SessionError::io, e.what());
+        }
+    } else
+#endif
     try {
         r = ss.kept.restore(total - frame, engine.max_context(), kSessionPiece, get);
         if (r == Restored::ok) {
@@ -2013,6 +2093,10 @@ int serve(Session& ss) {
                 std::printf("SERR %s 0 %s\n", strata::core::session_error_name(kind), why.c_str());
                 std::fflush(stdout);
             };
+            if (engine.packed_sessions_enabled()) {
+                refuse(strata::core::SessionError::invalid, "native BasinKV sessions support SAVE and RESTORE, not prefix pins");
+                continue;
+            }
             if (writing()) {
                 refuse(strata::core::SessionError::invalid, "PIN_CUR requires all --batch slots to be idle");
                 continue;
@@ -2653,6 +2737,7 @@ void usage() {
                  "  --basinkv-resident N   hot rows (2048), --basinkv-cap N cold blocks per head (8)\n"
                  "  --basinkv-index MODE   qsa (default), quest, or sphere\n"
                  "                        qsa uses learned selection (CUDA UVA INT8, independent of Quest cap)\n"
+                 "                        quest/sphere serve one sequence with --no-graphs --no-draft and packed SAVE/RESTORE\n"
                  "  --basinkv-kv-quant FORMAT int8 or wht_int4\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"
@@ -3089,10 +3174,14 @@ int main(int argc, char** argv) {
                             (want_serve || !ids.empty()) && images.empty() && !o.kv_resident && !o.batch && !o.dump &&
                             o.layer_split.empty() && o.draft_model.empty();
     if ((basin_options && !o.basinkv) ||
-        (o.basinkv && ((want_serve && o.basin_index != "qsa") || check || (!want_serve && ids.empty()) ||
-                       !images.empty() || o.kv_resident ||
+        (o.basinkv && (check || (!want_serve && ids.empty()) || !images.empty() || o.kv_resident ||
                        o.basin_cap < 1 || o.basin_cap > 64))) {
-        std::fprintf(stderr, "BasinKV needs text, cap 1..64, no KV ring, and QSA for --serve\n");
+        std::fprintf(stderr, "BasinKV needs text, cap 1..64 and no KV ring\n");
+        return 2;
+    }
+    o.basin_packed_sessions = want_serve && o.basinkv && o.basin_index != "qsa";
+    if (o.basin_packed_sessions && (!pinned.empty() || !pin_dir.empty())) {
+        std::fprintf(stderr, "native BasinKV sessions support SAVE and RESTORE, not prefix pins\n");
         return 2;
     }
     if (!o.kv_grow && o.kv_resident > 0) {
@@ -3172,6 +3261,10 @@ int main(int argc, char** argv) {
                 return 2;
             }
             if (!want_serve) cache.o.checkpoints = 0;
+            if (engine.packed_sessions_enabled()) {
+                cache.o.checkpoints = cache.o.park_slots = 0;
+                cache.o.park_mib = 0;
+            }
         }
         std::fprintf(stderr, "strata-poly: loaded in %.1f s; %d of %d routed experts in VRAM (%.1f GiB), %d CPU threads\n",
                      ms_since(t0) / 1000.0, engine.cached_experts(), engine.total_experts(), engine.cached_gib(),

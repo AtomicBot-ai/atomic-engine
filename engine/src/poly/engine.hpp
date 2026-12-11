@@ -45,6 +45,7 @@ struct MetaValue;
 namespace strata::poly {
 
 class Shards;
+class BasinKvPool;
 struct Likeliest;
 
 /// The attention caches could not grow to the rows asked for (balanced Metal: not memory enough beside the experts).
@@ -126,6 +127,7 @@ struct Options {
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
     bool basinkv = false;
+    bool basin_packed_sessions = false;  ///< explicit native BasinKV serving, without implicit parking
     int basin_resident = 2048, basin_cap = 8;
     std::string basin_index = "quest", basin_quant = "int8";
     int kv_resident = 0;          ///< attention-cache cells kept resident in VRAM (--kv-resident N); 0 = all of them (default)
@@ -292,6 +294,12 @@ public:
     static std::unique_ptr<Engine> open(const Options& o);
     static std::unique_ptr<Engine> open(const Options& o, bool auto_basin);
     bool basinkv_enabled() const { return opt_.basinkv; }
+    bool packed_sessions_enabled() const { return opt_.basin_packed_sessions; }
+#ifdef STRATA_ARV_CUDA
+    size_t packed_session_bytes();
+    bool save_packed_session(const std::function<bool(const void*, size_t)>& put);
+    bool restore_packed_session(size_t bytes, int32_t pos, const std::function<bool(void*, size_t)>& get);
+#endif
     void load(const Options& o);
 
     int n_vocab() const { return n_vocab_; }
@@ -613,6 +621,9 @@ protected:
     virtual void reset_archive() {}
     /// Copy architecture-owned cache state not registered with kv_alloc() or seq_alloc().
     virtual void copy_sequence_cache(int, int, int64_t) {}
+#ifdef STRATA_ARV_CUDA
+    virtual BasinKvPool* packed_session_pool() { return nullptr; }
+#endif
     virtual void finish_placement() {}
     virtual void begin_eval();
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).

@@ -235,6 +235,13 @@ void BasinKvPool::export_rows_f16(int32_t, int32_t, int32_t, uint16_t*, uint16_t
 void BasinKvPool::import_rows_f16(int32_t, const uint16_t*, const uint16_t*, int32_t, int32_t, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
+size_t BasinKvPool::packed_bytes(int32_t) const { return 0; }
+bool BasinKvPool::save_packed(const PackedWrite&, void*) {
+    throw std::runtime_error("BasinKV native snapshots are not supported on this backend");
+}
+bool BasinKvPool::restore_packed(size_t, const PackedRead&, void*, int32_t) {
+    throw std::runtime_error("BasinKV native snapshots are not supported on this backend");
+}
 void BasinKvPool::copy_from(BasinKvPool&, void*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
