@@ -3647,13 +3647,32 @@ bool Engine::mind_vram() {
     return changed;
 }
 
-bool Engine::mind_card_vram() {
+bool Engine::mind_card_vram(bool during_eval) {
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced) return metal_mind_memory();
 #endif
     if (!exp_ || reserve_mib_ <= 0) return false;
     // As shrink_cache(): a frozen answer's cache is the one its first token saw.
     if (freeze_experts_) return false;
+    bool shrink_only = false;
+#ifdef STRATA_ARV_CUDA
+    if (during_eval && opt_.adaptive_vram) {
+        static const bool boundary_grow = [] {
+            const char* v = std::getenv("STRATA_POLY_VRAM_BOUNDARY_GROW");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        shrink_only = boundary_grow;
+    }
+#else
+    (void) during_eval;
+#endif
+    // Adaptive BasinKV has one sequence and a fixed KV step. No new batch slot can
+    // raise it between polls. cover() still forces a fresh check for every mapping.
+    if (shrink_only) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        if (!vram_limiter_.should_poll(std::chrono::duration_cast<std::chrono::milliseconds>(now).count(), 0))
+            return false;
+    }
     OnCard here(device_, split_);
     if (!vmm_) {   // a cache in one allocation is filled again
         size_t free_b = 0, total_b = 0;
@@ -3674,7 +3693,7 @@ bool Engine::mind_card_vram() {
         resize_card_cache(opt_.vram_reserve_mib);
         return true;
     }
-    const bool first_call = (minds_++ == 0);
+    const bool first_call = !shrink_only && (minds_++ == 0);
     const VramBudgetConfig cfg = vram_budget_config();
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -3682,7 +3701,10 @@ bool Engine::mind_card_vram() {
     if (!vram_limiter_.should_poll(now_ms, cur_kv_step, first_call)) return false;
 
     const VramBudgetSnapshot snap = query_vram_snapshot(0, /*force=*/true);
-    const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+    const VramPressureDecision dec = evaluate_vram_budget(cfg, snap, !shrink_only);
+    if (shrink_only && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+        std::fprintf(stderr, "Adaptive VRAM: eval poll free=%llu shrink=%llu bytes\n",
+                     (unsigned long long) snap.cuda_free_bytes, (unsigned long long) dec.shrink_target_bytes);
     if (dec.action == VramPressureAction::ShrinkAndFree) {
         const size_t target = (size_t) dec.shrink_target_bytes;
         size_t released = 0;
@@ -10224,7 +10246,7 @@ void Engine::begin_eval() {
 void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
-    if (!block_pass_) mind_card_vram();
+    if (!block_pass_) mind_card_vram(/*during_eval=*/true);
     if (n >= kStageRows) take_prompt();
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");

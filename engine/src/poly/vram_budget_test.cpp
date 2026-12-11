@@ -1,6 +1,7 @@
 #include "strata/poly/vram_budget.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -195,6 +196,27 @@ void test_hysteresis_hold_and_grow() {
     CHECK(grow.grow_budget_bytes == 112 * MiB);
 }
 
+void test_boundary_growth() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = GiB;
+    cfg.grow_reserve_bytes = 2 * GiB;
+    cfg.wddm_active = true;
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 3 * GiB;
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = 7 * GiB;
+    snap.dxgi_usage_bytes = 4 * GiB;
+    CHECK(evaluate_vram_budget(cfg, snap).action == VramPressureAction::GrowCache);
+    auto dec = evaluate_vram_budget(cfg, snap, false);
+    CHECK(dec.action == VramPressureAction::Hold && dec.grow_budget_bytes == 0 && dec.can_cover_need);
+    snap.dxgi_usage_bytes = 6 * GiB + 64 * MiB;
+    dec = evaluate_vram_budget(cfg, snap, false);
+    CHECK(dec.action == VramPressureAction::ShrinkAndFree && dec.shrink_target_bytes == 64 * MiB);
+    snap.cuda_free_bytes = 768 * MiB;
+    dec = evaluate_vram_budget(cfg, snap, false);
+    CHECK(!dec.can_cover_need && dec.shrink_target_bytes == 256 * MiB);
+}
+
 void test_rate_limiter() {
     VramBudgetRateLimiter lim(120);
     CHECK(lim.should_poll(0, 64 * MiB, false));
@@ -280,7 +302,14 @@ void test_separate_grow_reserve_honored_over_shrink_cap() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--boundary-growth") == 0) {
+        test_boundary_growth();
+        test_rate_limiter();
+        return failed ? 1 : 0;
+    }
+    if (argc != 1) return 2;
+    test_boundary_growth();
     test_adaptive_prompt_loan();
     test_wddm_floor_and_reserve();
     test_dual_dxgi_and_cuda_constraints_with_vpool();

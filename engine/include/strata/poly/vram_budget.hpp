@@ -96,7 +96,8 @@ inline bool can_cover_vram_at_hard_floor(const VramBudgetSnapshot& snap, uint64_
     return snap.cuda_free_bytes >= vram_saturating_add(cuda_need, std::min(floor, 64 * MiB));
 }
 
-inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, const VramBudgetSnapshot& snap) {
+inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, const VramBudgetSnapshot& snap,
+                                                 bool allow_grow = true) {
     VramPressureDecision d{};
     const uint64_t base_margin =
         cfg.wddm_active ? std::max(cfg.reserve_bytes, cfg.wddm_floor_bytes) : cfg.reserve_bytes;
@@ -127,6 +128,10 @@ inline VramPressureDecision evaluate_vram_budget(const VramBudgetConfig& cfg, co
     }
 
     d.can_cover_need = true;
+    if (!allow_grow) {
+        d.action = VramPressureAction::Hold;
+        return d;
+    }
     const uint64_t slack = vram_saturating_mul(2, snap.kv_step_bytes);
     const uint64_t keep_with_slack = vram_saturating_add(grow_margin, slack);
 

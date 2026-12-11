@@ -32,6 +32,12 @@ keeps that policy when borrowing is unavailable, including with native KV,
 fixed placement, `--vram-pool`, layer splitting or parallel batches.
 Explicit `--adaptive-vram` requires support and reports an error otherwise.
 
+Set `STRATA_POLY_VRAM_BOUNDARY_GROW=1` before starting the CUDA worker to limit
+ordinary expert cache growth to request boundaries with adaptive VRAM. During
+generation the worker can still evict experts under pressure. The 120 ms polling
+interval, checks before mapping memory and prompt buffer loans stay in effect.
+The option is off by default.
+
 With `--vram-reserve-mib 2048`, ordinary cache growth still targets
 2048 MiB free. The engine can keep experts down to 1024 MiB free and
 reuse released prompt buffers within that limit. The eviction threshold

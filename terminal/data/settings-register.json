@@ -36139,6 +36139,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_VRAM_BOUNDARY_GROW",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3661,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Set to 1 to defer discretionary CUDA expert cache growth until request boundaries with adaptive VRAM. Pressure checks and prompt loans remain active.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_WARMUP",
    "backends": [
     "hip"
