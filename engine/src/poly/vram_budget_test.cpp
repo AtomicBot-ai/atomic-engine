@@ -206,12 +206,6 @@ void test_rate_limiter() {
     CHECK(lim.should_poll(220, 64 * MiB, false));    // elapsed == 120 ms
     CHECK(lim.should_poll(150, 96 * MiB, false));    // kv_step grew (new batch sequence joined)
     CHECK(lim.should_poll(150, 64 * MiB, true));     // forced poll
-    CHECK(!lim.should_poll_generation(150));
-    CHECK(!lim.should_poll_generation(599));
-    CHECK(lim.should_poll_generation(600));
-    CHECK(lim.should_poll_generation(99));   // monotonic clock source reset
-    lim.reset();
-    CHECK(lim.should_poll_generation(100));
 }
 
 void test_kv_step_and_overflow_safety() {

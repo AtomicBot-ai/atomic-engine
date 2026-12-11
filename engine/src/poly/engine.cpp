@@ -2499,7 +2499,6 @@ void Engine::shrink_cache(size_t bytes) {
     };
     std::vector<Held> past;
     std::vector<std::vector<Held>> low((size_t) n_trade_);   // the cached ones before the cut, by slot size
-    size_t live_end = 0;
     for (int il = 0; il < (int) layers_.size(); ++il) {
         const Layer& L = layers_[(size_t) il];
         if (L.trade < 0) continue;
@@ -2507,12 +2506,8 @@ void Engine::shrink_cache(size_t bytes) {
             const uint8_t* s = L.slot[(size_t) e];
             if (!s) continue;
             const size_t slot_end = (size_t) (s - exp_) + L.slot_bytes;
-            if (slot_end > end) {
-                past.push_back(held(il, e));
-            } else {
-                low[(size_t) L.trade].push_back(held(il, e));
-                live_end = std::max(live_end, slot_end);
-            }
+            if (slot_end > end) past.push_back(held(il, e));
+            else low[(size_t) L.trade].push_back(held(il, e));
         }
     }
     std::sort(past.begin(), past.end(), more);
@@ -2539,7 +2534,7 @@ void Engine::shrink_cache(size_t bytes) {
     ck(cudaStreamSynchronize(cs(st_)), "the expert cache");
     vmm_unmap(arena_, cut);
     if (cut > kTail) zero_vram(exp_ + end, kTail);
-    exp_at_ = live_end;   // replacement experts can only move into slots already below the cut
+    exp_at_ = std::min(exp_at_, end);
     staged_il_ = -1;
     ring_il_ = -1;
 }
@@ -3582,29 +3577,21 @@ void Engine::resize_card_cache(int mib) {
 // whole it went down with every program that held VRAM a moment, and never came back up.
 bool Engine::mind_vram() {
     bool changed = false;
-    for (Engine* e = this; e; e = e->next_.get()) changed = e->mind_card_vram(true) || changed;
+    for (Engine* e = this; e; e = e->next_.get()) changed = e->mind_card_vram() || changed;
     return changed;
 }
 
-bool Engine::mind_card_vram(bool allow_grow) {
+bool Engine::mind_card_vram() {
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced) return metal_mind_memory();
 #endif
     if (!exp_ || reserve_mib_ <= 0) return false;
     // As shrink_cache(): a frozen answer's cache is the one its first token saw.
     if (freeze_experts_) return false;
-    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (!allow_grow) {
-        // Transient prompt mappings have their own budget checks. Don't resize the experts around them.
-        if (prompt_lends_ && (!prompt_lent_ || (work_map_.base && !work_lent_))) return false;
-        if (!vram_limiter_.should_poll_generation(now_ms)) return false;
-    }
     OnCard here(device_, split_);
     if (!vmm_) {   // a cache in one allocation is filled again
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
-        vram_limiter_.record_poll(now_ms, 0, {});
         const int64_t free = (int64_t) (free_b >> 20);   // this card's
         bool pressure = free < reserve_mib_ / 4;
 #ifdef _WIN32
@@ -3621,8 +3608,10 @@ bool Engine::mind_card_vram(bool allow_grow) {
         resize_card_cache(opt_.vram_reserve_mib);
         return true;
     }
-    const bool first_call = allow_grow && (minds_++ == 0);
+    const bool first_call = (minds_++ == 0);
     const VramBudgetConfig cfg = vram_budget_config();
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     const size_t cur_kv_step = kv_step_bytes();
     if (!vram_limiter_.should_poll(now_ms, cur_kv_step, first_call)) return false;
 
@@ -3658,7 +3647,7 @@ bool Engine::mind_card_vram(bool allow_grow) {
         }
         return true;
     }
-    if (first_call || !allow_grow) return false;   // don't refill during decode or before the first request
+    if (first_call) return false;   // nothing is recorded before the first request
     if (dec.action == VramPressureAction::GrowCache) {
         if (pool_on_) {
             if (vpool_bytes() < (size_t) dec.grow_budget_bytes && pool_bytes_total() < pool_cap_bytes_) {
@@ -9919,7 +9908,6 @@ void Engine::begin_eval() {
 void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
-    if (!block_pass_) mind_card_vram(false);
     if (n >= kStageRows) take_prompt();
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
@@ -10339,7 +10327,6 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     OnCard here(device_, split_);
     end_read();
-    mind_card_vram(false);
     // Validate sequence IDs, context bounds, and aggregate multi-seq KV headroom before mutating any state.
     for (int i = 0; i < n; ++i) {
         if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))

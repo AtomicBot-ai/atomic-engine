@@ -11,7 +11,6 @@ namespace strata::poly {
 inline constexpr uint64_t kDefaultWddmVramFloorBytes = uint64_t(1) << 30;      // 1 GiB WDDM safety floor
 inline constexpr uint64_t kDefaultArenaHysteresisBytes = uint64_t(64) << 20;  // 64 MiB hysteresis band
 inline constexpr int64_t kDefaultVramPollIntervalMs = 120;                    // rate-limit DXGI/CUDA polls
-inline constexpr int64_t kGenerationVramPollIntervalMs = 500;
 
 inline uint64_t vram_saturating_add(uint64_t a, uint64_t b) {
     return std::numeric_limits<uint64_t>::max() - a < b ? std::numeric_limits<uint64_t>::max() : a + b;
@@ -163,11 +162,6 @@ public:
         if (cur_kv_step_bytes > last_kv_step_bytes_) return true;
         if (now_ms < last_poll_ms_) return true;
         return (now_ms - last_poll_ms_) >= poll_interval_ms_;
-    }
-
-    bool should_poll_generation(int64_t now_ms) const {
-        return last_poll_ms_ < 0 || now_ms < last_poll_ms_ ||
-            now_ms - last_poll_ms_ >= kGenerationVramPollIntervalMs;
     }
 
     void record_poll(int64_t now_ms, size_t cur_kv_step_bytes, const VramBudgetSnapshot& snap) {
