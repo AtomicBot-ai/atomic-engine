@@ -116,8 +116,12 @@ Qwen4::~Qwen4() {
     if (basin_ && basin_calls_) {
         try {
             uint64_t admitted = 0;
-            for (int i = 0; i < basin_->config().n_layers; ++i)
-                admitted += basin_->read_admitted_count(i, st_);
+            const auto count = [&](BasinSequence& seq) {
+                for (int i = 0; i < seq.pool->config().n_layers; ++i)
+                    admitted += seq.pool->read_admitted_count(i, st_);
+            };
+            count(primary_basin_);
+            for (auto& seq : batch_basins_) count(seq);
             std::fprintf(stderr, "ARV BasinKV attention calls=%zu admitted_blocks=%llu (includes priming)\n",
                          basin_calls_, static_cast<unsigned long long>(admitted));
         } catch (const std::exception& e) {
@@ -130,10 +134,15 @@ Qwen4::~Qwen4() {
 }
 
 void Qwen4::load_geometry() {
-    if (opt_.batch || !opt_.layer_split.empty() || !opt_.draft_model.empty())
-        throw std::runtime_error("Qwen4 supports one sequence, one GPU and the embedded draft only");
+    if (!opt_.layer_split.empty() || !opt_.draft_model.empty())
+        throw std::runtime_error("Qwen4 supports one GPU and the embedded draft only");
+    if (opt_.batch && (!opt_.basinkv || opt_.basin_index != "qsa" || opt_.basin_quant != "int8" ||
+                       opt_.graphs || opt_.draft || opt_.batch_mtp || opt_.qwen4_mtp ||
+                       !opt_.qwen4_dflash.empty() || opt_.qwen4_probe || opt_.dump))
+        throw std::runtime_error("Qwen4 --batch needs BasinKV QSA INT8 with --no-graphs and --no-draft (no draft or diagnostic modes)");
     if (const char* path = std::getenv("STRATA_POLY_QWEN4_TAPS"); path && *path) {
         if (opt_.qwen4_mtp) throw std::invalid_argument("DFlash2 tap capture excludes MTP");
+        if (opt_.batch) throw std::invalid_argument("Qwen4 --batch excludes DFlash2 taps");
         taps_ = std::make_unique<Qwen4Taps>(path);
         opt_.graphs = false; // Host capture must run on each pass.
         std::fprintf(stderr, "Qwen4 DFlash2 diagnostic taps active, graphs disabled, limit 256 rows\n");
@@ -159,7 +168,9 @@ void Qwen4::load_geometry() {
     const char* device = std::getenv("STRATA_BASINKV_DEVICE");
     const bool use_device = opt_.qwen4_mtp || (!opt_.qwen4_dflash.empty() && opt_.basin_index == "qsa") ||
                             (opt_.cli_kernel_defaults && device_qsa_default(opt_));
-    basin_device_ = opt_.basinkv && (device ? !std::strcmp(device, "1") : use_device);
+    if (opt_.batch && device && !std::strcmp(device, "1"))
+        throw std::invalid_argument("Qwen4 --batch requires eager host QSA");
+    basin_device_ = !opt_.batch && opt_.basinkv && (device ? !std::strcmp(device, "1") : use_device);
     if (basin_device_ && opt_.basin_index != "qsa")
         throw std::invalid_argument("STRATA_BASINKV_DEVICE requires QSA");
     if (opt_.basinkv && opt_.qwen4_mtp && !basin_device_)
@@ -1158,10 +1169,54 @@ bool Qwen4::paired_products(const Layer& l, int il, int n, const void* const* sl
 }
 #endif
 
+#ifdef STRATA_ARV_CUDA
+void Qwen4::init_basin(BasinSequence& seq, const BasinKvConfig& cfg) {
+    if (opt_.batch) require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
+    seq.pool = std::make_unique<BasinKvPool>();
+    seq.pool->init(cfg);
+}
+
+void Qwen4::bind_basin(BasinSequence& seq) {
+    basin_ = seq.pool.get();
+    for (int il = 0; il < n_layer_; ++il)
+        if (!blocks_[il].gdn) index_[il].rows = seq.index_rows[il];
+}
+
+void Qwen4::copy_sequence_cache(int from, int to, int64_t pos) {
+    auto& src = basin_sequence(from);
+    auto& dst = basin_sequence(to);
+    dst.pool->copy_from(*src.pool, st_);
+    // The index owns four raw keys and one summary per completed four-token group.
+    const size_t rows = std::min<int64_t>(pos, 4) + pos / 4;
+    if (!rows) return;
+    for (int il = 0; il < n_layer_; ++il)
+        if (!blocks_[il].gdn)
+            ck(cudaMemcpyAsync(dst.index_rows[il], src.index_rows[il], rows * 128 * sizeof(float),
+                               cudaMemcpyDeviceToDevice, cs(st_)), "copy QSA index");
+}
+#endif
+
 void Qwen4::alloc_caches() {
     if (draft_ && basin_device_)
         std::fprintf(stderr, "Qwen4 MTP proposal vocabulary=%d verifier=%d\n", Engine::draft_rows(), n_vocab_);
     Qwen35::alloc_caches();
+#ifdef STRATA_ARV_CUDA
+    // Only the archive and learned index belong to the sequence. Staging and
+    // attention scratch stay shared, in stream order, across the step's rows.
+    if (opt_.batch && basin_) {
+        auto& seq = basin_sequence(bound());
+        if (!seq.pool) {
+            init_basin(seq, primary_basin_.pool->config());
+            if (!seq.pool->is_using_uva()) throw std::runtime_error("BasinKV QSA requires UVA");
+            seq.index_rows.resize(index_.size());
+            const size_t bytes = (4 + size_t(opt_.max_context) / 4) * 128 * sizeof(float);
+            for (int il = 0; il < n_layer_; ++il)
+                if (!blocks_[il].gdn) seq.index_rows[il] = static_cast<float*>(dmalloc(bytes, "BasinKV QSA index"));
+        }
+        bind_basin(seq);
+        return;
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     history_ = static_cast<float*>(hmalloc((2 + std::max(2, opt_.window) * (E + 2)) * sizeof(float), "Qwen4 history and PLE window"));
     // One cell per page maps Strata's reader directly onto Poly's [cell,head,dim]
@@ -1227,9 +1282,10 @@ void Qwen4::alloc_caches() {
         }
         cfg.index_mode = basinkv_parse_index_mode(qsa ? "quest" : opt_.basin_index);
         cfg.host_quant = basinkv_parse_host_quant(opt_.basin_quant);
-        basin_ = std::make_unique<BasinKvPool>();
+        batch_basins_.resize(opt_.batch);
         cfg.fit_int8_scale = qsa;
-        basin_->init(cfg);
+        init_basin(primary_basin_, cfg);
+        basin_ = primary_basin_.pool.get();
         basin_stage_rows_ = qsa ? opt_.max_context : std::min(opt_.max_context, std::max(4096, rows_));
         const size_t bytes = size_t(basin_stage_rows_) * n_kv_ * head_dim_ * sizeof(uint16_t);
         basin_stage_k_ = static_cast<uint16_t*>(dmalloc(bytes, "BasinKV prefill K"));
@@ -1239,6 +1295,7 @@ void Qwen4::alloc_caches() {
                      opt_.basin_quant.c_str(), int(basin_->is_using_uva()));
         const char* defer = std::getenv("STRATA_BASINKV_DEFER");
         if (defer && std::strcmp(defer, "0")) {
+            if (opt_.batch) throw std::invalid_argument("Qwen4 --batch excludes deferred compression");
             if (!qsa || std::strcmp(defer, "1"))
                 throw std::invalid_argument("STRATA_BASINKV_DEFER=1 requires BasinKV QSA");
             // The first output_rows converts the archive and frees host pages.
@@ -1253,7 +1310,7 @@ void Qwen4::alloc_caches() {
             throw std::runtime_error("BasinKV QSA requires UVA and INT8");
         if (horizon_enabled() && !basin_->deferred() && !basin_->collecting()) {
             // Share one union across the 64-row attention tiles.
-            if (const char* value = std::getenv("STRATA_BASINKV_PREFILL_PREFIX_ROWS")) {
+            if (const char* value = opt_.batch ? nullptr : std::getenv("STRATA_BASINKV_PREFILL_PREFIX_ROWS")) {
                 char* end = nullptr;
                 const long rows = std::strtol(value, &end, 10);
                 if (end == value || *end || rows < 0 || rows > 2147483647L)
@@ -1270,12 +1327,14 @@ void Qwen4::alloc_caches() {
         if (opt_.qwen4_tree || (!opt_.qwen4_dflash.empty() && shared && !std::strcmp(shared, "1")))
             tree_owner_ = static_cast<int*>(dmalloc(((opt_.max_context + 3) / 4) * sizeof(int), "tree QSA owners"));
         const size_t bytes_per_index = (4 + size_t(opt_.max_context) / 4) * 128 * sizeof(float);
+        if (opt_.batch) primary_basin_.index_rows.resize(index_.size());
         for (size_t il = 0; il < index_.size(); ++il)
             if (il < size_t(n_layer_) && !blocks_[il].gdn) {
                 if (opt_.qwen4_tree)
                     index_[il].branches = static_cast<float*>(dmalloc(
                         (8 * (128 + 2 * n_kv_ * head_dim_)) * sizeof(float), "tree QSA paths"));
                 index_[il].rows = static_cast<float*>(dmalloc(bytes_per_index, "BasinKV QSA index"));
+                if (opt_.batch) primary_basin_.index_rows[il] = index_[il].rows;
                 if (df_open_groups_)
                     index_[il].rollback = static_cast<float*>(dmalloc(
                         (4 + opt_.window) * 128 * sizeof(float), "DFlash2 QSA rollback"));
@@ -1300,7 +1359,7 @@ void Qwen4::alloc_caches() {
 
 #ifdef STRATA_ARV_CUDA
 void Qwen4::finish_placement() {
-    if (!prefill_rows_ || std::getenv("STRATA_BASINKV_PREFILL_PREFIX_ROWS")) return;
+    if (opt_.batch || !prefill_rows_ || std::getenv("STRATA_BASINKV_PREFILL_PREFIX_ROWS")) return;
     const auto& c = basin_->config();
     const size_t per = size_t(c.n_layers) * c.n_head_kv * 2 * (c.head_dim + sizeof(float));
     const size_t free = size_t(std::max<int64_t>(0, vram_free_mib() - reserve_mib_)) << 20;

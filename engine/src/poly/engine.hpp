@@ -370,7 +370,7 @@ public:
         const int32_t* tokens;
         int n;
     };
-    bool co_reads() const { return !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
+    bool co_reads() const { return !opt_.basinkv && !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
@@ -611,6 +611,8 @@ protected:
     virtual void reset_call() {}
     virtual void begin_decode() {}
     virtual void reset_archive() {}
+    /// Copy architecture-owned cache state not registered with kv_alloc() or seq_alloc().
+    virtual void copy_sequence_cache(int, int, int64_t) {}
     virtual void finish_placement() {}
     virtual void begin_eval();
     /// A layer from its input to its router's copy (a layer without routed experts: to its end).

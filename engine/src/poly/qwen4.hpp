@@ -48,6 +48,7 @@ class Qwen4 final : public Qwen35 {
     void begin_pass() override;
     void load_layer(int) override;
     void alloc_caches() override;
+    bool batch_heads() const override { return !opt_.batch; }
 #if defined(STRATA_GPU_METAL)
     bool route_card(int, int, int32_t*, float*) override;
     bool trace_draft_ = false, traced_join_[2] = {};
@@ -79,11 +80,21 @@ class Qwen4 final : public Qwen35 {
     void begin_request() override;
     void begin_decode() override { basin_decode_ = basin_device_; }
     void reset_archive() override;
+    void copy_sequence_cache(int from, int to, int64_t pos) override;
     void finish_placement() override;
     size_t extra_bytes() const override;
     void load_extra(const uint8_t*, int64_t) override;
     void archive_rows(int64_t from, int64_t count, int64_t first, int64_t n, uint8_t* out, const uint8_t* in);
-    std::unique_ptr<BasinKvPool> basin_;
+    struct BasinSequence {
+        std::unique_ptr<BasinKvPool> pool;
+        std::vector<float*> index_rows;
+    };
+    void init_basin(BasinSequence&, const BasinKvConfig&);
+    void bind_basin(BasinSequence&);
+    BasinSequence primary_basin_;
+    std::vector<BasinSequence> batch_basins_;
+    BasinSequence& basin_sequence(int seq) { return seq ? batch_basins_[seq - 1] : primary_basin_; }
+    BasinKvPool* basin_ = nullptr;
     std::vector<int> basin_layers_;
     uint16_t *basin_stage_k_ = nullptr, *basin_stage_v_ = nullptr;
     int basin_stage_rows_ = 0;

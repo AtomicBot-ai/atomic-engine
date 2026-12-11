@@ -2323,6 +2323,7 @@ void Engine::copy_seq(int from, int to) {
         const std::vector<Image> images = images_;
         hold(to);
         if (pos > 0) cover(pos);
+        copy_sequence_cache(from, to, pos);
         for (size_t i = 0; i < bufs_.size(); ++i) {
             const Buf& b = src[i];
             const size_t bytes = b.per ? (size_t) ((pos + b.per - 1) / b.per) * b.bytes : b.bytes;
@@ -2742,9 +2743,9 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
 #ifndef STRATA_ARV_CUDA
         throw std::runtime_error("--basinkv requires the CUDA research executable");
 #else
-        if (name != "qwen4exp" || (o.graphs && o.basin_index != "qsa") || (o.draft && o.basin_index != "qsa") || o.batch || o.kv_resident ||
-            (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
-            throw std::runtime_error("--basinkv needs single-sequence Qwen4, default KV and either --no-draft or QSA");
+        if (name != "qwen4exp" || (o.graphs && o.basin_index != "qsa") || (o.draft && o.basin_index != "qsa") ||
+            o.kv_resident || (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
+            throw std::runtime_error("--basinkv needs Qwen4, default KV and either --no-draft or QSA");
 #endif
     }
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
