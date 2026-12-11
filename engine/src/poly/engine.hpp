@@ -270,7 +270,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA7000001;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000002;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1535,6 +1535,7 @@ protected:
     void** d_zslots_ = nullptr;                   ///< d_slots_ with zero_slot_ for every expert outside VRAM
     uint8_t* zero_slot_ = nullptr;                ///< an expert of zeros: a miss's products are 0 on the card
     void* ev_bell_ = nullptr;
+    bool bell_pending_ = false;                   ///< a launched ring can still be waiting for CPU work
     bool bell_ = false;                           ///< this call rings (run())
     bool bell_defer_ = false;                     ///< this call uses deferred doorbell slots (dslot[0..1], ack_def)
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
@@ -1544,6 +1545,7 @@ protected:
     // routed on the card at all; the second: whether layer L is (moe_card() would find its kernels).
     bool picks_like_alone() const;
     bool picks_like_alone(const Layer& L) const;
+    void sync_st(const char* what);
     void bell_serve();
     bool bell_job(uint32_t seq);
     void bell_job_defer(uint32_t seq);
