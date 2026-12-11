@@ -340,10 +340,35 @@ except ImportError:
     _FAST_STREAM_MOD = None
 
 
+_RAW_SSE_BATCH = object()
+
+
+class _EngineLines(queue.Queue):
+    def take_tokens(self, prefix, limit):
+        """Take only the current run of tokens. A generator may close at yield, so the
+        cancellation drain must still be able to read DONE, BDONE, errors and EOF.
+        """
+        tokens = []
+        with self.not_empty:
+            while len(tokens) < limit and self._qsize():
+                line = self.queue[0]
+                if not isinstance(line, str) or not line.startswith(prefix):
+                    break
+                tokens.append(int(line.split()[-1]))
+                self._get()
+            if tokens:
+                self.not_full.notify(len(tokens))
+        return tokens
+
+
 def _fast_stream():
     if _FAST_STREAM_MOD is None or os.environ.get("STRATA_FAST_STREAM", "1") == "0":
         return None
     return _FAST_STREAM_MOD
+
+
+def _fast_sse_batch_enabled() -> bool:
+    return os.environ.get("STRATA_FAST_SSE_BATCH", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _freeze_val(v):
@@ -1140,7 +1165,7 @@ class StrataEngine:
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own); first, so
         #                                                 a request that sees the new number sees the new queues (#4451)
-        self.lines: queue.Queue = queue.Queue()
+        self.lines = _EngineLines()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
@@ -1164,7 +1189,7 @@ class StrataEngine:
         # slot_read=1): its windows leave an idle slot alone, so every slot keeps its conversation as elsewhere.
         groups_run = int(self.info.get("batch_groups") or groups)
         self.slot_gs = gs if groups > 1 and groups_run > 1 and not self.info.get("slot_read") else 0
-        self.slot_q = [queue.Queue() for _ in range(self.batch)]
+        self.slot_q = [_EngineLines() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
         # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
         # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
@@ -1892,6 +1917,10 @@ class StrataEngine:
                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
                     send_stop()
                     stopped = True
+                elif not want_lp and not stopped and getattr(cancel, "_strata_yield_batches", False):
+                    if self._ctl_mode == "solo":
+                        for tid in lines_q.take_tokens("T ", 15):
+                            on_token(tid)
                 yield False                              # a token is pending (not a heartbeat)
             elif line.startswith("PP "):
                 f = line.split()
@@ -2459,18 +2488,32 @@ class StrataEngine:
                                 self._send_for(born, f"BYIELD {reserved}")
                     for x in self._control(cancel, arrived, stop_when=others, on_quiet=give_way,
                                            want_lp=want_lp, lines_q=lines_q, phase="prefill"):
-                        while pending:
-                            t = pending.pop(0)
-                            out.append(t)
-                            yield t
+                        if pending:
+                            if getattr(cancel, "_strata_yield_batches", False) and len(pending) > 1:
+                                batch = tuple(pending)
+                                pending.clear()
+                                out.extend(batch)
+                                yield batch
+                            else:
+                                while pending:
+                                    t = pending.pop(0)
+                                    out.append(t)
+                                    yield t
                         if x is None:                       # a heartbeat (False: a token, flushed above)
                             give_way()
                             yield None
                     phase = "none"                          # its DONE is read
-                    while pending:
-                        t = pending.pop(0)
-                        out.append(t)
-                        yield t
+                    if pending:
+                        if getattr(cancel, "_strata_yield_batches", False) and len(pending) > 1:
+                            batch = tuple(pending)
+                            pending.clear()
+                            out.extend(batch)
+                            yield batch
+                        else:
+                            while pending:
+                                t = pending.pop(0)
+                                out.append(t)
+                                yield t
                     if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
@@ -2713,7 +2756,13 @@ class StrataEngine:
                                 self._send_for(born, f"BSTOP {slot}")
                                 stop_sent = True
                             continue
-                        yield t
+                        if getattr(cancel, "_strata_yield_batches", False) and not going_solo and not stop_sent:
+                            extra = sq[slot].take_tokens("BT ", min(15, int(max_new) - len(out)))
+                            out.extend(extra)
+                            live["generated"] = len(out)
+                            yield (t, *extra) if extra else t
+                        else:
+                            yield t
                         if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
                             self._send_for(born, f"BSTOP {slot}")   # alone now: on with the drafts (below)
@@ -3075,7 +3124,12 @@ class StrataEngine:
                         if isinstance(carry, str) and carry.startswith("LP "):
                             self.lp_lines.append((t, carry))
                             carry = NO_LINE
-                    yield t
+                        yield t
+                    elif getattr(cancel, "_strata_yield_batches", False):
+                        extra = lines_q.take_tokens("T ", 15)
+                        yield (t, *extra) if extra else t
+                    else:
+                        yield t
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -7913,7 +7967,10 @@ class Service:
                         elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
                             pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
                         else:
-                            pass_sampling = sampling   # no hold: the engine gets the caller's own sampler object, as before P2
+                            pass_sampling = sampling   # no hold: keep the original sampling object
+                        sse_fast = getattr(cancel, "_strata_sse_fast", None)
+                        if sse_fast is not None:
+                            cancel._strata_yield_batches = True
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt = None
@@ -7929,8 +7986,8 @@ class Service:
                             last_note_mono = last_out
                             last_print_pc = last_out
                             pending_note_evs = []
-                            for t in gen:
-                                if t is None:               # heartbeat while the engine is quiet
+                            for raw_item in gen:
+                                if raw_item is None:               # heartbeat while the engine is quiet
                                     if pending_note_evs or n > 0:
                                         self._note(n, pending_note_evs, st, rate)
                                         pending_note_evs.clear()
@@ -7939,95 +7996,204 @@ class Service:
                                     last_out = time.perf_counter()
                                     yield "ping", None
                                     continue
-                                n += 1
-                                if first_engine_token_s is None:
-                                    first_engine_token_s = round(time.perf_counter() - waiting, 3)
-                                    with self.status_lock:
-                                        row = self.terminal_requests.get(request_id)
-                                        if row is not None:
-                                            row["first_engine_token_s"] = first_engine_token_s
-                                            self._terminal_event_locked(request_id, "first_token")
-                                if trace is not None and trace["first_token_s"] is None:
-                                    with self.status_lock:
-                                        trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
-                                if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == parser.think_end:
-                                        opens = True    # #537: the held </think> was the end: the call opens there
+                                if isinstance(raw_item, tuple):
+                                    rem_toks = raw_item
+                                    if (
+                                        sse_fast is not None
+                                        and sse_fast["opened"]
+                                        and not force
+                                        and detok.fast_path_ok()
+                                        and hold.fast_path_ok()
+                                        and (stops is None or stops.fast_path_ok())
+                                    ):
+                                        field = (
+                                            "content" if parser.state == "content"
+                                            else ("reasoning_content" if parser.state == "reasoning" else None)
+                                        )
+                                        if (
+                                            field is not None
+                                            and parser.fast_path_ok(field)
+                                            and (field != "reasoning_content" or not budget)
+                                            and (field != "content" or orphan_guard is None)
+                                        ):
+                                            cand = []
+                                            sim_run_tok, sim_run_len = run_tok, run_len
+                                            cap_n = max(0, max_new - n)
+                                            if (
+                                                field == "reasoning_content"
+                                                and self.reasoning_loop_recovery
+                                                and not recovery_count
+                                            ):
+                                                cap_n = min(cap_n, max(0, next_loop_check - n - 1))
+                                            for tid in rem_toks:
+                                                if len(cand) >= cap_n or tid in self.stop_ids:
+                                                    break
+                                                nxt_rl = sim_run_len + 1 if tid == sim_run_tok else 1
+                                                if self.repeat_stop_tokens and nxt_rl >= self.repeat_stop_tokens:
+                                                    break
+                                                sim_run_tok, sim_run_len = tid, nxt_rl
+                                                cand.append(tid)
+                                            if cand:
+                                                sc = stops.first_bytes() if (stops is not None and field == "content") else b""
+                                                pfx = sse_fast["prefixes"][0 if field == "content" else 1]
+                                                fast_res = sse_fast["ext"].feed_tokens_plain_sse(
+                                                    cand, detok.token_str_table(), pfx, sse_fast["suffix"], sc, field == "content"
+                                                )
+                                                if fast_res is not None and fast_res[1] > 0:
+                                                    sse_bytes, consumed, joined = fast_res
+                                                    used = cand[:consumed]
+                                                    n += consumed
+                                                    if first_engine_token_s is None:
+                                                        first_engine_token_s = round(time.perf_counter() - waiting, 3)
+                                                        with self.status_lock:
+                                                            row = self.terminal_requests.get(request_id)
+                                                            if row is not None:
+                                                                row["first_engine_token_s"] = first_engine_token_s
+                                                                self._terminal_event_locked(request_id, "first_token")
+                                                    if trace is not None and trace["first_token_s"] is None:
+                                                        with self.status_lock:
+                                                            trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
+                                                    raw_ids.extend(used)
+                                                    seg.extend(used)
+                                                    for tid in used:
+                                                        run_len = run_len + 1 if tid == run_tok else 1
+                                                        run_tok = tid
+                                                    if field == "reasoning_content":
+                                                        thinking_n += consumed
+                                                        if self.reasoning_loop_recovery:
+                                                            reasoning_text += joined
+                                                    else:
+                                                        hold.record_plain_sent(joined)
+                                                        answered = True
+                                                    parser.record_plain(joined)
+                                                    if joined:
+                                                        tail = (tail + joined)[-2:]
+                                                        ev_kind = "content" if field == "content" else "reasoning"
+                                                        pending_note_evs.append(Event(ev_kind, joined))
+                                                    now_pc = time.perf_counter()
+                                                    if n <= 4 or (n & 15) == 0 or now_pc - last_note_mono >= 0.02:
+                                                        self._note(n, pending_note_evs, st, rate)
+                                                        pending_note_evs.clear()
+                                                        last_note_mono = now_pc
+                                                    if now_pc - last_print_pc >= 1.0:
+                                                        last_print = self._progress(last_print, st=st)
+                                                        last_print_pc = now_pc
+                                                    if sse_bytes:
+                                                        last_out = now_pc
+                                                        yield "sse_batch", (field, sse_bytes, joined)
+                                                    rem_toks = rem_toks[consumed:]
+                                                    if cancel.is_set() or (rem_toks and n >= max_new):
+                                                        break
+                                else:
+                                    rem_toks = (raw_item,)
+                                stop_gen = False
+                                for t in rem_toks:
+                                    if isinstance(raw_item, tuple) and n >= max_new:
+                                        stop_gen = True
                                         break
-                                    finish = "stop"
-                                    raw_ids.append(t)
-                                    break
-                                raw_ids.append(t)
-                                seg.append(t)
-                                thinking_n += parser.state in ("reasoning", "rcall")
-                                run_len = run_len + 1 if t == run_tok else 1
-                                run_tok = t
-                                if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
-                                    repeated = True     # #606: a degenerate output, not an answer: end it here
-                                    break
-                                piece = detok.push(t)
-                                tail = (tail + piece)[-2:]
-                                evs = cut(parser.feed(piece))
-                                if evs:
-                                    pending_note_evs.extend(evs)
-                                now_pc = time.perf_counter()
-                                if n <= 4 or (n & 15) == 0 or (evs and any(ev.kind in ("tool_start", "tool_call") for ev in evs)) or now_pc - last_note_mono >= 0.02:
-                                    self._note(n, pending_note_evs, st, rate)
-                                    pending_note_evs.clear()
-                                    last_note_mono = now_pc
-                                if now_pc - last_print_pc >= 1.0:
-                                    last_print = self._progress(last_print, st=st)
-                                    last_print_pc = now_pc
-                                for ev in evs:
-                                    if self.reasoning_loop_recovery and ev.kind == "reasoning":
-                                        reasoning_text += ev.text or ""
-                                    if ev.kind in ("content", "tool_start", "tool_call"):
-                                        answered = True
-                                    if orphan_guard is not None:
-                                        if ev.kind in ("tool_start", "tool_call"):
-                                            orphan_guard = None
-                                            orphan_loop = False
-                                        elif ev.kind == "content":
-                                            orphan_loop = orphan_guard.feed(ev.text or "")
-                                            if not orphan_guard.active:
-                                                orphan_guard = None
-                                    yield "event", ev
-                                if evs:
-                                    last_out = now_pc
-                                elif now_pc - last_out >= KEEPALIVE_S:
-                                    last_out = now_pc
-                                    yield "ping", None
-                                if stops is not None and stops.hit is not None:
-                                    finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
-                                    break
-                                if orphan_loop:
-                                    finish = "length"
-                                    break
-                                if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
-                                        and n >= next_loop_check and not parser.buf and not parser.pending
-                                        and not detok.pending()):
-                                    next_loop_check = n + LOOP_CHECK_EVERY
-                                    repeat_coverage = reasoning_repeat_coverage(reasoning_text)
-                                    if repeat_coverage >= LOOP_COVERAGE:
-                                        if self.reasoning_loop_recovery == "stop":
-                                            looped = True        # #728: end the reply here, as for a repeated token
+                                    n += 1
+                                    if first_engine_token_s is None:
+                                        first_engine_token_s = round(time.perf_counter() - waiting, 3)
+                                        with self.status_lock:
+                                            row = self.terminal_requests.get(request_id)
+                                            if row is not None:
+                                                row["first_engine_token_s"] = first_engine_token_s
+                                                self._terminal_event_locked(request_id, "first_token")
+                                    if trace is not None and trace["first_token_s"] is None:
+                                        with self.status_lock:
+                                            trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
+                                    if t in self.stop_ids:
+                                        if force and parser.state == "reasoning" and parser.buf == parser.think_end:
+                                            opens = True    # #537: the held </think> was the end: the call opens there
+                                            stop_gen = True
                                             break
-                                        if not emb:              # "recover": not for a request with pictures
-                                            recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
-                                            if recover_prompt is not None:
+                                        finish = "stop"
+                                        raw_ids.append(t)
+                                        stop_gen = True
+                                        break
+                                    raw_ids.append(t)
+                                    seg.append(t)
+                                    thinking_n += parser.state in ("reasoning", "rcall")
+                                    run_len = run_len + 1 if t == run_tok else 1
+                                    run_tok = t
+                                    if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
+                                        repeated = True     # #606: a degenerate output, not an answer: end it here
+                                        stop_gen = True
+                                        break
+                                    piece = detok.push(t)
+                                    tail = (tail + piece)[-2:]
+                                    evs = cut(parser.feed(piece))
+                                    if evs:
+                                        pending_note_evs.extend(evs)
+                                    now_pc = time.perf_counter()
+                                    if n <= 4 or (n & 15) == 0 or (evs and any(ev.kind in ("tool_start", "tool_call") for ev in evs)) or now_pc - last_note_mono >= 0.02:
+                                        self._note(n, pending_note_evs, st, rate)
+                                        pending_note_evs.clear()
+                                        last_note_mono = now_pc
+                                    if now_pc - last_print_pc >= 1.0:
+                                        last_print = self._progress(last_print, st=st)
+                                        last_print_pc = now_pc
+                                    for ev in evs:
+                                        if self.reasoning_loop_recovery and ev.kind == "reasoning":
+                                            reasoning_text += ev.text or ""
+                                        if ev.kind in ("content", "tool_start", "tool_call"):
+                                            answered = True
+                                        if orphan_guard is not None:
+                                            if ev.kind in ("tool_start", "tool_call"):
+                                                orphan_guard = None
+                                                orphan_loop = False
+                                            elif ev.kind == "content":
+                                                orphan_loop = orphan_guard.feed(ev.text or "")
+                                                if not orphan_guard.active:
+                                                    orphan_guard = None
+                                        yield "event", ev
+                                    if evs:
+                                        last_out = now_pc
+                                    elif now_pc - last_out >= KEEPALIVE_S:
+                                        last_out = now_pc
+                                        yield "ping", None
+                                    if stops is not None and stops.hit is not None:
+                                        finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                        stop_gen = True
+                                        break
+                                    if orphan_loop:
+                                        finish = "length"
+                                        stop_gen = True
+                                        break
+                                    if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
+                                            and n >= next_loop_check and not parser.buf and not parser.pending
+                                            and not detok.pending()):
+                                        next_loop_check = n + LOOP_CHECK_EVERY
+                                        repeat_coverage = reasoning_repeat_coverage(reasoning_text)
+                                        if repeat_coverage >= LOOP_COVERAGE:
+                                            if self.reasoning_loop_recovery == "stop":
+                                                looped = True        # #728: end the reply here, as for a repeated token
+                                                stop_gen = True
                                                 break
-                                if budget and parser.state == "reasoning":
-                                    thought += 1
-                                    # at a clean point: no tag held back, no character split across tokens
-                                    if thought >= budget and parser.clean and not detok.pending():
-                                        wrap = True
+                                            if not emb:              # "recover": not for a request with pictures
+                                                recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
+                                                if recover_prompt is not None:
+                                                    stop_gen = True
+                                                    break
+                                    if budget and parser.state == "reasoning":
+                                        thought += 1
+                                        # at a clean point: no tag held back, no character split across tokens
+                                        if thought >= budget and parser.clean and not detok.pending():
+                                            wrap = True
+                                            stop_gen = True
+                                            break
+                                    if force:
+                                        if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
+                                            force = None    # the model is writing a call of its own
+                                        elif parser.state == "content" and parser.clean and not detok.pending():
+                                            opens = True
+                                            stop_gen = True
+                                            break
+                                    if isinstance(raw_item, tuple) and cancel.is_set():
+                                        stop_gen = True
                                         break
-                                if force:
-                                    if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
-                                        force = None    # the model is writing a call of its own
-                                    elif parser.state == "content" and parser.clean and not detok.pending():
-                                        opens = True
-                                        break
+                                if stop_gen:
+                                    break
                         except EngineNonFinite:
                             nonfinite = True
                         except EngineDied as e:
@@ -8046,6 +8212,8 @@ class Service:
                             leaving = True                  # the STOP below is ended, but no error replaces this
                             raise
                         finally:
+                            if sse_fast is not None:
+                                cancel._strata_yield_batches = False
                             if pending_note_evs or n > 0:
                                 self._note(n, pending_note_evs, st, rate)
                                 pending_note_evs.clear()
@@ -8595,12 +8763,23 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     # that times the first data chunk (llama-benchy's TTFR / est_ppt) would otherwise see a prefill of ~0 ms.  vLLM
     # and llama.cpp send it with the engine's first output too.  The keep-alive comments are not data and go first.
     opened = False
+    sse_fast = getattr(cancel, "_strata_sse_fast", None)
 
     def first():
         nonlocal opened
         if opened:
             return ()
         opened = True
+        if sse_fast is not None:
+            meta_head = (
+                b'data: {"id": ' + json.dumps(cid, ensure_ascii=False).encode()
+                + b', "object": "chat.completion.chunk", "created": ' + str(created).encode("ascii")
+                + b', "model": ' + json.dumps(model, ensure_ascii=False).encode()
+                + b', "choices": [{"index": 0, "delta": {'
+            )
+            sse_fast["prefixes"] = (meta_head + b'"content": ', meta_head + b'"reasoning_content": ')
+            sse_fast["suffix"] = b'}, "finish_reason": null}]}\n\n'
+            sse_fast["opened"] = True
         return (chunk({"role": "assistant", "content": ""}),)
 
     lp = LogprobEntries(svc, allowed_ids(req), cancel) if top_logprobs(req) is not None else None
@@ -8629,6 +8808,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             c = chunk({})
             c["strata_mcp"] = x
             yield c
+        elif kind == "sse_batch":
+            yield (_RAW_SSE_BATCH, x[0], x[1], x[2])
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
@@ -10146,9 +10327,15 @@ def make_handler(svc: Service):
                 for item in items:
                     if item is not None:
                         if api == "openai":
-                            delta = item["choices"][0]["delta"]
-                            content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
-                            usage, timings = item.get("usage"), item.get("timings")
+                            if isinstance(item, tuple) and len(item) == 4 and item[0] is _RAW_SSE_BATCH:
+                                field, joined = item[1], item[3]
+                                content = joined if field == "content" else ""
+                                reasoning = joined if field == "reasoning_content" else ""
+                                usage, timings = None, None
+                            else:
+                                delta = item["choices"][0]["delta"]
+                                content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
+                                usage, timings = item.get("usage"), item.get("timings")
                         elif api == "responses":
                             kind = item["type"]
                             content = item["delta"] if kind == "response.output_text.delta" else ""
@@ -10262,7 +10449,7 @@ def make_handler(svc: Service):
                 if pin_info is not None:
                     def with_pin(src):
                         for c in src:
-                            if c is not None and c.get("usage") is not None:
+                            if isinstance(c, dict) and c.get("usage") is not None:
                                 c = {**c, "strata_pin": pin_info}
                             yield c
                     base_chunks = with_pin(base_chunks)
@@ -10282,10 +10469,20 @@ def make_handler(svc: Service):
             split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
             fast_ext = _fast_stream()
             plain_meta = None
+            if (
+                _fast_sse_batch_enabled()
+                and hasattr(fast_ext, "feed_tokens_plain_sse")
+                and validator is None
+                and not use_mcp
+                and top_logprobs(req) is None
+            ):
+                cancel._strata_sse_fast = {"ext": fast_ext, "opened": False, "prefixes": None, "suffix": None}
             try:
                 for c in chunks:
                     if c is None:
                         self._sse_write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                    elif isinstance(c, tuple) and len(c) == 4 and c[0] is _RAW_SSE_BATCH:
+                        self._sse_write(c[2])
                     elif split_usage and c.get("usage") is not None:
                         head = {k: v for k, v in c.items() if k != "usage"}
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
@@ -10348,6 +10545,9 @@ def make_handler(svc: Service):
                 raise
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._chat_failed(self._stream_crashed())
+            finally:
+                cancel._strata_sse_fast = None
+                cancel._strata_yield_batches = False
 
         def _stream_crashed(self):
             """An unexpected error in a started stream: the traceback for the log, a plain sentence for the client."""
