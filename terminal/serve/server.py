@@ -220,6 +220,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     engine_crashed,
     engine_exit_words,
     engine_has_text,
+    qwen4_memory_guard_args,
     engine_silence_s,
     experts_loading_words,
     gpu_all_off,
@@ -4418,8 +4419,9 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     shaped = {**cfg, "args": args, **({"user_args": mine} if mine else {})}
     backend, archs = drafting.hardware_for(cfg.get("backend"))   # #5109: the config's engine family, not an idle card of another vendor
     parallel_n = cfg.get("parallel")
+    card_mib = drafting_vram_mib(cfg, backend, archs)
     decision = drafting.apply(shaped, klass=drafting.card_class(archs) if archs else drafting_card_class(), data_dir=drafting.data_dir_of(args), backend=backend, archs=archs,
-                              vram_mib=drafting_vram_mib(cfg, backend, archs),
+                              vram_mib=card_mib,
                               slots=parallel_n if isinstance(parallel_n, int) and not isinstance(parallel_n, bool) else 0,
                               engine=engine_binary(exe, cfg) if exe else exe,
                               stages=len(gpu_list(cfg)) if layer_split_of(cfg) else 1)
@@ -4429,7 +4431,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         if decision.note:
             print(f"[strata] {drafting.line(decision.drafter, decision.note)}", flush=True)
             hint = drafting.fetch_hint(decision, model_name=cfg.get("model_name"), backend=backend, archs=archs, data_dir=drafting.data_dir_of(args), args=args,
-                                       vram_mib=drafting_vram_mib(cfg, backend, archs))
+                                       vram_mib=card_mib)
             if hint:
                 print(f"[strata] {hint}", flush=True)
         elif decision.flags and drafting.slot_drafts_run(args, parallel_n, layer_split_of(cfg)):
@@ -4443,13 +4445,13 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     # engine sizes the rest; one plain note says it is slower (strata_control/vram_fit.py fit_start).  The person's own values are kept.  Nothing changes without one
     # card's memory, or on a layer split.
     try:
-        args, fit_parallel, fit_note = vram_fit.fit_start(cfg, args, drafting_vram_mib(cfg, backend, archs), backend)
+        args, fit_parallel, fit_note = vram_fit.fit_start(cfg, args, card_mib, backend)
     except Exception:                                        # noqa: BLE001 - an estimate that fails decides nothing; the engine still refuses what does not fit
         fit_parallel, fit_note = None, ""
     if fit_note and announce:                                # (announce=False builds the arguments without any line)
         print(f"[strata] {fit_note}", flush=True)
     if announce:                                             # #5715: Qwen3.6 with a context its card cannot hold: said before the start, nothing changed
-        too_big = own_path_context_warning(cfg, args, drafting_vram_mib(cfg, backend, archs))
+        too_big = own_path_context_warning(cfg, args, card_mib)
         if too_big:
             print(f"[strata] {too_big}", flush=True)
     if fit_parallel is not None:
@@ -4492,6 +4494,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     args += parallel_args(cfg, args)
     args += pool_cores_args(cfg, args)
     if poly:
+        args = qwen4_memory_guard_args(cfg, args, mine, backend=backend, archs=archs, vram_mib=card_mib,
+                                      exe=exe or cfg.get("exe"), announce=announce)
         pin_dir = configured_pin_dir(cfg)
         if pin_dir and "--pin-dir" not in args:
             args += ["--pin-dir", pin_dir]

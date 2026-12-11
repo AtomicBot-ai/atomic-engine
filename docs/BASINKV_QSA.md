@@ -20,6 +20,21 @@ configuration passes `--kv fp16`, remove that pair or explicitly request
 `--basinkv`. Check the startup log for `index=qsa quant=int8 UVA=1`.
 Deferred compression is for single requests only.
 
+### Server memory guard
+
+For a single discrete GPU, set `"memory_guard": true` in the Qwen4 Poly run
+config or set `STRATA_QWEN4_MEMORY_GUARD=1` before starting the server.
+On Windows the worker already reserves 1024 MiB by default. The guard raises
+that target to 1280 MiB on cards with at least 15 GiB. It can also replace a
+512 MiB value recorded as a setup default. Explicit reserves stay in effect.
+
+On Windows and Linux the server asks the worker to leave a fifth of physical RAM
+free when parking conversations, rounded up to between 5 and 8 GiB. This limit
+only governs conversation parking. An explicit `--conversation-cache-min-free-mib`,
+host budget or expert RAM setting takes precedence. Set `STRATA_RAM_KEEP_GIB`
+to choose the margin or use 0 to skip this RAM rule. The guard is off by default.
+Set `"memory_guard": false` or `STRATA_NO_QWEN4_MEMORY_GUARD=1` to disable both rules.
+
 ### Adaptive VRAM
 
 The CUDA worker automatically lets routed experts use spare VRAM between
