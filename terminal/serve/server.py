@@ -11261,7 +11261,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise ValueError(f"\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
-    budget = cfg.get("reasoning_budget_tokens")        # #123: a default thinking budget for every request
+    budget = over.get("reasoning_budget_tokens", cfg.get("reasoning_budget_tokens"))
     if budget is not None:
         budget_tokens(budget)
     loops = cfg.get("reasoning_loop_recovery", False)  # #728: false (default) | "stop" | "recover" (true)
@@ -11293,6 +11293,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "pin_cache_mib": over["pin_cache_mib"] if "pin_cache_mib" in over else number("pin_cache_mib", int, "a whole number of MiB"),
         "repeat_stop_tokens": rs,
         "reasoning_budget_tokens": budget if budget is not None else 0,
+        "reasoning_budget_configured": budget is not None,
         "reasoning_loop_recovery": loops,
         "idle_unload_s": over["idle_unload_s"] if "idle_unload_s" in over else
         number("idle_unload_s", float, "a number of seconds"),
@@ -11658,6 +11659,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt-in directory for persisted <name>.bin Host-RAM prefix pins (also \"pin_dir\" in the config)")
     ap.add_argument("--cache-dir", default=None, metavar="DIR",
                     help="opt-in cache directory (<dir>/pins holds persisted prefix pins; also \"cache_dir\" in the config)")
+    ap.add_argument("--reasoning-budget-tokens", type=int, default=None, metavar="N",
+                    help="default thinking budget across model switches (0 clears the configured budget). "
+                         "A request can still set its own budget or turn thinking off.")
     ap.add_argument("--pin-cache-mib", type=int, default=None, metavar="MIB",
                     help="RAM budget in MiB for named pinned prefixes (default 0 = unlimited)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
@@ -11763,6 +11767,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg_overrides["pin_dir"] = a.pin_dir
     if a.cache_dir is not None:
         cfg_overrides["cache_dir"] = a.cache_dir
+    if a.reasoning_budget_tokens is not None:
+        if a.reasoning_budget_tokens < 0:
+            ap.error("--reasoning-budget-tokens must be 0 or more")
+        cfg_overrides["reasoning_budget_tokens"] = a.reasoning_budget_tokens
     if a.pin_cache_mib is not None:
         if a.pin_cache_mib < 0:
             ap.error("--pin-cache-mib must be 0 or more")
@@ -11838,6 +11846,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         overrides["cache_dir"] = a.cache_dir
     if a.pin_cache_mib is not None:
         overrides["pin_cache_mib"] = a.pin_cache_mib
+    if a.reasoning_budget_tokens is not None:
+        overrides["reasoning_budget_tokens"] = a.reasoning_budget_tokens
     try:
         settings = model_settings(cfg, overrides)       # #37: the model's own settings, read again at every switch
     except ValueError as e:
