@@ -3125,8 +3125,16 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
 #if !defined(STRATA_ARV_CUDA) && !defined(STRATA_GPU_METAL)
         throw std::runtime_error("--basinkv requires a CUDA or Metal build");
 #else
-        if (basinkv_parse_hot_quant(o.basin_hot_quant) == BasinHotQuant::kQ8_0 && name != "qwen35moe")
+        if (basinkv_parse_hot_quant(o.basin_hot_quant) == BasinHotQuant::kQ8_0 && name != "qwen35moe") {
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+            if (name != "qwen4exp" || (o.basin_index != "quest" && o.basin_index != "sphere") ||
+                o.graphs || o.batch || o.draft || o.qwen4_mtp || !o.qwen4_dflash.empty())
+                throw std::invalid_argument("--basinkv-hot-quant q8_0 requires qwen35moe or single-sequence "
+                                            "Qwen4 quest/sphere with --no-graphs --no-draft");
+#else
             throw std::invalid_argument("--basinkv-hot-quant q8_0 requires qwen35moe");
+#endif
+        }
 #ifdef STRATA_GPU_METAL
         if (o.basin_pool_mib && name != "qwen35moe")
             throw std::invalid_argument("--basinkv-pool-mib requires qwen35moe on Metal");

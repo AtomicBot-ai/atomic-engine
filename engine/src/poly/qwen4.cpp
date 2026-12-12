@@ -1478,6 +1478,7 @@ void Qwen4::alloc_caches() {
         cfg.index_mode = basinkv_parse_index_mode(qsa ? "quest" : opt_.basin_index);
         cfg.host_quant = basinkv_parse_host_quant(opt_.basin_quant);
         batch_basins_.resize(opt_.batch);
+        cfg.hot_quant = basinkv_parse_hot_quant(opt_.basin_hot_quant);
         cfg.fit_int8_scale = qsa;
         init_basin(primary_basin_, cfg);
         basin_ = primary_basin_.pool.get();
@@ -1498,7 +1499,11 @@ void Qwen4::alloc_caches() {
             if (opt_.graphs || basin_device_) throw std::invalid_argument("Deferred compression requires eager host decode");
             basin_->defer_prompt();
         }
-        if (!qsa) return;
+        if (!qsa) {
+            std::fprintf(stderr, "Qwen4 BasinKV: hot=%s hot_bytes=%zu\n",
+                         basinkv_hot_quant_name(cfg.hot_quant), basin_->footprint().gpu_hot_kv_bytes);
+            return;
+        }
         if (opt_.max_context > 2051 && !sparse_batch_)
             throw std::runtime_error("BasinKV QSA requires CUDA sparse attention");
         if (!basin_->is_using_uva() || cfg.host_quant != BasinHostQuant::kInt8)
@@ -1790,11 +1795,17 @@ void Qwen4::basin_attention(int il, int pos, int n) {
         auto* keys = exact ? basin_stage_k_ : basin_->hot_k(layer);
         auto* values = exact ? basin_stage_v_ : basin_->hot_v(layer);
         const size_t scores = size_t(chunk_) * n_head_ * opt_.max_context;
-        // Match native dense prompt dispatch while all rows are still resident.
-        if (!(n >= kStageRows && fattn_ &&
-              fattn_f16(q_, keys, values, pos, n, att_, head_dim_, n_head_, n_kv_,
-                        1.f / std::sqrt(float(head_dim_)), score_, scores, st_)))
-            attn_piece(q_, keys, values, {}, {}, end, n, false, att_, nullptr, fdec_ && end >= fdec_from_);
+        Kvq8 kq{}, vq{};
+        if (!exact && basin_->config().hot_is_q8()) {
+            const size_t stride = size_t(n_kv_) * head_dim_;
+            kq = {basin_->hot_k_q8(layer), basin_->hot_k_scale(layer), stride};
+            vq = {basin_->hot_v_q8(layer), basin_->hot_v_scale(layer), stride};
+        }
+        // Only FP16 rows can use the native dense prompt kernel.
+        if (kq.codes || n < kStageRows || !fattn_ ||
+            !fattn_f16(q_, keys, values, pos, n, att_, head_dim_, n_head_, n_kv_,
+                        1.f / std::sqrt(float(head_dim_)), score_, scores, st_))
+            attn_piece(q_, keys, values, kq, vq, end, n, false, att_, nullptr, fdec_ && end >= fdec_from_);
         if (n == 1 && !qsa) basin_->submit_lookahead_f32(layer, q_, st_);
     } else {
         basin_prefill(layer, pos, n, q_, att_);

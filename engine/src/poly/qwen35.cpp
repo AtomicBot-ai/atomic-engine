@@ -501,7 +501,7 @@ void Qwen35::assign_scratch() {
         bool needs_q8_work = codes_read();
 #ifdef STRATA_ARV_CUDA
         // The archive can have Q8 rows even with --kv fp16.
-        needs_q8_work |= archive_ && archive_->config().hot_is_q8();
+        needs_q8_work |= opt_.basinkv && basinkv_parse_hot_quant(opt_.basin_hot_quant) == BasinHotQuant::kQ8_0;
 #endif
         if (buf_rows_ >= kStageRows && needs_q8_work) {
             // the K and V blocks a q8 prompt batch dequantizes, side by side; work_halves_ halves each
