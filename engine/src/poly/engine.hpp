@@ -1762,7 +1762,7 @@ protected:
     bool pool_quit_ = false;
     std::vector<std::thread> pool_threads_;
     void pool_ahead(int j, int n, size_t part, int k);
-    void pool_loop();
+    void pool_loop(int spin_us);
     void pool_run(const PoolJob& job);
     bool pool_help();
     std::mutex swap_m_;

@@ -5456,7 +5456,11 @@ void Engine::load(const Options& o) {
             pool_failed_.reset(new std::atomic<uint8_t>[slots]);
             for (size_t v = 0; v < slots; ++v) pool_pending_[v].store(0), pool_failed_[v].store(0);
             // 8: on the laptop 4 left a call waiting for its reads 8% longer; 12 were no better than 8
-            for (int t = 0; t < 8; ++t) pool_threads_.emplace_back([this] { pool_loop(); });
+            const char* spin = std::getenv("STRATA_POLY_POOL_SPIN_1MS");
+            const int spin_us = spin && !std::strcmp(spin, "1") ? 1000 : 250;
+            if (spin_us == 1000)
+                std::fprintf(stderr, "strata-poly: expert pool read threads spin up to 1000 us\n");
+            for (int t = 0; t < 8; ++t) pool_threads_.emplace_back([this, spin_us] { pool_loop(spin_us); });
             pool_state_.reset(new std::atomic<uint8_t>[slots]);
             for (size_t s = 0; s < slots; ++s) pool_state_[s].store(0);
             // GPU routing hands actual misses to the bounded CPU pool. The
@@ -7414,15 +7418,15 @@ void Engine::pool_run(const PoolJob& job) {
         pool_state_[v].store(pool_failed_[v].load(std::memory_order_relaxed) ? 2 : 0, std::memory_order_release);
 }
 
-// A read thread without a job spins briefly (~250 us) before it sleeps so it wakes quickly between layers
-// without starving host/control threads.
-void Engine::pool_loop() {
+// Short gaps between layers can fit inside this spin interval. Keep the
+// default short to leave CPU time for control and host compute threads.
+void Engine::pool_loop(int spin_us) {
     lower_background_thread_priority();
     for (;;) {
         const Clock::time_point t0 = Clock::now();
         int spins = 0;
         while (pool_n_.load(std::memory_order_acquire) == 0) {
-            if ((++spins & 63) == 0 && Clock::now() - t0 >= std::chrono::microseconds(250)) break;
+            if ((++spins & 63) == 0 && Clock::now() - t0 >= std::chrono::microseconds(spin_us)) break;
             strata_cpu_pause();
         }
         PoolJob job;

@@ -151,6 +151,11 @@ work. It can reduce the expert target or refuse a request. If a request reports
 `reason=managed_budget`, release unused saved states or reduce the request.
 Omit this option to keep the usual memory policy.
 
+With a bounded RAM pool, `STRATA_POLY_POOL_SPIN_1MS=1` lets the background
+expert read threads check for the next job for up to 1 ms before sleeping.
+The default is 250 microseconds. Longer waits can use more CPU between layers.
+This switch has no effect when all CPU experts are mapped.
+
 Omitting `--ram-experts-mib` keeps automatic budgeting. Adding
 `--ram-experts-mib -1` maps all CPU experts and can increase the working set.
 The OS can reclaim file pages. This mode still responds to memory pressure,
