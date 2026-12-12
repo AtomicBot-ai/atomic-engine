@@ -403,6 +403,121 @@ struct split_nvfp4 {   // dot_nvfp4's
 #define MULR2(name,QK,SPLIT) MULR2_(name,QK,SPLIT,4,8,"") MULR2_(name,QK,SPLIT,1,8,"_1")
 MULR2(q8_0,32,split_q8_0)
 MULR2_(q8_0,32,split_q8_0,1,4,"_1r4")
+#if defined(STRATA_METAL_IQ3S_K1)
+// One group reads one routed expert. Each of its eight SIMD groups
+// produces eight rows using a shared lookup table.
+struct lut_iq2_xxs {
+    enum { kHasLut=1, kNeedsNeg=1 };
+    struct Storage { short4 grid_lo[256]; short4 grid_hi[256]; uchar signs[128]; };
+    static inline void load(threadgroup Storage& s, uint tid, uint nthreads) {
+        for (uint i = tid; i < 256u; i += nthreads) {
+            const uint2 g = as_type<uint2>(iq2xxs_grid[i]);
+            s.grid_lo[i] = short4(as_type<uchar4>(g.x));
+            s.grid_hi[i] = short4(as_type<uchar4>(g.y));
+        }
+        for (uint i = tid; i < 128u; i += nthreads) s.signs[i] = ksigns_iq2xs[i];
+    }
+};
+struct lut_iq3_s {
+    enum { kHasLut=1, kNeedsNeg=1 };
+    struct Storage { short4 grid[512]; };
+    static inline void load(threadgroup Storage& s, uint tid, uint nthreads) {
+        for (uint i = tid; i < 512u; i += nthreads) s.grid[i] = short4(as_type<uchar4>(iq3s_grid[i]));
+    }
+};
+// Each short lane adds four signed products, bounded by 4 * 128 * 43.
+static inline int signed_grid16_s4_i16(short4 g0, short4 g1, short4 g2, short4 g3, uint s1, uint s2,
+                                       thread const short4* qv, thread const short4* nqv) {
+    const bool4 b0 = (ushort4(s1) & ushort4(1u, 2u, 4u, 8u)) != 0u;
+    const bool4 b1 = (ushort4(s1) & ushort4(16u, 32u, 64u, 128u)) != 0u;
+    const bool4 b2 = (ushort4(s2) & ushort4(1u, 2u, 4u, 8u)) != 0u;
+    const bool4 b3 = (ushort4(s2) & ushort4(16u, 32u, 64u, 128u)) != 0u;
+    const short4 p = select(qv[0], nqv[0], b0) * g0 + select(qv[1], nqv[1], b1) * g1
+                   + select(qv[2], nqv[2], b2) * g2 + select(qv[3], nqv[3], b3) * g3;
+    return (int(p.x) + int(p.y)) + (int(p.z) + int(p.w));
+}
+struct dot_iq2_xxs_tg {
+    enum { kSum=0 };
+    static inline float run(device const block_iq2_xxs* b, short il, float dx, thread const short4* qv,
+                            thread const short4* nqv, short, threadgroup const lut_iq2_xxs::Storage& lut) {
+        const int ib32=il>>1, h=il&1;
+        device const uint16_t* q2=b->qs+4*ib32;
+        const uint aux_g=uint(q2[0])|(uint(q2[1])<<16u);
+        const uint aux_s=uint(q2[2])|(uint(q2[3])<<16u);
+        const float dl=float(b->d)*(0.5f+float(aux_s>>28u))*0.25f;
+        const uint idx0=(aux_g>>(16*h))&255u, idx1=(aux_g>>(16*h+8))&255u;
+        const uint s1=lut.signs[(aux_s>>(14*h))&127u], s2=lut.signs[(aux_s>>(14*h+7))&127u];
+        return (dl*dx)*float(signed_grid16_s4_i16(lut.grid_lo[idx0],lut.grid_hi[idx0],lut.grid_lo[idx1],lut.grid_hi[idx1],
+                                                  s1,s2,qv,nqv));
+    }
+};
+struct dot_iq3_s_tg {
+    enum { kSum=0 };
+    static inline float run(device const block_iq3_s* b, short il, float dx, thread const short4* qv,
+                            thread const short4* nqv, short, threadgroup const lut_iq3_s::Storage& lut) {
+        const int ib32=il>>1, h=il&1;
+        device const uint8_t* qs=b->qs+8*ib32+4*h;
+        device const uint8_t* signs=b->signs+4*ib32+2*h;
+        const uint qh=uint(b->qh[ib32])>>(4*h);
+        const float dl=float(b->d)*float(1u+2u*((uint(b->scales[ib32>>1])>>(4*(ib32&1)))&0xfu));
+        const uint i0=uint(qs[0])|((qh<<8u)&256u);
+        const uint i1=uint(qs[1])|((qh<<7u)&256u);
+        const uint i2=uint(qs[2])|((qh<<6u)&256u);
+        const uint i3=uint(qs[3])|((qh<<5u)&256u);
+        return (dl*dx)*float(signed_grid16_s4_i16(lut.grid[i0],lut.grid[i1],lut.grid[i2],lut.grid[i3],
+                                                  signs[0],signs[1],qv,nqv));
+    }
+};
+template<typename Block,int QK,typename Lut,typename DotTg,int NSG,int NR>
+kernel void poly_mul_k1(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+    const uint warp=tid>>5u, lane=tid&31u;
+    const uint row=group.y;
+    const int eid=static_cast<device int*>(a.p[3])[row];
+    if(eid<0) return;
+    device float* out_y=static_cast<device float*>(a.p[2]);
+    const int o0=(int(group.x)*NSG+int(warp))*NR;
+    threadgroup typename Lut::Storage lut;
+    if(Lut::kHasLut) {
+        Lut::load(lut,tid,uint(NSG*32));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if(o0>=a.no) return;
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[eid]+a.offset;
+    device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(row/a.every)*a.xstride;
+    const ulong per=ulong(a.ni/QK);
+    device const Block* w_base=reinterpret_cast<device const Block*>(w);
+    device const Block* w_row[NR];
+    for(int r=0;r<NR;++r) w_row[r]=w_base+ulong(min(o0+r,a.no-1))*per;
+    float acc[NR];
+    for(int r=0;r<NR;++r) acc[r]=0.0f;
+    for(int start=int(lane)*16;start<a.ni;start+=32*16) {
+        device const uchar* block=x+ulong(start>>5)*36ul;
+        const float dx=float(*reinterpret_cast<device const half*>(block));
+        device const char4* q=reinterpret_cast<device const char4*>(block+4+(start&16));
+        short4 qv[4], nqv[4];
+        qv[0]=short4(q[0]); qv[1]=short4(q[1]); qv[2]=short4(q[2]); qv[3]=short4(q[3]);
+        if(Lut::kNeedsNeg) { nqv[0]=-qv[0]; nqv[1]=-qv[1]; nqv[2]=-qv[2]; nqv[3]=-qv[3]; }
+        short xsum=0;
+        if(DotTg::kSum) {
+            const short4 s=(qv[0]+qv[1])+(qv[2]+qv[3]);
+            xsum=(s.x+s.y)+(s.z+s.w);
+        }
+        const short il=short((start%QK)>>4);
+        const int sb=start/QK;
+        for(int r=0;r<NR;++r) acc[r]+=DotTg::run(w_row[r]+sb,il,dx,qv,nqv,xsum,lut);
+    }
+    for(int r=0;r<NR;++r) {
+        const float sum=simd_sum(acc[r]);
+        if(lane==0u && o0+r<a.no) out_y[ulong(row)*a.ystride+o0+r]=sum;
+    }
+}
+#define MULK1(name,QK,LUT,NSG,NR) template [[host_name("poly_mul_" #name "_k1")]] kernel decltype(poly_mul_k1<block_##name,QK,LUT,dot_##name##_tg,NSG,NR>) poly_mul_k1<block_##name,QK,LUT,dot_##name##_tg,NSG,NR>;
+MULK1(iq2_xxs,256,lut_iq2_xxs,8,8)
+MULK1(iq3_s,256,lut_iq3_s,8,8)
+#undef MULK1
+#endif
+
 // Dedicated low-register MoE indirect NVFP4 matvec (kind 1, NR = 4): identical AST to poly_mul<..., dot_nvfp4, 4>
 // without dead kind/deq branches (eliminates float4x4 deq register pressure, 0 ULP).
 kernel void poly_mul_nvfp4_k1(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],

@@ -21,7 +21,16 @@ std::string block_source() {
            read_source(STRATA_POLY_QUANT_COMMON)+read_source(STRATA_POLY_DEQUANT_SOURCE);
 }
 int64_t block_values(int t) { return quant::type_info(t)->blck; }
-std::string quant_source() { return block_source()+read_source(STRATA_POLY_QUANT_SOURCE); }
+bool iq3s_k1_enabled() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("STRATA_METAL_IQ3S_K1");
+        return v && std::string(v)=="1";
+    }();
+    return enabled;
+}
+std::string quant_source() {
+    return block_source()+(iq3s_k1_enabled()?"\n#define STRATA_METAL_IQ3S_K1 1\n":"")+read_source(STRATA_POLY_QUANT_SOURCE);
+}
 const std::string& mm_source() {
     static const std::string source=block_source()+read_source(STRATA_POLY_MM_SOURCE);
     return source;
@@ -367,13 +376,16 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
         const uint64_t b=uint64_t(quant::row_bytes(t,ni))*no*uint64_t(count)+native_q8_1_bytes(ni,count)+4ULL*uint64_t(no)*count;
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,b,2ULL*uint64_t(count)*ni*no});
     }
-    if(t==40 && no%4==0 && gpu::metal::optimize() && uint64_t(no)*count>=8192) {
+    const bool iq=(t==16 || t==21) && iq3s_k1_enabled();
+    if((t==40 || iq) && no%4==0 && gpu::metal::optimize() && uint64_t(no)*count>=8192) {
         static const auto source=quant_source();
         const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                            gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
         const size_t sizes[6]={0,0,4ULL*((size_t(count-1)*size_t(a.y_stride))+size_t(no)),4ULL*size_t(count),0,0};
-        dispatch("poly_quantized",source,"poly_mul_nvfp4_k1",q,s,
-                 {uint32_t(no/4),uint32_t(count),1},32,{q.p,6,true,q.p[0],modes,sizes,true});
+        const char* name=t==16?"poly_mul_iq2_xxs_k1":t==21?"poly_mul_iq3_s_k1":"poly_mul_nvfp4_k1";
+        const uint32_t groups=iq?(uint32_t(no)+63)/64:uint32_t(no/4);
+        dispatch("poly_quantized",source,name,q,s,{groups,uint32_t(count),1},iq?256u:32u,
+                 {q.p,6,true,q.p[0],modes,sizes,true});
         return true;
     }
     qrun(std::string("poly_mul_")+quant_name(t),q,s,{uint32_t(no),uint32_t(count),1});return true;

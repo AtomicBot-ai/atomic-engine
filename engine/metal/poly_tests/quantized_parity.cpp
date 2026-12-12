@@ -7,6 +7,7 @@
 #include "strata/gpu/metal.hpp"
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 namespace k=strata::kernels;
 namespace p=strata::poly;
@@ -190,7 +191,72 @@ static int check_mul_at(g::Stream stream) {
     return bad != 0;
 }
 
+// #647. Actual packed weights, shared input rows, nonzero offsets,
+// a pruned slot, output padding and a partial last threadgroup.
+static int check_iq_k1(int type, int ni, int no, int count, g::Stream stream) {
+    const auto t = ggml_type(type);
+    ggml_quantize_init(t);
+    const int stride = no + 3;
+    const size_t bytes = k::native_mmvq_weight_bytes(type, ni, no);
+    auto weights = values(2 * no * ni, .25f);
+    std::vector<float> imp(ni, 1.f);
+    std::vector<uint8_t> packed(16 + 2 * bytes);
+    ggml_quantize_chunk(t, weights.data(), packed.data() + 16, 0, 2 * no, ni, imp.data());
+    ggml_get_type_traits(t)->to_float(packed.data() + 16, weights.data(), weights.size());
+    Buffer w(packed.size());
+    w.put(packed.data(), packed.size());
+    const void* table[] = {w.ptr, w.as<uint8_t>() + bytes};
+    std::vector<int32_t> ids(count);
+    for (int i = 0; i < count; ++i) ids[i] = i == 2 ? -1 : i % 2;
+    Buffer tab(sizeof(table)), di(count * 4);
+    tab.put(table, sizeof(table));
+    di.put(ids.data(), count * 4);
+    Buffer dx(values(ni * count / 2, .4f)), q(k::native_q8_1_bytes(ni, count / 2));
+    k::native_quantize_q8_1(dx.as(), q.ptr, ni, count / 2, stream);
+    ck(g::stream_synchronize(stream));
+    auto qb = q.read<uint8_t>(k::native_q8_1_bytes(ni, count / 2));
+    std::vector<float> ref(count * stride, -123.5f);
+    Buffer old(ref), fast(ref);
+    for (int r = 0; r < count; ++r) {
+        if (ids[r] < 0) continue;
+        const float* matrix = weights.data() + ids[r] * no * ni;
+        for (int o = 0; o < no; ++o) {
+            double dot = 0;
+            for (int i = 0; i < ni; ++i) {
+                const auto* block = qb.data() + ((r / 2 * ni + i) / 32) * 36;
+                _Float16 d;
+                std::memcpy(&d, block, 2);
+                dot += double(matrix[o * ni + i]) * float(d) * int8_t(block[4 + i % 32]);
+            }
+            ref[r * stride + o] = float(dot);
+        }
+    }
+    for (bool enabled : {false, true}) {
+        g::metal::set_optimize(enabled);
+        k::MmvqIds args{tab.as<const void*>(), di.as<int32_t>(), 16, q.ptr,
+                        k::native_q8_1_bytes(ni), 2, enabled ? fast.as() : old.as(), size_t(stride)};
+        if (!k::native_mmvq_ids(type, args, count, ni, no, stream)) return 1;
+        ck(g::stream_synchronize(stream));
+    }
+    auto got = fast.read(ref.size()), prev = old.read(ref.size());
+    const auto label = std::string(ggml_type_name(t)) + " K1 " + std::to_string(ni);
+    return compare(got, ref, (label + " vs CPU").c_str(), 1e-4f) +
+           compare(got, prev, (label + " vs regular").c_str(), 1e-4f);
+}
+
 int main(int argc, char** argv){
+    if (argc == 2 && std::string(argv[1]) == "--iq-k1") {
+        if (setenv("STRATA_METAL_IQ3S_K1", "1", 1)) return 1;
+        g::Stream stream;
+        ck(g::stream_create(&stream));
+        int bad = 0;
+        for (int t : {16, 21}) {
+            bad += check_iq_k1(t, 512, 516, 16, stream);
+            bad += check_iq_k1(t, 1024, 1024, 8, stream);
+        }
+        ck(g::stream_destroy(stream));
+        return bad != 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mul-at") {
         g::Stream stream;
         ck(g::stream_create(&stream));

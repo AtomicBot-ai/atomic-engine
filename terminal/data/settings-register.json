@@ -23084,6 +23084,38 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_IQ3S_K1",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 26,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/M4_QUICK_BENCH.md:49",
+    "docs/M4_QUICK_BENCH.md:50",
+    "docs/MAC.md:492"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use a shared lookup table for large IQ2_XXS and IQ3_S routed decode products with Metal optimization on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_KEEPALIVE_MS",
    "backends": [
     "metal"
