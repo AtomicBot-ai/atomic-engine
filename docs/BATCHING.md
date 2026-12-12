@@ -36,6 +36,21 @@ The environment defaults are `STRATA_MAX_ACTIVE_DECODE` and `STRATA_DECODE_QUANT
 With the cap enabled on a single engine, the live section of `/metrics` shows
 `max_active_decode`, `active_decode` and which slots are paused.
 
+## Reuse a long system prompt across requests
+
+For text requests on strata-poly, start the server with `--shared-prefix-mib 512`
+or set `"shared_prefix_mib": 512` in the config. The default is 0 (off).
+Each worker can keep up to four system and tool prefixes within that many MiB.
+A second request with the same starting tokens can reuse the saved work while
+the first reply is still running. The server needs a system prefix of at least
+256 tokens and a model template where it can identify the end of that prefix.
+
+The budget covers saved rows and checkpoints in RAM or temporary spill files.
+The engine can skip a capture under memory pressure. It drops the least recently
+used automatic entries first and leaves named pins alone. Automatic entries
+do not survive a restart. Keep prompt checkpoints on and use unpacked sessions.
+Image requests skip automatic capture.
+
 ## The strata-poly models
 
 `"parallel": N` in the model's config (`strata-<model>.json`), or `--parallel N` when you run setup, works for

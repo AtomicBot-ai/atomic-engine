@@ -107,6 +107,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     PP_CHUNK_MAX,
     PP_FLOOR_TOK_S,
     PP_SLACK,
+    PREFIX_AT_KEY,
     RATE_MIN_SPAN_S,
     RATE_WINDOW_S,
     REASONING_CLOSE,
@@ -1833,6 +1834,20 @@ class StrataEngine:
                     break
         return f" turn_at={at}" if at is not None else ""
 
+    def prefix_key(self, sampling, ids=None) -> str:
+        """`prefix_at=POS`: where the prompt's static system/tools prefix ends.  Emitted only when the engine
+        advertised `prefix_at=1` and `shared_prefix_mib > 0` in INFO, and never to Hy4."""
+        info = getattr(self, "info", None)
+        if (getattr(self, "hy4_engine", False) or not isinstance(info, dict)
+                or info.get("prefix_at") != 1 or int(info.get("shared_prefix_mib") or 0) <= 0):
+            return ""
+        at = (sampling or {}).get(PREFIX_AT_KEY)
+        if not isinstance(at, int) or isinstance(at, bool) or at < 1:
+            return ""
+        if ids is not None and at >= len(ids) - 1:
+            return ""
+        return f" prefix_at={at}"
+
     def _send(self, text: str, proc0=None):
         btrace("send>", text[:60])
         wlock = getattr(self, "wlock", None)
@@ -2585,10 +2600,14 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         hold = (sampling or {}).get(HOLD_KEY)           # the thinking budget's hold (P2b): the reasoning tokens left when this pass starts, and </think>'s id
-        keys0 = self.sampling_keys({k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}, hy4=getattr(self, "hy4_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        keys0 = self.sampling_keys(
+            {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, PREFIX_AT_KEY)},
+            hy4=getattr(self, "hy4_engine", False),
+        )   # (the hold's key goes on per leg: leg_keys below)
         # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
         # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
         keys0 += "" if getattr(self, "hy4_engine", False) else self.turn_key(ids)
+        keys0 += "" if embeddings else self.prefix_key(sampling, ids)
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -3376,7 +3395,9 @@ class StrataEngine:
         carry = NO_LINE                  # a line read for a token's LP line, held until it is used
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         hy4 = getattr(self, 'hy4_engine', False)
-        keys = self.sampling_keys(sampling or {}, hy4=hy4) + ("" if hy4 else self.turn_key(ids))
+        keys = (self.sampling_keys(sampling or {}, hy4=hy4)
+                + ("" if hy4 else self.turn_key(ids))
+                + ("" if embeddings else self.prefix_key(sampling, ids)))
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -4714,6 +4735,24 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     return alt if alt != first + list(extra or []) else None
 
 
+def shared_prefix_args(cfg: dict, args: list[str]) -> list[str]:
+    """The CLI/config budget replaces a saved engine flag, including an explicit zero."""
+    flag = "--shared-prefix-mib"
+    budget = cfg.get("shared_prefix_mib")
+    if budget is None:
+        if flag in args:
+            for group in user_args.groups(args):
+                if group[0] == flag and (len(group) != 2 or not group[1].isascii() or not group[1].isdecimal()
+                                         or int(group[1]) > 1 << 24):
+                    raise ValueError("--shared-prefix-mib expects a whole number in 0..16777216")
+        return args
+    if type(budget) is not int or not 0 <= budget <= 1 << 24:
+        raise ValueError("shared_prefix_mib must be a whole number in 0..16777216")
+    if flag in args:
+        args = user_args.flat([g for g in user_args.groups(args) if g[0] != flag])
+    return [*args, flag, str(budget)] if budget else args
+
+
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
@@ -4817,6 +4856,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         pin_dir = configured_pin_dir(cfg)
         if pin_dir and "--pin-dir" not in args:
             args += ["--pin-dir", pin_dir]
+        args = shared_prefix_args(cfg, args)
         pin_mib = cfg.get("pin_cache_mib")
         if isinstance(pin_mib, int) and not isinstance(pin_mib, bool) and pin_mib > 0 and "--pin-cache-mib" not in args:
             args += ["--pin-cache-mib", str(pin_mib)]
@@ -8574,14 +8614,24 @@ class Service:
                     while True:
                         segment_before = getattr(self.engine, "last", None)
                         segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
+                        prefix_at = None
+                        eng_info = getattr(self.engine, "info", None)
+                        if (not emb and isinstance(eng_info, dict)
+                                and eng_info.get("prefix_at") == 1
+                                and int(eng_info.get("shared_prefix_mib") or 0) > 0
+                                and getattr(self.engine, "hy4_engine", False) is not True):
+                            end = self._system_turn_end(prompt)
+                            if end is not None and 256 <= end < len(prompt) - 1:
+                                prefix_at = end
                         held = hold_end is not None and budget is not None
-                        if held:   # the reasoning tokens left before the budget (at least one: a cut not yet clean)
-                            pass_sampling = {k: v for k, v in (sampling or {}).items() if k != HOLD_KEY}   # (a copy: the hold is this pass's own)
-                            pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
-                        elif sampling and HOLD_KEY in sampling:   # (never a client's: strip it from a copy)
-                            pass_sampling = {k: v for k, v in sampling.items() if k != HOLD_KEY}
+                        if held or prefix_at is not None or (sampling and (HOLD_KEY in sampling or PREFIX_AT_KEY in sampling)):
+                            pass_sampling = {k: v for k, v in (sampling or {}).items() if k not in (HOLD_KEY, PREFIX_AT_KEY)}
+                            if held:
+                                pass_sampling[HOLD_KEY] = (max(1, int(budget) - thought), int(hold_end))
+                            if prefix_at is not None:
+                                pass_sampling[PREFIX_AT_KEY] = int(prefix_at)
                         else:
-                            pass_sampling = sampling   # no hold: keep the original sampling object
+                            pass_sampling = sampling   # no hold/prefix_at: the engine gets the caller's own sampler object, as before P2
                         sse_fast = getattr(cancel, "_strata_sse_fast", None)
                         if sse_fast is not None:
                             cancel._strata_yield_batches = True
@@ -12265,6 +12315,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--reasoning-budget-tokens", type=int, default=None, metavar="N",
                     help="default thinking budget across model switches (0 clears the configured budget). "
                          "A request can still set its own budget or turn thinking off.")
+    ap.add_argument("--shared-prefix-mib", type=int, default=None, metavar="MIB",
+                    help="strata-poly automatic system and tool prefix cache per worker in MiB (0 = off)")
     ap.add_argument("--pin-cache-mib", type=int, default=None, metavar="MIB",
                     help="RAM budget in MiB for named pinned prefixes (default 0 = unlimited)")
     ap.add_argument("--replicas", type=int, default=None, metavar="N",
@@ -12386,6 +12438,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if a.reasoning_budget_tokens < 0:
             ap.error("--reasoning-budget-tokens must be 0 or more")
         cfg_overrides["reasoning_budget_tokens"] = a.reasoning_budget_tokens
+    if a.shared_prefix_mib is not None:
+        if not 0 <= a.shared_prefix_mib <= 1 << 24:
+            ap.error("--shared-prefix-mib must be in 0..16777216")
+        cfg_overrides["shared_prefix_mib"] = a.shared_prefix_mib
     if a.pin_cache_mib is not None:
         if a.pin_cache_mib < 0:
             ap.error("--pin-cache-mib must be 0 or more")

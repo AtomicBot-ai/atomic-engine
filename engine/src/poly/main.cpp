@@ -572,6 +572,8 @@ struct Session {
             engine.note_host_ram_ok(recover);
             return;
         }
+        if (force && flags.o.auto_prefix_mib > 0 && avail && *avail < ram_policy->floor_bytes() / 2)
+            kept.clear_auto_prefixes();
         if (budget) {
             size_t advised = 0;
             const size_t released = engine.shrink_host_ram(recover, &advised, force);
@@ -613,7 +615,7 @@ struct Session {
     Result generate(const std::vector<int32_t>& ids, const Pictures& pictures, int32_t pad, int64_t turn_at,
                     int64_t max_new, const Sampling& s, const std::atomic<bool>& stop, OnToken on_token,
                     OnProgress on_progress, const std::function<bool(int64_t)>* between = nullptr,
-                    bool prefill_only = false) {
+                    bool prefill_only = false, int64_t prefix_at = -1) {
         Result r;
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -634,6 +636,9 @@ struct Session {
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
         kept.turn_at(turn_at);
+        const bool capture = flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
+                             prefix_at >= flags.o.auto_prefix_min && prefix_at < n;
+        if (capture) kept.prefix_at(prefix_at);
         asked += n;
         reused += r.resume;
         on_progress(r.resume, n, 0.0, true);
@@ -747,6 +752,9 @@ struct Session {
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
+        // Only a completed read has valid rows and state. Capture before decode
+        // can move the attention window beyond the system prompt.
+        if (capture && !stop.load()) (void) kept.pin_auto_prefix(prefix_at);
         if (prefill_only) {
             r.finish = "stop";
             return r;
@@ -1220,8 +1228,8 @@ bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
 }
 
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
-               std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only, std::vector<uint64_t>& img_keys,
-               const std::vector<int32_t>* bin_ids = nullptr) {
+               int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
+               std::vector<uint64_t>& img_keys, const std::vector<int32_t>* bin_ids = nullptr) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     s.logit_bias.clear();
@@ -1231,6 +1239,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
     pad = -1;
     turn_at = -1;
+    prefix_at = -1;
     for (;;) {   // key=value tokens, then the file and the ids
         while (*p == ' ') ++p;
         const char* start = p;
@@ -1254,6 +1263,12 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "seed") s.seed = std::strtoull(v, nullptr, 10);
         else if (key == "image_pad") pad = (int32_t) std::atoi(v);
         else if (key == "turn_at") turn_at = std::strtoll(v, nullptr, 10);
+        else if (key == "prefix_at") {
+            char* end = nullptr;
+            const long long pos = std::strtoll(v, &end, 10);
+            if (end == v || *end != '\0' || pos < 0) return false;
+            prefix_at = pos;
+        }
         else if (key == "prefill") prefill_only = std::atoi(v) != 0;
         else if (key == "logit_bias") {
             if (bias_seen || !strata::poly::parse_logit_bias(v, s.logit_bias)) return false;
@@ -1736,14 +1751,17 @@ int serve(Session& ss) {
         const bool all = total > 0 && engine.cached_experts() >= total;
         return " experts=" + std::to_string(total) + " all_cached=" + (all ? "1" : "0");
     };
+    const std::string prefix_info = ss.flags.o.auto_prefix_mib > 0
+        ? " shared_prefix_mib=" + std::to_string(ss.flags.o.auto_prefix_mib) + " prefix_at=1" : "";
     const std::string host_info = engine.host_budget() ? " " + engine.host_status("ready", "loaded") : "";
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "%s%s\n",
+                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "%s%s%s\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(), host_info.c_str(), batch_cache_info().c_str());
+                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
+                host_info.c_str(), batch_cache_info().c_str(), prefix_info.c_str());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -1942,7 +1960,8 @@ int serve(Session& ss) {
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
             return n;
         };
-        size_t best = slots.size(), most = common(ss.kept.seq());
+        size_t best = slots.size();
+        size_t most = ss.flags.o.auto_prefix_mib > 0 ? (size_t) ss.kept.max_reach(ids) : common(ss.kept.seq());
         for (size_t b = 0; b < slots.size(); ++b) {
             const std::vector<int32_t>& h = slots[b].held;
             if (!h.empty() && h.size() < ids.size() && common(h) == h.size() && h.size() > most) best = b, most = h.size();
@@ -2107,7 +2126,7 @@ int serve(Session& ss) {
         Sampling s;
         std::vector<int32_t> ids;
         int32_t pad = -1;
-        int64_t turn_at = -1;
+        int64_t turn_at = -1, prefix_at = -1;
         std::string file;
         // VRAM [reserve_mib], the server's POST /v1/vram: the expert cache sized again between requests, to leave
         // that much VRAM to other programs; alone, back to what the engine started with
@@ -2341,7 +2360,7 @@ int serve(Session& ss) {
         }
         bool req_prefill_only = false;
         std::vector<uint64_t> img_keys;
-        if (!parse_gen(line, max_new, s, pad, turn_at, file, ids, req_prefill_only, img_keys, &bin_ids) ||
+        if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, img_keys, &bin_ids) ||
             !strata::poly::valid_logit_bias(s, engine.n_vocab())) {
             std::printf("ERR bad request\n");
             std::fflush(stdout);
@@ -2464,7 +2483,7 @@ int serve(Session& ss) {
                         }
                         std::fflush(stdout);
                     },
-                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only);
+                    (slots.empty() || req_prefill_only) ? nullptr : &between, req_prefill_only, prefix_at);
                 co_ok = ss.co_done;
                 ss.co_read.clear();
                 pictures.release_views();
@@ -2916,6 +2935,8 @@ void usage() {
                  "  --pin-dir DIR          --serve: directory for named <name>.bin prefix pins persisted by PIN_CUR\n"
                  "                         and auto-reloaded at startup\n"
                  "  --pin-cache-mib N      RAM limit in MiB for named pinned prefixes (default 0 = unlimited)\n"
+                 "  --shared-prefix-mib N  --serve: RAM/spill budget in MiB for automatically captured shared prefixes\n"
+                 "                         across concurrent --batch requests (default 0 = off)\n"
                  "  --batch N              N answers written together, each in a sequence of its own with its own\n"
                  "                         state and attention rows (default 0 = one at a time; at most 16);\n"
                  "                         --slots N is the same\n"
@@ -3080,6 +3101,16 @@ int main(int argc, char** argv) {
         else if (a == "--pinned-session") pinned = val();
         else if (a == "--pin-dir") pin_dir = val();
         else if (a == "--pin-cache-mib") cache.o.pin_mib = std::atoll(val());
+        else if (a == "--shared-prefix-mib") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long long x = std::strtoll(raw, &end, 10);
+            if (end == raw || *end != '\0' || x < 0 || x > (1LL << 24)) {
+                std::fprintf(stderr, "strata-poly: --shared-prefix-mib %s: expected a non-negative integer MiB\n", raw);
+                return 2;
+            }
+            cache.o.auto_prefix_mib = x;
+        }
         else if (a == "--no-gpu-experts") o.gpu_experts = false;
         else if (a == "--any-node") o.stay_near = false;
         else if (a == "--lock-experts") o.lock_experts = true;
@@ -3312,6 +3343,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     o.basin_packed_sessions = want_serve && o.basinkv && o.basin_index != "qsa";
+    if (cache.o.auto_prefix_mib > 0 && (o.basin_packed_sessions || cache.o.checkpoints == 0 || !want_serve)) {
+        std::fprintf(stderr, "strata-poly: --shared-prefix-mib needs --serve, prompt checkpoints and unpacked sessions\n");
+        return 2;
+    }
     if (o.basin_packed_sessions && (!pinned.empty() || !pin_dir.empty())) {
         std::fprintf(stderr, "native BasinKV sessions support SAVE and RESTORE, not prefix pins\n");
         return 2;
@@ -3332,7 +3367,8 @@ int main(int argc, char** argv) {
     }
     const long long most = 1LL << 24;   // MiB: 16 TiB
     if (cache.o.checkpoints < 0 || cache.o.every < 0 || cache.o.park_mib < 0 || cache.o.park_mib > most ||
-        cache.o.pin_mib < 0 || cache.o.pin_mib > most ||
+        cache.o.pin_mib < 0 || cache.o.pin_mib > most || cache.o.auto_prefix_mib < 0 || cache.o.auto_prefix_mib > most ||
+        (uint64_t) cache.o.auto_prefix_mib > (SIZE_MAX >> 20) ||
         cache.o.park_slots < 0 || cache.o.park_slots > 1024 || cache.o.park_min < 0 || cache.min_free_mib < 0 ||
         cache.min_free_mib > most) {
         std::fprintf(stderr, "strata-poly: a cache option is negative or too large\n");
