@@ -2114,6 +2114,18 @@ the laptop, with Qwen3.6 UD-Q3_K_M as setup runs it, six turns of 188 tokens beh
 with either value, two rounds of each in turn. The new prompts of 300, 500 and 800 tokens after them took 499 to
 844 ms with 1,024 and 1,276 to 1,432 with 256, where their calls copy ahead and the CPU takes no share.
 
+### Restoring weight after skipping experts
+
+With `--tail-skip 4 --tail-renorm`, the remaining experts of each token
+share the original total router weight in proportion to their scores
+after softmax. This can change the answer. The engine leaves the weights
+alone when it skips nothing or the remaining weight is zero.
+
+This is off by default. It requires a single NVIDIA GPU, Qwen35MoE or
+Qwen4, `--no-draft` and a positive `--tail-skip`. It excludes batch mode,
+`--route-top` and `--skip-weight`. The prompt batch path is unchanged.
+Sessions saved with this option require the same setting and skip rank.
+
 ### CPU left to other programs
 
 The engine took a thread for every usable CPU. A thread without a task spins a millisecond before it sleeps,

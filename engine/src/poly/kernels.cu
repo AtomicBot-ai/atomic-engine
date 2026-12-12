@@ -3,6 +3,7 @@
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#include "ranked_route.hpp"
 #define STRATA_Q81_FASTMATH_DIV
 #include "strata/kernels/q8_1_finite.hpp"
 #undef STRATA_Q81_FASTMATH_DIV
@@ -4086,6 +4087,33 @@ void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, v
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("far_pull: ") + cudaGetErrorString(e));
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+// Read the live slot table on each replay. Both doorbells keep all hits
+// and only misses above the cut. Scale before either copies its CPU jobs.
+__global__ void bell_tail_kernel(const void* const* slots, const int32_t* ids, float* w,
+                                 int experts, int used, int skip_from, int rows) {
+    const int row = threadIdx.x;
+    if (row >= rows) return;
+    ids += row * used;
+    w += row * used;
+    uint32_t removed = 0;
+    for (int k = 0; k < used; ++k) {
+        const int e = ids[k];
+        if (e < 0 || e >= experts) return;
+        if (k >= skip_from && !slots[e]) removed |= 1u << k;
+    }
+    const float sc = route_tail_scale(w, used, removed);
+    if (sc != 1.f)
+        for (int k = 0; k < used; ++k)
+            if (!(removed & (1u << k))) w[k] *= sc;
+}
+
+void bell_tail_renorm(const void* const* slots, const int32_t* ids, float* w, int experts, int used,
+                      int skip_from, int rows, void* stream) {
+    bell_tail_kernel<<<1, kBellJobs, 0, cs(stream)>>>(slots, ids, w, experts, used, skip_from, rows);
+}
+#endif
 
 __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
                                  const float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,

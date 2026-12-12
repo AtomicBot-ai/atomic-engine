@@ -182,6 +182,7 @@ struct Options {
                                   ///< AMD's RDNA3 / RDNA4 (gemm_iq_i8_turing()); -1: the default (Turing off, AMD on);
                                   ///< 1: --prompt-int8; 0: --no-prompt-int8, the halves and BLAS
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    bool tail_renorm = false;     ///< restore routed mass after tail-skip on CUDA Qwen
     int cache_bias_from_rank = 0;  ///< CUDA Qwen: protect the first K experts from cache bias
 #endif
     float cache_bias = 0;         ///< a token's few-at-a-time routing adds this to the score of each expert in VRAM
@@ -282,7 +283,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA7000005;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000006;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -397,6 +398,9 @@ public:
     /// without tensors.
     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
     /// --kv as load() settled it, as a number: a session file is bound to it.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    int renorm_tail_rank() const { return opt_.tail_renorm ? opt_.tail_skip : 0; }
+#endif
     int kv_format() const { return (int) opt_.kv_format; }
     /// What --kv asked for, in the two short forms an architecture's code reads: the int8 codes/delta cache
     /// (both sides, or the keys' side alone under int8k).

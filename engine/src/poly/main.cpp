@@ -1371,6 +1371,9 @@ uint64_t session_binds(const Engine& engine) {
         b.bytes("tail", data + (size - edge), edge);
     }
     b.i64("kv", engine.kv_format());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (engine.renorm_tail_rank()) b.i64("tail_renorm", engine.renorm_tail_rank());
+#endif
     if (engine.basinkv_enabled())
         b.str("archive", engine.packed_sessions_enabled() ? "basinkv-native-packed-v1" : "qsa-int8-v1");
     b.u64("row", engine.row_bytes());
@@ -3042,6 +3045,7 @@ void usage() {
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                 "  --tail-renorm          restore router weight after --tail-skip (CUDA Qwen, --no-draft)\n"
                  "  --cache-bias-from-rank K  CUDA Qwen: keep the first K choices unbiased (default 0)\n"
 #endif
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
@@ -3288,6 +3292,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        else if (a == "--tail-renorm") o.tail_renorm = true;
         else if (a == "--cache-bias-from-rank") {
             const char* value = val();
             char* end = nullptr;
@@ -3539,6 +3544,7 @@ int main(int argc, char** argv) {
                                  "come from the file cache when a token needs them (--ram-experts-mib, -1 for all)\n",
                          (long long) engine.ram_experts_mib(), engine.outside_gib());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (o.tail_renorm) std::fprintf(stderr, "strata-poly: tail renorm at rank %d\n", o.tail_skip);
         if (o.cache_bias_from_rank)
             std::fprintf(stderr, "strata-poly: cache bias starts at rank %d (zero-based)\n", o.cache_bias_from_rank);
 #endif

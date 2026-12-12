@@ -3,8 +3,56 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cfloat>
 
 namespace strata::poly {
+
+// #645. Use router mass before quantization scales. An empty tail, an
+// empty retained set or non-finite mass must not change any weight.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline float route_tail_scale(const float* w, int used, uint32_t removed) {
+    if (!removed) return 1.f;
+    float total = 0.f, kept = 0.f;
+    for (int k = 0; k < used; ++k) {
+        total += w[k];
+        if (!(removed & (1u << k))) kept += w[k];
+    }
+    if (!(total > 0.f && total <= FLT_MAX && kept > 0.f && kept <= FLT_MAX)) return 1.f;
+    const float floor = 6.103515625e-5f * total;
+    const float scale = total / (kept < floor ? floor : kept);
+    return scale > 0.f && scale <= FLT_MAX ? scale : 1.f;
+}
+
+// Reconstruct the surviving ranks from the actual compacted job lists.
+// A miss shared by several rows can survive even at a low rank.
+template<class Cached, class Host, int Rows, int Width>
+inline void renorm_host_jobs(const int (&ids)[Rows][Width], const float (&w)[Rows][Width], int used,
+                             int at, int rows, Cached* cached, int nc, Host* host, const int32_t* experts, int nh) {
+    static_assert(Width <= 32);
+    for (int t = 0; t < rows; ++t) {
+        uint32_t removed = 0;
+        for (int k = 0; k < used; ++k) {
+            bool kept = false;
+            for (int i = 0; i < nc && !kept; ++i)
+                kept = cached[i].row == at + t && cached[i].e == ids[t][k];
+            for (int i = 0; i < nh && !kept; ++i)
+                kept = host[i].row == t && experts[i] == ids[t][k];
+            if (!kept) removed |= 1u << k;
+        }
+        const float sc = route_tail_scale(w[t], used, removed);
+        if (sc == 1.f) continue;
+        for (int i = 0; i < nc; ++i)
+            if (cached[i].row == at + t) cached[i].w *= sc;
+        for (int i = 0; i < nh; ++i)
+            if (host[i].row == t) host[i].weight *= sc;
+    }
+}
+
+void bell_tail_renorm(const void* const* slots, const int32_t* ids, float* w, int experts, int used,
+                      int skip_from, int rows, void* stream);
 
 template<class Bias>
 inline void ranked_route(const float* scores, int experts, int used, int keep, Bias bias,

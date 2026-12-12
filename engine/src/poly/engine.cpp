@@ -3167,6 +3167,11 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     const bool qwen4_bias = name == "qwen4exp" && !o.draft && !o.qwen4_mtp && !o.batch_mtp &&
                             !o.qwen4_probe && o.qwen4_dflash.empty() && o.draft_model.empty();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (o.tail_renorm && ((!qwen35 && !qwen4_bias) || o.draft || o.batch || o.batch_mtp || !o.draft_model.empty() ||
+                          o.expert_gpu >= 0 || !o.layer_split.empty() || o.tail_skip <= 0 ||
+                          o.skip_weight != 0.f || o.route_top != 0))
+        throw std::runtime_error("--tail-renorm requires single-GPU Qwen35MoE or Qwen4, --no-draft and --tail-skip N "
+                                 "without --batch, --skip-weight or --route-top");
     if (o.cache_bias_from_rank && ((!qwen35 && !qwen4_bias) || !(o.cache_bias > 0.f)))
         throw std::runtime_error("--cache-bias-from-rank requires positive --cache-bias and qwen35moe or Qwen4 with --no-draft");
 #endif
@@ -7735,6 +7740,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             n_host = kept;
             std::copy(kept_e, kept_e + kept, host_e);
         }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (opt_.tail_renorm)
+            renorm_host_jobs(ids_of, w_of, n_used_, at, m, cached, n_cached, host, host_e, n_host);
+#endif
         // The miss the most tokens here chose goes up from the mirror now, ahead of the card's experts, and the card
         // computes it in the CPU's place: the CPU's share of a call costs it most where it is one expert more, and
         // the card waits for one upload less than the CPU takes for it.  At 6 GB (vram_ahead()) 85% of the experts
@@ -8131,6 +8140,11 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         host_e.resize((size_t) n_host);
         host_k.resize((size_t) n_host);
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (opt_.tail_renorm)
+        renorm_host_jobs(ids_of, w_of, n_used_, 0, n, cached.data(), (int) cached.size(),
+                         host.data(), host_e.data(), n_host);
+#endif
     int own = -1;
     if (aheads && n_host > 0 && !up_busy()) {
         int best = 0, most = 0;
@@ -8491,6 +8505,10 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
         if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
         const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
+#if !defined(STRATA_USE_HIP)
+        if (opt_.tail_renorm && skip_from < n_used_)
+            bell_tail_renorm(table, d_ids_, d_wts_, n_expert_, n_used_, skip_from, n, st_);
+#endif
         if (defer_active) {
             const int defer_from = defer_cur ? std::min(opt_.defer_rank, n_used_) : n_used_;
             bell_ring_defer(table, d_ids_, d_wts_, n_expert_, n_used_, skip_from, defer_from, il, xn_, h_x_def_[0],

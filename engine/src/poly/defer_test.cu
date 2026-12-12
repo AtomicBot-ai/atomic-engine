@@ -7,6 +7,7 @@
 // usage: poly_defer_test   (exit 0: every check passed; 77: no card)
 #include "strata/poly/kernels.hpp"
 #include "inkling2_kernels.hpp"
+#include "ranked_route.hpp"
 
 #include <cuda_runtime.h>
 
@@ -257,7 +258,11 @@ bool serve_legacy(DeferRig& g, int round, int* answered) {
 int main(int argc, char** argv) {
     const bool sentinel_only = argc == 2 && std::strcmp(argv[1], "--sentinel") == 0;
     const bool full_slot = argc == 2 && std::strcmp(argv[1], "--bell-capacity") == 0;
-    if (argc != 1 && !sentinel_only && !full_slot) return 2;
+    const bool tail_only = argc == 2 && std::strcmp(argv[1], "--tail-renorm") == 0;
+#if defined(STRATA_USE_HIP)
+    if (tail_only) return 77;
+#endif
+    if (argc != 1 && !sentinel_only && !full_slot && !tail_only) return 2;
     int devices = 0;
     const cudaError_t de = cudaGetDeviceCount(&devices);
 #if defined(STRATA_USE_HIP)
@@ -297,6 +302,62 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreateWithFlags(&g.st, cudaStreamNonBlocking));
     ck(cudaEventCreateWithFlags(&g.done, cudaEventDisableTiming));
 
+#if !defined(STRATA_USE_HIP)
+    if (tail_only) {
+        const int ids[1][kUsed] = {{0, 1, 2, 3, 4, 5, 6, 7}};
+        const float w[1][kUsed] = {{.125f, .125f, .125f, .125f, .125f, .125f, .125f, .125f}};
+        struct Hit { int row, e; float w; } hits[] = {{8, 2, .125f}, {8, 3, .125f}};
+        struct Miss { int row; float weight; } jobs[] = {{0, .125f}, {0, .125f}};
+        renorm_host_jobs(ids, w, kUsed, 8, 1, hits, 2, jobs, ids[0], 2);
+        expect(hits[0].w == .25f && hits[1].w == .25f && jobs[0].weight == .25f && jobs[1].weight == .25f,
+               "host uses retained jobs and accounts for nonzero row offset");
+        const float tiny[] = {1.e-10f, 1.f}, invalid[] = {1.f, INFINITY};
+        expect(route_tail_scale(w[0], kUsed, 255) == 1.f && route_tail_scale(tiny, 2, 2) == 16384.f &&
+               route_tail_scale(invalid, 2, 2) == 1.f, "empty, tiny and invalid retained mass");
+
+        void* slots[kExperts] = {};
+        slots[2] = slots[3] = g.x;
+        ck(cudaMemcpyAsync(g.slots, slots, sizeof(slots), cudaMemcpyHostToDevice, g.st));
+        ck(cudaMemcpyAsync(g.ids, ids, sizeof(ids), cudaMemcpyHostToDevice, g.st));
+        ck(cudaMemsetAsync(g.x, 0, kEmbd * sizeof(float), g.st));
+        ck(cudaStreamSynchronize(g.st));
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        ck(cudaStreamBeginCapture(g.st, cudaStreamCaptureModeThreadLocal));
+        bell_tail_renorm(g.slots, g.ids, g.w, kExperts, kUsed, 2, 1, g.st);
+        ck(cudaStreamEndCapture(g.st, &graph));
+        ck(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+        for (int pass = 0; pass < 3; ++pass) {
+            if (pass == 2) {
+                for (auto& slot : slots) slot = g.x;
+                ck(cudaMemcpyAsync(g.slots, slots, sizeof(slots), cudaMemcpyHostToDevice, g.st));
+            }
+            ck(cudaMemcpyAsync(g.w, w, sizeof(w), cudaMemcpyHostToDevice, g.st));
+            ck(cudaMemsetAsync(g.seq, 0, 4 * sizeof(uint32_t), g.st));
+            ck(cudaGraphLaunch(exec, g.st));
+            if (pass == 0)
+                bell_ring(g.slots, g.ids, g.w, kExperts, kUsed, 2, 0, g.x, g.hx_legacy, kEmbd, g.bell, g.seq, g.st);
+            if (pass == 1)
+                bell_ring_defer(g.slots, g.ids, g.w, kExperts, kUsed, 2, 1, 0, g.x, g.hx_def[0], g.hx_def[1],
+                                kEmbd, g.bell, g.seq, g.st);
+            ck(cudaStreamSynchronize(g.st));
+            auto got = down(g.w, kUsed);
+            if (pass == 0)
+                expect(g.bell->n == 2 && g.bell->w[0] == jobs[0].weight && g.bell->w[1] == jobs[1].weight &&
+                       got[2] == hits[0].w && got[3] == hits[1].w && got[4] == .125f, "GPU and regular CPU jobs");
+            if (pass == 1) {
+                const auto& d = g.bell->dslot[1];
+                expect(d.n_imm == 1 && d.n_def == 1 && d.w[0] == .25f && d.w[1] == .25f && got[2] == .25f,
+                       "GPU and deferred CPU jobs");
+            }
+            if (pass == 2) expect(!std::memcmp(got.data(), w, sizeof(w)), "replay observes new resident slots");
+        }
+        ck(cudaGraphExecDestroy(exec));
+        ck(cudaGraphDestroy(graph));
+        std::printf("%d checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
+#endif
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.f, 1.f);
 
