@@ -121,6 +121,13 @@ verification window to two tokens. It estimates available memory before allocati
 snapshots. An explicit `--window N` or a model-specific window takes precedence.
 This option is off by default.
 
+You can also pass `--partial-window N` (2 to 8). This enables the same prediction
+unless `STRATA_AUTO_WINDOW=0`. Higher limits allow longer repeat matches, up to
+the model's normal window and snapshot capacity. A single-token draft starts with
+one guess per round. It may add one after eight fully correct rounds and backs off
+if accuracy drops or CPU work spikes. Block drafts, native DFlash2 and BasinKV
+pairs retain their own draft controls.
+
 For `strata-poly` families, optimized expert dispatch and balanced memory management are enabled by default.
 Compatible Qwen35MoE models automatically use Q8 KV caching. No optimization flags are needed:
 

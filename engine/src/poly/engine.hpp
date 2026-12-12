@@ -70,6 +70,7 @@ struct Options {
 #if defined(STRATA_GPU_METAL)
     bool metal_optimize = true;
     bool metal_balanced = true;
+    int partial_window = 0;  ///< enable the partial-cache window predictor with this upper bound
     bool qwen4_metal_fast = false;
 #endif
     std::string model;
@@ -464,6 +465,9 @@ public:
     /// guess at what follows the one before it.  logits_of(i) then holds the scores of the token after the i-th, so
     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
     /// What a kept token computed is what eval() would have computed for it.
+#if defined(STRATA_GPU_METAL)
+    bool partial_window_on() const { return partial_window_on_; }
+#endif
     int max_window() const { return opt_.window; }
     /// Safe width at the current position, including the known token.
     int verification_limit() const;
@@ -1130,6 +1134,7 @@ protected:
 #if defined(STRATA_GPU_METAL)
     virtual std::optional<uint64_t> metal_host_available() const;
     size_t metal_host_headroom();
+    bool partial_window_on_ = false;
     bool metal_predict_partial_cache();
     static int metal_auto_window(int normal, bool recurrent, bool partial, bool enabled) {
         return enabled && recurrent && partial && normal > 2 ? 2 : normal;

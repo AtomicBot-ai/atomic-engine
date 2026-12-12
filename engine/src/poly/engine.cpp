@@ -1,6 +1,9 @@
 // src/poly/engine.cpp - see the header.  What every architecture shares: the files, the weights' way to VRAM, the
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "wide_cap.hpp"
+#endif
 #include "device_pick.hpp"
 #include "expert_layout.hpp"
 #include "prompt_budget.hpp"
@@ -4517,6 +4520,9 @@ void Engine::follow(int written, int prompt_layer) {
 
 void Engine::load(const Options& o) {
 #if defined(STRATA_GPU_METAL)
+    partial_window_on_ = false;
+    if (o.partial_window && (o.partial_window < 2 || o.partial_window > kPartialWindowMax))
+        throw std::invalid_argument("--partial-window requires 0 or 2..8");
     gpu::metal::set_optimize(o.metal_optimize);
     gpu::metal::set_scoped_residency(o.metal_balanced);
 #endif
@@ -4773,17 +4779,23 @@ void Engine::load(const Options& o) {
         opt_.window = !recurrent || snaps_spread() ? 8 : 4;
 #if defined(STRATA_GPU_METAL)
         // Explicit windows (including architecture-specific choices) always win.
-        if (const char* raw = std::getenv("STRATA_AUTO_WINDOW"); raw && *raw) {
-            std::string choice(raw);
+        const char* raw = std::getenv("STRATA_AUTO_WINDOW");
+        if ((raw && *raw) || opt_.partial_window) {
+            std::string choice(raw && *raw ? raw : "1");
             for (char& c : choice) c = (char) std::tolower((unsigned char) c);
             const bool enabled = choice == "1" || choice == "on" || choice == "true";
             if (!enabled && choice != "0" && choice != "off" && choice != "false")
                 throw std::invalid_argument("STRATA_AUTO_WINDOW expects 0/1, on/off or true/false");
             const bool partial = enabled && recurrent && metal_predict_partial_cache();
             const int next = metal_auto_window(opt_.window, recurrent, partial, enabled);
-            if (next != opt_.window)
+            const int wide = partial_window(opt_.window, next, snaps_spread(), opt_.partial_window, kSnapPlaces);
+            partial_window_on_ = wide > next && std::min(opt_.prompt_batch, opt_.max_context) > next;
+            if (partial_window_on_)
+                std::fprintf(stderr, "strata-poly: partial-cache Metal unified memory: --partial-window %d\n",
+                             std::min({wide, opt_.prompt_batch, opt_.max_context}));
+            else if (next != opt_.window)
                 std::fprintf(stderr, "strata-poly: partial-cache Metal unified memory: auto --window %d\n", next);
-            opt_.window = next;
+            opt_.window = wide;
         }
 #endif
     }

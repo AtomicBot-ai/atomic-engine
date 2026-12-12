@@ -12,6 +12,9 @@
 #include "engine.hpp"
 #include "guesses.hpp"
 #include "mtp_window.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "wide_cap.hpp"
+#endif
 #include "prefill_slice.hpp"
 #include "qwen4_taps.hpp"
 #include "sampler.hpp"
@@ -517,6 +520,9 @@ struct Session {
     strata::spec::SuffixDrafter repeats;
     strata::spec::DraftPolicy policy;
     Guesses usual_guesses, hybrid_guesses;
+#if defined(STRATA_GPU_METAL)
+    strata::poly::WideCap wide;
+#endif
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     bool trace_events = false;
     int64_t piece_max_tokens = 0;
@@ -826,6 +832,9 @@ struct Session {
         if (max_new > 0) {
             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
             float dp[strata::spec::DraftPolicy::kMaxT];
+#if defined(STRATA_GPU_METAL)
+            wide.start();
+#endif
             const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
             const bool use_dcut = engine.guesses_at_once() && Guesses::dcut_enabled();
             // Only this request's resident MTP pairs count. Forget old hits
@@ -1049,6 +1058,10 @@ struct Session {
                 strata::spec::DraftPolicy::Pick use{};
                 if (!copy) use = policy.choose(1, k, match);
                 int dcut_sent = 0;
+#if defined(STRATA_GPU_METAL)
+                const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;
+                int drafts_called = 0;
+#endif
                 if (copy) {
                     engine.clear_fused_draft();
                     use = {true, 1 + k};
@@ -1068,7 +1081,10 @@ struct Session {
                     }
                     use = {false, width};
                 } else if (ask) {
-                    const int max_d = std::min({most, block_window, engine.verification_limit()}) - 1;
+                    int max_d = std::min({most, block_window, engine.verification_limit()}) - 1;
+#if defined(STRATA_GPU_METAL)
+                    if (wide.active()) max_d = std::min(max_d, wide.cap() - 1);
+#endif
                     int n_d = 0;
                     if (use_dcut && max_d > 0) {
                         double ask_ms = 0.0;
@@ -1106,7 +1122,12 @@ struct Session {
                             if (ready) {
                                 d[n_d] = joined_token;
                                 p = joined_prob;
-                            } else d[n_d] = engine.draft(from, n_d, &p);
+                            } else {
+                                d[n_d] = engine.draft(from, n_d, &p);
+#if defined(STRATA_GPU_METAL)
+                                ++drafts_called;
+#endif
+                            }
                             if (!guesses.takes(n_d, p, ready ? 0.0 : ms_since(asked_at)) && !(use_pair && !n_d) && !force_width) break;
                         }
                     }
@@ -1122,6 +1143,9 @@ struct Session {
                     kept.read(&t, 1);
                     t = card_picks ? engine.picked(0) : pick(engine.logits());
                     policy.observe(false, 1, 0, 0, count(1, 1));
+#if defined(STRATA_GPU_METAL)
+                    if (wide.active()) wide.saw(false, 1, 0, 0, 0.0, 1);
+#endif
                     continue;
                 }
                 w[0] = t;
@@ -1164,6 +1188,12 @@ struct Session {
                     policy.observe(use.lookup, use.t, right, match,
                                    count(use.t, right + 1, joined_token >= 0 || engine.fused_draft_ready(), more));
                 }
+#if defined(STRATA_GPU_METAL)
+                // A truncated final round does not measure guess quality.
+                if (more && wide.active())
+                    wide.saw(use.lookup, use.t, use.lookup ? 0 : use.t - 1, right,
+                             (double) (engine.stats().cpu_experts - cold0), drafts_called + use.t);
+#endif
                 if (!more) break;
                 if (engine.fused_draft_ready()) {
                     prefetched_draft = true;
@@ -2809,6 +2839,7 @@ void usage() {
 #if defined(STRATA_GPU_METAL)
     std::fprintf(stderr, "Metal defaults: optimized expert overlap and compact MMQ (disable: --no-metal-optimize), "
                          "--metal-memory legacy|balanced (default balanced)\n"
+                         "  --partial-window N     partial-cache window limit on Metal (0 off, 2..8)\n"
                          "  --qwen4-metal-fast     incremental expert buffers, spin polling and automatic placement\n"
                          "                         (ignores STRATA_FREEZE_EXPERTS and STRATA_GPU_EXPERTS)\n");
 #elif defined(STRATA_POLY_QWEN4)
@@ -3087,6 +3118,16 @@ int main(int argc, char** argv) {
         else if (a == "--qwen4-cuda-fast") o.qwen4_cuda_fast = true;
 #endif
 #if defined(STRATA_GPU_METAL)
+        else if (a == "--partial-window") {
+            const char* value = val();
+            char* end = nullptr;
+            const long width = std::strtol(value, &end, 10);
+            if (end == value || *end || (width != 0 && (width < 2 || width > strata::poly::kPartialWindowMax))) {
+                std::fprintf(stderr, "--partial-window requires 0 or 2..8\n");
+                return 2;
+            }
+            o.partial_window = (int) width;
+        }
         else if (a == "--qwen4-metal-fast") o.qwen4_metal_fast = true;
         else if (a == "--metal-optimize") o.metal_optimize = true;
         else if (a == "--no-metal-optimize") o.metal_optimize = false;
@@ -3538,6 +3579,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "--window auto requires native DFlash2 or CUDA Qwen4 device BasinKV with MTP\n");
             return 2;
         }
+#if defined(STRATA_GPU_METAL)
+        // Atomic block draft, BasinKV pairs and native DFlash2 have separate width controllers.
+        if (engine.partial_window_on() && engine.drafts() && !engine.guesses_at_once() &&
+            !ss.native_df && !ss.basin_pairs && !auto_window)
+            ss.wide = strata::poly::WideCap(std::min(ss.most, kBlockWindow));
+#endif
         ss.auto_window = auto_window;
         ss.budget_df = budget_df;
         ss.tree_df = o.qwen4_tree;
