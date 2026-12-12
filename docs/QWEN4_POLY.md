@@ -296,6 +296,13 @@ in FP32. These are payload sizes. Actual allocations grow in chunks and
 include scratch space, recurrent state and the expert cache.
 
 
+* `--ple-gguf FILE` selects the tensor `per_layer_token_embd.weight` from another
+  GGUF. Use a table made for this exact model. Shape and head ranges are checked,
+  but they cannot prove that the weights match. A split model may omit the final
+  shard if it contained only the PLE table. The other shards are still required.
+  Saved sessions and disk prefixes include the external file and table edges
+  in their identity. If you replace weights in place, start with a fresh cache
+  and new sessions because the engine does not hash every row.
 * `--ple-io mmap` lets the operating system page the n-gram embedding table in as needed.
 * On CUDA, `--ple-io direct` reads only requested PLE rows from the model file
   through a separate I/O thread. It caches up to 65,536 quantized rows in RAM and

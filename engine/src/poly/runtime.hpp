@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -127,7 +128,7 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
 class Shards {
 public:
     explicit Shards(const std::string& path, bool include_qwen4_draft = false,
-                    const std::vector<std::string>& extras = {}) {
+                    const std::vector<std::string>& extras = {}, bool external_ple = false) {
         files_.push_back(std::make_unique<GgufFile>(path, include_qwen4_draft));
         paths_.push_back(path);
         if (extras.empty()) {
@@ -141,12 +142,24 @@ public:
                 char tail[40];
                 std::snprintf(tail, sizeof(tail), "-00001-of-%05d.gguf", n);
                 const size_t len = std::strlen(tail);
-                if (path.size() < len || path.compare(path.size() - len, len, tail) != 0)
+                const bool numbered = path.size() >= len && path.compare(path.size() - len, len, tail) == 0;
+                if (!numbered && !(external_ple && n == 2))
                     throw std::runtime_error(path + " is the first of " + std::to_string(n) +
                                              " files, and the others are found by its name: it must end in " + tail);
-                const std::string base = path.substr(0, path.size() - len);
-                for (int i = 2; i <= n; ++i) {
+                const std::string base = numbered ? path.substr(0, path.size() - len) : "";
+                for (int i = 2; numbered && i <= n; ++i) {
                     std::snprintf(tail, sizeof(tail), "-%05d-of-%05d.gguf", i, n);
+                    // Only the final PLE-only shard can be absent. The engine
+                    // still validates every required non-PLE tensor.
+                    if (external_ple && i == n) {
+                        const std::string file = base + tail;
+#if defined(__cpp_char8_t)
+                        const std::filesystem::path candidate(std::u8string(file.begin(), file.end()));
+#else
+                        const auto candidate = std::filesystem::u8path(file);
+#endif
+                        if (!std::filesystem::exists(candidate)) break;
+                    }
                     paths_.push_back(base + tail);
                 }
             }
@@ -203,8 +216,8 @@ public:
         for (const auto& w : where_) f(*w.second.t);
     }
     /// A tensor's byte count, after checking that its file holds that much.
-    size_t payload(const TensorInfo& t) const {
-        const GgufFile& g = *where_.at(t.name).file;
+    size_t payload(const TensorInfo& t) const { return tensor_payload(*where_.at(t.name).file, t); }
+    static size_t tensor_payload(const GgufFile& g, const TensorInfo& t) {
         const uint64_t bytes = tensor_payload_bytes(t), room = g.file_size() - g.data_start();
         if (bytes == 0 || t.offset > room || bytes > room - t.offset)
             throw std::runtime_error("tensor " + t.name + " " + shape_of(t) + " does not fit its file");

@@ -39,6 +39,7 @@
 #include <vector>
 
 namespace strata {
+class GgufFile;
 struct TensorInfo;
 struct MetaValue;
 }
@@ -148,6 +149,7 @@ struct Options {
     int window = 0;               ///< the most tokens window() takes: the known one and guesses after it; 1: none;
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
     std::string ple_io = "auto";
+    std::string ple_gguf;         ///< optional standalone Qwen4 PLE table or GGUF containing one
     bool qwen4_mtp = false;
     Qwen4MtpHnorm qwen4_mtp_hnorm = Qwen4MtpHnorm::Auto;
     bool qwen4_probe = false;
@@ -1170,6 +1172,9 @@ protected:
     Options opt_;
     int64_t dflash_read_end_ = 0; // absolute end during a layer-major prompt read
     std::unique_ptr<Shards> gg_;
+    std::unique_ptr<GgufFile> ple_gg_;
+    size_t ple_replaced_bytes_ = 0;
+    uint64_t active_model_bytes() const;
     std::unique_ptr<Shards> dg_;      ///< Options::draft_model, while the draft block is read from it
     const Shards* block_ = nullptr;   ///< the file the draft block is in: gg_ or dg_
     std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns

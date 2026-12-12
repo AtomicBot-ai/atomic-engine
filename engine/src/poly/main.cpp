@@ -2889,6 +2889,7 @@ void usage() {
                  "  --lookup N             guess what followed an earlier repeat of the last N or more tokens\n"
                  "                         (0 = never, default 8 for DFlash2 and BasinKV device MTP, off for other BasinKV\n"
                  "                         or Qwen4 MTP, otherwise 3). DFlash2 accepts 0 or 3..64.\n"
+                 "  --ple-gguf PATH        use a matching external Qwen4 PLE table instead of the embedded one\n"
                  "  --ple-io MODE         Qwen4 token table residency: auto, mmap or ram (require a full lock)\n"
 #ifdef STRATA_ARV_CUDA
                  "                         direct: read requested rows from SSD through a bounded host cache\n"
@@ -3225,6 +3226,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--lookup") { lookup = std::atoi(val()); lookup_set = true; }
         else if (a == "--ple-io") o.ple_io = val();
+        else if (a == "--ple-gguf") o.ple_gguf = val();
         else if (a == "--qwen4-mtp") { o.qwen4_mtp = true; if (!lookup_set) lookup = 0; }
         else if (a == "--mtp-hnorm") {
             const std::string mode = val();

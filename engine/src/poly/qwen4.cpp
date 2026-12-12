@@ -363,7 +363,15 @@ void Qwen4::load_geometry() {
     read("ple.layer_multipliers", mult_);
     read("ple.head_vocab_sizes", vocab_);
     read("ple.head_offsets", offset_);
-    const auto* t = gg_->find("per_layer_token_embd.weight");
+    const auto* embedded = gg_->find("per_layer_token_embd.weight");
+    const auto* t = embedded;
+    if (!opt_.ple_gguf.empty()) {
+        auto source = std::make_unique<GgufFile>(opt_.ple_gguf);
+        t = source->find("per_layer_token_embd.weight");
+        if (!t) throw std::runtime_error("--ple-gguf is missing per_layer_token_embd.weight");
+        ple_replaced_bytes_ = embedded ? gg_->payload(*embedded) : 0;
+        ple_gg_ = std::move(source);
+    }
     if (!t || t->shape.size() != 2 || t->shape[0] != 128)
         throw std::runtime_error("invalid Qwen4 PLE table");
     for (int i = 0; i < 16; ++i)
@@ -384,17 +392,22 @@ void Qwen4::load_geometry() {
         decode_ = dequantize_q8_0;
     else
         throw std::runtime_error("unsupported Qwen4 PLE type " + type);
-    row_bytes_ = gg_->payload(*t) / t->shape[1];
-    table_ = gg_->data(*t);
+    const size_t payload = ple_gg_ ? Shards::tensor_payload(*ple_gg_, *t) : gg_->payload(*t);
+    row_bytes_ = payload / t->shape[1];
+    table_ = ple_gg_ ? ple_gg_->tensor_data(*t) : gg_->data(*t);
+    if (ple_gg_)
+        std::fprintf(stderr, "strata-poly: external Qwen4 PLE %s, %llu rows\n", type.c_str(),
+                     (unsigned long long) t->shape[1]);
     // Decide before Poly budgets its expert cache. In auto mode leave room
     // for all remaining weights and 4 GiB of scratch, KV and system memory.
     const auto& mode = opt_.ple_io;
 #ifdef STRATA_ARV_CUDA
     if (mode == "direct") {
-        const auto [file, start] = gg_->place(table_);
+        const auto [file, start] = ple_gg_ ? std::pair<int, uint64_t>{0, ple_gg_->data_start() + t->offset}
+                                           : gg_->place(table_);
         const auto count = t->shape[1];
         if (file < 0 || count > UINT32_MAX || !row_bytes_ || row_bytes_ > ngram::PAGE ||
-            row_bytes_ * count != gg_->payload(*t))
+            row_bytes_ * count != payload)
             throw std::runtime_error("invalid direct Qwen4 PLE table layout");
         // Account for cache keys, replacement cursors, direct I/O slab, queue and staging.
         constexpr size_t cache_rows = 65536;
@@ -404,7 +417,7 @@ void Qwen4::load_geometry() {
         ple_raw_.resize(chunk_rows * row_bytes_);
         ple_reader_ = std::make_unique<ngram::PleReader>();
         std::string err;
-        if (!ple_reader_->open(gg_->paths().at((size_t) file), start, count, 256, cache_rows, err, true,
+        if (!ple_reader_->open(ple_gg_ ? ple_gg_->path() : gg_->paths().at((size_t) file), start, count, 256, cache_rows, err, true,
                                (uint32_t) row_bytes_))
             throw std::runtime_error("Qwen4 direct PLE open failed: " + err);
         std::fprintf(stderr, "strata-poly: Qwen4 PLE direct, %zu bytes/row, %zu cached rows, embedded MTP %s\n",
@@ -415,8 +428,8 @@ void Qwen4::load_geometry() {
     if (mode != "auto" && mode != "mmap" && mode != "ram")
         throw std::runtime_error("--ple-io takes auto, mmap or ram");
     const auto available = core::available_host_bytes().value_or(0);
-    if (mode == "ram" || (mode == "auto" && available > gg_->bytes() + (4ull << 30))) {
-        auto result = platform::lock_resident(const_cast<uint8_t*>(table_), gg_->payload(*t));
+    if (mode == "ram" || (mode == "auto" && available > active_model_bytes() + (4ull << 30))) {
+        auto result = platform::lock_resident(const_cast<uint8_t*>(table_), payload);
         if (result.ok)
             locked_ = std::move(result.locked_ranges);
         else {
@@ -428,7 +441,7 @@ void Qwen4::load_geometry() {
         }
     }
     std::fprintf(stderr, "strata-poly: Qwen4 PLE %s, %llu MiB, embedded MTP %s\n", locked_.empty() ? "mmap" : "ram",
-                 (unsigned long long)(gg_->payload(*t) >> 20), draft_ ? "on" : "off");
+                 (unsigned long long)(payload >> 20), draft_ ? "on" : "off");
 }
 
 #include "qwen4_dflash2.inc"

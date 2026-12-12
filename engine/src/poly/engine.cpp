@@ -1308,7 +1308,7 @@ std::string Engine::host_status(const char* outcome, const char* reason, size_t 
         " mapped_target_bytes=" + std::to_string(v.bytes(HostUse::mapped_target)) + " pinned_scratch_bytes=" + std::to_string(v.bytes(HostUse::scratch) - pageable) +
         " pageable_scratch_bytes=" + std::to_string(pageable) +
         " conversation_heap_bytes=" + std::to_string(v.bytes(HostUse::conversations)) + " pool_bytes=" + std::to_string(pool_bytes_) +
-        " expert_locked_bytes=" + std::to_string(locked) + " gguf_mapped_bytes=" + std::to_string((gg_ ? gg_->bytes() : 0) + (dg_ ? dg_->bytes() : 0)) +
+        " expert_locked_bytes=" + std::to_string(locked) + " gguf_mapped_bytes=" + std::to_string((gg_ ? gg_->bytes() : 0) + (dg_ ? dg_->bytes() : 0) + (ple_gg_ ? ple_gg_->file_size() : 0)) +
         " process_ws_bytes=" + process_ws + " process_private_commit_bytes=" + process_commit +
         " reclaimable_scratch_bytes=" + std::to_string(h_marks_.size() * h_mark_bytes_ +
             h_res_.bytes) +
@@ -1405,7 +1405,7 @@ void Engine::mind_memory() {
         break;
     }
     if (limit == 0 || limit >= (1ULL << 50)) return;   // none, or one beyond any machine's RAM
-    const uint64_t file = gg_->bytes() + (dg_ ? dg_->bytes() : 0);
+    const uint64_t file = active_model_bytes() + (dg_ ? dg_->bytes() : 0);
     if (file + (8ULL << 30) <= limit) return;   // the engine and the rest of the container take a few GiB
     std::fprintf(stderr, "strata-poly: the model's files are %.1f GiB and the container has %.1f GiB: the file "
                          "cache cannot hold them beside the engine, so answers will read experts from the disk, "
@@ -2095,7 +2095,7 @@ bool Engine::metal_predict_partial_cache() {
     int mib = std::max(opt_.vram_reserve_mib, 256);
     if (opt_.vram_reserve_mib < 0 && !opt_.metal_balanced) {
         const size_t ram = ram_available();
-        const size_t files = (gg_ ? gg_->bytes() : 0) + (dg_ ? dg_->bytes() : 0);
+        const size_t files = active_model_bytes() + (dg_ ? dg_->bytes() : 0);
         mib = default_reserve_mib(total_b, ram > 0 && files + (5ULL << 30) > ram);
     }
     const size_t reserve = (size_t) mib << 20;
@@ -2856,7 +2856,23 @@ float* Engine::fbuf(size_t n) {
 }
 
 std::vector<std::pair<const uint8_t*, size_t>> Engine::model_views() const {
-    return gg_ ? gg_->views() : std::vector<std::pair<const uint8_t*, size_t>>{};
+    auto views = gg_ ? gg_->views() : std::vector<std::pair<const uint8_t*, size_t>>{};
+    if (ple_gg_) {
+        // Session and disk-prefix bindings include the external header and
+        // table edges even when the main model still embeds an unused table.
+        const auto& t = *ple_gg_->find("per_layer_token_embd.weight");
+        const auto* data = ple_gg_->tensor_data(t);
+        views.emplace_back(data - t.offset - ple_gg_->data_start(), (size_t) ple_gg_->file_size());
+        views.emplace_back(data, Shards::tensor_payload(*ple_gg_, t));
+    }
+    return views;
+}
+
+uint64_t Engine::active_model_bytes() const {
+    const uint64_t main_bytes = gg_ ? gg_->bytes() : 0;
+    if (!ple_gg_) return main_bytes;
+    const auto& t = *ple_gg_->find("per_layer_token_embd.weight");
+    return main_bytes - ple_replaced_bytes_ + Shards::tensor_payload(*ple_gg_, t);
 }
 
 int64_t Engine::meta_u(const char* key, int64_t fallback) const {
@@ -3090,7 +3106,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
 }
 
 std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
-    const Shards file(o.model, false, o.model_shards);
+    const Shards file(o.model, false, o.model_shards, !o.ple_gguf.empty());
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
     if (o.basinkv) {
@@ -3107,6 +3123,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
                                    !o.layer_split.empty() || !o.qwen4_dflash.empty() || !o.draft_model.empty()))
         throw std::invalid_argument("native BasinKV sessions require one CUDA Qwen4 sequence with --no-graphs and --no-draft");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
+    if (!o.ple_gguf.empty() && name != "qwen4exp")
+        throw std::invalid_argument("--ple-gguf requires Qwen4");
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
 #ifdef STRATA_ARV_CUDA
     if (o.ple_io == "direct" && name != "qwen4exp")
@@ -3459,7 +3477,7 @@ void Engine::fill_expert_cache() {
     metal_trunk_cached_ = false;
     if (metal_piecewise_) free_b += metal_cache_bytes_;
 #endif
-    const size_t ram = ram_available(), files = gg_->bytes() + (dg_ ? dg_->bytes() : 0);
+    const size_t ram = ram_available(), files = active_model_bytes() + (dg_ ? dg_->bytes() : 0);
     ram_tight_ = ram > 0 && files + (5ULL << 30) > ram;
     // 256 MiB at least, whatever was asked: the launches recorded later take theirs out of the reserve (mind_vram())
     reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256) :
@@ -4869,7 +4887,7 @@ void Engine::load(const Options& o) {
     if (requested_stream_stage)
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
-    gg_ = std::make_unique<Shards>(opt_.model, opt_.qwen4_mtp, opt_.model_shards);
+    gg_ = std::make_unique<Shards>(opt_.model, opt_.qwen4_mtp, opt_.model_shards, !opt_.ple_gguf.empty());
     const auto is_safetensors = [](const std::string& p) {
         return p.size() >= 12 && p.compare(p.size() - 12, 12, ".safetensors") == 0;
     };
