@@ -2971,6 +2971,7 @@ void usage() {
                  "                        quest/sphere serve one sequence with --no-draft and packed SAVE/RESTORE\n"
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
                  "                        qwen35moe and Inkling 2 support --serve --batch N --no-graphs without session files\n"
+                 "  --basinkv-batch-graphs  opt into CUDA graph replay for these batches instead of --no-graphs\n"
 #endif
                  "                        Qwen4 quest/sphere require --no-graphs. Inkling 2 and qwen35moe use FP16 and optional UVA graphs\n"
 #endif
@@ -3252,6 +3253,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-horizon") horizon_mode = "full";
         else if (a == "--basinkv") { o.basinkv = true; native_kv = false; }
         else if (a == "--no-basinkv") { native_kv = true; o.basinkv = false; }
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        else if (a == "--basinkv-batch-graphs") { basin_options = true; o.basin_batch_graphs = true; }
+#endif
         else if (a == "--basinkv-resident") { basin_options = true; o.basin_resident = std::atoi(val()); }
         else if (a == "--basinkv-cap") { basin_options = true; o.basin_cap = std::atoi(val()); }
         else if (a == "--basinkv-index") { basin_options = true; o.basin_index = val(); }

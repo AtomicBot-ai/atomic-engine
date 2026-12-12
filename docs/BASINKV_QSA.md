@@ -53,6 +53,12 @@ device memory for the resident rows and the index. Inkling 2 keeps its
 sliding windows and convolution state per sequence. This mode disables
 session files, batch MTP and simultaneous prompt reads.
 
+To try CUDA graphs for these batches, replace `--no-graphs` with
+`--basinkv-batch-graphs`. This requires mapped host memory for replay.
+The worker uses direct execution if a slot lacks that mapping or a graph
+cannot be recorded. Look for `CUDA batch graph launched` with the number
+of slots in the log. A fallback is logged separately.
+
 ### Opt-in Metal archive for Qwen3.5 MoE and Inkling 2
 
 For one text prompt, use `qwen35moe`, `inkling2` or `inkling2_loop` with

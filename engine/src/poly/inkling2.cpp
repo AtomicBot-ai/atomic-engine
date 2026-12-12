@@ -1943,6 +1943,7 @@ void Inkling2::copy_sequence_cache(int from, int to, int64_t pos) {
     auto& dst = *basins_.at(to);
     auto& src = *basins_.at(from);
     if (!pos) return dst.reset_all(st_);
+    if (opt_.basin_batch_graphs) src.sync_host_state(st_);
     if (src.seq_len(0) != pos) throw std::logic_error("Inkling 2 BasinKV: stale sequence position");
     dst.copy_from(src, st_);
 }
@@ -3178,6 +3179,14 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
                 b.hot_cap = pool.resident_tokens();
                 b.hot_eff_pos = pool.d_eff_pos(layer);
                 b.hot_slot_blk = pool.d_gpu_to_cpu(layer);
+                if (recording_ && !direct_) {
+                    b.room = 0;
+                    pool.append_decode_token_graph_f32(layer, k_ + size_t(i) * kv, v_ + size_t(i) * kv, b.at, st_);
+                    ink_attend(b, st_);
+                    pool.submit_lookahead_graph_f32(layer, b.q, st_);
+                    pool.join_bg_in_capture(st_);
+                    continue;
+                }
                 pool.append_decode_token_f32(layer, k_ + size_t(i) * kv, v_ + size_t(i) * kv, int32_t(b.pos), st_);
                 ink_attend(b, st_);
                 pool.submit_lookahead_f32(layer, b.q, st_);

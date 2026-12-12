@@ -208,6 +208,7 @@ void Qwen35::copy_sequence_cache(int from, int to, int64_t pos) {
     auto& dst = *archives_.at(to);
     auto& src = *archives_.at(from);
     if (!pos) return dst.reset_all(st_);
+    if (opt_.basin_batch_graphs) src.sync_host_state(st_);
     if (src.seq_len(0) != pos) throw std::logic_error("Qwen35 BasinKV: stale sequence position");
     dst.copy_from(src, st_);
 }
@@ -1398,7 +1399,7 @@ int64_t Qwen35::turn(int64_t row) const {
 void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) {
-        if (rows_of_ && opt_.batch && !recording_) return attn_rows(B, il, n);
+        if (rows_of_ && opt_.batch && (!recording_ || opt_.basin_batch_graphs)) return attn_rows(B, il, n);
         if (rows_of_ || (recording_ && n != 1)) throw std::logic_error("Qwen35 BasinKV records one token at a time");
         return attn_run(B, il, pos, n, false);
     }
@@ -1615,6 +1616,28 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
             if (m != 1 || B.archive_layer < 0) throw std::logic_error("Qwen35 BasinKV needs one row per slot");
             auto& pool = *archives_.at(r.seq);
             const int layer = B.archive_layer;
+#ifdef STRATA_ARV_CUDA
+            if (recording_ && !direct_) {
+                const auto* qi = q_ + i * hq;
+                auto* out = att_ + i * hq;
+                pool.append_decode_token_graph_f32(layer, k_ + i * kv, v_ + i * kv, ai, st_);
+                const auto* eff = pool.d_eff_pos(layer);
+                const auto* hk = pool.hot_k(layer);
+                const auto* hv = pool.hot_v(layer);
+                const int64_t keep = pos_;
+                pos_ = r.pos;
+                const int cap = std::min(room(1), pool.resident_tokens());
+                pos_ = keep;
+                const size_t sf = size_t(chunk_) * n_head_ * opt_.max_context;
+                if (!(fdec_ && pool.effective_pos(int32_t(r.pos)) >= fdec_from_ &&
+                      fdec_f16(qi, hk, hv, r.pos, 1, eff, cap, out, head_dim_, n_head_, n_kv_, scale, score_, sf, st_)))
+                    attend(qi, hk, hv, r.pos, 1, score_, chunk_, out, head_dim_, n_head_, n_kv_, scale, st_,
+                           0, 0, false, eff, cap, sf, {}, {}, nullptr, sf);
+                pool.submit_lookahead_graph_f32(layer, qi, st_);
+                pool.join_bg_in_capture(st_);
+                continue;
+            }
+#endif
             pool.append_decode_token_f32(layer, k_ + i * kv, v_ + i * kv, int32_t(r.pos), st_);
             // The input position is absolute for RoPE. The attention position is local to this slot.
             const int end = pool.effective_pos(int32_t(r.pos));

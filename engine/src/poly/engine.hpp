@@ -137,6 +137,7 @@ struct Options {
     bool kv_grow = true;          ///< the attention caches get VRAM as the sequence grows, where the card can map it
                                   ///< so; false: for the whole context at load, as the expert cache gets the rest
     bool basinkv = false;
+    bool basin_batch_graphs = false;  ///< Explicit CUDA batch capture for native archives.
     bool basin_packed_sessions = false;  ///< explicit native BasinKV serving, without implicit parking
     int basin_resident = 2048, basin_cap = 8;
     std::string basin_index = "quest", basin_quant = "int8";
@@ -1296,6 +1297,7 @@ protected:
     std::map<std::vector<int>, void*> step_passes_;
     /// step_replay()'s recordings: the step that last launched each one (step_no_)
     std::map<void*, uint64_t> step_used_;
+    bool logged_archive_graph_ = false, logged_archive_fallback_ = false;
     uint64_t step_no_ = 0;          ///< step()s so far
     uint64_t step_rec_retry_ = 0;   ///< after a recording the card had no memory for: none before this step
     uint64_t step_tries_ = 0;       ///< record_step()'s instantiations (STRATA_POLY_STEP_RECORD_FAIL)

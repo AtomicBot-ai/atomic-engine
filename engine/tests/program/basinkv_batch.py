@@ -1,5 +1,6 @@
 """Check CUDA or paged Metal slot handoff and continuation on a small synthetic GGUF."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ def require(ok, detail):
         raise RuntimeError(detail)
 
 
-def check(engine, model, folder, pressure=False, cuda=False):
+def check(engine, model, folder, pressure=False, cuda=False, graph=None):
     cmd = [engine, "--model", model, "--serve", "--max-context", "1024", "--prompt-batch", "32",
            "--no-graphs", "--no-draft", "--kv", "fp16", "--threads", "4", "--expert-swaps", "0",
            "--basinkv-index", "quest", "--basinkv-resident", "256", "--basinkv-cap", "4",
@@ -22,9 +23,14 @@ def check(engine, model, folder, pressure=False, cuda=False):
         cmd[cmd.index("--max-context") + 1] = "4096"
         cmd[cmd.index("--prompt-batch") + 1] = "128"
         cmd[cmd.index("--basinkv-paged"):cmd.index("--basinkv-paged") + 1] = ["--basinkv-pool-mib", "1"]
+    env = os.environ.copy()
+    if graph:
+        cmd[cmd.index("--no-graphs")] = "--basinkv-batch-graphs"
+        for flag in ("STRATA_POLY_RECORD_FAIL", "STRATA_POLY_STEP_RECORD_FAIL"):
+            env[flag] = "1" if graph == "fallback" else "0"
     log = folder / "worker.log"
     with log.open("w") as err, subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                               stderr=err, text=True) as proc:
+                                               stderr=err, text=True, env=env) as proc:
         def reply(end, command=None):
             if command:
                 print(command, file=proc.stdin, flush=True)
@@ -106,6 +112,14 @@ def check(engine, model, folder, pressure=False, cuda=False):
             trace = log.read_text(errors="replace")
             print(trace[-1800:])
     require(proc.returncode == 0 and "sequences=3" in trace, trace)
+    if graph:
+        launched = "CUDA batch graph launched for 2 slots" in trace
+        require(launched == (graph == "replay"), trace)
+        if graph == "fallback":
+            require("CUDA batch capture fell back" in trace, trace)
+        print("Batch capture mode", graph, "two-slot launch", launched)
+    if not pressure:
+        return first, second, continuation
 
 
 if __name__ == "__main__":
@@ -114,8 +128,11 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--pressure", action="store_true", help="test idle slot reclaim with the 1-layer fixture")
     parser.add_argument("--cuda", action="store_true", help="use independent static archives on CUDA")
+    parser.add_argument("--graph", choices=("replay", "fallback"), help="CUDA batch graph or forced direct fallback")
     args = parser.parse_args()
+    if args.graph and not args.cuda:
+        parser.error("--graph needs --cuda")
     if args.cuda and args.pressure:
         parser.error("--pressure requires paged Metal")
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda)
+        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda, args.graph)

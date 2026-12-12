@@ -3115,10 +3115,12 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
 #ifdef STRATA_GPU_METAL
     const bool archive_batch = o.basinkv && name == "qwen35moe" && o.basin_pool_mib && !o.graphs;
 #elif defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
-    const bool archive_batch = o.basinkv && native_archive && !o.graphs;
+    const bool archive_batch = o.basinkv && native_archive && (!o.graphs || o.basin_batch_graphs);
 #else
     constexpr bool archive_batch = false;
 #endif
+    if (o.basin_batch_graphs && (!archive_batch || !o.batch || !o.graphs || !o.basin_packed_sessions))
+        throw std::invalid_argument("--basinkv-batch-graphs requires CUDA --serve --batch with native BasinKV and graphs");
     if (o.basinkv) {
 #if !defined(STRATA_ARV_CUDA) && !defined(STRATA_GPU_METAL)
         throw std::runtime_error("--basinkv requires a CUDA or Metal build");
@@ -10565,6 +10567,10 @@ void* Engine::record(F&& work, bool run_if_not) {
     cudaGraphDestroy(g);
     if (!exec) {
         ++rec_unrecorded_;
+        if (opt_.basin_batch_graphs && in_step_ && !logged_archive_fallback_) {
+            std::fprintf(stderr, "BasinKV: CUDA batch capture fell back to direct execution\n");
+            logged_archive_fallback_ = true;
+        }
         moe_left_ = left;   // as the recording found them
         moe_left_scale_ = left_scale;
         if (run_if_not) run_direct(work);
@@ -10724,6 +10730,10 @@ bool Engine::step_replay(std::map<std::vector<int>, void*>& in, const std::vecto
     if (!g) {
         work();
         ++step_unrecorded_;
+        if (opt_.basin_batch_graphs && in_step_ && !logged_archive_fallback_) {
+            std::fprintf(stderr, "BasinKV: CUDA batch capture fell back to direct execution\n");
+            logged_archive_fallback_ = true;
+        }
         return false;
     }
     ck(cudaGraphLaunch((cudaGraphExec_t) g, cs(st_)), "layer graph");
@@ -11336,6 +11346,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     std::vector<int> rseq;
     std::vector<int32_t> rtok;
     std::vector<int64_t> at;
+#ifdef STRATA_ARV_CUDA
+    std::vector<BasinKvPool*> step_pools;
+#endif
     std::vector<float*> rsnap;
 #ifdef STRATA_GPU_METAL
     int64_t cold_blocks = 0;
@@ -11348,6 +11361,9 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
 #ifdef STRATA_GPU_METAL
         if (opt_.basinkv && opt_.basin_pool_mib)
             cold_blocks += packed_session_pool()->blocks_needed_to(int32_t(pos_ + m));
+#endif
+#ifdef STRATA_ARV_CUDA
+        if (opt_.basin_batch_graphs) step_pools.push_back(packed_session_pool());
 #endif
         cover(pos_ + m);
         for (int j = 0; j < m; ++j) {
@@ -11400,7 +11416,28 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
 
     const size_t wn = (size_t) opt_.window, recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
-    const bool replay = opt_.graphs && !opt_.dump && !prompt_scratch_;
+    bool replay = opt_.graphs && !opt_.dump && !prompt_scratch_;
+#ifdef STRATA_ARV_CUDA
+    if (replay && !step_pools.empty()) {
+        for (auto* pool : step_pools) if (!pool->is_using_uva()) replay = false;
+        if (replay) for (auto* pool : step_pools) pool->join_all_pending(st_);
+    }
+#endif
+    // A cached graph bypasses append_decode_token_graph_f32. Only the participating
+    // sequences need their host counters refreshed before the next host operation.
+    const auto archive_launch = [&](int first, int count) {
+#ifdef STRATA_ARV_CUDA
+        if (step_pools.empty()) return;
+        for (int i = first; i < first + count; ++i) step_pools[i]->mark_device_state_dirty();
+        if (!logged_archive_graph_ && count > 1) {
+            std::fprintf(stderr, "BasinKV: CUDA batch graph launched for %d slots\n", count);
+            logged_archive_graph_ = true;
+        }
+#else
+        (void) first;
+        (void) count;
+#endif
+    };
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
@@ -11523,12 +11560,16 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 logits_rows(0, R);
             };
         if (tail_by_rows()) {
-            if (step_replay(step_passes_, wkey, whole_work) && bell_) bell_pending_ = true;
+            if (step_replay(step_passes_, wkey, whole_work)) {
+                archive_launch(0, R);
+                if (bell_) bell_pending_ = true;
+            }
         } else {
             void*& pass = step_passes_[wkey];
             if (!pass) pass = record(whole_work);
             if (pass) {
                 ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
+                archive_launch(0, R);
                 if (bell_) bell_pending_ = true;
             }
         }
@@ -11577,7 +11618,10 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             if (replay && L.fixed) {
                 void*& made = L.rows_heads[hkey];
                 if (!made) made = record([&] { layer_head(L, il, m); });
-                if (made) ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                if (made) {
+                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                    archive_launch(r0, m);
+                }
             } else {
                 layer_head(L, il, m);
             }
@@ -11678,11 +11722,14 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             rows_of_ = rows.data();
             n_rows_of_ = R;
             if (replay && L.fixed && tail_by_rows()) {
-                step_replay(L.rows_heads, key, [&] { layer_head(L, il, R); });
+                if (step_replay(L.rows_heads, key, [&] { layer_head(L, il, R); })) archive_launch(0, R);
             } else if (replay && L.fixed) {
                 void*& made = L.rows_heads[key];
                 if (!made) made = record([&] { layer_head(L, il, R); });
-                if (made) ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                if (made) {
+                    ck(cudaGraphLaunch((cudaGraphExec_t) made, cs(st_)), "layer graph");
+                    archive_launch(0, R);
+                }
             } else {
                 layer_head(L, il, R);
             }
