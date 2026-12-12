@@ -1053,7 +1053,8 @@ kernel void ink_qkv(constant Args& a [[buffer(0)]], uint grp [[threadgroup_posit
         if (is_v) rms_head(head, dim, a.f[4], part, tid, nt);
         else clip_head(head, nullptr, a.f[0], dim, 0.0f, 1.0f, p, part, tid, nt);
         threadgroup_barrier(mem_flags::mem_device);
-        store_kv_head<FMT>(head, P<uchar>(a, is_v ? 15 : 14), ring > 0 ? p % ring : p, n_kv, dim, h, part, tid, nt);
+        device uchar* cache = P<uchar>(a, is_v ? 15 : 14);
+        if (cache) store_kv_head<FMT>(head, cache, ring > 0 ? p % ring : p, n_kv, dim, h, part, tid, nt);
         return;
     }
     b -= 2 * n_kv;
@@ -1106,9 +1107,11 @@ kernel void ink_qkv_win(constant Args& a [[buffer(0)]], uint grp [[threadgroup_p
                 v = y * f;
                 out[ulong(t) * channels + c] = v;
             }
-            long cell = (at ? at[0] : a.pos) + t;
-            if (ring > 0) cell %= ring;
-            store_kv_reg<FMT>(v, cache, cell, n_kv, dim, h, part, tid, nt);
+            if (cache) {
+                long cell = (at ? at[0] : a.pos) + t;
+                if (ring > 0) cell %= ring;
+                store_kv_reg<FMT>(v, cache, cell, n_kv, dim, h, part, tid, nt);
+            }
         }
         if (int(tid) < dim) conv_states(x, state, snap, a.stride, uint(a.n[7]), channels, taps, rows, c);
         return;
