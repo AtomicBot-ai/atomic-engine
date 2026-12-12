@@ -1,5 +1,6 @@
 // Compare the CUDA selector with Qwen4's chronological, stable pool rule.
 #include "qwen4_ops.hpp"
+#include "qwen4_df_vocab_test.hpp"
 #include "draft_head_q4.hpp"
 #include "strata/poly/kernels.hpp"
 #include <cuda_fp16.h>
@@ -591,6 +592,21 @@ static void test_head2_pick(cudaStream_t st) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--df-vocab") {
+        struct Buffer {
+            void* ptr;
+            explicit Buffer(size_t bytes) { check(cudaMalloc(&ptr, bytes)); }
+            ~Buffer() { cudaFree(ptr); }
+            void put(const void* src, size_t n) { check(cudaMemcpy(ptr, src, n, cudaMemcpyHostToDevice)); }
+            std::vector<float> read(size_t n) {
+                std::vector<float> v(n);
+                check(cudaMemcpy(v.data(), ptr, n * sizeof(float), cudaMemcpyDeviceToHost));
+                return v;
+            }
+        };
+        strata::poly::check_df_vocab<Buffer>(nullptr, [] { check(cudaDeviceSynchronize()); });
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--head2") {
         test_head2_pick(nullptr);
         return 0;

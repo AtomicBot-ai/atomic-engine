@@ -323,13 +323,15 @@ void Qwen4::load_geometry() {
     parallel_ple_ = parallel ? std::strcmp(parallel, "1") == 0 : qwen4_auto_cuda_;
     Qwen35::load_geometry();
 #if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
-    if ((opt_.draft_head_q4 || !opt_.draft_vocab_file.empty()) &&
+    if ((opt_.draft_head_q4 || (!opt_.draft_vocab_file.empty() && opt_.qwen4_dflash.empty())) &&
         (!draft_ || !opt_.qwen4_mtp || !opt_.qwen4_dflash.empty()))
         throw std::invalid_argument("the draft head options need an embedded Qwen4 MTP block");
     if (!opt_.draft_vocab_file.empty()) {
         std::string error;
         if (!load_draft_vocab_file(opt_.draft_vocab_file, n_vocab_, draft_vocab_ids_, error))
             throw std::invalid_argument(error);
+        if (!opt_.qwen4_dflash.empty() && draft_vocab_ids_.size() < 16)
+            throw std::invalid_argument("DFlash2 --draft-vocab-file needs at least 16 candidates");
         opt_.draft_vocab = int(draft_vocab_ids_.size());
     }
 #endif

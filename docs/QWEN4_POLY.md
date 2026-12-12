@@ -214,7 +214,7 @@ rows took 170.3 MiB in their original Q6_K format and 116.8 MiB packed.
 Both runs produced the same 24 tokens and 12 continuation tokens with
 graphs off. Fewer proposals may be accepted on other inputs. Look for
 `MTP Q4_0 rows=` or `MTP curated draft vocab rows=` in the startup log.
-These options exclude DFlash2 and batch mode.
+Both options exclude batch mode. Q4_0 packing currently requires embedded MTP.
 
 The worker also reads `STRATA_QWEN4_DRAFT_VOCAB_FILE` on CUDA and
 Metal. A file passed on the command line takes precedence. On CUDA,
@@ -419,6 +419,14 @@ the selected mode. Use `--mtp-hnorm pooled` or `--mtp-hnorm stream` to override 
 The native DFlash2 CLI also accepts the RadixArk Q4-K-Mixed GGUF with its
 BF16 selector. Pass it to `--qwen4-dflash2` and use the same target GGUF.
 See the [one-shot DFlash2 example](../README.md#qwen4-dflash2).
+
+For a single greedy DFlash2 request, `--draft-vocab-file FILE` replaces
+the numeric prefix with at least 16 unique little-endian int32 token IDs.
+The GPU breaks ties in file order and translates the 16 shortlisted rows
+back to model IDs before scoring them against the previous token. The
+verifier keeps all 248,320 tokens. CUDA gathers a separate copy of the
+selected rows. Metal indexes the original unscaled native weights directly.
+Changing the set of candidates can change how many guesses are accepted.
 
 Poly keeps four residual streams, the recurrent layers, the two previous token IDs and nine
 convolution rows. The attention index groups four positions at a time. A query sees up to 512

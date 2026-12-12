@@ -1231,7 +1231,11 @@ __global__ void q4_df(Q4Args a) {
             previous = ids[0];
             if (!i) {
                 a.y[b * 32 + 2 * k] = ceiling;
-                a.y[b * 32 + 2 * k + 1] = float(previous);
+                // Keep the tie break in proposal row order. Only the merged
+                // shortlist indexes the full predecessor and successor tables.
+                const bool mapped = a.pos && a.z && previous != 0xffffffffu;
+                a.y[b * 32 + 2 * k + 1] = mapped ? float(reinterpret_cast<PTR const int*>(a.z)[previous])
+                                                  : float(previous);
             }
             SYNC;
         }

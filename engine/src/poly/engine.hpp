@@ -163,7 +163,7 @@ struct Options {
     bool cli_kernel_defaults = false; // Only the single-model executable may set process-wide kernel flags.
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     bool draft_head_q4 = false;  ///< Use a separate Q4_0 projection for CUDA Qwen4 MTP proposals.
-    std::string draft_vocab_file; ///< Optional little-endian token IDs for the Qwen4 MTP projection.
+    std::string draft_vocab_file; ///< Optional little-endian token IDs for the Qwen4 proposal projection.
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;

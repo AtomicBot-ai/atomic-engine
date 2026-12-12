@@ -21,6 +21,7 @@ struct Qwen4::DFlash {
     float *pending, *hidden, *normalized, *coeff, *input, *q, *k, *v, *attention, *projected, *gate, *up, *scores,
         *logits, *parts, *top, *codes, *chosen;
     void* quantized;
+    int32_t* row_ids = nullptr;  // fixed address through graph capture and replay
     int rank_flags = 0, ranked = 0, changed = 0;
     int commit_rows = batch;
     bool short_graph = false;
@@ -194,6 +195,12 @@ struct Qwen4::DFlash {
         scores = buffer(batch * 16 * ring);
         // CUDA also uses logits for 32 partial attention reductions per head.
         logits = buffer(std::max(proposals * e.Engine::draft_rows(), batch * 16 * 32 * 130));
+        if (!e.draft_vocab_ids_.empty()) {
+            const size_t size = e.draft_vocab_ids_.size() * sizeof(int32_t);
+            row_ids = static_cast<int32_t*>(allocate(size));
+            e.h2d(row_ids, e.draft_vocab_ids_.data(), size);
+            std::fprintf(stderr, "DFlash2 GPU vocabulary map rows=%zu bytes=%zu\n", e.draft_vocab_ids_.size(), size);
+        }
         parts = buffer(proposals * tiles * 32);
         top = buffer(proposals * 32);
         codes = buffer(proposals * 256);
@@ -413,13 +420,25 @@ struct Qwen4::DFlash {
                 e.lin(selector, normalized, codes, count);
             else
                 linear(selector, normalized, codes, count);
-            Dev head = e.output_;
-            head.n_out = e.Engine::draft_rows();
-            const int rows = int(head.n_out), groups = (rows + 1023) / 1024;
-            e.lin(head, normalized, logits, count);
+            const int rows = e.Engine::draft_rows(), groups = (rows + 1023) / 1024;
+#if defined(STRATA_GPU_METAL)
+            if (row_ids) {
+                if (!kernels::native_mmvq_supported(e.output_.type) || e.output_.scale != 1.f)
+                    throw std::invalid_argument("DFlash2 vocabulary needs unscaled native Metal weights");
+                const void* xq = quantize(normalized, width, count);
+                mmvq_rows_indexed(e.output_.type, e.output_.p, row_ids, xq, logits, width, rows, count, e.st_);
+            } else
+#endif
+            {
+                Dev head = row_ids ? e.draft_output_ : e.output_;
+                if (row_ids && (!head.p || head.n_out != rows))
+                    throw std::logic_error("missing DFlash2 vocabulary rows");
+                head.n_out = rows;
+                e.lin(head, normalized, logits, count);
+            }
             mark();
             run(count * groups, {{logits, parts}, Q4Op::DfTop, rows, 0, groups});
-            run(count, {{parts, top}, Q4Op::DfTop, groups * 16, 1, 1});
+            run(count, {{parts, top, row_ids}, Q4Op::DfTop, groups * 16, 1, 1});
             Q4Args select{{top, codes, predecessor.p, successor.p, chosen}, Q4Op::DfSelect, count, anchor, int(trace_top || e.opt_.qwen4_tree)};
             if (e.opt_.qwen4_tree && count > 1) {
                 select.stride = 2;

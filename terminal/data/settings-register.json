@@ -43923,7 +43923,7 @@
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Select Qwen4 MTP proposal IDs from a file unless --draft-vocab-file supplies a path.",
+   "note": "Select Qwen4 MTP or native DFlash2 proposal IDs from a file unless --draft-vocab-file supplies a path.",
    "retire_after": "",
    "retired_in": ""
   },

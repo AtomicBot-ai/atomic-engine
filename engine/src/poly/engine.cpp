@@ -3132,8 +3132,8 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
 #ifdef STRATA_GPU_METAL
         if (o.draft_head_q4) throw std::invalid_argument("--draft-head-q4 requires CUDA");
 #endif
-        if (name != "qwen4exp" || !o.qwen4_dflash.empty() || !o.draft || o.batch)
-            throw std::invalid_argument("--draft-head-q4 and --draft-vocab-file require single-sequence Qwen4 MTP");
+        if (name != "qwen4exp" || o.batch || (o.qwen4_dflash.empty() ? !o.draft : o.draft_head_q4))
+            throw std::invalid_argument("the proposal head requires single-sequence Qwen4 MTP or a vocabulary file with native DFlash2");
 #else
         throw std::invalid_argument("the Qwen4 MTP head options require CUDA");
 #endif
@@ -5211,8 +5211,8 @@ void Engine::load(const Options& o) {
                 gather_pieces(pieces, draft_output_.n_out, st_);
                 ck(cudaStreamSynchronize(cs(st_)), "gather MTP vocabulary rows");
                 hfree(pieces);
-                std::fprintf(stderr, "Qwen4 MTP curated draft vocab rows=%d bytes=%zu verifier=%d\n",
-                             draft_output_.n_out, bytes, n_vocab_);
+                std::fprintf(stderr, "Qwen4 %s curated draft vocab rows=%d bytes=%zu verifier=%d\n",
+                             opt_.qwen4_dflash.empty() ? "MTP" : "DFlash2", draft_output_.n_out, bytes, n_vocab_);
             }
         }
 #endif

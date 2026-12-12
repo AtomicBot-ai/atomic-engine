@@ -1,6 +1,7 @@
 #include "test_utils.hpp"
 #include "../src/poly/quantized.hpp"
 #include "qwen4_ops.hpp"
+#include "qwen4_df_vocab_test.hpp"
 #include "ggml.h"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -361,6 +362,11 @@ int main(int argc, char** argv) {
     g::Stream s;
     ck(g::stream_create(&s));
     const std::string_view which = argc == 2 ? argv[1] : "all";
+    if (which == "df-vocab") {
+        check_df_vocab<Buffer>(s, [&] { ck(g::stream_synchronize(s)); });
+        ck(g::stream_destroy(s));
+        return 0;
+    }
     int bad = 0;
     if (which == "all" || which == "shared-q8-pair")
         bad += shared(s, false, true);

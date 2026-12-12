@@ -2953,7 +2953,7 @@ void usage() {
                  "  --draft-head-q4        pack a separate Q4_0 output matrix for CUDA Qwen4 MTP proposals\n"
 #endif
 #if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
-                 "  --draft-vocab-file FILE  Qwen4 MTP proposal IDs (little-endian int32, replaces --draft-vocab)\n"
+                 "  --draft-vocab-file FILE  Qwen4 MTP or DFlash2 proposal IDs (little-endian int32, replaces --draft-vocab)\n"
 #endif
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for DFlash2, CUDA BasinKV device MTP, Qwen3.6, Ornith and Tiel; 0 = all)\n"
