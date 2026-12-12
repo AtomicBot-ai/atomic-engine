@@ -970,6 +970,12 @@ protected:
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
 #if defined(STRATA_GPU_METAL)
     bool metal_poll_decode_ = false;
+    bool metal_bell_requested_ = false;
+    MetalBellSlot* metal_bell_slot_ = nullptr;
+    int32_t* metal_bell_ids_ = nullptr;
+    float *metal_bell_x_ = nullptr, *metal_bell_cpu_ = nullptr;
+    uint64_t metal_bell_layers_ = 0, metal_bell_misses_ = 0;
+    void metal_bell_layer(Layer&, int il, const void* const* table);
     virtual void metal_prepare_tokens(const int32_t*, int) {}
     virtual bool metal_submit_after_layer(int) const { return false; }
     virtual bool metal_decode_experts(const Layer&, int, int, const void* const*) { return false; }

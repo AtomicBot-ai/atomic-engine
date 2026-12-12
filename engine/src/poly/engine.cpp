@@ -6120,6 +6120,17 @@ void Engine::alloc() {
         if (bells() && (opt_.batch > 0 || opt_.window > 1))
             h_wts_ = (float*) hmalloc(rr * sizeof(float), "pinned memory");
         d_slots_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
+#if defined(STRATA_GPU_METAL)
+        if (metal_bell_requested_) {
+            if (expert_cap_ <= 0 || expert_cap_ >= n_moe_ * n_expert_)
+                throw std::invalid_argument("STRATA_METAL_BELL needs a partial STRATA_GPU_EXPERTS cache");
+            metal_bell_slot_ = static_cast<MetalBellSlot*>(dmalloc(sizeof(MetalBellSlot), "Metal bell slot"));
+            metal_bell_ids_ = static_cast<int32_t*>(dmalloc(n_used_ * sizeof(int32_t), "Metal bell picks"));
+            h_bell_ = static_cast<ExpertBell*>(hmalloc(sizeof(ExpertBell), "Metal CPU job"));
+            ck(gpu::host_device_pointer_raw(reinterpret_cast<void**>(&metal_bell_x_), h_x_), "Metal bell input");
+            ck(gpu::host_device_pointer_raw(reinterpret_cast<void**>(&metal_bell_cpu_), h_cpu_), "Metal bell output");
+        }
+#endif
 #if !defined(STRATA_GPU_METAL)
         d_far_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
         d_tab_ = (void**) dmalloc((size_t) n_expert_ * sizeof(void*), "scratch");
@@ -8659,7 +8670,17 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
                       const void* const* resident) {
     if (L.card == 0) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
-        !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
+        !kernels::native_mmvq_ids_supported((int) L.d_type)) {
+        L.card = 0;
+        return false;
+    }
+#if defined(STRATA_GPU_METAL)
+    if (bell_) {
+        metal_bell_layer(L, il, d_slots_ + size_t(il) * n_expert_);
+        return true;
+    }
+#endif
+    if (!route_card(il, n, d_ids_, d_wts_)) {
         L.card = 0;
         return false;
     }
@@ -8742,10 +8763,80 @@ void Engine::card_products(const Layer& L, int il, int n, const void* const* tab
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
 }
 
+#if defined(STRATA_GPU_METAL)
+// One eager Qwen4 layer per hand-off. The GPU publishes only misses. Its cached
+// products can run while bell_job uses the same CPU weights as ordinary routing.
+// Never synchronize or queue a pool read between the signal and the acknowledgement.
+void Engine::metal_bell_layer(Layer& l, int il, const void* const* table) {
+    auto stream = static_cast<gpu::Stream>(st_);
+    // Keep the host router's double denominator and the ordinary cache's
+    // accumulation order. The router event also fences reuse of both pick arrays.
+    const auto start = Clock::now();
+    ck(cudaEventSynchronize((cudaEvent_t) ev_), "Metal expert router");
+    stats_.route_wait_ms += ms_since(start);
+    auto* ids = static_cast<int32_t*>(gpu::host_view(d_ids_));
+    auto* weights = static_cast<float*>(gpu::host_view(d_wts_));
+    if (!ids || !weights) throw std::runtime_error("unmapped Metal expert picks");
+    route(il, h_rl_, tok_ ? tok_[0] : -1, ids, weights, route_tmp_.data());
+    ScaledRows sum{};
+    int cached = 0;
+    for (int j = 0; j < n_used_; ++j) {
+        const int id = ids[j];
+        if (id < 0 || id >= n_expert_) throw std::runtime_error("invalid Metal expert ID");
+        ++use_[size_t(il) * n_expert_ + id];
+        if (!l.slot[id]) continue;
+        sum.x[cached] = d_ + size_t(j) * n_embd_;
+        sum.acc[cached] = fo_;
+        sum.w[cached++] = l.h_s_down.empty() ? weights[j] : weights[j] * l.h_s_down[id];
+    }
+    const uint64_t base = gpu::metal::bell_begin_pass(stream, 1);
+    auto* slot = static_cast<MetalBellSlot*>(gpu::host_view(metal_bell_slot_));
+    if (!slot) throw std::runtime_error("unmapped Metal expert slot");
+    metal_bell_ring(table, d_ids_, d_wts_, xn_, metal_bell_ids_, metal_bell_slot_, metal_bell_x_,
+                    il, 1, n_used_, n_embd_, 0, 0.f, 0, st_);
+    ck(gpu::metal::bell_record_signal(stream, 1), "Metal expert picks");
+    copy2(metal_bell_ids_, d_ids_, n_used_, nullptr, nullptr, 0, st_);
+    if (cached) {
+        // The intermediate activation still reads all rows, even those skipped by the gate.
+        zero_vram(g_, sizeof(float) * 2 * n_used_ * n_ff_exp_);
+        card_products(l, il, 1, table);
+        add_scaled(sum, cached, n_embd_, st_);
+    }
+    try {
+        ck(gpu::metal::bell_record_wait(stream, 2), "Metal CPU expert wait");
+        metal_bell_add(metal_bell_slot_, metal_bell_cpu_, fo_, n_embd_, st_);
+        ck(gpu::metal::submit(stream), "Metal expert submission");
+        if (!gpu::metal::bell_wait_host(stream, base + 1, 2000))
+            throw std::runtime_error("Metal expert picks timed out");
+        if (slot->il != il || slot->n != 1 || slot->n_used != n_used_ || slot->defer_n_jobs ||
+            slot->n_jobs < 0 || slot->n_jobs > n_used_)
+            throw std::runtime_error("invalid Metal expert job");
+        if (slot->n_jobs + cached != n_used_)
+            throw std::runtime_error("Metal expert slot table changed during a frozen pass");
+        if (slot->n_jobs) {
+            h_bell_->layer = il;
+            h_bell_->rows = 1;
+            h_bell_->n = slot->n_jobs;
+            std::copy_n(slot->job_row, slot->n_jobs, h_bell_->row);
+            std::copy_n(slot->job_e, slot->n_jobs, h_bell_->e);
+            std::copy_n(slot->job_w, slot->n_jobs, h_bell_->w);
+            bell_job(0);
+            slot->has_cpu = 1;
+            metal_bell_misses_ += slot->n_jobs;
+        }
+        ++metal_bell_layers_;
+        gpu::metal::bell_signal_host(stream, base + 2);
+    } catch (...) {
+        gpu::metal::bell_unwind_host(stream, base + 2);
+        throw;
+    }
+}
+#endif
+
 bool Engine::bell_on(int n) const {
 #if defined(STRATA_GPU_METAL)
-    (void) n;
-    return false;
+    return metal_bell_slot_ && n == 1 && !in_step_ && !block_pass_ && !recording_ && !opt_.graphs &&
+           !trunk_cached() && freeze_experts_ && !pool_ && !n_swap_ && !prefetch_k_ && !cold_lut_active();
 #else
     // A DFlash window fits the existing 32 routed slots (four rows of eight).
     const bool wide = n > 2 && n <= 4 && !opt_.qwen4_dflash.empty() && n * n_used_ <= card_rows();

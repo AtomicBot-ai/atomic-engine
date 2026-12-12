@@ -22350,6 +22350,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_BELL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 343,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:482"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use a shared event for Qwen4 single-row CPU expert misses with a frozen partial cache. Requires eager Metal optimization, mapped CPU experts and no draft.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_CLASS_WASTE",
    "backends": [
     "metal"

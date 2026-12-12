@@ -477,6 +477,21 @@ effect of batch size or check eviction. In the earlier MSI Strata comparison
 with context limit 9216, the log reported an 8192-token auto chunk despite
 the argument `--prefill auto:256`.
 
+### Optional CPU expert hand-off on Metal
+
+For a fixed partial expert cache, `STRATA_METAL_BELL=1` lets Metal signal
+missing experts to the CPU and run cached experts while the CPU works.
+Use `--metal-optimize --no-graphs --no-draft --window 1 --ram-experts-mib -1`
+and a partial cache such as `STRATA_GPU_EXPERTS=8192`. Leave
+`--qwen4-metal-fast`, batching, BasinKV and routing overrides off.
+Only frozen, single-row passes use the hand-off. At shutdown the log
+reports the number of layers and CPU picks that used it.
+
+On an M4 Max with 48 GiB and AD-IQ2_XS, 8,192 of 10,240 experts cached,
+mmap PLE and FP16 KV, one 24-token continuation matched ordinary routing
+before and after restoring 28 tokens. Decode took 703 vs 611 ms before
+restore and 626 vs 541 ms after. Leave the switch off for normal use.
+
 ### Optional MTP proposal vocabulary on Metal
 
 For one conversation with embedded MTP, add

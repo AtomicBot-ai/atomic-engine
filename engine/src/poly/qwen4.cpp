@@ -116,6 +116,9 @@ void Qwen4::stage_exact_prompt(int layer, int pos, int n) {
 Qwen4::~Qwen4() {
     drain_model_stream();
 #ifdef STRATA_GPU_METAL
+    if (metal_bell_layers_)
+        std::fprintf(stderr, "strata-poly: Metal single-slot layers=%llu CPU picks=%llu\n",
+                     (unsigned long long) metal_bell_layers_, (unsigned long long) metal_bell_misses_);
     // Release the no-copy view before the GGUF (possibly ple_gg_) is unmapped.
     if (metal_ple_base_) gpu::host_unregister(metal_ple_base_);
 #endif
@@ -336,6 +339,16 @@ void Qwen4::load_geometry() {
         throw std::runtime_error("strata-poly requires Qwen4-35B-A3B geometry");
     if (shape_i("attention.indexer.head_count") != 4 || shape_i("attention.indexer.key_length") != 128)
         throw std::runtime_error("invalid Qwen4 indexer dimensions");
+#ifdef STRATA_GPU_METAL
+    const char* bell = std::getenv("STRATA_METAL_BELL");
+    metal_bell_requested_ = bell && std::strcmp(bell, "1") == 0;
+    if (metal_bell_requested_ &&
+        (draft_ || opt_.batch || opt_.graphs || !opt_.metal_optimize || split_ || opt_.basinkv || opt_.dump ||
+         opt_.cache_bias != 0 || opt_.defer_rank >= 0 || opt_.skip_weight != 0 || opt_.route_top || opt_.tail_skip ||
+         !opt_.qwen4_dflash.empty() || opt_.ram_experts_mib >= 0 || opt_.qwen4_metal_fast))
+        throw std::invalid_argument("STRATA_METAL_BELL needs Qwen4 single-sequence --no-graphs --no-draft "
+                                    "with ordinary routing, Metal optimization and mapped CPU experts");
+#endif
     if (draft_) {
         const auto mode = opt_.qwen4_mtp_hnorm;
         mtp_pooled_hnorm_ = mode == Qwen4MtpHnorm::Pooled;
