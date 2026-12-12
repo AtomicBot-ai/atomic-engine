@@ -20,6 +20,26 @@ configuration passes `--kv fp16`, remove that pair or explicitly request
 `--basinkv`. Check the startup log for `index=qsa quant=int8 UVA=1`.
 Deferred compression is for single requests only.
 
+### Opt-in CUDA archive for Inkling 2 and Qwen3.5 MoE
+
+For one text sequence on one CUDA GPU, add these worker options to
+`--serve` or `--tokens` with an `inkling2`, `inkling2_loop` or `qwen35moe` model.
+
+```text
+--basinkv-index quest --basinkv-kv-quant int8 --kv fp16 --no-graphs --no-draft
+```
+
+You can select `sphere` for the index or `wht_int4` for the host archive.
+The worker keeps the hot rows in FP16. Only full-attention layers use the
+archive. Long prompts read it in chunks. Inkling 2 keeps its sliding windows
+and requires enough resident rows for the learned relative positions.
+Increase `--basinkv-resident` if startup reports that the window is too small.
+
+Use packed `SAVE` and `RESTORE` for these sessions. The worker disables
+prompt checkpoints and conversation parking in this mode. Prefix pins,
+batching, QSA, Horizon and adaptive VRAM lending are unavailable here.
+The Qwen4 settings below apply to Qwen4 only.
+
 ### Server memory guard
 
 For a single discrete GPU, set `"memory_guard": true` in the Qwen4 Poly run

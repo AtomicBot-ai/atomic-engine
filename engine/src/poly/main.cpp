@@ -2922,7 +2922,7 @@ void usage() {
                  "  --basinkv-index MODE   qsa (default), quest, or sphere\n"
                  "                        qsa uses learned selection (CUDA UVA INT8, independent of Quest cap)\n"
                  "                        quest/sphere serve one sequence with --no-graphs --no-draft and packed SAVE/RESTORE\n"
-                 "                        Inkling 2 CUDA supports quest or sphere with --kv fp16\n"
+                 "                        Inkling 2 and qwen35moe on CUDA support quest or sphere with --kv fp16\n"
                  "  --basinkv-kv-quant FORMAT int8 or wht_int4\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"

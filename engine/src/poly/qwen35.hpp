@@ -8,6 +8,9 @@
 #pragma once
 
 #include "engine.hpp"
+#ifdef STRATA_ARV_CUDA
+#include "basinkv.hpp"
+#endif
 #include "gdn_mma_control.hpp"
 
 namespace strata::poly {
@@ -33,6 +36,13 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
+#ifdef STRATA_ARV_CUDA
+    // Qwen4 has its own sequence pools and overrides the archive hooks.
+    std::unique_ptr<BasinKvPool> archive_;
+    int archive_rows_ = 0;
+    void reset_archive() override { if (archive_) archive_->reset_all(st_); }
+    BasinKvPool* packed_session_pool() override { return archive_.get(); }
+#endif
     void assign_scratch() override;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     bool scratch_layouts() const override { return true; }
@@ -62,6 +72,9 @@ protected:
     virtual bool hyper_connections() const { return false; }
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
     struct Block {
+#ifdef STRATA_ARV_CUDA
+        int archive_layer = -1;
+#endif
         bool gdn = false;   ///< the gated delta net; else attention over the cache
         Dev wo;
         // gated delta net

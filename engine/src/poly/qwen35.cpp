@@ -56,6 +56,9 @@ void Qwen35::begin_pass() {
 }
 
 Qwen35::~Qwen35() {
+#ifdef STRATA_ARV_CUDA
+    if (archive_) drain_model_stream();
+#endif
     if (kv_stream_) cudaStreamSynchronize(cs(kv_stream_));
     for (int i = 0; i < 2; ++i) {
         if (kv_ev_[i]) cudaEventDestroy((cudaEvent_t) kv_ev_[i]);
@@ -247,7 +250,7 @@ void Qwen35::alloc_caches() {
             B.s = st;
             st += s_n;
         } else if (opt_.basinkv) {
-            // Qwen4 owns the bounded slab and the host backing store.
+            // The archive owns full-attention slots. GDN state stays in the sequence.
             continue;
         } else if (codes) {
             B.k_codes = codes;
@@ -297,6 +300,36 @@ void Qwen35::alloc_caches() {
     const size_t fewest = mask_ >= 0 ? std::min(opt_.window, rows_) : 1;
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), fewest, (size_t) rows_);
     if (axes_) return;   // bind(): a call's scratch is every sequence's
+#ifdef STRATA_ARV_CUDA
+    if (opt_.basinkv && !hyper_connections()) {
+        BasinKvConfig cfg;
+        for (int il = 0; il < n_layer_; ++il) {
+            Block& b = blocks_[(size_t) il];
+            if (!b.gdn) b.archive_layer = cfg.n_layers++;
+        }
+        cfg.n_head_q = n_head_;
+        cfg.n_head_kv = n_kv_;
+        cfg.head_dim = head_dim_;
+        cfg.rope_dim = n_rot_;
+        cfg.max_seq_len = opt_.max_context;
+        cfg.device_id = device_;
+        basinkv_partition_window(opt_.basin_resident, cfg.block_size,
+                                 cfg.sink_blocks, cfg.sparse_blocks, cfg.local_blocks);
+        cfg.transfer_cap = opt_.basin_cap;
+        cfg.index_mode = basinkv_parse_index_mode(opt_.basin_index);
+        cfg.host_quant = basinkv_parse_host_quant(opt_.basin_quant);
+        basinkv_validate_config(cfg);
+        require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
+        archive_ = std::make_unique<BasinKvPool>();
+        archive_->init(cfg);
+        // --kv-resident is mutually exclusive. Use its first staging pair for materialized FP16 rows.
+        archive_rows_ = std::min(opt_.max_context, std::max(4096, rows_));
+        kv_stage_[0].keys = (uint16_t*) dmalloc(archive_rows_ * row, "BasinKV prompt keys");
+        kv_stage_[0].vals = (uint16_t*) dmalloc(archive_rows_ * row, "BasinKV prompt values");
+        std::fprintf(stderr, "Qwen35 BasinKV: layers=%d resident=%d stage=%d\n",
+                     cfg.n_layers, cfg.resident_tokens(), archive_rows_);
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     // The attention's scores, sized for the context and not for a call's tokens: apart from the scratch, so that its
     // two layouts (scratch_layouts()) share them.  In each they were 64 MB of Qwen3.6's at 131,072 tokens.
@@ -497,6 +530,9 @@ void Qwen35::save_layer(int il, int64_t, uint8_t* dst) {
 }
 
 size_t Qwen35::card_row_bytes() const {
+#ifdef STRATA_ARV_CUDA
+    if (archive_) return 0;
+#endif
     if (opt_.kv_format == KvFmt::kQ4_0) return (size_t) n_attn_ * 2 * (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
     if (opt_.kv_format == KvFmt::kQ8_0)
         return (size_t) n_attn_ * 2 *
@@ -505,6 +541,9 @@ size_t Qwen35::card_row_bytes() const {
 }
 
 void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
+#ifdef STRATA_ARV_CUDA
+    if (archive_) throw std::logic_error("Qwen35 BasinKV requires packed sessions");
+#endif
     if (first < 0 || n < 0 || first + n > opt_.max_context)
         throw std::logic_error("save_rows: the rows are outside the context");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
@@ -645,9 +684,17 @@ void Qwen35::sync_hot_ring(int64_t pos) {
 }
 
 // The engine's state for a position is brought back: the ring follows it.
-void Qwen35::load_extra(const uint8_t*, int64_t pos) { sync_hot_ring(pos); }
+void Qwen35::load_extra(const uint8_t*, int64_t pos) {
+#ifdef STRATA_ARV_CUDA
+    if (archive_ && pos < archive_->seq_len(0)) archive_->truncate_all((int32_t) pos, st_);
+#endif
+    sync_hot_ring(pos);
+}
 
 void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+#ifdef STRATA_ARV_CUDA
+    if (archive_) throw std::logic_error("Qwen35 BasinKV requires packed sessions");
+#endif
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
         throw std::logic_error("load_rows: the rows are outside what was saved");
     cover(first + n);
@@ -850,6 +897,13 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
     lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
+#ifdef STRATA_ARV_CUDA
+    if (archive_) {
+        if (n == 1) archive_->append_decode_token_f32(B.archive_layer, k_, v_, (int32_t) pos, st_);
+        else archive_->append_prefill_chunk_f32(B.archive_layer, k_, v_, (int32_t) pos, n, st_);
+        return;
+    }
+#endif
     if (kv_ring() > 0) {
         store_ring(B, pos, n, k_, v_);
         return;
@@ -1116,6 +1170,28 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
         }
     };
 
+#ifdef STRATA_ARV_CUDA
+    if (archive_) {
+        const int layer = B.archive_layer;
+        if (n == 1 || total <= archive_->resident_tokens()) {
+            const int64_t end = n == 1 ? archive_->effective_pos((int32_t) pos) : pos;
+            attn_piece(q, archive_->hot_k(layer), archive_->hot_v(layer), {}, {}, end, n, false,
+                       out, nullptr, fdec_ && end >= fdec_from_);
+            if (n == 1) archive_->submit_lookahead_f32(layer, q, st_);
+        } else {
+            const KvStage& s = kv_stage_[0];
+            for (int64_t start = 0; start < total; start += archive_rows_) {
+                const int m = (int) std::min<int64_t>(total - start, archive_rows_);
+                archive_->materialize_range_f16(layer, (int32_t) start, m, s.keys, s.vals, st_);
+                eval_piece(s.keys, s.vals, {}, {}, start, m, start == 0);
+            }
+            archive_->submit_lookahead_f32(layer, q + (size_t) (n - 1) * hq, st_,
+                                           std::min(64, archive_->config().sparse_blocks));
+        }
+        return;
+    }
+#endif
+
     // The cold rows, in chunks of the staging buffers: the next chunk's copy goes on while this one is computed.
     const int m0 = (int) std::min<int64_t>(cold, stage_rows);
     const bool have_prefetch = prefetched_il_ == il && prefetched_m_ == m0 && m0 <= pos && !shared_ahead_;
@@ -1246,6 +1322,12 @@ int64_t Qwen35::turn(int64_t row) const {
 }
 
 void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
+#ifdef STRATA_ARV_CUDA
+    if (archive_) {
+        if (rows_of_ || recording_) throw std::logic_error("Qwen35 BasinKV requires one unrecorded sequence");
+        return attn_run(B, il, pos, n, false);
+    }
+#endif
     if (rows_of_) return attn_rows(B, il, n);
     if (kv_ring() > 0) return attn_run(B, il, pos, n, false);
     int64_t first;
