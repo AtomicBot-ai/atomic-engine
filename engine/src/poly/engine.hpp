@@ -1130,6 +1130,10 @@ protected:
 #if defined(STRATA_GPU_METAL)
     virtual std::optional<uint64_t> metal_host_available() const;
     size_t metal_host_headroom();
+    bool metal_predict_partial_cache();
+    static int metal_auto_window(int normal, bool recurrent, bool partial, bool enabled) {
+        return enabled && recurrent && partial && normal > 2 ? 2 : normal;
+    }
     void metal_invalidate_graphs();
     void metal_sync_memory();
     void metal_cover(int64_t end);

@@ -115,6 +115,12 @@ and fills against compute, and macOS host-memory telemetry supplies the conversa
 
 ### Smaller-model Metal defaults
 
+For recurrent MoE models you can set `STRATA_AUTO_WINDOW=1` before starting `strata-poly`.
+If the engine expects only some experts to fit on the GPU, it limits the automatic
+verification window to two tokens. It estimates available memory before allocating
+snapshots. An explicit `--window N` or a model-specific window takes precedence.
+This option is off by default.
+
 For `strata-poly` families, optimized expert dispatch and balanced memory management are enabled by default.
 Compatible Qwen35MoE models automatically use Q8 KV caching. No optimization flags are needed:
 

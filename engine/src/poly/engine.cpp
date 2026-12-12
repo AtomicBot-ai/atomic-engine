@@ -1813,6 +1813,37 @@ size_t Engine::metal_host_headroom() {
     return SIZE_MAX;
 }
 
+// #665: estimate before allocating the recurrent snapshots. Use the same
+// expert layout and balanced host floor as fill_expert_cache(). This is a
+// prediction for window sizing only, never permission to allocate memory.
+bool Engine::metal_predict_partial_cache() {
+    if (!opt_.gpu_experts || !n_moe_ || n_expert_ <= 0) return false;
+    size_t count = 0, bytes = 0;
+    for (const Layer& l : layers_) {
+        if (!l.moe) continue;
+        if (!kernels::native_mmvq_supported((int) l.gu_type) || !kernels::native_mmvq_supported((int) l.u_type) ||
+            !kernels::native_mmvq_supported((int) l.d_type)) return true;
+        const size_t slot = expert_stride(l.gu2() + l.d_bytes + kTail, type_block_bytes(l.gu_type),
+                                          type_block_bytes(l.u_type), type_block_bytes(l.d_type));
+        if (slot > (SIZE_MAX - bytes) / (size_t) n_expert_) return true;
+        count += (size_t) n_expert_;
+        bytes += slot * (size_t) n_expert_;
+    }
+    if (expert_cap_ >= 0) return (size_t) expert_cap_ < count;
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "Metal window budget");
+    int mib = std::max(opt_.vram_reserve_mib, 256);
+    if (opt_.vram_reserve_mib < 0 && !opt_.metal_balanced) {
+        const size_t ram = ram_available();
+        const size_t files = (gg_ ? gg_->bytes() : 0) + (dg_ ? dg_->bytes() : 0);
+        mib = default_reserve_mib(total_b, ram > 0 && files + (5ULL << 30) > ram);
+    }
+    const size_t reserve = (size_t) mib << 20;
+    size_t room = free_b > reserve ? free_b - reserve : 0;
+    if (opt_.metal_balanced) room = std::min(room, metal_host_headroom());
+    return bytes > room;
+}
+
 void Engine::metal_sync_memory() {
     settle_swaps();
     for (void* s : {st_, up_, rs_, swap_st_})
@@ -4737,7 +4768,25 @@ void Engine::load(const Options& o) {
     // without such layers pays nothing for a longer one, and one whose layers leave the state after a few of a
     // window's tokens (snaps_spread()) no more than for four.  A repeat of the conversation can fill a window
     // of eight.  The layers are counted by now.
-    if (opt_.window == 0) opt_.window = recurrent_floats() == 0 || snaps_spread() ? 8 : 4;
+    if (opt_.window == 0) {
+        const bool recurrent = recurrent_floats() > 0;
+        opt_.window = !recurrent || snaps_spread() ? 8 : 4;
+#if defined(STRATA_GPU_METAL)
+        // Explicit windows (including architecture-specific choices) always win.
+        if (const char* raw = std::getenv("STRATA_AUTO_WINDOW"); raw && *raw) {
+            std::string choice(raw);
+            for (char& c : choice) c = (char) std::tolower((unsigned char) c);
+            const bool enabled = choice == "1" || choice == "on" || choice == "true";
+            if (!enabled && choice != "0" && choice != "off" && choice != "false")
+                throw std::invalid_argument("STRATA_AUTO_WINDOW expects 0/1, on/off or true/false");
+            const bool partial = enabled && recurrent && metal_predict_partial_cache();
+            const int next = metal_auto_window(opt_.window, recurrent, partial, enabled);
+            if (next != opt_.window)
+                std::fprintf(stderr, "strata-poly: partial-cache Metal unified memory: auto --window %d\n", next);
+            opt_.window = next;
+        }
+#endif
+    }
     opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
     // A model that guesses its own block runs every layer for it, so on one card.  Off unless STRATA_BLOCK_GUESS=1:
     // a call of a few tokens costs about as much more as it has tokens, each with experts of its own, and the block is

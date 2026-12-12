@@ -36,6 +36,37 @@ public:
         layers_.resize(1);
         alloc_caches(); cover(1); seqs_.resize(1);
     }
+    void check_auto_window() {
+        require(metal_auto_window(8, true, true, true) == 2, "partial recurrent wide window");
+        require(metal_auto_window(4, true, true, true) == 2, "partial recurrent narrow window");
+        require(metal_auto_window(8, true, false, true) == 8, "wide window with full cache");
+        require(metal_auto_window(4, true, false, true) == 4, "narrow window with full cache");
+        require(metal_auto_window(4, true, true, false) == 4, "disabled window sizing");
+        require(metal_auto_window(8, false, true, true) == 8, "non-recurrent layers");
+        require(metal_auto_window(1, true, true, true) == 1, "do not raise a one-token window");
+        require(!metal_predict_partial_cache(), "disabled GPU experts");
+        opt_.gpu_experts = true;
+        n_moe_ = 1;
+        n_expert_ = 4;
+        Layer& l = layers_[0];
+        l.moe = true;
+        l.gu_type = l.u_type = l.d_type = 8; // GGML_TYPE_Q8_0
+        l.gu_bytes = l.u_bytes = l.d_bytes = size_t(1) << 20;
+        host = uint64_t(40) << 30;
+        require(!metal_predict_partial_cache(), "12 MiB experts fit");
+        host = (uint64_t(4) << 30) + (8 << 20);
+        require(metal_predict_partial_cache(), "8 MiB after the balanced reserve");
+        host = uint64_t(1) << 30;
+        require(metal_predict_partial_cache(), "host below the reserve");
+        host = uint64_t(40) << 30;
+        opt_.vram_reserve_mib = 1 << 20;
+        require(metal_predict_partial_cache(), "explicit GPU reserve");
+        opt_.vram_reserve_mib = -1;
+        expert_cap_ = 2;
+        require(metal_predict_partial_cache(), "partial expert cap");
+        expert_cap_ = 4;
+        require(!metal_predict_partial_cache(), "full expert cap");
+    }
     void check_stage_tags() {
         staged_il_ = ring_il_ = 3;
         for (auto& group : ahead_) group.il = 3;
@@ -227,6 +258,12 @@ static void check_cache_resize() {
 int main(int argc, char** argv) {
     try {
         g::metal::set_scoped_residency(true);
+        if (argc == 2 && std::string(argv[1]) == "auto-window") {
+            MemoryEngine e;
+            e.check_auto_window();
+            std::puts("Metal partial-cache window and memory reserves: OK");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "resize") {
             check_cache_resize();
             std::puts("Metal expert cache resize: OK");
