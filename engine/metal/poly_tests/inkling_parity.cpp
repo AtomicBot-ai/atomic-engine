@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 
 using namespace strata::poly;
 namespace kernels = strata::kernels;
@@ -133,11 +134,27 @@ struct AttnCase {
     bool batch = false;   ///< ink_attend_batch(): the matrix units' kernel, q and the weights in fp16
     int nh = 6;
     int fmt = 0;          ///< 0 fp16, 1 fp8, 2 q8_0, 3 q4_0
+    int hot = 0;
+    int dim = 128;
 };
 
 int attention(const AttnCase& c) {
-    const int nh = c.nh, nkv = 2, dim = 128, nrel = 16, per = nh / nkv;
-    const int cells = c.ring ? c.ring : c.pos + c.rows;
+    const int nh = c.nh, nkv = 2, dim = c.dim, nrel = 16, per = nh / nkv;
+    const int cells = c.hot ? c.hot : (c.ring ? c.ring : c.pos + c.rows);
+    // Keep an incomplete tail and different old blocks for the two KV heads.
+    std::vector<int32_t> blocks;
+    std::optional<Buffer> effective, slots;
+    const long long last = cells - 16 + (c.pos & 15);
+    if (c.hot) {
+        const int width = cells / 16;
+        for (int g = 0; g < nkv; ++g)
+            for (int slot = 0; slot < width; ++slot)
+                blocks.push_back(slot == width - 1 ? c.pos / 16 : (g ? width - 2 - slot : slot) + 1);
+        effective.emplace(sizeof(last));
+        effective->put(&last, sizeof(last));
+        slots.emplace(blocks.size() * sizeof(int32_t));
+        slots->put(blocks.data(), blocks.size() * sizeof(int32_t));
+    }
     const float scale = 1 / std::sqrt(float(dim));
     auto q = values((size_t) c.rows * nh * dim, .6f), r = values((size_t) c.rows * nh * nrel, .4f),
          sink = values((size_t) c.rows * nh, 1.5f), bias = values((size_t) nrel * c.extent, .3f),
@@ -210,12 +227,13 @@ int attention(const AttnCase& c) {
             const int g = h / per;
             std::vector<double> sc;
             double m = 0;   // the extra term's score
-            for (long j = lo; j <= p; ++j) {
+            for (long j = lo; j <= (c.hot ? last : p); ++j) {
                 const size_t cell = size_t(c.ring ? j % c.ring : j);
                 double d = 0;
                 for (int i = 0; i < dim; ++i)
                     d += double(q[((size_t) t * nh + h) * dim + i]) * scale * kd[(cell * nkv + g) * dim + i];
-                const long dist = p - j;
+                const long logical = c.hot ? 16L * blocks[g * (cells / 16) + j / 16] + j % 16 : j;
+                const long dist = p - logical;
                 if (dist < c.extent)
                     for (int i = 0; i < nrel; ++i) d += double(r[((size_t) t * nh + h) * nrel + i]) * bias[dist * nrel + i];
                 d -= sink[(size_t) t * nh + h];
@@ -224,7 +242,7 @@ int attention(const AttnCase& c) {
             }
             double total = std::exp(-m);
             std::vector<double> acc(dim);
-            for (long j = lo; j <= p; ++j) {
+            for (long j = lo; j <= (c.hot ? last : p); ++j) {
                 const size_t cell = size_t(c.ring ? j % c.ring : j);
                 const double w = std::exp(sc[size_t(j - lo)] - m);
                 total += w;
@@ -246,6 +264,12 @@ int attention(const AttnCase& c) {
     a.rows = c.rows, a.n_head = nh, a.n_kv = nkv, a.dim = dim, a.n_rel = nrel, a.extent = c.extent;
     a.window = c.window, a.ring = c.ring, a.scale = scale;
     a.kv8 = (c.fmt == 1); a.kvq8 = (c.fmt == 2); a.kvq4 = (c.fmt == 3);
+    if (c.hot) {
+        a.hot_cap = cells;
+        a.hot_eff_pos = effective->as<long long>();
+        a.hot_slot_blk = slots->as<int32_t>();
+        a.room = 0;
+    }
     if (c.rows == 1) a.q8 = Q8.as();
     if (c.batch) {
         strata::gpu::metal::set_optimize(true);
@@ -937,6 +961,12 @@ int attention_scoped_gate() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "hot") == 0) {
+        int bad = attention({"Inkling hot 64", 1, 518, 0, 0, 512, false, false, 6, 0, 64, 64});
+        bad += attention({"Inkling hot split 128", 1, 1030, 0, 0, 1024, true, false, 8, 0, 256, 128});
+        bad += attention({"Inkling dense control", 1, 38, 0, 0, 64, false});
+        return bad != 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "scoped-gate") == 0) return attention_scoped_gate() != 0;
     int bad = mixes();
     // a token over the whole context, which ink_attend() splits into runs; a window's ring; a prompt batch; a recorded
