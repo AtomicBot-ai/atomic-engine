@@ -8,7 +8,7 @@
 using namespace mpp::tensor_ops;
 
 struct MmArgs {
-    device void* p[6];   // the first matrix, the rows' fp16 activations, y, ids (or null), bounds (or null), from (or null)
+    device void* p[7];   // weights, activations, y, optional ids, bounds, from and byte offsets
     ulong stride;        // bytes from one matrix to the next
     ulong row_bytes;     // bytes of one matrix row
     ulong ld;            // floats from one row of y to the next
@@ -27,7 +27,8 @@ kernel void poly_mm(constant MmArgs& a [[buffer(0)]],uint3 tg [[threadgroup_posi
     const int e=int(tg.z),lo=bounds?bounds[e]:0,hi=bounds?bounds[e+1]:a.total,r0=lo+int(tg.y)*TM;
     if(r0>=hi) return;   // past this matrix's rows: the whole threadgroup leaves
     const int f0=int(tg.x)*TN;
-    device const uchar* w0=static_cast<device const uchar*>(a.p[0])+ulong(e)*a.stride+ulong(f0)*a.row_bytes;
+    device const long* at=static_cast<device const long*>(a.p[6]);
+    device const uchar* w0=static_cast<device const uchar*>(a.p[0])+(at?ulong(at[e]):ulong(e)*a.stride)+ulong(f0)*a.row_bytes;
     // the matrix's rows: a tile past them reads nothing there
     tensor<device half,dextents<int32_t,2>,tensor_inline> tX(static_cast<device half*>(a.p[1])+(BY_IDX ? 0ul : ulong(lo)*a.ni),
                                                              dextents<int32_t,2>(a.ni,BY_IDX ? a.total : (hi-lo)));

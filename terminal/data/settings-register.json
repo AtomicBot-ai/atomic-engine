@@ -23773,6 +23773,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MUL_AT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5025,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:492"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use byte offsets for cached prompt experts in a single Metal buffer with optimized matrix operations and graphs off.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_NFCHECK",
    "backends": [
     "metal"

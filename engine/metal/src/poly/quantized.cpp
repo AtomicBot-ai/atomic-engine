@@ -36,11 +36,11 @@ bool mm_ready() {
 }
 struct MmTile { int tm=64,tn=64,tk=64,sg=4; };   // mm.metal's tile: rows, outputs, values a step, SIMD groups
 struct MArgs {   // mm.metal's MmArgs
-    const void* p[6]{};
+    const void* p[7]{};
     uint64_t stride=0,row_bytes=0,ld=0;
     int ni=0,no=0,total=0;
 };
-static_assert(sizeof(MArgs)==88);
+static_assert(sizeof(MArgs)==96);
 struct GArgs {   // mm.metal's GemmArgs
     const void* p[3]{};
     int m=0,n=0,k=0,pad=0;
@@ -539,11 +539,11 @@ bool Mmq::reads_by_index(int,int64_t cols) {
     return on && mm_rows(cols);
 }
 bool Mmq::int8(int,int64_t) { return false; }   // rows in q8_1 or fp16 here, never gemm_iq_i8_quantize's
-void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,const void* x,
-              const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,void* s,
-              const int32_t* from) {
+static void mmq_mul_impl(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,const void* x,
+                         const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,
+                         void* s,const int32_t* from,const int64_t* at) {
     if(n<=0 || total<=0 || max_rows<=0) return;
-    if(!fits(type,nr,nc)) throw std::invalid_argument("Metal MMQ shape");
+    if(!Mmq::fits(type,nr,nc)) throw std::invalid_argument("Metal MMQ shape");
     if(from && (!mm_rows(nc) || !bounds)) throw std::logic_error("Metal MMQ reads no rows by index");
     const size_t half_bytes=size_t(nr)*size_t(nc)*2;
     if(mm_rows(nc) && !bounds && !ids && ld==nr && total>=kDqRows && half_bytes<=kDqMax) {
@@ -561,7 +561,7 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         }
     }
     if(mm_rows(nc)) {   // TM rows of one matrix and TN outputs a threadgroup, the rows past a matrix's bounds idle
-        MArgs m;m.p[0]=w;m.p[1]=x;m.p[2]=y;m.p[3]=ids;m.p[4]=bounds;m.p[5]=from;
+        MArgs m;m.p[0]=w;m.p[1]=x;m.p[2]=y;m.p[3]=ids;m.p[4]=bounds;m.p[5]=from;m.p[6]=at;
         m.stride=stride;m.row_bytes=quant::row_bytes(type,nc);m.ld=uint64_t(ld);m.ni=int(nc);m.no=int(nr);m.total=int(total);
         const int64_t rows=bounds?max_rows:total;
         // matrices of 32 rows or fewer (most of Qwen3.6's 256 experts in a batch of 1,024 tokens) leave half of a
@@ -575,15 +575,15 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
             const uint64_t b=uint64_t(m.row_bytes)*nr*st.act_exp+2ULL*st.act_rows*nc+4ULL*st.act_rows*nr;
             gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill,b,2ULL*st.act_rows*nr*nc});
         }
-        const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
-                                           gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
+        const gpu::metal::Access modes[7]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                           gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
         const size_t x_b=from?0ULL:2ULL*size_t(total)*size_t(nc);
         const size_t y_b=(from || ids)?0ULL:(4ULL*((size_t(total-1)*size_t(ld))+size_t(nr)));
-        const size_t sizes[6]={bounds?0ULL:size_t(m.row_bytes)*size_t(nr),x_b,y_b,
-                               ids?(from?0ULL:4ULL*size_t(total)):0ULL,bounds?4ULL*size_t(n+1):0ULL,0ULL};
+        const size_t sizes[7]={bounds?0ULL:size_t(m.row_bytes)*size_t(nr),x_b,y_b,
+                               ids?(from?0ULL:4ULL*size_t(total)):0ULL,bounds?4ULL*size_t(n+1):0ULL,0ULL,at?sizeof(int64_t)*size_t(n):0ULL};
         dispatch("poly_mm",mm_source(),name.c_str(),m,s,
                  {uint32_t((nr+t.tn-1)/t.tn),uint32_t((rows+t.tm-1)/t.tm),uint32_t(bounds?n:1)},uint32_t(32*t.sg),
-                 {m.p,6,true,nullptr,modes,sizes});
+                 {m.p,7,true,nullptr,modes,sizes});
         return;
     }
     const bool opt=gpu::metal::optimize(), flat=opt && bounds && total<max_rows*n;
@@ -595,6 +595,18 @@ void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,c
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,b,2ULL*st.act_rows*nr*nc});
     }
     qrun(std::string("poly_mul_")+quant_name(type),a,s,{uint32_t(nr),uint32_t(flat?total:(opt?max_rows:total)),uint32_t(flat?1:n)});
+}
+void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,const void* x,
+              const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,void* s,
+              const int32_t* from) {
+    mmq_mul_impl(w,type,nr,nc,stride,n,x,bounds,ids,total,max_rows,y,ld,s,from,nullptr);
+}
+void Mmq::mul_at(const void* w,const int64_t* at,int type,int64_t nr,int64_t nc,int n,const void* x,
+                 const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,
+                 void* s,const int32_t* from) {
+    if(n<=0 || total<=0 || max_rows<=0) return;
+    if(!at || !bounds || !mm_rows(nc)) throw std::invalid_argument("Metal mul_at needs offsets, bounds and matrix units");
+    mmq_mul_impl(w,type,nr,nc,0,n,x,bounds,ids,total,max_rows,y,ld,s,from,at);
 }
 }
 namespace strata::poly {

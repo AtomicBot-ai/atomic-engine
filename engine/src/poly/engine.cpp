@@ -5022,6 +5022,8 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
 #if defined(STRATA_GPU_METAL)
+    if (const char* v = std::getenv("STRATA_METAL_MUL_AT"); v && std::strcmp(v, "1") == 0)
+        expert_tiles_ = opt_.metal_optimize && !opt_.graphs;
     if (const char* v = std::getenv("STRATA_METAL_STAGE_RING"); v && std::strcmp(v, "1") == 0) {
         // An existing benchmark preset also sets this for graphs and automatic RAM budgets.
         // Leave those configurations on their existing staging path.
@@ -10378,6 +10380,23 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     };
     // expert_tiles_: the cached experts' slots as offsets from the lowest one, for a launch a class (Mmq::mul_at())
     const uint8_t* slot0 = nullptr;
+#if defined(STRATA_GPU_METAL)
+    // A Metal resource binding cannot reach across separate cache allocations.
+    bool by_at = d_slot_at_ && h_slot_at_ && !metal_piecewise_ && exp_ && n_cached > 0 && !L.mixed() &&
+                 mm_rows_active(n_embd_) && mm_rows_active(ff);
+    if (by_at) {
+        slot0 = exp_;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(slot0);
+        by_at = aligned_expert_base(base, gu2);
+        for (int g = 0; by_at && g < n_cached; ++g) {
+            const uintptr_t ptr = reinterpret_cast<uintptr_t>(L.slot[(size_t) group_[(size_t) g]]);
+            const size_t off = ptr - base;
+            by_at = ptr >= base && off % 16 == 0 && off <= exp_at_ && L.slot_bytes <= exp_at_ - off;
+            if (by_at) h_slot_at_[g] = int64_t(off);
+        }
+        if (by_at && il == first_moe_layer() && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+            std::fprintf(stderr, "Metal mul_at cached=%d rows=%d\n", n_cached, rc);
+#else
     bool by_at = d_slot_at_ && n_cached > 0 && !L.mixed() && Mmq::int8(gt, n_embd_) && Mmq::int8(dt, ff);
     if (by_at) {
         for (int g = 0; g < n_cached; ++g) {
@@ -10390,20 +10409,15 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             h_slot_at_[g] = L.slot[(size_t) group_[(size_t) g]] - slot0;
             by_at = by_at && h_slot_at_[g] % 16 == 0;
         }
+#endif
         // by a kernel that reads them from pinned memory, as the tables: a copy would wait behind the experts the
         // copy engine is taking to the card, and the cached experts' launches behind it
         if (by_at) copy2(h_slot_at_, d_slot_at_, 2 * n_cached, nullptr, nullptr, 0, st_);
     }
     // the cached experts lie class after class in group_: a launch for each class with rows, over all of its experts
-    // (Metal's Mmq has no mul_at(): by_at is never set there)
     const auto mul_at = [&](const uint8_t* w, int g0, int t, int64_t w_rows, int64_t w_cols, int m, const void* xq,
                             const int32_t* ids, int64_t total, int most, float* dst, int64_t ld, const int32_t* from) {
-#if !defined(STRATA_GPU_METAL)
         mmq_->mul_at(w, d_slot_at_ + g0, t, w_rows, w_cols, m, xq, d_bounds + g0, ids, total, most, dst, ld, st_, from);
-#else
-        (void) w, (void) g0, (void) t, (void) w_rows, (void) w_cols, (void) m, (void) xq, (void) ids, (void) total,
-            (void) most, (void) dst, (void) ld, (void) from;
-#endif
     };
     const auto each_class_at = [&](auto&& launch) {
         for (int g0 = 0; g0 < n_cached;) {
