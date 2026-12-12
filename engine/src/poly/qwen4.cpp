@@ -1209,6 +1209,22 @@ void Qwen4::load_drafter() {
     d_enorm_ = part("nextn.enorm.weight", E, 1, kF32);
     d_hnorm_ = part("nextn.hnorm.weight", H, 1, kF32);
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    const char* head2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
+    if (head2 && !std::strcmp(head2, "1")) {
+        if (opt_.draft_head_q4 || !draft_vocab_ids_.empty())
+            throw std::invalid_argument("STRATA_QWEN4_DRAFT_HEAD2 excludes --draft-head-q4 and --draft-vocab-file");
+        if (output_.type != 14u || output_.n_in != 2048)
+            throw std::invalid_argument("STRATA_QWEN4_DRAFT_HEAD2 requires Q6_K output weights of width 2048");
+        if (output_.p) {
+            const int rows = Engine::draft_rows();
+            head2_ = dmalloc(q4_head2_bytes(rows), "MTP 2-bit head");
+            head2_scratch_ = dmalloc(q4_head2_scratch_bytes(rows), "MTP 2-bit scratch");
+            q4_head2_pack(output_.p, E, rows, head2_, st_);
+            ck(cudaStreamSynchronize(cs(st_)), "MTP 2-bit pack");
+            std::fprintf(stderr, "Qwen4 MTP 2-bit rows=%d bytes=%zu verifier=%d\n",
+                         rows, q4_head2_bytes(rows), n_vocab_);
+        }
+    }
     if (opt_.draft_head_q4 && output_.p) {
         static_assert(E == 2048);
         if (!q4_draft_head_type_supported(output_.type))
@@ -1232,6 +1248,14 @@ void Qwen4::load_drafter() {
     }
 #endif
 }
+
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+void Qwen4::pick_guess() {
+    if (!head2_) return Engine::pick_guess();
+    q4_head2_pick(head2_, output_.p, xn_, Engine::draft_rows(), head2_scratch_,
+                  &h_guess_->token, &h_guess_->prob, st_);
+}
+#endif
 
 void Qwen4::project_draft(int first, int n, bool store_only, int offset) {
     rms_norm(cur_, fp(d_enorm_), emb_, E, n, rms_eps_, st_);
@@ -1362,6 +1386,7 @@ void Qwen4::run_draft(bool resident, int rows, bool chained) {
                "chain MTP residual");
         mix(draft_head_, r_, 1, xn_);
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        if (head2_) return;  // pick_guess scores xn_ after the draft step, including replay.
         if (mtp_q4_)
             q4_draft_head_step(mtp_q4_, xn_, mtp_q4_act_, logits_, Engine::draft_rows(), output_.scale, st_);
         else

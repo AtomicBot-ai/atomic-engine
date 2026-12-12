@@ -134,6 +134,11 @@ class Qwen4 final : public Qwen35 {
     Mix head_, draft_head_;
     void* mtp_q4_ = nullptr;
     void* mtp_q4_act_ = nullptr;
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    void* head2_ = nullptr;
+    void* head2_scratch_ = nullptr;
+    void pick_guess() override;
+#endif
     int draft_width() const override { return 8192; }
     float* draft_output() override { return xn_; }
     void load_drafter() override;

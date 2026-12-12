@@ -13033,7 +13033,7 @@ int Engine::keep_predict(int n, int32_t anchor, float* prob) {
             throw;
         }
         if (joined) {
-            likeliest(logits_, draft_rows(), h_guess_, st_);
+            pick_guess();
             // The committed draft residual follows the recurrent state in
             // memory. Restore only recurrence, preserving that residual.
             if (saved)
@@ -13215,6 +13215,10 @@ void Engine::guess_block(int32_t token) {
     block_n_ = n - 1;
 }
 
+void Engine::pick_guess() {
+    likeliest(logits_, draft_rows(), h_guess_, st_);
+}
+
 int32_t Engine::draft(int32_t token, int i, float* prob) {
     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block
     OnCard here(device_, split_);
@@ -13231,7 +13235,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     draft_step(token, i);
     // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
     // where the block is unsure, four times what the block takes.
-    likeliest(logits_, draft_rows(), h_guess_, st_);
+    pick_guess();
     wait_decode("draft", draft_);
     if (i == 0) {
         ahead_pos_ = pos_;

@@ -43553,6 +43553,36 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_QWEN4_DRAFT_HEAD2",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 1212,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:222"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Set to 1 to screen Qwen4 MTP proposals with a two-bit copy of a Q6_K output matrix.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_KERNEL_TABLES",
    "backends": [
     "cuda"

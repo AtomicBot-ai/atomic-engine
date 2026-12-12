@@ -1,6 +1,9 @@
 // Compare the CUDA selector with Qwen4's chronological, stable pool rule.
 #include "qwen4_ops.hpp"
 #include "draft_head_q4.hpp"
+#include "strata/poly/kernels.hpp"
+#include <cuda_fp16.h>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <cmath>
@@ -480,7 +483,118 @@ static void check_draft_head_q4() {
     std::puts("MTP Q4_0: 70 exact scores, verifier unchanged");
 }
 
+// q4_head2_pack + q4_head2_pick against the exact Q6_K product on the host: the pick is the best row of the exact
+// scores for planted cases. The upstream random trials allow two misses.
+static float h2_q6k_host(const uint8_t* b, int i) {
+    const uint8_t* ql = b;
+    const uint8_t* qh = b + 128;
+    const int8_t* sc = (const int8_t*) (b + 192);
+    __half_raw hr;
+    std::memcpy(&hr.x, b + 208, 2);
+    const float d = __half2float(__half(hr));
+    const int half = i >> 7, r = i & 127, quad = r >> 5, l = r & 31;
+    ql += half * 64;
+    qh += half * 32;
+    sc += half * 8;
+    const int lo = (quad & 1) ? ql[l + 32] : ql[l];
+    const int q = ((quad & 2) ? (lo >> 4) : (lo & 0xF)) | (((qh[l] >> (2 * quad)) & 3) << 4);
+    return d * (float) sc[(l >> 4) + 2 * quad] * (float) (q - 32);
+}
+
+static void test_head2_pick(cudaStream_t st) {
+    using namespace strata::poly;
+    std::mt19937 rng(4242);   // its own: the other tests' draws do not change its inputs
+    const int n_in = 2048, nb = n_in / 256;
+    const int64_t n_rows = 5000;   // not a whole number of score blocks
+    std::vector<uint8_t> head((size_t) n_rows * nb * 210);
+    std::uniform_int_distribution<int> byte(0, 255), scale(-64, 64);
+    for (int64_t r = 0; r < n_rows; ++r)
+        for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = head.data() + ((size_t) r * nb + b) * 210;
+            for (int k = 0; k < 192; ++k) blk[k] = (uint8_t) byte(rng);
+            for (int k = 0; k < 16; ++k) blk[192 + k] = (uint8_t) (int8_t) scale(rng);
+            const __half d = __float2half(0.0005f);
+            std::memcpy(blk + 208, &d, 2);
+        }
+    void *d_head = nullptr, *d_copy = nullptr, *d_scr = nullptr;
+    float* d_x = nullptr;
+    Likeliest* d_out = nullptr;
+    check(cudaMalloc(&d_head, head.size()));
+    check(cudaMalloc(&d_copy, q4_head2_bytes(n_rows)));
+    check(cudaMalloc(&d_scr, q4_head2_scratch_bytes(n_rows)));
+    check(cudaMalloc(&d_x, n_in * sizeof(float)));
+    check(cudaMalloc(&d_out, sizeof(Likeliest)));
+    check(cudaMemcpy(d_head, head.data(), head.size(), cudaMemcpyHostToDevice));
+    q4_head2_pack(d_head, n_in, n_rows, d_copy, st);
+    // half the trials: x leans towards one row, as a model's output does towards its likely token (a clear best, the
+    // probability checked to 0.05); the other half: x at random, uniform rows' worst case for the copy (the best
+    // checked, the probability only to 0.25: rows near the best that the copy scores low count at the copy's score)
+    int exact = 0;
+    const int trials = 20;
+    for (int t = 0; t < trials; ++t) {
+        const bool lean = t % 2 == 0;
+        std::uniform_real_distribution<float> dist(-1.f, 1.f);
+        std::vector<float> x(n_in);
+        for (auto& v : x) v = dist(rng);
+        const int64_t planted = (int64_t) (rng() % (uint32_t) n_rows);
+        if (lean) {
+            double nn = 0.0;
+            std::vector<float> w((size_t) n_in);
+            for (int i = 0; i < n_in; ++i) {
+                w[(size_t) i] = h2_q6k_host(head.data() + ((size_t) planted * nb + i / 256) * 210, i % 256);
+                nn += (double) w[(size_t) i] * w[(size_t) i];
+            }
+            for (int i = 0; i < n_in; ++i) x[(size_t) i] = 0.3f * x[(size_t) i] + (float) (40.0 * w[(size_t) i] / nn);
+        }
+        check(cudaMemcpyAsync(d_x, x.data(), n_in * sizeof(float), cudaMemcpyHostToDevice, st));
+        q4_head2_pick(d_copy, d_head, d_x, n_rows, d_scr, &d_out->token, &d_out->prob, st);
+        Likeliest got{};
+        check(cudaMemcpyAsync(&got, d_out, sizeof(got), cudaMemcpyDeviceToHost, st));
+        check(cudaStreamSynchronize(st));
+        std::vector<double> lg((size_t) n_rows);
+        int64_t best = 0;
+        for (int64_t r = 0; r < n_rows; ++r) {
+            double a = 0.0;
+            for (int i = 0; i < n_in; ++i)
+                a += (double) h2_q6k_host(head.data() + ((size_t) r * nb + i / 256) * 210, i % 256) * x[(size_t) i];
+            lg[(size_t) r] = a;
+            if (a > lg[(size_t) best]) best = r;
+        }
+        double z = 0.0;
+        for (double v : lg) z += std::exp(v - lg[(size_t) best]);
+        const double p_ref = 1.0 / z, p_tol = lean ? 0.05 : 0.25;
+        // leaning: the planted row, exactly; random: any row (a miss of the exact best counts below, 2 allowed)
+        if (!std::isfinite(got.prob) || got.token < 0 || got.token >= n_rows || std::fabs(got.prob - p_ref) > p_tol ||
+            (lean && (got.token != planted || lg[(size_t) best] - lg[(size_t) got.token] > 1e-3))) {
+            std::fprintf(stderr, "FAIL q4_head2_pick trial %d (%s): token %d (%.5f) prob %.4f, best %lld (%.5f) prob %.4f\n",
+                         t, lean ? "leaning" : "random", got.token,
+                         got.token >= 0 && got.token < n_rows ? lg[(size_t) got.token] : 0.0, got.prob, (long long) best,
+                         lg[(size_t) best], p_ref);
+            std::exit(1);
+        }
+        exact += got.token == best;
+    }
+    if (exact < trials - 2) {
+        std::fprintf(stderr, "FAIL q4_head2_pick: the exact best in %d of %d trials\n", exact, trials);
+        std::exit(1);
+    }
+    check(cudaMemsetAsync(d_head, 0, head.size(), st));
+    q4_head2_pack(d_head, n_in, 1, d_copy, st);
+    q4_head2_pick(d_copy, d_head, d_x, 1, d_scr, &d_out->token, &d_out->prob, st);
+    Likeliest one{};
+    check(cudaMemcpyAsync(&one, d_out, sizeof(one), cudaMemcpyDeviceToHost, st));
+    check(cudaStreamSynchronize(st));
+    if (one.token != 0 || one.prob != 1.0f) throw std::runtime_error("invalid single zero row");
+    cudaFree(d_head); cudaFree(d_copy); cudaFree(d_scr); cudaFree(d_x); cudaFree(d_out);
+    std::printf("PASS head2_pick (%d of %d the exact best; probabilities within 0.05 leaning, 0.25 random)\n", exact,
+                trials);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--head2") {
+        test_head2_pick(nullptr);
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--draft-head-q4") {
         check_draft_head_q4();
         return 0;

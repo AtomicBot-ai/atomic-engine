@@ -56,4 +56,16 @@ void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64
 void q4_draft_head_step(const void* weights, const float* x, void* scratch, float* logits,
                         int rows, float scale, void* stream);
 
+/// Bytes of the 2-bit copy of n_rows rows of 2,048 (640 a row).
+size_t q4_head2_bytes(int64_t n_rows);
+/// Bytes of the scratch q4_head2_pick() takes.
+size_t q4_head2_scratch_bytes(int64_t n_rows);
+/// The copy of n_rows Q6_K rows of n_in (2,048) values: 2-bit levels, an FP16 scale a 32 values.
+void q4_head2_pack(const void* head_q6k, int n_in, int64_t n_rows, void* copy, void* stream);
+/// The guess for the head's input x (2,048 floats): every row scored from the copy, the ones within 5 of the best
+/// (64 at most) from the Q6_K rows, the best of those with its softmax probability, the other rows at
+/// their copy's scores.  Both outputs may be mapped host memory.
+void q4_head2_pick(const void* copy, const void* head_q6k, const float* x, int64_t n_rows, void* scratch,
+                   int32_t* token, float* prob, void* stream);
+
 }  // namespace strata::poly

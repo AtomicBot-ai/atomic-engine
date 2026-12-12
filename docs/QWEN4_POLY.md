@@ -216,6 +216,19 @@ graphs off. Fewer proposals may be accepted on other inputs. Look for
 `MTP Q4_0 rows=` or `MTP curated draft vocab rows=` in the startup log.
 These options exclude DFlash2 and batch mode.
 
+#### Two-bit candidate selection
+
+With a Q6_K output matrix, CUDA Qwen4 MTP can use
+`STRATA_QWEN4_DRAFT_HEAD2=1`. The worker scores the vocabulary prefix
+using a two-bit copy, then checks up to 64 candidates against the Q6_K
+rows. This can change the proposal and its estimated probability. The
+main model still verifies each proposal. Choose either this mode or the
+options above. It cannot be combined with a vocabulary file or Q4_0.
+
+Use `--draft-vocab 131072` for an 80 MiB copy or `--draft-vocab 0` for
+all 248,320 rows at about 152 MiB. Check the row count in the
+`Qwen4 MTP 2-bit` log line. The setting is off by default.
+
 ### CUDA auto measurements
 
 [Per-request results](qwen4-cuda-auto.csv) compare the previous worker

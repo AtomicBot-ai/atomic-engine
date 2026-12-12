@@ -7,6 +7,7 @@
 #include <cstdlib>
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
 #include "draft_head_q4.cuh"
+#include "draft_head2.cuh"
 #endif
 namespace strata::poly::q4_device {
 #if !defined(STRATA_USE_HIP)
