@@ -468,6 +468,75 @@ struct dot_iq3_s_tg {
                                                   signs[0],signs[1],qv,nqv));
     }
 };
+#endif
+
+#if defined(STRATA_METAL_Q568_K1)
+// PolyStrata #652. Four SIMD groups, four output rows per group.
+struct lut_none {
+    enum { kHasLut=0, kNeedsNeg=0 };
+    struct Storage { uint dummy; };
+    static inline void load(threadgroup Storage&, uint, uint) {}
+};
+struct dot_q5_K_tg {
+    enum { kSum=1 };
+    static inline float run(device const block_q5_K* b, short il, float dx, thread const short4* qv,
+                            thread const short4*, short xsum, threadgroup const lut_none::Storage&) {
+        const short is=(il>>2)*2, il3=il&3;
+        const uint bit=uint(il>>1);
+        const uchar2 sc=get_scale_min_k4_just2(is,il3>>1,b->scales);
+        const uint4 qv4=uint4(*reinterpret_cast<device const packed_uint4*>(b->qs+32*(il>>2)+16*(il&1)));
+        const uint4 qhv4=uint4(*reinterpret_cast<device const packed_uint4*>(b->qh+16*(il&1)));
+        const uint sh=(il3>=2)?4u:0u;
+        const uint w0=((qv4.x>>sh)&0x0F0F0F0Fu)|(((qhv4.x>>bit)&0x01010101u)<<4u);
+        const uint w1=((qv4.y>>sh)&0x0F0F0F0Fu)|(((qhv4.y>>bit)&0x01010101u)<<4u);
+        const uint w2=((qv4.z>>sh)&0x0F0F0F0Fu)|(((qhv4.z>>bit)&0x01010101u)<<4u);
+        const uint w3=((qv4.w>>sh)&0x0F0F0F0Fu)|(((qhv4.w>>bit)&0x01010101u)<<4u);
+        const short4 p=short4(as_type<uchar4>(w0))*qv[0]+short4(as_type<uchar4>(w1))*qv[1]
+                      +short4(as_type<uchar4>(w2))*qv[2]+short4(as_type<uchar4>(w3))*qv[3];
+        const int s=(int(p.x)+int(p.y))+(int(p.z)+int(p.w));
+        return dx*fma(float(b->d)*float(sc[0]),float(s),-float(b->dmin)*float(sc[1])*float(xsum));
+    }
+};
+struct dot_q6_K_tg {
+    enum { kSum=0 };
+    static inline float run(device const block_q6_K* b, short il, float dx, thread const short4* qv,
+                            thread const short4*, short, threadgroup const lut_none::Storage&) {
+        device const ushort* ql=reinterpret_cast<device const ushort*>(b->ql)+32*(il>>3)+16*((il>>1)&1)+8*(il&1);
+        device const ushort* qh=reinterpret_cast<device const ushort*>(b->qh)+16*(il>>3)+8*(il&1);
+        const float sc=float(reinterpret_cast<device const int8_t*>(b->scales)[il]);
+        const short kk=(il>>1)&3;
+        const uint mask1=kk>1?(kk>2?0xC0C0C0C0u:0x30303030u):(kk>0?0x0C0C0C0Cu:0x03030303u);
+        const uint mask2=kk>1?0xF0F0F0F0u:0x0F0F0F0Fu;
+        const uint shr_h=kk>2?2u:0u, shl_h=kk>1?0u:(kk>0?2u:4u), shr_l=kk>1?4u:0u;
+        short4 p=short4(0);
+#pragma clang loop unroll(full)
+        for(int i=0;i<4;++i) {
+            const uint low=(uint(ql[2*i])|(uint(ql[2*i+1])<<16u))&mask2;
+            const uint high=(uint(qh[2*i])|(uint(qh[2*i+1])<<16u))&mask1;
+            const char4 c=as_type<char4>(((high<<shl_h)>>shr_h)|(low>>shr_l))-char4(32);
+            p+=short4(c)*qv[i];
+        }
+        const int s=(int(p.x)+int(p.y))+(int(p.z)+int(p.w));
+        return (float(b->d)*sc*dx)*float(s);
+    }
+};
+struct dot_q8_0_tg {
+    enum { kSum=0 };
+    static inline float run(device const block_q8_0* b, short il, float dx, thread const short4* qv,
+                            thread const short4*, short, threadgroup const lut_none::Storage&) {
+        device const packed_ushort4* wp=reinterpret_cast<device const packed_ushort4*>(b->qs+16*il);
+        const ushort4 u0=ushort4(wp[0]), u1=ushort4(wp[1]);
+        const int4 p=int4(short4(as_type<char4>(u0.xy))*qv[0])
+                    +int4(short4(as_type<char4>(u0.zw))*qv[1])
+                    +int4(short4(as_type<char4>(u1.xy))*qv[2])
+                    +int4(short4(as_type<char4>(u1.zw))*qv[3]);
+        const int s=(p.x+p.y)+(p.z+p.w);
+        return (float(b->d)*dx)*float(s);
+    }
+};
+#endif
+
+#if defined(STRATA_METAL_IQ3S_K1) || defined(STRATA_METAL_Q568_K1)
 template<typename Block,int QK,typename Lut,typename DotTg,int NSG,int NR>
 kernel void poly_mul_k1(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]]) {
@@ -513,8 +582,15 @@ kernel void poly_mul_k1(constant QArgs& a [[buffer(0)]],uint3 group [[threadgrou
     }
 }
 #define MULK1(name,QK,LUT,NSG,NR) template [[host_name("poly_mul_" #name "_k1")]] kernel decltype(poly_mul_k1<block_##name,QK,LUT,dot_##name##_tg,NSG,NR>) poly_mul_k1<block_##name,QK,LUT,dot_##name##_tg,NSG,NR>;
+#if defined(STRATA_METAL_Q568_K1)
+MULK1(q5_K,256,lut_none,4,4)
+MULK1(q6_K,256,lut_none,4,4)
+MULK1(q8_0,32,lut_none,4,4)
+#endif
+#if defined(STRATA_METAL_IQ3S_K1)
 MULK1(iq2_xxs,256,lut_iq2_xxs,8,8)
 MULK1(iq3_s,256,lut_iq3_s,8,8)
+#endif
 #undef MULK1
 #endif
 

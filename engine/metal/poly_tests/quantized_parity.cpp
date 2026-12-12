@@ -191,9 +191,9 @@ static int check_mul_at(g::Stream stream) {
     return bad != 0;
 }
 
-// #647. Actual packed weights, shared input rows, nonzero offsets,
+// #647 and #652. Actual packed weights, shared input rows, nonzero offsets,
 // a pruned slot, output padding and a partial last threadgroup.
-static int check_iq_k1(int type, int ni, int no, int count, g::Stream stream) {
+static int check_routed_k1(int type, int ni, int no, int count, g::Stream stream) {
     const auto t = ggml_type(type);
     ggml_quantize_init(t);
     const int stride = no + 3;
@@ -245,14 +245,26 @@ static int check_iq_k1(int type, int ni, int no, int count, g::Stream stream) {
 }
 
 int main(int argc, char** argv){
+    if (argc == 2 && std::string(argv[1]) == "--q568-k1") {
+        if (setenv("STRATA_METAL_Q568_K1", "1", 1)) return 1;
+        g::Stream stream;
+        ck(g::stream_create(&stream));
+        int bad = 0;
+        for (int t : {8, 13, 14}) {
+            bad += check_routed_k1(t, 512, 516, 16, stream);
+            bad += check_routed_k1(t, 2048, 1024, 8, stream);
+        }
+        ck(g::stream_destroy(stream));
+        return bad != 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--iq-k1") {
         if (setenv("STRATA_METAL_IQ3S_K1", "1", 1)) return 1;
         g::Stream stream;
         ck(g::stream_create(&stream));
         int bad = 0;
         for (int t : {16, 21}) {
-            bad += check_iq_k1(t, 512, 516, 16, stream);
-            bad += check_iq_k1(t, 1024, 1024, 8, stream);
+            bad += check_routed_k1(t, 512, 516, 16, stream);
+            bad += check_routed_k1(t, 1024, 1024, 8, stream);
         }
         ck(g::stream_destroy(stream));
         return bad != 0;

@@ -28,8 +28,16 @@ bool iq3s_k1_enabled() {
     }();
     return enabled;
 }
+bool q568_k1_enabled() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("STRATA_METAL_Q568_K1");
+        return v && std::string(v)=="1";
+    }();
+    return enabled;
+}
 std::string quant_source() {
-    return block_source()+(iq3s_k1_enabled()?"\n#define STRATA_METAL_IQ3S_K1 1\n":"")+read_source(STRATA_POLY_QUANT_SOURCE);
+    return block_source()+(iq3s_k1_enabled()?"\n#define STRATA_METAL_IQ3S_K1 1\n":"")+
+           (q568_k1_enabled()?"\n#define STRATA_METAL_Q568_K1 1\n":"")+read_source(STRATA_POLY_QUANT_SOURCE);
 }
 const std::string& mm_source() {
     static const std::string source=block_source()+read_source(STRATA_POLY_MM_SOURCE);
@@ -377,14 +385,17 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,b,2ULL*uint64_t(count)*ni*no});
     }
     const bool iq=(t==16 || t==21) && iq3s_k1_enabled();
-    if((t==40 || iq) && no%4==0 && gpu::metal::optimize() && uint64_t(no)*count>=8192) {
+    const bool q568=(t==8 || t==13 || t==14) && q568_k1_enabled();
+    if((t==40 || iq || q568) && no%4==0 && gpu::metal::optimize() && uint64_t(no)*count>=8192) {
         static const auto source=quant_source();
         const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                            gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
         const size_t sizes[6]={0,0,4ULL*((size_t(count-1)*size_t(a.y_stride))+size_t(no)),4ULL*size_t(count),0,0};
-        const char* name=t==16?"poly_mul_iq2_xxs_k1":t==21?"poly_mul_iq3_s_k1":"poly_mul_nvfp4_k1";
-        const uint32_t groups=iq?(uint32_t(no)+63)/64:uint32_t(no/4);
-        dispatch("poly_quantized",source,name,q,s,{groups,uint32_t(count),1},iq?256u:32u,
+        const char* name=t==16?"poly_mul_iq2_xxs_k1":t==21?"poly_mul_iq3_s_k1":
+                         t==8?"poly_mul_q8_0_k1":t==13?"poly_mul_q5_K_k1":t==14?"poly_mul_q6_K_k1":"poly_mul_nvfp4_k1";
+        const uint32_t simds=iq?8u:q568?4u:1u;
+        const uint32_t tile=simds*(iq?8u:4u);
+        dispatch("poly_quantized",source,name,q,s,{(uint32_t(no)+tile-1)/tile,uint32_t(count),1},simds*32u,
                  {q.p,6,true,q.p[0],modes,sizes,true});
         return true;
     }

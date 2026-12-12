@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (397)
+## Switches you can turn on (400)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -200,6 +200,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_PROMPT` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_CHUNK` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_Q568_K1` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGERS` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGE_RING` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGE_SORT` | on / off | Mac | [MAC.md](MAC.md) |
@@ -280,6 +281,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_DECODE_SHARE` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
+| `STRATA_POLY_DF2_FUSED_TOPK` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_DF2_VOCAB` | number | NVIDIA, Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_MIXED_BATCH` | on / off | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_PIN_WORKERS` | text | NVIDIA and AMD | [BACKENDS.md](BACKENDS.md) |
 | `STRATA_POLY_POOL_SPIN_1MS` | on / off | NVIDIA and AMD | [QWEN4_POLY.md](QWEN4_POLY.md) |

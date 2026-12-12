@@ -23520,13 +23520,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 104,
+     "line": 122,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 104,
+     "line": 122,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23559,13 +23559,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 448,
+     "line": 561,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 448,
+     "line": 561,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24460,6 +24460,36 @@
    "status": "research",
    "owner": "metal/engine",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_Q568_K1",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 33,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:502"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Process 16 outputs per threadgroup for large routed Q5_K, Q6_K and Q8_0 products with Metal optimization on.",
    "retire_after": "",
    "retired_in": ""
   },
