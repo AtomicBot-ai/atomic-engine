@@ -372,9 +372,10 @@ include scratch space, recurrent state and the expert cache.
   without DFlash. Leave it off on small Macs. The table must fit in one Metal
   buffer and the loader checks for room for the model plus 4 GiB.
   With Qwen4 AD-IQ2_XS on a 48 GiB M4 Max the engine reported 10,987 MiB less
-  free at exit. The first two prompt tokens took 4,100 ms on this path and
-  138 ms with CPU lookup. After warm-up, 43 prompt tokens took 219 and 220 ms
-  respectively. This was one pair, GPU lookup first. Both generated the same
+  free at exit. The first two prompt tokens took 4,100 ms on the initial
+  GPU run and 268 ms after isolating the file view, versus 138 ms with CPU
+  lookup. Warm-up and file caching can affect these times. After warm-up,
+  43 tokens took 221 ms on the revised path and 220 ms on CPU. Both generated the same
   32 tokens and reproduced a 16-token continuation after restoring 74 tokens.
 * On CUDA, `--ple-io direct` reads only requested PLE rows from the model file
   through a separate I/O thread. It caches up to 65,536 quantized rows in RAM and

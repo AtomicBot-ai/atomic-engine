@@ -470,7 +470,8 @@ const Alloc* find(const void* p, size_t* off) {
 void dispose_alloc(std::map<uint64_t, Alloc>::iterator it) {
     auto& r = rt();
     auto a = it->second;
-    r.by_cpu.erase((uintptr_t)a.cpu);
+    const auto host = r.by_cpu.find((uintptr_t)a.cpu);
+    if (host != r.by_cpu.end() && host->second == a.gpu) r.by_cpu.erase(host);
     r.indirect.erase(a.gpu);
     r.rs->removeAllocation(a.buf);
     r.rs->commit();
@@ -1297,7 +1298,7 @@ Error free_host(void* p) {
     }
     return free_alloc(p);
 }
-Error host_register(void* p, size_t bytes, unsigned) {
+static Error register_mapping(void* p, size_t bytes, void** gpu_base) {
     // existing host memory (an mmapped file, an arena) as a NoCopy buffer: page-aligned start and length required
     const uintptr_t pg = 16384;
     if (((uintptr_t) p % pg) != 0) return fail(kErrorInvalidValue);
@@ -1309,10 +1310,20 @@ Error host_register(void* p, size_t bytes, unsigned) {
     alloc_log("host register", n);
     std::lock_guard<std::mutex> lk(r.mu);
     r.by_gpu[a.gpu] = a;
-    r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
+    // File views may end partway through the next tensor. Looking up its CPU
+    // address as a buffer would turn its entire upload into an out-of-range blit.
+    if (gpu_base) *gpu_base = reinterpret_cast<void*>(a.gpu);
+    else r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
     r.rs->addAllocation(b);
     r.rs->commit();
     return kSuccess;
+}
+Error host_register(void* p, size_t bytes, unsigned) {
+    return register_mapping(p, bytes, nullptr);
+}
+Error metal::register_file_view(void** gpu_base, const void* mapping, size_t bytes) {
+    if (!gpu_base || !mapping || !bytes || bytes % 16384) return fail(kErrorInvalidValue);
+    return register_mapping(const_cast<void*>(mapping), bytes, gpu_base);
 }
 Error host_unregister(void* p) { return free_alloc(p); }
 Error host_device_pointer_raw(void** dev, void* host) {

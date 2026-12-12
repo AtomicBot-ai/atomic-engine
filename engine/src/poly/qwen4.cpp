@@ -474,9 +474,9 @@ void Qwen4::load_geometry() {
             throw std::runtime_error("Qwen4 PLE table does not fit one Metal buffer");
         if (available < active_model_bytes() + (4ull << 30))
             throw std::runtime_error("insufficient memory for the mapped Metal PLE table and 4 GiB reserve");
-        ck(gpu::host_register(base, delta + payload, 0), "Metal PLE no-copy registration");
-        metal_ple_base_ = base;
-        ck(gpu::host_device_pointer_raw(&metal_ple_table_, const_cast<uint8_t*>(table_)), "Metal PLE address");
+        const size_t span = (delta + payload + page - 1) / page * page;
+        ck(gpu::metal::register_file_view(&metal_ple_base_, base, span), "Metal PLE no-copy registration");
+        metal_ple_table_ = static_cast<uint8_t*>(metal_ple_base_) + delta;
         metal_ple_type_ = int(t->type);
         metal_ple_rows_ = t->shape[1];
         std::fprintf(stderr, "strata-poly: Metal GPU PLE no-copy %s, %llu rows, offset %zu\n",

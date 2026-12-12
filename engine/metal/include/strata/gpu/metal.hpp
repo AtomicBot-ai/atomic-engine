@@ -20,6 +20,9 @@ class ComputePipelineState;
 namespace strata::gpu::metal {
 
 MTL::Device* device();
+/// A page-aligned GGUF view for device reads only. Release the returned GPU base
+/// with host_unregister before unmapping the file. CPU pointers stay ordinary host memory.
+Error register_file_view(void** gpu_base, const void* mapping, size_t bytes);
 void set_optimize(bool enabled);
 bool optimize();
 /// Submit pending commands without a host wait; graph capture records the boundary.
