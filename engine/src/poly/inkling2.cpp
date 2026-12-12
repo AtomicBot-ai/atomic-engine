@@ -3055,11 +3055,12 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
 #ifdef STRATA_ARV_CUDA
     const int layer = S.basin_layer;
     if (layer >= 0) {
-        if (per_row || at) throw std::logic_error("Inkling 2 BasinKV requires one unrecorded sequence");
+        if (per_row || (at && n != 1)) throw std::logic_error("Inkling 2 BasinKV records one token at a time");
         a.keys = basin_->hot_k(layer);
         a.vals = basin_->hot_v(layer);
         if (n == 1) {
-            basin_->append_decode_token_f32(layer, k_, v_, (int32_t) pos_, st_);
+            if (at && !direct_) basin_->append_decode_token_graph_f32(layer, k_, v_, at, st_);
+            else basin_->append_decode_token_f32(layer, k_, v_, (int32_t) pos_, st_);
             a.hot_cap = basin_->resident_tokens();
             a.hot_eff_pos = basin_->d_eff_pos(layer);
             a.hot_slot_blk = basin_->d_gpu_to_cpu(layer);
@@ -3163,7 +3164,10 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         ink_attend(a, st_);
     }
 #ifdef STRATA_ARV_CUDA
-    if (layer >= 0 && n == 1) basin_->submit_lookahead_f32(layer, q_, st_);
+    if (layer >= 0 && n == 1) {
+        if (at && !direct_) basin_->submit_lookahead_graph_f32(layer, q_, st_);
+        else basin_->submit_lookahead_f32(layer, q_, st_);
+    }
 #endif
     lin(B.wo, att_, aoraw_, n, att_q8 ? xqo_ : nullptr);
     // the first layer of a block starts a new stream from the attention's output; the one it had joins the mixes
@@ -3785,6 +3789,7 @@ void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
 
 void Inkling2::load_extra(const uint8_t* src, int64_t pos) {
 #ifdef STRATA_ARV_CUDA
+    if (basin_ && opt_.graphs) basin_->sync_host_state(st_);
     if (basin_ && pos < basin_->seq_len(0)) basin_->truncate_all((int32_t) pos, st_);
 #endif
     const size_t row = kv_row();

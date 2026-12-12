@@ -3117,21 +3117,21 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
         throw std::runtime_error("--basinkv requires the CUDA research executable");
 #else
         if (native_archive) {
-            if ((o.basin_index != "quest" && o.basin_index != "sphere") || o.graphs || o.draft ||
+            if ((o.basin_index != "quest" && o.basin_index != "sphere") || o.draft ||
                 !o.draft_model.empty() || o.batch || o.batch_mtp || o.kv_resident || o.dump || o.qwen4_mtp ||
                 o.qwen4_probe || !o.qwen4_dflash.empty() || !o.layer_split.empty() ||
                 (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
                 throw std::invalid_argument(name + " BasinKV requires one CUDA sequence, quest or sphere, "
-                                            "--kv fp16 --no-graphs --no-draft");
+                                            "--kv fp16 --no-draft");
         } else if (name != "qwen4exp" || (o.graphs && o.basin_index != "qsa") || (o.draft && o.basin_index != "qsa") ||
             o.kv_resident || (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
             throw std::runtime_error("--basinkv needs Qwen4, default KV and either --no-draft or QSA");
 #endif
     }
-    if (o.basin_packed_sessions && (!o.basinkv || o.basin_index == "qsa" || o.graphs || o.draft ||
+    if (o.basin_packed_sessions && (!o.basinkv || o.basin_index == "qsa" || (o.graphs && !native_archive) || o.draft ||
                                    o.batch || o.batch_mtp || o.qwen4_mtp || o.qwen4_probe || o.dump ||
                                    !o.layer_split.empty() || !o.qwen4_dflash.empty() || !o.draft_model.empty()))
-        throw std::invalid_argument("native BasinKV sessions require one CUDA sequence with --no-graphs and --no-draft");
+        throw std::invalid_argument("native BasinKV sessions require one CUDA sequence with --no-draft");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     if (!o.ple_gguf.empty() && name != "qwen4exp")
         throw std::invalid_argument("--ple-gguf requires Qwen4");
@@ -6332,12 +6332,16 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
 
 #ifdef STRATA_ARV_CUDA
 size_t Engine::packed_session_bytes() {
-    return packed_session_pool()->packed_bytes(int32_t(pos_));
+    auto& pool = *packed_session_pool();
+    if (opt_.graphs) pool.sync_host_state(st_);
+    return pool.packed_bytes(int32_t(pos_));
 }
 
 bool Engine::save_packed_session(const std::function<bool(const void*, size_t)>& put) {
     OnCard here(device_, split_);
-    return packed_session_pool()->save_packed(put, st_);
+    auto& pool = *packed_session_pool();
+    if (opt_.graphs) pool.sync_host_state(st_);
+    return pool.save_packed(put, st_);
 }
 
 bool Engine::restore_packed_session(size_t bytes, int32_t pos, const std::function<bool(void*, size_t)>& get) {
@@ -6380,6 +6384,13 @@ bool Engine::restore_packed_session(size_t bytes, int32_t pos, const std::functi
         size_t bytes;
         ~Release() { if (budget) budget->release(HostUse::scratch, bytes); }
     } release{host_budget_.get(), host};
+    if (opt_.graphs) {
+        pool.sync_host_state(st_);
+        // A successful restore swaps the entire pool. Retire graphs holding its old
+        // addresses, including those recorded on the last decode call.
+        ++rec_call_;
+        drop_recordings();
+    }
     return pool.restore_packed(bytes, get, st_, pos);
 }
 #endif
@@ -10482,6 +10493,10 @@ void* Engine::record(F&& work, bool run_if_not) {
     recording_ = recorded_ = true;
     try {
         work();
+#ifdef STRATA_ARV_CUDA
+        // Lookahead forks the pool's stream. Every fork must rejoin this capture.
+        if (opt_.basinkv && opt_.basin_index != "qsa") packed_session_pool()->join_bg_in_capture(st_);
+#endif
     } catch (...) {
         recording_ = false;
         if (cudaStreamEndCapture(cs(st_), &g) == cudaSuccess && g) cudaGraphDestroy(g);
@@ -10840,6 +10855,23 @@ void Engine::run(const int32_t* tokens, int n) {
                   !prompt_scratch_;
     for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
     if (replay && n == 1 && !layer_records() && !card_routes() && !bell_on(n)) replay = false;   // a token's own launches
+#ifdef STRATA_ARV_CUDA
+    // A cached single-token graph updates the archive's sequence length and step on
+    // the GPU. Do not copy the counters back until a host operation needs them.
+    BasinKvPool* archive = nullptr;
+    if (replay && opt_.basinkv && opt_.basin_index != "qsa") {
+        auto* pool = packed_session_pool();
+        replay = n == 1 && pool && pool->is_using_uva();
+        if (replay) {
+            pool->join_all_pending(st_);
+            archive = pool;
+        }
+    }
+    struct ArchiveReplay {
+        BasinKvPool* pool;
+        ~ArchiveReplay() { if (pool) pool->mark_device_state_dirty(); }
+    } archive_replay{archive};
+#endif
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);

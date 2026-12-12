@@ -10,7 +10,7 @@ or prompt batch can change generated tokens.
 * `--no-basinkv` uses native KV and also disables Horizon.
 * `--horizon` requests BasinKV QSA with selective staging. The explicit
   Horizon switches override `STRATA_BASINKV_PREFILL_MODE`.
-* `--basinkv-index quest` and `--basinkv-index sphere` still require
+* On Qwen4, `--basinkv-index quest` and `--basinkv-index sphere` still require
   `--no-graphs --no-draft`. They do not use Horizon.
 
 Other architectures, images, parallel batches, explicit native `--kv`,
@@ -26,7 +26,7 @@ For one text sequence on one CUDA GPU, add these worker options to
 `--serve` or `--tokens` with an `inkling2`, `inkling2_loop` or `qwen35moe` model.
 
 ```text
---basinkv-index quest --basinkv-kv-quant int8 --kv fp16 --no-graphs --no-draft
+--basinkv-index quest --basinkv-kv-quant int8 --kv fp16 --no-draft
 ```
 
 You can select `sphere` for the index or `wht_int4` for the host archive.
@@ -34,6 +34,11 @@ The worker keeps the hot rows in FP16. Only full-attention layers use the
 archive. Long prompts read it in chunks. Inkling 2 keeps its sliding windows
 and requires enough resident rows for the learned relative positions.
 Increase `--basinkv-resident` if startup reports that the window is too small.
+
+With mapped host memory (UVA), the engine can replay CUDA graphs for
+one token at a time. Use `--no-graphs` for direct launches. Long prompt
+batches still read the archive in chunks. Restoring a session discards
+recorded graphs because the new pool has different device addresses.
 
 Use packed `SAVE` and `RESTORE` for these sessions. The worker disables
 prompt checkpoints and conversation parking in this mode. Prefix pins,

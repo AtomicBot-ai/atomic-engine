@@ -2526,6 +2526,9 @@ struct BasinKvPool::Impl {
             // flushed up to seq_len / B).
             const int32_t lazy_flushed = (st.seq_len - 1) / cfg.block_size;
             st.flushed_blks = std::min(st.seq_len / cfg.block_size, std::max(st.flushed_blks, lazy_flushed));
+            // Unlike eager lookahead, a captured selector can replace sparse slots
+            // without notifying the host. Refresh them on the next differential prefill.
+            if (st.seq_len > cfg.resident_tokens() && cfg.sparse_blocks > 0) st.sparse_reseed_needed = true;
         }
         st.lookahead_pending = false;
         st.device_state_dirty = false;

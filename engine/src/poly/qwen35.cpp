@@ -686,6 +686,7 @@ void Qwen35::sync_hot_ring(int64_t pos) {
 // The engine's state for a position is brought back: the ring follows it.
 void Qwen35::load_extra(const uint8_t*, int64_t pos) {
 #ifdef STRATA_ARV_CUDA
+    if (archive_ && opt_.graphs) archive_->sync_host_state(st_);
     if (archive_ && pos < archive_->seq_len(0)) archive_->truncate_all((int32_t) pos, st_);
 #endif
     sync_hot_ring(pos);
@@ -899,7 +900,8 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
 #ifdef STRATA_ARV_CUDA
     if (archive_) {
-        if (n == 1) archive_->append_decode_token_f32(B.archive_layer, k_, v_, (int32_t) pos, st_);
+        if (at && !direct_) archive_->append_decode_token_graph_f32(B.archive_layer, k_, v_, at, st_);
+        else if (n == 1) archive_->append_decode_token_f32(B.archive_layer, k_, v_, (int32_t) pos, st_);
         else archive_->append_prefill_chunk_f32(B.archive_layer, k_, v_, (int32_t) pos, n, st_);
         return;
     }
@@ -1087,12 +1089,13 @@ void Qwen35::store_ring(Block& B, int64_t pos, int n, const float* ks, const flo
 // A streamed layer's attention: its rows are in attn_store()'s place already.  The gate and the output projection
 // follow, as attn() has them.  whole: the block of guesses' (attn_block_pass()).
 void Qwen35::attn_run(Block& B, int il, int64_t pos, int n, bool whole) {
-    if (recording_) throw std::logic_error("a streamed attention layer is not recorded: its copies come from the host");
+    if (recording_ && !opt_.basinkv)
+        throw std::logic_error("a streamed attention layer is not recorded: its copies come from the host");
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     lin(B.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
-                   st_, nullptr, axes, sections_, nullptr);
+                   st_, nullptr, axes, sections_, recording_ ? at_ + 1 : nullptr);
     attn_store(B, pos, n);
     attn_stream(B, il, pos, n, whole, q_, att_);
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
@@ -1173,7 +1176,20 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
 #ifdef STRATA_ARV_CUDA
     if (archive_) {
         const int layer = B.archive_layer;
-        if (n == 1 || total <= archive_->resident_tokens()) {
+        if (recording_ && !direct_) {
+            // RoPE uses the logical position. Attention sees only the compact hot slab,
+            // whose last occupied slot changes at each block rotation.
+            const auto* at = archive_->d_eff_pos(layer);
+            const int capacity = std::min(room(1), archive_->resident_tokens());
+            const auto* keys = archive_->hot_k(layer);
+            const auto* vals = archive_->hot_v(layer);
+            if (!(fdec_ && archive_->effective_pos((int32_t) pos) >= fdec_from_ &&
+                  fdec_f16(q, keys, vals, pos, 1, at, capacity, out, head_dim_, n_head_, n_kv_, scale, score_,
+                           score_floats, st_)))
+                attend(q, keys, vals, pos, 1, score_, chunk_, out, head_dim_, n_head_, n_kv_, scale, st_,
+                       0, 0, false, at, capacity, score_floats, {}, {}, nullptr, score_floats);
+            archive_->submit_lookahead_graph_f32(layer, q, st_);
+        } else if (n == 1 || total <= archive_->resident_tokens()) {
             const int64_t end = n == 1 ? archive_->effective_pos((int32_t) pos) : pos;
             attn_piece(q, archive_->hot_k(layer), archive_->hot_v(layer), {}, {}, end, n, false,
                        out, nullptr, fdec_ && end >= fdec_from_);
@@ -1324,7 +1340,7 @@ int64_t Qwen35::turn(int64_t row) const {
 void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
 #ifdef STRATA_ARV_CUDA
     if (archive_) {
-        if (rows_of_ || recording_) throw std::logic_error("Qwen35 BasinKV requires one unrecorded sequence");
+        if (rows_of_ || (recording_ && n != 1)) throw std::logic_error("Qwen35 BasinKV records one token at a time");
         return attn_run(B, il, pos, n, false);
     }
 #endif
