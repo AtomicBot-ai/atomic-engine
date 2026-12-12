@@ -286,6 +286,9 @@ if(STRATA_METAL_POLY)
   set_source_files_properties(${S}/poly/norm_q8_test.cu PROPERTIES LANGUAGE CXX)
   # Native Metal pool and the checksum implementation for Qwen35 session files.
   target_sources(strata_poly_metal_kernels PRIVATE src/poly/basinkv.cpp ${S}/poly/basinkv.cpp ${S}/core/conversation_file.cpp)
+  add_executable(poly_basinkv_paged_test EXCLUDE_FROM_ALL poly_tests/basinkv_paged_test.cpp)
+  target_include_directories(poly_basinkv_paged_test PRIVATE ${S}/poly)
+  target_link_libraries(poly_basinkv_paged_test PRIVATE strata_poly_metal_kernels)
   add_executable(poly_basinkv_parity EXCLUDE_FROM_ALL poly_tests/basinkv_parity.cpp)
   target_include_directories(poly_basinkv_parity PRIVATE ${S}/poly)
   target_compile_definitions(strata_poly_metal_kernels PRIVATE
