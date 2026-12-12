@@ -3167,6 +3167,13 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     const bool qwen4_bias = name == "qwen4exp" && !o.draft && !o.qwen4_mtp && !o.batch_mtp &&
                             !o.qwen4_probe && o.qwen4_dflash.empty() && o.draft_model.empty();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!(o.consensus_bias >= 0.f && o.consensus_bias <= 16.f))
+        throw std::runtime_error("--consensus-bias must be finite and in 0..16");
+    if (o.consensus_bias > 0.f && (o.cache_bias_from_rank <= 0 || o.batch < 2 || o.batch >= kCpuRows ||
+                                   o.draft || o.batch_mtp || o.graphs || o.defer_rank >= 0 ||
+                                   o.expert_gpu >= 0 || !o.layer_split.empty()))
+        throw std::runtime_error("--consensus-bias needs positive --cache-bias-from-rank, --batch 2..7, "
+                                 "--no-draft --no-graphs and one GPU without expert deferral");
     if (o.tail_renorm && ((!qwen35 && !qwen4_bias) || o.draft || o.batch || o.batch_mtp || !o.draft_model.empty() ||
                           o.expert_gpu >= 0 || !o.layer_split.empty() || o.tail_skip <= 0 ||
                           o.skip_weight != 0.f || o.route_top != 0))
@@ -5543,6 +5550,9 @@ void Engine::load(const Options& o) {
         ev_saved_ = ev;
     }
     route_tmp_.assign((size_t) workers_->threads() * 2 * n_expert_, 0.f);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (opt_.consensus_bias > 0.f) forced_experts_.resize((size_t) n_expert_);
+#endif
     if (opt_.cache_bias > 0.f) bias_rl_.assign((size_t) n_expert_, 0.f);
     start_swaps();
     reset();
@@ -7595,7 +7605,7 @@ void Engine::pool_read(const Layer& L, PoolRead& r) {
 // The routed experts of tokens that come a few at a time.  moe_router() is on its way, with ev_ behind it.  True
 // when experts were computed on the CPU: their sum waits in h_cpu_ for moe_add().  `first` is run once, by the
 // thread that hands the cached experts to the card and ahead of them.
-bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first, [[maybe_unused]] bool consensus) {
     const size_t e_row = (size_t) n_embd_;
     Clock::time_point t0 = Clock::now();
     ck(cudaEventSynchronize((cudaEvent_t) ev_), "router");
@@ -7661,6 +7671,14 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             if (opt_.cache_bias > 0.f) route_cached(L, il, scores, tok_ ? tok_[at + t] : -1, ids, w, tmp);
             else route(il, scores, tok_ ? tok_[at + t] : -1, ids, w, tmp);
         };
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (consensus) {
+            if (at || m != n || step_ids_ || block_pass_) throw std::logic_error("incomplete consensus routing step");
+            consensus_route(h_rl_, m, n_expert_, n_used_, opt_.cache_bias_from_rank,
+                            [&](int e) { return L.slot[e] != nullptr; }, opt_.cache_bias, opt_.consensus_bias,
+                            ids_of, w_of, bias_rl_.data(), route_tmp_.data(), forced_experts_.data());
+        } else
+#endif
         if (spread)
             workers_->run(m, route_row);
         else
@@ -11209,7 +11227,16 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     // once they are handed to the card.  Without the ring, moe_card() would read the mirror's table that card_moe()
     // did not fill for it.
     const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !guesses && !opt_.dump && !split_ && R < kStageRows;
-    bell_ = bell_on(R);
+    // A consensus step uses all real rows in one host routing call. Keep
+    // single rows, prompt batches and speculative passes on their own path.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    const bool consensus = opt_.consensus_bias > 0.f && !guesses && R >= 2 && !all_cached();
+    if (consensus && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+        std::fprintf(stderr, "strata-poly: consensus routing %d rows\n", R);
+#else
+    constexpr bool consensus = false;
+#endif
+    bell_ = !consensus && bell_on(R);
     bell_counts_ |= bell_;
 #if !defined(STRATA_GPU_METAL)
     bell_defer_ = bell_ && defer_call && !ecard_;
@@ -11226,7 +11253,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             e.bell_defer_ = false;
         }
     } bell_off{*this};
-    const bool card = R < kStageRows && card_moe(R);
+    const bool card = !consensus && R < kStageRows && card_moe(R);
     // a token alone is routed on the card (the doorbell, bell_on()), so the rows the host takes are too (below)
     const bool like_alone = R > 1 && !guesses && picks_like_alone();
     // an architecture that takes the rows in one head: their sequences and positions while it does
@@ -11336,7 +11363,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     int mid = R / 2;
     while (mid < R && mid > 0 && rseq[(size_t) mid] == rseq[(size_t) mid - 1]) ++mid;
     // (not where the tails take the rows: a half's tail is recorded by its place in the buffers, not by sequence)
-    const bool halved = !defer_call && halves_on && !card && batch_heads() && !tail_by_rows() && !all_cached() &&
+    const bool halved = !consensus && !defer_call && halves_on && !card && batch_heads() && !tail_by_rows() && !all_cached() &&
                         R >= 4 && mid > 0 && mid < R && !batched(layers_[(size_t) first_moe_layer()], R);
     if (halved) {
         const int first[3] = {0, mid, R};
@@ -11536,7 +11563,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                         rows_of_ = nullptr;
                     };
                     moe_defer(L, il, R, can_defer_step(il), step_pending, &apply_prev);
-                } else if (moe(L, il, R)) {
+                } else if (moe(L, il, R, nullptr, consensus)) {
                     moe_add(R);
                 }
             }

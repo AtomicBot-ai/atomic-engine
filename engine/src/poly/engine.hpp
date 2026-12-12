@@ -182,6 +182,7 @@ struct Options {
                                   ///< AMD's RDNA3 / RDNA4 (gemm_iq_i8_turing()); -1: the default (Turing off, AMD on);
                                   ///< 1: --prompt-int8; 0: --no-prompt-int8, the halves and BLAS
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    float consensus_bias = 0;     ///< CUDA batch: favor cold experts needed by another row
     bool tail_renorm = false;     ///< restore routed mass after tail-skip on CUDA Qwen
     int cache_bias_from_rank = 0;  ///< CUDA Qwen: protect the first K experts from cache bias
 #endif
@@ -283,7 +284,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA7000006;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000007;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -399,6 +400,13 @@ public:
     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
     /// --kv as load() settled it, as a number: a session file is bound to it.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    template<class Key> void bind_consensus(Key& key) const {
+        if (opt_.consensus_bias > 0.f) {
+            key.f64("consensus_bias", opt_.consensus_bias);
+            key.f64("cache_bias", opt_.cache_bias);
+            key.i64("protected", opt_.cache_bias_from_rank);
+        }
+    }
     int renorm_tail_rank() const { return opt_.tail_renorm ? opt_.tail_skip : 0; }
 #endif
     int kv_format() const { return (int) opt_.kv_format; }
@@ -974,7 +982,7 @@ protected:
     void layer(int il, int n);
     void save_last(uint8_t* dst);
     void moe_router(const Layer& L, int n);
-    bool moe(Layer& L, int il, int n, const std::function<void()>* first = nullptr);
+    bool moe(Layer& L, int il, int n, const std::function<void()>* first = nullptr, bool consensus = false);
     struct DeferState {
         bool active = false;
         int prev_il = -1;
@@ -1619,6 +1627,9 @@ protected:
     std::vector<int32_t> ids_, count_, first_, group_, round_, round_row_;
     std::vector<int> staged_tiles_;   ///< STRATA_POLY_STAGED_TILES: the rows that end a size class of staged experts
     std::vector<float> route_tmp_;   ///< route()'s scratch, a share for each host thread
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    std::vector<uint8_t> forced_experts_;
+#endif
     std::vector<float> bias_rl_;     ///< one token's scores or pick bias with Options::cache_bias (route_cached())
     struct Run {
         int c, j, m, most;   ///< the rows' class, its first cached expert and how many, the most rows one has

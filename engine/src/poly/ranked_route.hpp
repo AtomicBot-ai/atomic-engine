@@ -80,4 +80,26 @@ inline void ranked_route(const float* scores, int experts, int used, int keep, B
     for (int k = 0; k < used; ++k) w[k] /= std::max(sum, 6.103515625e-5f);
 }
 
+// #645. Only the mandatory ranks of real rows may nominate cold experts.
+// Keep the nominations local to this layer and apply either bonus once.
+// ranked_route sorts the tail and computes weights from the original scores.
+template<class Resident, int Rows, int Width>
+inline void consensus_route(const float* scores, int rows, int experts, int used, int keep,
+                            Resident resident, float cache_bias, float consensus_bias,
+                            int (&ids)[Rows][Width], float (&w)[Rows][Width],
+                            float* pick, float* chosen, uint8_t* forced) {
+    std::fill_n(forced, experts, uint8_t{0});
+    for (int t = 0; t < rows; ++t) {
+        const float* raw = scores + t * experts;
+        ranked_route(raw, experts, keep, keep, [](int) { return 0.f; }, ids[t], w[t], pick, chosen);
+        for (int k = 0; k < keep; ++k) {
+            const int e = ids[t][k];
+            if (!resident(e) && std::isfinite(raw[e])) forced[e] = 1;
+        }
+    }
+    const auto bonus = [&](int e) { return resident(e) ? cache_bias : (forced[e] ? consensus_bias : 0.f); };
+    for (int t = 0; t < rows; ++t)
+        ranked_route(scores + t * experts, experts, used, keep, bonus, ids[t], w[t], pick, chosen);
+}
+
 }  // namespace strata::poly

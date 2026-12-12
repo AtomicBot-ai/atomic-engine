@@ -193,12 +193,37 @@ int check_nonfinite(int gate, int keep = 0) {
     return ok ? 0 : 1;
 }
 
+int check_consensus() {
+    // Expert 3 is cold, mandatory on the second row, and otherwise
+    // just outside the first row's protected and optional choices.
+    const float scores[] = {10, 8, 7.5f, 7, 0,   7, 8, 7.5f, 10, 0};
+    int ids[2][3]{};
+    float w[2][3]{}, pick[5], chosen[5];
+    uint8_t forced[5]{};
+    const auto run = [&](int rows, bool warm) {
+        consensus_route(scores, rows, 5, 3, 1, [&](int e) { return e == 1 || (warm && e == 3); },
+                        .25f, 2.f, ids, w, pick, chosen, forced);
+    };
+    run(2, false);
+    bool ok = ids[0][0] == 0 && ids[1][0] == 3 && ids[0][1] == 1 && ids[0][2] == 3 &&
+              ids[1][1] == 1 && ids[1][2] == 0 && forced[0] && forced[3] && !forced[1];
+    ok &= std::abs(w[0][2] / w[0][0] - std::exp(-3.f)) < 1e-6f;
+    run(1, false);
+    ok &= !forced[3] && ids[0][2] == 2;  // no stale nominations
+    run(2, true);
+    ok &= !forced[3] && ids[0][2] == 2;  // resident bonus only
+    std::printf("consensus: protected picks, raw weights, cold set reset and residency: %s\n", ok ? "ok" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::mt19937 rng(1234);
     int bad = 0;
 #if !defined(STRATA_USE_HIP)
+    if (argc == 2 && std::strcmp(argv[1], "--consensus") == 0) return check_consensus();
+    if (argc == 1) bad += check_consensus();
     if (argc == 1 || (argc == 2 && std::strcmp(argv[1], "--rank-bias") == 0)) {
         auto ranks = rng;
         bad += check(4, 256, 8, 1.f, true, false, true, 0.f, ranks, 2);

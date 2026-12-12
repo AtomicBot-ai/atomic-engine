@@ -2114,6 +2114,24 @@ the laptop, with Qwen3.6 UD-Q3_K_M as setup runs it, six turns of 188 tokens beh
 with either value, two rounds of each in turn. The new prompts of 300, 500 and 800 tokens after them took 499 to
 844 ms with 1,024 and 1,276 to 1,432 with 256, where their calls copy ahead and the CPU takes no share.
 
+### Sharing expert choices in a trusted batch
+
+Use this option only for requests from the same trusted workload. An answer
+can depend on other active requests and their timing. Leave it off when
+serving independent users or when you need reproducible answers.
+
+On a single NVIDIA GPU with a partial expert cache, try
+`--batch 2 --no-draft --no-graphs --cache-bias 1 --cache-bias-from-rank 2 --consensus-bias 2`
+with Qwen35MoE or Qwen4. During a shared decode step, each token keeps
+its two best choices. An expert outside VRAM that any token needs for
+these choices gets a bonus of 2 when choosing the remaining experts.
+An expert in VRAM gets only the cache bonus. The final weights use the
+original scores. The host processes all rows together.
+
+The default bonus is zero. A positive bonus up to 16 requires 2 to 7
+batch slots, a positive cache bias and protected rank, and expert deferral
+turned off. A single active request keeps the usual routing rules.
+
 ### Restoring weight after skipping experts
 
 With `--tail-skip 4 --tail-renorm`, the remaining experts of each token
