@@ -643,6 +643,189 @@ void test_chunked_attention_ml_out() {
     }
 }
 
+void test_qsa_external_scores_and_summary_first_layer() {
+    std::printf("[T11] basinkv_qsa_reduce_blocks + submit_select_from_scores + summary_first_layer\n");
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st), "t11 stream_create");
+
+    // (a) basinkv_qsa_reduce_blocks parity (ratio=4 with partial tail + stride padding, and ratio=1)
+    {
+        const int32_t Hk = 2, n_qsa = 27, n_out = 7, out_stride = 10;
+        std::vector<float> h_qsa(n_qsa);
+        for (int i = 0; i < n_qsa; ++i) h_qsa[i] = std::sin(0.73f * i) * 5.0f - 0.5f;
+        float *d_qsa = nullptr, *d_out = nullptr;
+        check_gpu(gpu::malloc_device(&d_qsa, size_t(n_qsa) * sizeof(float)), "t11 d_qsa");
+        check_gpu(gpu::malloc_device(&d_out, size_t(Hk) * out_stride * sizeof(float)), "t11 d_out");
+        check_gpu(gpu::memcpy_sync(d_qsa, h_qsa.data(), size_t(n_qsa) * sizeof(float), gpu::kHostToDevice), "t11 h2d qsa");
+
+        basinkv_qsa_reduce_blocks(d_qsa, n_qsa, d_out, n_out, out_stride, 4, Hk, st);
+        check_gpu(gpu::stream_synchronize(st), "t11 sync r4");
+        std::vector<float> got(size_t(Hk) * out_stride);
+        check_gpu(gpu::memcpy_sync(got.data(), d_out, got.size() * sizeof(float), gpu::kDeviceToHost), "t11 d2h r4");
+        for (int b = 0; b < n_out; ++b) {
+            float ref = -std::numeric_limits<float>::infinity();
+            for (int i = b * 4; i < std::min(n_qsa, b * 4 + 4); ++i) ref = std::max(ref, h_qsa[i]);
+            for (int h = 0; h < Hk; ++h) {
+                expect_true(got[size_t(h) * out_stride + b] == ref, "qsa_reduce ratio=4 exact match");
+            }
+        }
+
+        basinkv_qsa_reduce_blocks(d_qsa, n_out, d_out, n_out, out_stride, 1, Hk, st);
+        check_gpu(gpu::stream_synchronize(st), "t11 sync r1");
+        check_gpu(gpu::memcpy_sync(got.data(), d_out, got.size() * sizeof(float), gpu::kDeviceToHost), "t11 d2h r1");
+        for (int b = 0; b < n_out; ++b) {
+            for (int h = 0; h < Hk; ++h) {
+                expect_true(got[size_t(h) * out_stride + b] == h_qsa[b], "qsa_reduce ratio=1 exact match");
+            }
+        }
+        gpu::free_device(d_out);
+        gpu::free_device(d_qsa);
+    }
+
+    // (b) submit_select_from_scores + summary_first_layer across both Quest INT8 and SphereIndex INT4
+    for (BasinIndexMode imode : {BasinIndexMode::kQuestInt8, BasinIndexMode::kSphereInt4}) {
+        BasinKvConfig cfg;
+        cfg.n_layers = 3;
+        cfg.n_head_q = 4;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 64;
+        cfg.block_size = 16;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 4;
+        cfg.local_blocks = 4;   // W = 10 -> 160 resident tokens
+        cfg.max_seq_len = 512;  // M = 32 blocks
+        cfg.transfer_cap = 2;
+        cfg.index_mode = imode;
+        cfg.host_quant = (imode == BasinIndexMode::kSphereInt4) ? BasinHostQuant::kWhtInt4 : BasinHostQuant::kInt8;
+        cfg.summary_first_layer = 2;  // layers 0 & 1 skip summary; layer 2 owns summary
+
+        BasinKvConfig cfg_full = cfg;
+        cfg_full.summary_first_layer = 0;
+        const auto fp_full = basinkv_estimate_footprint(cfg_full);
+        const auto fp_part = basinkv_estimate_footprint(cfg);
+        const size_t shared_signs = (imode == BasinIndexMode::kSphereInt4) ? size_t(cfg.head_dim) * sizeof(float) : 0u;
+        expect_true((fp_part.gpu_index_bytes - shared_signs) * 3 == (fp_full.gpu_index_bytes - shared_signs),
+                    "summary_first_layer=2 of 3 charges exactly 1/3 per-layer gpu_index_bytes");
+
+        BasinKvPool pool;
+        pool.init(cfg);
+
+        const int32_t Hq = cfg.n_head_q, Hk = cfg.n_head_kv, D = cfg.head_dim;
+        const int32_t M = cfg.max_blocks();
+        const int32_t prefill_n = 320;  // 20 blocks (> 10 resident blocks -> cold blocks [2..15])
+        const int32_t decode_n = 18;    // crosses a block boundary (320 -> 338)
+        std::mt19937 rng(imode == BasinIndexMode::kQuestInt8 ? 111 : 222);
+        std::normal_distribution<float> nd(0.0f, 0.4f);
+        std::vector<float> h_k(size_t(prefill_n + decode_n) * Hk * D);
+        std::vector<float> h_v(size_t(prefill_n + decode_n) * Hk * D);
+        std::vector<float> h_q(size_t(Hq) * D);
+        for (float& x : h_k) x = nd(rng);
+        for (float& x : h_v) x = nd(rng);
+        for (float& x : h_q) x = nd(rng);
+
+        float *dk = nullptr, *dv = nullptr, *dq = nullptr, *d_caller_scores = nullptr, *d_qsa = nullptr;
+        check_gpu(gpu::malloc_device(&dk, h_k.size() * sizeof(float)), "t11 dk");
+        check_gpu(gpu::malloc_device(&dv, h_v.size() * sizeof(float)), "t11 dv");
+        check_gpu(gpu::malloc_device(&dq, h_q.size() * sizeof(float)), "t11 dq");
+        check_gpu(gpu::malloc_device(&d_caller_scores, size_t(Hk) * M * sizeof(float)), "t11 caller_scores");
+        const int32_t n_qsa_blks = M * 4;
+        check_gpu(gpu::malloc_device(&d_qsa, size_t(n_qsa_blks) * sizeof(float)), "t11 d_qsa_pool");
+        check_gpu(gpu::memcpy_sync(dk, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t11 h2d k");
+        check_gpu(gpu::memcpy_sync(dv, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t11 h2d v");
+        check_gpu(gpu::memcpy_sync(dq, h_q.data(), h_q.size() * sizeof(float), gpu::kHostToDevice), "t11 h2d q");
+
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            pool.append_prefill_chunk_f32(l, dk, dv, 0, prefill_n, st);
+            for (int p = prefill_n; p < prefill_n + decode_n; ++p) {
+                pool.append_decode_token_f32(l, dk + size_t(p) * Hk * D, dv + size_t(p) * Hk * D, p, st);
+            }
+        }
+        check_gpu(gpu::stream_synchronize(st), "t11 prefill+decode sync");
+
+        // Layers 0 & 1 have no summary: submit_lookahead_f32 is a safe no-op, score/read_* throw.
+        pool.submit_lookahead_f32(0, dq, st);
+        check_gpu(gpu::stream_synchronize(st), "t11 noop lookahead sync");
+        expect_true(pool.read_admitted_count(0, st) == 0, "summaryless layer submit_lookahead_f32 admits 0");
+        expect_throws([&] { pool.score_layer_f32(0, dq, d_caller_scores, st); },
+                      "score_layer_f32 throws on layer < summary_first_layer");
+        if (imode == BasinIndexMode::kQuestInt8) {
+            std::vector<int8_t> kmn, kmx; std::vector<float> smn, smx;
+            expect_throws([&] { pool.read_quest_index(0, kmn, kmx, smn, smx, st); },
+                          "read_quest_index throws on layer < summary_first_layer");
+            pool.read_quest_index(2, kmn, kmx, smn, smx, st);
+            expect_true(kmn.size() == size_t(Hk) * M * D, "layer >= summary_first_layer keeps Quest index");
+        } else {
+            std::vector<uint8_t> pk; std::vector<float> sc; std::vector<uint16_t> rad;
+            expect_throws([&] { pool.read_sphere_index(1, pk, sc, rad, st); },
+                          "read_sphere_index throws on layer < summary_first_layer");
+            pool.read_sphere_index(2, pk, sc, rad, st);
+            expect_true(pk.size() == size_t(Hk) * M * (D / 2), "layer >= summary_first_layer keeps Sphere index");
+        }
+        // Layer 2 owns a summary and still scores normally.
+        pool.score_layer_f32(2, dq, d_caller_scores, st);
+        check_gpu(gpu::stream_synchronize(st), "t11 layer2 score sync");
+
+        // Drive layer 0 via basinkv_qsa_reduce_blocks + submit_select_from_scores, boosting cold block 5.
+        std::vector<float> h_qsa(n_qsa_blks, -10.0f);
+        h_qsa[5 * 4 + 2] = 100.0f;  // block 5 highest score
+        check_gpu(gpu::memcpy_sync(d_qsa, h_qsa.data(), h_qsa.size() * sizeof(float), gpu::kHostToDevice), "t11 qsa h2d");
+        float* scores_dst = d_caller_scores;
+        basinkv_qsa_reduce_blocks(d_qsa, n_qsa_blks, scores_dst, M, M, 4, Hk, st);
+        pool.submit_select_from_scores(0, scores_dst, st, 2);
+        check_gpu(gpu::stream_synchronize(st), "t11 select sync");
+
+        expect_true(pool.read_admitted_count(0, st) >= uint64_t(Hk), "submit_select_from_scores admitted block 5");
+        std::vector<int32_t> g2c, c2g;
+        pool.read_page_tables(0, g2c, c2g, st);
+        for (int h = 0; h < Hk; ++h) {
+            const int32_t slot = c2g[size_t(h) * M + 5];
+            expect_true(slot >= cfg.sink_blocks && slot < cfg.local_slot_start(),
+                        "cold block 5 admitted into sparse slot");
+        }
+        verify_page_table_invariants(pool, 0, "t11_after_qsa_select");
+
+        // A rebind alone updates both page tables. Check the actual gathered K and V too.
+        const size_t block = size_t(cfg.block_size) * Hk * D;
+        uint16_t *mk = nullptr, *mv = nullptr;
+        check_gpu(gpu::malloc_device(&mk, block * sizeof(uint16_t)), "t11 mk");
+        check_gpu(gpu::malloc_device(&mv, block * sizeof(uint16_t)), "t11 mv");
+        pool.materialize_range_f16(0, 5 * cfg.block_size, cfg.block_size, mk, mv, st);
+        check_gpu(gpu::stream_synchronize(st), "t11 materialize sync");
+        for (bool key : {true, false}) {
+            std::vector<uint16_t> ref(block), hot(block);
+            check_gpu(gpu::memcpy_sync(ref.data(), key ? mk : mv, block * sizeof(uint16_t),
+                                       gpu::kDeviceToHost), "t11 reference block");
+            for (int h = 0; h < Hk; ++h) {
+                const int slot = c2g[size_t(h) * M + 5];
+                if (slot < cfg.sink_blocks || slot >= cfg.local_slot_start()) continue;
+                auto* base = key ? pool.hot_k(0) : pool.hot_v(0);
+                check_gpu(gpu::memcpy_sync(hot.data(), base + slot * block, block * sizeof(uint16_t),
+                                           gpu::kDeviceToHost), "t11 hot block");
+                for (int r = 0; r < cfg.block_size; ++r) {
+                    const size_t off = size_t(r * Hk + h) * D;
+                    expect_true(std::equal(ref.begin() + off, ref.begin() + off + D, hot.begin() + off),
+                                "t11 external select fetches the requested archive rows");
+                }
+            }
+        }
+        gpu::free_device(mk);
+        gpu::free_device(mv);
+
+        // Truncation & reset on summaryless layer must also succeed cleanly.
+        pool.truncate_layer(0, 200, st);
+        verify_page_table_invariants(pool, 0, "t11_after_truncate");
+        pool.reset_all(st);
+        check_gpu(gpu::stream_synchronize(st), "t11 reset sync");
+
+        gpu::free_device(d_qsa);
+        gpu::free_device(d_caller_scores);
+        gpu::free_device(dq);
+        gpu::free_device(dv);
+        gpu::free_device(dk);
+    }
+    check_gpu(gpu::stream_destroy(st), "t11 stream_destroy");
+}
+
 // Native archive fork cases from #657 (e90b5f94c325). QSA uses a separate Atomic interface.
 void test_pad_zeros_and_copy_from() {
     std::printf("[T12] pad_zeros_to() & copy_from() (Quest INT8 + SphereIndex INT4)...\n");
@@ -888,8 +1071,9 @@ int main(int argc, char** argv) {
     else if (argc == 2 && !std::strcmp(argv[1], "archive")) test_truncate_materialize_export_import();
     else if (argc == 2 && !std::strcmp(argv[1], "pieces")) test_chunked_attention_ml_out();
     else if (argc == 2 && !std::strcmp(argv[1], "fork")) test_pad_zeros_and_copy_from();
+    else if (argc == 2 && !std::strcmp(argv[1], "scores")) test_qsa_external_scores_and_summary_first_layer();
     else {
-        std::fprintf(stderr, "usage: poly_basinkv_parity inkling|archive|pieces|fork\n");
+        std::fprintf(stderr, "usage: poly_basinkv_parity inkling|archive|pieces|fork|scores\n");
         return 2;
     }
     return g_failures ? 1 : 0;

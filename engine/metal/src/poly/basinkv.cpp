@@ -1150,8 +1150,8 @@ BasinKvPool::~BasinKvPool() {
 void BasinKvPool::init(const BasinKvConfig& cfg) {
     destroy();
     basinkv_validate_config(cfg);
-    if (cfg.summary_first_layer || cfg.fit_int8_scale)
-        throw std::invalid_argument("Metal BasinKV supports native Quest and Sphere archives only");
+    if (cfg.fit_int8_scale)
+        throw std::invalid_argument("Metal BasinKV does not support fitted INT8 scales");
     ScopedDevice dev(cfg.device_id);
 
     impl_->cfg = cfg;
@@ -1765,6 +1765,63 @@ void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* 
     // Stream-ordered directly on main_stream (zero cross-stream race on Metal UMA)
     impl_->launch_score(layer, st.q_staging, impl_->shared_scores, elig_start, elig_end, nullptr, ms);
     impl_->launch_topk_evict_rebind(st, impl_->shared_scores, elig_start, elig_end,
+                                    nullptr, nullptr, eff_cap, st.step, ms);
+    if (impl_->use_uva) {
+        impl_->launch_uva_gather(st, eff_cap, ms);
+    } else {
+        impl_->run_non_uva_gather(st, eff_cap, ms);
+    }
+}
+
+void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, float* out,
+                               int32_t n_out_blocks, int32_t out_stride, int32_t ratio,
+                               int32_t n_kv, void* stream) {
+    if (!qsa_scores || !out || n_out_blocks <= 0 || n_qsa_blocks <= 0 || ratio <= 0 || n_kv <= 0 ||
+        out_stride < n_out_blocks)
+        return;
+    BasinArgs a;
+    a.p[0] = qsa_scores;
+    a.p[1] = out;
+    a.n[0] = n_out_blocks;
+    a.n[1] = n_qsa_blocks;
+    a.n[2] = out_stride;
+    a.n[3] = ratio;
+    a.n[4] = n_kv;
+    ResBuilder rb;
+    rb.add(qsa_scores, gpu::metal::Access::R);
+    rb.add(out, gpu::metal::Access::W);
+    run_kernel("bkv_qsa_to_basin_blocks", a, to_stream(stream),
+               {grid_div(n_out_blocks, 256), 1, 1}, 256, rb);
+}
+
+void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_dev,
+                                            void* main_stream, int32_t cap_override) {
+    impl_->validate_layer(layer);
+    if (!scores_dev) throw std::invalid_argument("BasinKV: null score plane for select");
+    ScopedDevice dev(impl_->cfg.device_id);
+    gpu::Stream ms = to_stream(main_stream);
+    wait_layer_ready(layer, main_stream);
+    impl_->sync_layer_if_dirty(layer, ms);
+
+    LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    const int32_t eff_cap = (cap_override >= 0) ? std::min<int32_t>(cap_override, kMaxTransferCap)
+                                                : std::min<int32_t>(impl_->cfg.transfer_cap, kMaxTransferCap);
+    ++st.step;
+    if (st.d_step) {
+        dispatch_set_scalars(nullptr, 0, st.d_step, st.step, nullptr, 0, ms);
+    }
+
+    const int32_t W = impl_->cfg.resident_blocks();
+    const int32_t B = impl_->cfg.block_size;
+    // Short context (<= W * B): every block is resident linearly, nothing to select or fetch.
+    if (st.seq_len <= W * B || impl_->cfg.sparse_blocks <= 0 || eff_cap <= 0) return;
+
+    const int32_t nb = (st.seq_len + B - 1) / B;
+    const int32_t elig_start = impl_->cfg.sink_blocks;
+    const int32_t elig_end = std::min<int32_t>(impl_->cfg.max_blocks(), std::max<int32_t>(0, nb - impl_->cfg.local_blocks));
+    if (elig_end <= elig_start) return;
+
+    impl_->launch_topk_evict_rebind(st, scores_dev, elig_start, elig_end,
                                     nullptr, nullptr, eff_cap, st.step, ms);
     if (impl_->use_uva) {
         impl_->launch_uva_gather(st, eff_cap, ms);

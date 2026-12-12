@@ -134,7 +134,14 @@ BasinHostQuant basinkv_parse_host_quant(const std::string& name);
 const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
 const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
 
-/// True when this build includes the GPU implementation (CUDA or HIP; false on Metal).
+#ifdef STRATA_GPU_METAL
+/// Reduce contiguous QSA groups to one score per archive block and broadcast to the KV heads.
+void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, float* out,
+                               int32_t n_out_blocks, int32_t out_stride, int32_t ratio,
+                               int32_t n_kv, void* stream);
+#endif
+
+/// True when this build includes the GPU implementation.
 bool basinkv_gpu_available() noexcept;
 
 /// Multi-layer BasinKV GPU Hot-Slab + Compressed Block Index + Pinned Host KV Pool.
@@ -262,6 +269,13 @@ public:
     /// Eager asynchronous lookahead on background stream from FP32 query `[H_q, D]`.
     void submit_lookahead_f32(int32_t layer, const float* q_f32, void* main_stream = nullptr,
                               int32_t cap_override = -1);
+
+#ifdef STRATA_GPU_METAL
+    /// Fetch blocks selected by caller-owned FP32 scores [n_head_kv, max_blocks].
+    /// Order score writes, selection and any reuse of the buffer on main_stream.
+    void submit_select_from_scores(int32_t layer, const float* scores_dev,
+                                   void* main_stream = nullptr, int32_t cap_override = -1);
+#endif
 
     /// CUDA-graph-capturable single-token decode append (requires `is_using_uva()`).
     /// If `d_pos_ptr != nullptr`, reads logical position from `*d_pos_ptr`; otherwise reads `*d_seq_len`.

@@ -154,8 +154,7 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
 }
 
 #if defined(STRATA_BASINKV_HOST_ONLY)
-// Host-only stub for CPU-only unit tests (Metal uses engine/metal/src/poly/unported.cpp;
-// CUDA and HIP link engine/src/poly/basinkv.cu).
+// CPU-only stub. Metal links metal/src/poly/basinkv.cpp, CUDA and HIP link src/poly/basinkv.cu.
 struct BasinKvPool::Impl {
     BasinKvConfig cfg;
 };
@@ -166,7 +165,7 @@ BasinKvPool::BasinKvPool() : impl_(std::make_unique<Impl>()) {}
 BasinKvPool::~BasinKvPool() = default;
 
 void BasinKvPool::init(const BasinKvConfig&) {
-    throw std::runtime_error("BasinKV requires a CUDA or HIP build (not supported on Metal unified memory)");
+    throw std::runtime_error("BasinKV requires a GPU build");
 }
 void BasinKvPool::destroy() {}
 bool BasinKvPool::is_initialized() const noexcept { return false; }
