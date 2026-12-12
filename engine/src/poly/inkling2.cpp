@@ -1936,6 +1936,18 @@ bool Inkling2::scratch_layouts() const { return scores_apart() && !every_expert_
 
 int Inkling2::widest() const { return std::max(n_head_ * head_dim_, (ds2_ ? 4 : 2) * n_embd_); }
 
+#ifdef STRATA_ARV_CUDA
+void Inkling2::copy_sequence_cache(int from, int to, int64_t pos) {
+    // Engine::copy_seq handles the sliding windows and convolutions. Full layers live in the archive.
+    if (basins_.empty()) return;
+    auto& dst = *basins_.at(to);
+    auto& src = *basins_.at(from);
+    if (!pos) return dst.reset_all(st_);
+    if (src.seq_len(0) != pos) throw std::logic_error("Inkling 2 BasinKV: stale sequence position");
+    dst.copy_from(src, st_);
+}
+#endif
+
 // Every application of a layer has caches of its own: a full layer's keep a row a position, a window layer's a
 // ring of the rows a call can read.  The convolutions' past inputs are in state_.
 void Inkling2::alloc_caches() {
@@ -1965,6 +1977,11 @@ void Inkling2::alloc_caches() {
         }
     }
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+#ifdef STRATA_ARV_CUDA
+    if (!basins_.empty()) {
+        basin_ = basins_.at(bound()).get();
+    } else
+#endif
     if (opt_.basinkv) {
         if (!basin_layers) throw std::invalid_argument("Inkling 2 BasinKV needs full attention layers");
         BasinKvConfig cfg;
@@ -1995,10 +2012,19 @@ void Inkling2::alloc_caches() {
         cfg.host_quant   = basinkv_parse_host_quant(opt_.basin_quant);
         cfg.device_id    = device_;
         basinkv_validate_config(cfg);
-        require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
-        basin_ = std::make_unique<BasinKvPool>();
-        basin_->init(cfg);
 #ifdef STRATA_ARV_CUDA
+        const int count = opt_.batch + 1;
+        const size_t bytes_per_seq = basinkv_estimate_footprint(cfg).host_pinned_bytes;
+        if (count < 1 || bytes_per_seq > SIZE_MAX / size_t(count)) throw KvFull("Inkling 2 archive size overflow");
+        require_host(HostUse::scratch, bytes_per_seq * count);
+        for (int seq = 0; seq < count; ++seq) {
+            auto pool = std::make_unique<BasinKvPool>();
+            pool->init(cfg);
+            basins_.push_back(std::move(pool));
+        }
+        basin_ = basins_.at(bound()).get();
+        if (count > 1)
+            std::fprintf(stderr, "Inkling 2 BasinKV: static sequences=%d cold_bytes=%zu\n", count, bytes_per_seq * count);
         // Share a fixed pair of buffers across layers and prompt batches. Preserve the recent
         // blocks above so learned relative positions remain exact during sparse decode.
         const auto align64 = [](int64_t n) { return (n + 63) & ~int64_t(63); };
@@ -2010,6 +2036,9 @@ void Inkling2::alloc_caches() {
         std::fprintf(stderr, "Inkling 2 BasinKV: layers=%d resident=%d stage=%d\n",
                      basin_layers, cfg.resident_tokens(), basin_stage_rows_);
 #else
+        require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
+        basin_ = std::make_unique<BasinKvPool>();
+        basin_->init(cfg);
         std::fprintf(stderr, "Inkling 2 BasinKV: layers=%d resident=%d\n", basin_layers, cfg.resident_tokens());
 #endif
     }
@@ -2203,8 +2232,8 @@ Inkling2::Slot Inkling2::run_slot(int il, int i) const {
     if (!rows_of_) return s;
     const int q = rows_of_[i].seq;
     Slot r = s;
-    r.keys = (uint16_t*) seq_buf(q, s.keys);
-    r.vals = (uint16_t*) seq_buf(q, s.vals);
+    if (s.keys) r.keys = (uint16_t*) seq_buf(q, s.keys);
+    if (s.vals) r.vals = (uint16_t*) seq_buf(q, s.vals);
     r.past = seq_state(q, s.past);
     return r;
 }
@@ -3058,8 +3087,8 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     bool att_q8 = false;
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     const int layer = S.basin_layer;
-    if (layer >= 0) {
-        if (per_row || (at && n != 1)) throw std::logic_error("Inkling 2 BasinKV records one token at a time");
+    if (layer >= 0 && !per_row) {
+        if (at && n != 1) throw std::logic_error("Inkling 2 BasinKV records one token at a time");
         a.keys = basin_->hot_k(layer);
         a.vals = basin_->hot_v(layer);
         if (n == 1) {
@@ -3072,7 +3101,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
             basin_->append_prefill_chunk_f32(layer, k_, v_, (int32_t) pos_, n, st_);
         }
     }
-    if (layer >= 0 && n > 1 && pos_ + n > basin_->resident_tokens()) {
+    if (layer >= 0 && !per_row && n > 1 && pos_ + n > basin_->resident_tokens()) {
 #ifdef STRATA_ARV_CUDA
         // A prompt can span both the host archive and the resident tail.
         const int64_t total_kv = pos_ + n;
@@ -3096,7 +3125,11 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
 #endif
     } else
 #endif
-    if (rows_launch) {   // step()'s rows: each over its own sequence's caches, at its position, as it is alone
+#ifdef STRATA_ARV_CUDA
+    if (rows_launch && layer < 0) {  // Dense windows can still use the fused launch.
+#else
+    if (rows_launch) {
+#endif
 #if !defined(STRATA_GPU_METAL)
         InkAttnRows c;
         InkAttn b = a;
@@ -3136,6 +3169,21 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
                 b.q8 = xqo_;   // and the output quantized for wo
                 att_q8 = true;
             }
+#ifdef STRATA_ARV_CUDA
+            if (layer >= 0) {
+                // Preserve the absolute position for relative bias and read this row's sparse page map.
+                auto& pool = *basins_.at(rows_of_[i].seq);
+                b.keys = pool.hot_k(layer);
+                b.vals = pool.hot_v(layer);
+                b.hot_cap = pool.resident_tokens();
+                b.hot_eff_pos = pool.d_eff_pos(layer);
+                b.hot_slot_blk = pool.d_gpu_to_cpu(layer);
+                pool.append_decode_token_f32(layer, k_ + size_t(i) * kv, v_ + size_t(i) * kv, int32_t(b.pos), st_);
+                ink_attend(b, st_);
+                pool.submit_lookahead_f32(layer, b.q, st_);
+                continue;
+            }
+#endif
             ink_attend(b, st_);
         }
         pos_ = keep;
@@ -3172,7 +3220,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         ink_attend(a, st_);
     }
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
-    if (layer >= 0 && n == 1) {
+    if (layer >= 0 && !per_row && n == 1) {
         if (at && !direct_) basin_->submit_lookahead_graph_f32(layer, q_, st_);
         else basin_->submit_lookahead_f32(layer, q_, st_);
     }

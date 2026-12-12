@@ -3115,7 +3115,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
 #ifdef STRATA_GPU_METAL
     const bool archive_batch = o.basinkv && name == "qwen35moe" && o.basin_pool_mib && !o.graphs;
 #elif defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
-    const bool archive_batch = o.basinkv && name == "qwen35moe" && !o.graphs;
+    const bool archive_batch = o.basinkv && native_archive && !o.graphs;
 #else
     constexpr bool archive_batch = false;
 #endif
@@ -3133,7 +3133,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
 #endif
         if (native_archive) {
             if (o.batch && !archive_batch)
-                throw std::invalid_argument("native BasinKV --batch requires qwen35moe with --no-graphs on CUDA or paged Metal");
+                throw std::invalid_argument("native BasinKV --batch needs --no-graphs with CUDA Inkling 2 or Qwen3.5, or paged Metal Qwen3.5");
             if ((o.basin_index != "quest" && o.basin_index != "sphere") || o.draft ||
                 !o.draft_model.empty() || o.batch_mtp || o.kv_resident || o.dump || o.qwen4_mtp ||
                 o.qwen4_probe || !o.qwen4_dflash.empty() || !o.layer_split.empty() ||

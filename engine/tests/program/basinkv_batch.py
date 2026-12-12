@@ -1,4 +1,4 @@
-"""Check Qwen35 CUDA or paged Metal slot handoff and continuation on a small synthetic GGUF."""
+"""Check CUDA or paged Metal slot handoff and continuation on a small synthetic GGUF."""
 import argparse
 from pathlib import Path
 import subprocess

@@ -48,16 +48,18 @@ protected:
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
-    std::unique_ptr<BasinKvPool> basin_;
 #ifdef STRATA_ARV_CUDA
+    std::vector<std::unique_ptr<BasinKvPool>> basins_;
+    BasinKvPool* basin_ = nullptr;
+    void copy_sequence_cache(int from, int to, int64_t pos) override;
+    BasinKvPool* packed_session_pool() override { return basin_; }
     uint16_t *basin_stage_k_ = nullptr, *basin_stage_v_ = nullptr;
     float* basin_ml_ = nullptr;
     int basin_stage_rows_ = 0;
+#else
+    std::unique_ptr<BasinKvPool> basin_;
 #endif
     void reset_archive() override { if (basin_) basin_->reset_all(st_); }
-#ifdef STRATA_ARV_CUDA
-    BasinKvPool* packed_session_pool() override { return basin_.get(); }
-#endif
 #endif
     void assign_scratch() override;
     // A call of a few tokens keeps a scratch of its own, and a prompt batch's is lent to the expert cache between
