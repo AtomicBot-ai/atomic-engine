@@ -30,7 +30,7 @@ For one text sequence on one CUDA GPU, add these worker options to
 ```
 
 You can select `sphere` for the index or `wht_int4` for the host archive.
-The worker keeps the hot rows in FP16. Only full-attention layers use the
+The default resident format is FP16. Only full-attention layers use the
 archive. Long prompts read it in chunks. Inkling 2 keeps its sliding windows
 and requires enough resident rows for the learned relative positions.
 Increase `--basinkv-resident` if startup reports that the window is too small.
@@ -58,6 +58,28 @@ To try CUDA graphs for these batches, replace `--no-graphs` with
 The worker uses direct execution if a slot lacks that mapping or a graph
 cannot be recorded. Look for `CUDA batch graph launched` with the number
 of slots in the log. A fallback is logged separately.
+
+### Smaller resident cache on CUDA
+
+For Qwen3.5 MoE, add `--basinkv-hot-quant q8_0` to the Quest or Sphere
+options above. This also works with two decode slots. Keep `--kv fp16`.
+The archive in host RAM still uses `--basinkv-kv-quant`. Inkling 2 needs
+FP16 resident rows.
+
+For a single Qwen4 conversation on CUDA, use these options together.
+
+```text
+--basinkv-index quest --basinkv-kv-quant int8 --basinkv-resident 512 --basinkv-hot-quant q8_0 --kv fp16 --no-graphs --no-draft
+```
+
+Sphere with `wht_int4` also supports Q8_0. Keep FP16 for QSA, Horizon,
+MTP and DFlash2. Check `hot=q8_0` and `hot_bytes` in the startup log.
+On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS and 512 resident rows,
+the keys and values took 5.3125 MiB in Q8_0 and 10 MiB in FP16. The
+rest of the model, the index and temporary buffers still need memory.
+
+Changing the format can change the answer. Use the same format to
+reload a session. The worker rejects snapshots in the other format.
 
 ### Opt-in Metal archive for Qwen3.5 MoE and Inkling 2
 

@@ -191,6 +191,31 @@ multi-call reads with up to two packs that stay on the GPU. Longer reads
 that move intermediate rows to RAM keep regular staging. No extra VRAM
 is requested for this option.
 
+### Optional MTP proposal weights on CUDA
+
+For a single request with embedded Qwen4 MTP, you can choose the tokens
+that the draft block may propose. The main model still checks all 248,320
+tokens. For example, from the repository root, add these worker options.
+
+```text
+--qwen4-mtp --window 3 --lookup 0 --draft-vocab-file terminal/data/draft_vocab.bin --draft-head-q4
+```
+
+* `--draft-vocab-file FILE` selects rows in file order. The file contains
+  unique little-endian 32-bit token IDs from 0 to 248,319, with no header.
+  Use it in place of `--draft-vocab N`, which selects the first N tokens.
+* `--draft-head-q4` packs the proposal weights in Q4_0. You can use it
+  with either selection method. It adds a separate matrix even when
+  you use the first N tokens. Without either new option a prefix shares
+  the main model’s weights.
+
+On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS, the 106,299 selected
+rows took 170.3 MiB in their original Q6_K format and 116.8 MiB packed.
+Both runs produced the same 24 tokens and 12 continuation tokens with
+graphs off. Fewer proposals may be accepted on other inputs. Look for
+`MTP Q4_0 rows=` or `MTP curated draft vocab rows=` in the startup log.
+These options exclude DFlash2 and batch mode.
+
 ### CUDA auto measurements
 
 [Per-request results](qwen4-cuda-auto.csv) compare the previous worker
