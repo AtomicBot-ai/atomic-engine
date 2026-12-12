@@ -378,6 +378,22 @@ after the old engine ended and with the new one:
 [strata] memory: 18095 MiB of VRAM free with gemma-4-26b-a4b, 32109 MiB after it stopped, 12197 MiB with qwen3.6-35b-a3b
 ```
 
+### Blend expert profiles
+
+For `strata-poly`, keep a copy of the original expert counts as `base.txt`.
+Start the engine with a second copy, `--expert-profile saved.txt`. After the
+engine exits, extract the counts added by your workload and mix them with
+the original profile for the same model.
+
+```sh
+python terminal/tools/blend_poly_profile.py delta saved.txt base.txt --out workload.txt
+python terminal/tools/blend_poly_profile.py blend base.txt:0.6 workload.txt:0.4 --out mixed.txt
+```
+
+This gives your workload 40% of the weight before rounding. Use
+`--expert-profile mixed.txt` on the next start. The engine updates that file
+as you use it, so keep the inputs for future runs.
+
 ## Benchmark
 
 ```bash
