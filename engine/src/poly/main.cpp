@@ -2890,6 +2890,9 @@ void usage() {
                  "                         (0 = never, default 8 for DFlash2 and BasinKV device MTP, off for other BasinKV\n"
                  "                         or Qwen4 MTP, otherwise 3). DFlash2 accepts 0 or 3..64.\n"
                  "  --ple-io MODE         Qwen4 token table residency: auto, mmap or ram (require a full lock)\n"
+#ifdef STRATA_ARV_CUDA
+                 "                         direct: read requested rows from SSD through a bounded host cache\n"
+#endif
                  "  --qwen4-dflash2 FILE   experimental Gufo Q4_K_M draft, single greedy text request\n"
                  "                         defaults to adaptive auto8 on CUDA device QSA, capped at 4 elsewhere\n"
                  "  --auto8                shorthand for --window auto8 (requires CUDA device QSA)\n"

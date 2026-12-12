@@ -114,6 +114,12 @@ void Qwen4::stage_exact_prompt(int layer, int pos, int n) {
 Qwen4::~Qwen4() {
     drain_model_stream();
 #ifdef STRATA_ARV_CUDA
+    if (ple_reader_ && ple_reader_->is_open()) {
+        const auto& s = ple_reader_->stats();  // synchronous collect, no background keep-alive
+        std::fprintf(stderr, "strata-poly: Qwen4 direct PLE requests=%llu hits=%llu reads=%llu bytes=%llu wait_ms=%.1f\n",
+                     (unsigned long long) s.requests, (unsigned long long) s.cache_hits, (unsigned long long) s.reads,
+                     (unsigned long long) s.bytes, s.wait_us / 1000.0);
+    }
     if (basin_ && basin_calls_) {
         try {
             uint64_t admitted = 0;
@@ -383,6 +389,29 @@ void Qwen4::load_geometry() {
     // Decide before Poly budgets its expert cache. In auto mode leave room
     // for all remaining weights and 4 GiB of scratch, KV and system memory.
     const auto& mode = opt_.ple_io;
+#ifdef STRATA_ARV_CUDA
+    if (mode == "direct") {
+        const auto [file, start] = gg_->place(table_);
+        const auto count = t->shape[1];
+        if (file < 0 || count > UINT32_MAX || !row_bytes_ || row_bytes_ > ngram::PAGE ||
+            row_bytes_ * count != gg_->payload(*t))
+            throw std::runtime_error("invalid direct Qwen4 PLE table layout");
+        // Account for cache keys, replacement cursors, direct I/O slab, queue and staging.
+        constexpr size_t cache_rows = 65536;
+        constexpr size_t chunk_rows = kPleChunk * 16;
+        require_host(HostUse::scratch, (cache_rows + chunk_rows) * row_bytes_ + (8u << 20));
+        ple_indices_.resize(chunk_rows);
+        ple_raw_.resize(chunk_rows * row_bytes_);
+        ple_reader_ = std::make_unique<ngram::PleReader>();
+        std::string err;
+        if (!ple_reader_->open(gg_->paths().at((size_t) file), start, count, 256, cache_rows, err, true,
+                               (uint32_t) row_bytes_))
+            throw std::runtime_error("Qwen4 direct PLE open failed: " + err);
+        std::fprintf(stderr, "strata-poly: Qwen4 PLE direct, %zu bytes/row, %zu cached rows, embedded MTP %s\n",
+                     row_bytes_, cache_rows, draft_ ? "on" : "off");
+        return;
+    }
+#endif
     if (mode != "auto" && mode != "mmap" && mode != "ram")
         throw std::runtime_error("--ple-io takes auto, mmap or ram");
     const auto available = core::available_host_bytes().value_or(0);
@@ -702,15 +731,46 @@ bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
     return false;
 }
 
-void Qwen4::gather_row(int32_t token, const float* prev, float* out, bool parallel_heads) {
+void Qwen4::ple_hashes(int32_t token, const float* prev, uint64_t* hashes) const {
     uint64_t hash = uint64_t(token) * mult_[0];
-    uint64_t hashes[2];
     bool cut = false;
     for (int k = 1; k <= 2; ++k) {
         cut = cut || prev[2 - k] == 248044;
         hash ^= uint64_t(cut ? 248044 : prev[2 - k]) * mult_[k];
         hashes[k - 1] = hash;
     }
+}
+
+#ifdef STRATA_ARV_CUDA
+// One ticket per chunk. Keep the same per-token history, including tree parents,
+// as the mapped gather. Only the source of the quantized bytes changes.
+void Qwen4::gather_direct(int n, float* prev, float* rows, float* tail) {
+    for (int first = 0; first < n; first += kPleChunk) {
+        const int count = std::min(n - first, kPleChunk);
+        for (int t = 0; t < count; ++t) {
+            const int i = first + t;
+            if (tree_shape_ && i) std::copy_n(tail + 2 * tree_.parent[i], 2, prev);
+            uint64_t hashes[2];
+            ple_hashes(tok_[i], prev, hashes);
+            for (int h = 0; h < 16; ++h)
+                ple_indices_[16 * t + h] = (uint32_t) (offset_[h] + hashes[h / 8] % vocab_[h]);
+            tail[2 * i] = prev[0] = prev[1];
+            tail[2 * i + 1] = prev[1] = float(tok_[i]);
+        }
+        const auto ticket = ple_reader_->issue(ple_indices_.data(), 16 * count, ple_raw_.data());
+        std::string err;
+        if (!ple_reader_->collect(ticket, err)) throw std::runtime_error("Qwen4 direct PLE read failed: " + err);
+        for (int h = 0; h < 16 * count; ++h)
+            for (int j = 0; j < 4; ++j)
+                decode_(ple_raw_.data() + h * row_bytes_ + j * row_bytes_ / 4,
+                        rows + size_t(first) * E + h * 128 + j * 32);
+    }
+}
+#endif
+
+void Qwen4::gather_row(int32_t token, const float* prev, float* out, bool parallel_heads) {
+    uint64_t hashes[2];
+    ple_hashes(token, prev, hashes);
     // Each head reads a different mapped row. Let independent page faults overlap
     // without pinning the table or keeping a second copy. Each task owns 128 floats.
     const auto read_head = [&](int h) {
@@ -776,6 +836,11 @@ float* Qwen4::prepare_ple(int n, float* ids, float* staging) {
     if (!staging) host_.resize(size_t(n) * (E + 2));
     float* rows = staging ? staging : host_.data();
     float* tail = rows + size_t(n) * E;
+#ifdef STRATA_ARV_CUDA
+    if (ple_reader_) {
+        gather_direct(n, prev, rows, tail);
+    } else
+#endif
     if (batch_ple_ && n >= 16 && parallel_ple_ && locked_.empty() && threads() > 1) {
         // Publish both preceding IDs before dispatch. Each worker writes only its own row.
         for (int i = 0; i < n; ++i) {

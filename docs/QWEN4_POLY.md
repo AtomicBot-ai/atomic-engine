@@ -297,6 +297,12 @@ include scratch space, recurrent state and the expert cache.
 
 
 * `--ple-io mmap` lets the operating system page the n-gram embedding table in as needed.
+* On CUDA, `--ple-io direct` reads only requested PLE rows from the model file
+  through a separate I/O thread. It caches up to 65,536 quantized rows in RAM and
+  reads up to 128 tokens per chunk. The model file stays mapped. This option
+  bypasses the parallel mapped gather and does not lock the table. An unsupported
+  direct read fails explicitly. Use `mmap` on filesystems without direct I/O.
+  The exit log lists requests, cache hits, reads, bytes and time spent waiting.
 * `--ple-io ram` requires the entire table to stay in physical RAM. Startup fails if the OS refuses
   the lock. Compact needs about 10.73 GiB for this table alone.
 * The default `--ple-io auto` attempts the lock only when available host memory exceeds the GGUF
