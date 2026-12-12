@@ -12046,6 +12046,12 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (marks[k].at <= (k ? marks[k - 1].at : 0) || marks[k].at >= n)
             throw std::logic_error("read: the marks rise, above 0 and below the tokens read");
 
+    struct ReadIO {
+        Engine* owner;
+        ~ReadIO() { if (owner) owner->read_ends(); }
+    } io{n_co == 0 ? this : nullptr};
+    if (io.owner) read_begins(tokens, n);
+
     // the calls: up to max_rows() tokens each, and none across a mark; then each co-read's, from its row 0
     calls_.clear();
     for (int at = 0, k = 0; at < n;) {

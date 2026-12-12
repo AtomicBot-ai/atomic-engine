@@ -114,7 +114,10 @@ void Qwen4::stage_exact_prompt(int layer, int pos, int n) {
 Qwen4::~Qwen4() {
     drain_model_stream();
 #ifdef STRATA_ARV_CUDA
-    if (ple_reader_ && ple_reader_->is_open()) {
+    read_ends();
+    if (ple_reader_ && ple_reader_->is_open() && !ple_pending_.id) {
+        if (ple_prefetched_)
+            std::fprintf(stderr, "strata-poly: Qwen4 PLE ahead rows=%llu\n", (unsigned long long) ple_prefetched_);
         const auto& s = ple_reader_->stats();  // synchronous collect, no background keep-alive
         std::fprintf(stderr, "strata-poly: Qwen4 direct PLE requests=%llu hits=%llu reads=%llu bytes=%llu wait_ms=%.1f\n",
                      (unsigned long long) s.requests, (unsigned long long) s.cache_hits, (unsigned long long) s.reads,
@@ -413,6 +416,12 @@ void Qwen4::load_geometry() {
         constexpr size_t cache_rows = 65536;
         constexpr size_t chunk_rows = kPleChunk * 16;
         require_host(HostUse::scratch, (cache_rows + chunk_rows) * row_bytes_ + (8u << 20));
+        const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
+        if (ahead && std::strcmp(ahead, "1") == 0 && !opt_.batch) {
+            constexpr size_t rows = size_t(kPleAheadTokens) * 16;
+            require_host(HostUse::scratch, rows * row_bytes_ + (8u << 20));
+            ple_ahead_raw_.resize(rows * row_bytes_);
+        }
         ple_indices_.resize(chunk_rows);
         ple_raw_.resize(chunk_rows * row_bytes_);
         ple_reader_ = std::make_unique<ngram::PleReader>();
@@ -755,9 +764,52 @@ void Qwen4::ple_hashes(int32_t token, const float* prev, uint64_t* hashes) const
 }
 
 #ifdef STRATA_ARV_CUDA
+// Warm only the row cache. Actual gathering still uses the authoritative
+// device history, even if a checkpoint split or cancellation changes the call.
+void Qwen4::read_begins(const int32_t* tokens, int n) {
+    if (ple_ahead_raw_.empty() || n < 2) return;
+    collect_ple();
+    const int count = std::min(n, kPleAheadTokens);
+    // The first two rows of a continuation need history from the GPU. Do
+    // not synchronize for it or guess what a restored conversation contains.
+    const int start = pos_ ? 2 : 0;
+    if (start >= count) return;
+    std::vector<uint32_t> asked;
+    asked.reserve(size_t(count - start) * 16);
+    for (int i = start; i < count; ++i) {
+        const float prev[] = {i >= 2 ? float(tokens[i - 2]) : 248044.f, i ? float(tokens[i - 1]) : 248044.f};
+        uint64_t hashes[2];
+        ple_hashes(tokens[i], prev, hashes);
+        for (int h = 0; h < 16; ++h)
+            asked.push_back((uint32_t) (offset_[h] + hashes[h / 8] % vocab_[h]));
+    }
+    std::sort(asked.begin(), asked.end());
+    asked.erase(std::unique(asked.begin(), asked.end()), asked.end());
+    ple_pending_ = ple_reader_->issue(asked.data(), asked.size(), ple_ahead_raw_.data());
+    ple_prefetched_ += asked.size();
+}
+
+void Qwen4::collect_ple() {
+    if (!ple_pending_.id) return;
+    std::string err;
+    const bool ok = ple_reader_->collect(ple_pending_, err);
+    ple_pending_ = {};
+    if (!ok) throw std::runtime_error("Qwen4 PLE read-ahead failed: " + err);
+}
+
+void Qwen4::read_ends() noexcept {
+    try {
+        collect_ple();
+    } catch (const std::exception& e) {
+        // PleReader retains the failure and reports it on the next use.
+        std::fprintf(stderr, "strata-poly: draining PLE read-ahead: %s\n", e.what());
+    }
+}
+
 // One ticket per chunk. Keep the same per-token history, including tree parents,
 // as the mapped gather. Only the source of the quantized bytes changes.
 void Qwen4::gather_direct(int n, float* prev, float* rows, float* tail) {
+    collect_ple();
     for (int first = 0; first < n; first += kPleChunk) {
         const int count = std::min(n - first, kPleChunk);
         for (int t = 0; t < count; ++t) {

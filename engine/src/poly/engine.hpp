@@ -282,7 +282,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA7000003;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000004;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -720,6 +720,10 @@ protected:
     /// merges both, and advances seq[2] = seq[3], seq[3] = 0, seq[1] = 0.
     virtual void bell_apply_deferred(int prev_il, int prev_pass, int cur_il, int n);
 #endif
+    // A single-sequence prompt can issue host I/O before the first layer.
+    // read_ends() drains it even on early return, cancellation or error.
+    virtual void read_begins(const int32_t*, int) {}
+    virtual void read_ends() noexcept {}
     /// Whether read() may take a prompt's calls through a layer together before the next layer.  Not where a call's
     /// layers keep rows of their own between them, or do not run in order.
     virtual bool reads_by_layer() const { return true; }

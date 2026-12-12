@@ -152,7 +152,15 @@ class Qwen4 final : public Qwen35 {
     static constexpr int kPleChunk = 128;
     std::vector<uint32_t> ple_indices_;
     std::vector<uint8_t> ple_raw_;
+    static constexpr int kPleAheadTokens = 1024;
+    std::vector<uint8_t> ple_ahead_raw_;
+    ngram::PleReader::Ticket ple_pending_{};
+    uint64_t ple_prefetched_ = 0;
+    // Destroy the reader before either of its destination buffers.
     std::unique_ptr<ngram::PleReader> ple_reader_;
+    void read_begins(const int32_t* tokens, int n) override;
+    void read_ends() noexcept override;
+    void collect_ple();
     void gather_direct(int n, float* prev, float* rows, float* tail);
 #endif
     std::vector<std::pair<void*, uint64_t>> locked_;
