@@ -15,6 +15,9 @@
 #pragma once
 
 #include "engine.hpp"
+#ifdef STRATA_ARV_CUDA
+#include "basinkv.hpp"
+#endif
 #include "inkling2_kernels.hpp"
 
 namespace strata::poly {
@@ -44,6 +47,14 @@ protected:
     size_t extra_bytes() const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
+#ifdef STRATA_ARV_CUDA
+    std::unique_ptr<BasinKvPool> basin_;
+    uint16_t *basin_stage_k_ = nullptr, *basin_stage_v_ = nullptr;
+    float* basin_ml_ = nullptr;
+    int basin_stage_rows_ = 0;
+    void reset_archive() override { if (basin_) basin_->reset_all(st_); }
+    BasinKvPool* packed_session_pool() override { return basin_.get(); }
+#endif
     void assign_scratch() override;
     // A call of a few tokens keeps a scratch of its own, and a prompt batch's is lent to the expert cache between
     // prompts (Engine::use_scratch()); the drafter's features are strided by the layout's rows (buf_rows_).  Not on
@@ -136,6 +147,9 @@ private:
         uint16_t* keys = nullptr;   ///< fp16, n_kv * head_dim a row: a row a position, or a window layer's ring
         uint16_t* vals = nullptr;
         float* past = nullptr;      ///< the convolutions' last inputs: K, V, the attention's output, the FFN's
+#ifdef STRATA_ARV_CUDA
+        int basin_layer = -1;      ///< Each pass has its own full-attention archive.
+#endif
     };
 
     int slot_of(int il, int pass) const {

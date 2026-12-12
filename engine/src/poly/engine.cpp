@@ -3109,11 +3109,20 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     const Shards file(o.model, false, o.model_shards, !o.ple_gguf.empty());
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
+    // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
+    const bool inkling = name == "inkling2_loop" || name == "inkling2";
     if (o.basinkv) {
 #ifndef STRATA_ARV_CUDA
         throw std::runtime_error("--basinkv requires the CUDA research executable");
 #else
-        if (name != "qwen4exp" || (o.graphs && o.basin_index != "qsa") || (o.draft && o.basin_index != "qsa") ||
+        if (inkling) {
+            if ((o.basin_index != "quest" && o.basin_index != "sphere") || o.graphs || o.draft ||
+                !o.draft_model.empty() || o.batch || o.batch_mtp || o.kv_resident || o.dump || o.qwen4_mtp ||
+                o.qwen4_probe || !o.qwen4_dflash.empty() || !o.layer_split.empty() ||
+                (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
+                throw std::invalid_argument("Inkling 2 BasinKV requires one CUDA sequence, quest or sphere, "
+                                            "--kv fp16 --no-graphs --no-draft");
+        } else if (name != "qwen4exp" || (o.graphs && o.basin_index != "qsa") || (o.draft && o.basin_index != "qsa") ||
             o.kv_resident || (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
             throw std::runtime_error("--basinkv needs Qwen4, default KV and either --no-draft or QSA");
 #endif
@@ -3121,7 +3130,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     if (o.basin_packed_sessions && (!o.basinkv || o.basin_index == "qsa" || o.graphs || o.draft ||
                                    o.batch || o.batch_mtp || o.qwen4_mtp || o.qwen4_probe || o.dump ||
                                    !o.layer_split.empty() || !o.qwen4_dflash.empty() || !o.draft_model.empty()))
-        throw std::invalid_argument("native BasinKV sessions require one CUDA Qwen4 sequence with --no-graphs and --no-draft");
+        throw std::invalid_argument("native BasinKV sessions require one CUDA sequence with --no-graphs and --no-draft");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     if (!o.ple_gguf.empty() && name != "qwen4exp")
         throw std::invalid_argument("--ple-gguf requires Qwen4");
@@ -3154,8 +3163,6 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     if (o.kv_resident > 0)
         throw std::runtime_error("--kv-resident is not supported on Metal unified memory");
 #endif
-    // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
-    const bool inkling = name == "inkling2_loop" || name == "inkling2";
     if (o.kv_format == KvFmt::kFp8 && !inkling)
         throw std::runtime_error("--kv fp8 is Inkling 2's; this is a '" + name + "' model");
     // int8 and int8k are Gemma 4's: their readers are not the arithmetic q8_0's are, so a model takes one
@@ -3280,7 +3287,14 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
             return engine;
         }
 #endif
-        engine->load(o);
+        if (inkling && o.basinkv) {
+            Options configured = o;
+            configured.kv_format = KvFmt::kFp16;
+            configured.auto_adaptive_vram = false;   // Lending is specific to Qwen4.
+            engine->load(configured);
+        } else {
+            engine->load(o);
+        }
         return engine;
     }
 
