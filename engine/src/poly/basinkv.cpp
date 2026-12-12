@@ -265,6 +265,8 @@ void basinkv_quantize_f16_rows_to_q8(const uint16_t* src_f16, int32_t n_rows, in
     }
 }
 
+#endif
+
 BasinHotQuant basinkv_parse_hot_quant(const std::string& name) {
     if (name == "fp16" || name == "f16") return BasinHotQuant::kF16;
     if (name == "q8_0" || name == "q8") return BasinHotQuant::kQ8_0;
@@ -273,7 +275,6 @@ BasinHotQuant basinkv_parse_hot_quant(const std::string& name) {
 const char* basinkv_hot_quant_name(BasinHotQuant mode) noexcept {
     return mode == BasinHotQuant::kQ8_0 ? "q8_0" : "fp16";
 }
-#endif
 
 void basinkv_validate_config(const BasinKvConfig& cfg) {
     if (cfg.n_layers < 1) throw std::invalid_argument("BasinKV: n_layers must be >= 1");
@@ -305,11 +306,11 @@ void basinkv_validate_config(const BasinKvConfig& cfg) {
         !basinkv_wht_dim_supported(cfg.head_dim)) {
         throw std::invalid_argument("BasinKV: SphereIndex / WHT-INT4 require head_dim in {64, 128, 192, 256, 320, 512}");
     }
-#ifdef STRATA_GPU_METAL
+    if (cfg.hot_is_q8() && cfg.fit_int8_scale)
+        throw std::invalid_argument("BasinKV: QSA requires FP16 hot rows");
     if (cfg.hot_quant == BasinHotQuant::kQ8_0 && (cfg.head_dim % 32) != 0) {
         throw std::invalid_argument("BasinKV: Q8_0 hot slab requires head_dim to be a multiple of 32");
     }
-#endif
 }
 
 BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
@@ -328,9 +329,7 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
 
     // K and V each store D halves, or D codes plus one half per 32 codes.
     size_t hot_row = D * sizeof(uint16_t);
-#ifdef STRATA_GPU_METAL
     if (cfg.hot_is_q8()) hot_row = D + (D / 32u) * sizeof(uint16_t);
-#endif
     fp.gpu_hot_kv_bytes = L * 2u * W * B * Hk * hot_row;
 
     const size_t summary_layers = static_cast<size_t>(cfg.n_layers -
@@ -462,6 +461,11 @@ void BasinKvPool::truncate_all(int32_t, void*) {}
 void BasinKvPool::truncate_layer(int32_t, int32_t, void*) {}
 uint16_t* BasinKvPool::hot_k(int32_t) const noexcept { return nullptr; }
 uint16_t* BasinKvPool::hot_v(int32_t) const noexcept { return nullptr; }
+BasinHotQuant BasinKvPool::hot_quant() const noexcept { return BasinHotQuant::kF16; }
+int8_t* BasinKvPool::hot_k_q8(int32_t) const noexcept { return nullptr; }
+int8_t* BasinKvPool::hot_v_q8(int32_t) const noexcept { return nullptr; }
+uint16_t* BasinKvPool::hot_k_scale(int32_t) const noexcept { return nullptr; }
+uint16_t* BasinKvPool::hot_v_scale(int32_t) const noexcept { return nullptr; }
 const long long* BasinKvPool::d_eff_pos(int32_t) const noexcept { return nullptr; }
 const int32_t* BasinKvPool::d_gpu_to_cpu(int32_t) const noexcept { return nullptr; }
 int64_t BasinKvPool::effective_pos(int64_t pos) const noexcept { return pos; }
