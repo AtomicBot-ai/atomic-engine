@@ -313,8 +313,11 @@ include scratch space, recurrent state and the expert cache.
   With `STRATA_QWEN4_PLE_AHEAD=1`, a single-sequence prompt starts one
   read for up to 1,024 tokens before the first layer. Continuations skip
   the first two tokens during read-ahead because their history is on the GPU.
-  The actual lookup still uses the saved history. Read-ahead is off by default
-  and skips batch requests, co-reads and speculative draft steps.
+  With Qwen4 MTP, the same switch also fetches rows for the current draft
+  chain. Each round starts from the tokens already emitted. A rejected
+  guess can warm the row cache but cannot change the saved history.
+  The actual lookup still uses the device state. Read-ahead is off by
+  default and skips batch requests and co-reads.
 * `--ple-io ram` requires the entire table to stay in physical RAM. Startup fails if the OS refuses
   the lock. Compact needs about 10.73 GiB for this table alone.
 * The default `--ple-io auto` attempts the lock only when available host memory exceeds the GGUF

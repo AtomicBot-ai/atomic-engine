@@ -115,7 +115,9 @@ Qwen4::~Qwen4() {
     drain_model_stream();
 #ifdef STRATA_ARV_CUDA
     read_ends();
-    if (ple_reader_ && ple_reader_->is_open() && !ple_pending_.id) {
+    if (ple_reader_ && ple_reader_->is_open() && !ple_pending_count_) {
+        if (ple_draft_rows_)
+            std::fprintf(stderr, "strata-poly: Qwen4 PLE draft rows=%llu\n", (unsigned long long) ple_draft_rows_);
         if (ple_prefetched_)
             std::fprintf(stderr, "strata-poly: Qwen4 PLE ahead rows=%llu\n", (unsigned long long) ple_prefetched_);
         const auto& s = ple_reader_->stats();  // synchronous collect, no background keep-alive
@@ -785,15 +787,41 @@ void Qwen4::read_begins(const int32_t* tokens, int n) {
     }
     std::sort(asked.begin(), asked.end());
     asked.erase(std::unique(asked.begin(), asked.end()), asked.end());
-    ple_pending_ = ple_reader_->issue(asked.data(), asked.size(), ple_ahead_raw_.data());
+    ple_pending_[0] = ple_reader_->issue(asked.data(), asked.size(), ple_ahead_raw_.data());
+    ple_pending_count_ = 1;
     ple_prefetched_ += asked.size();
 }
 
+void Qwen4::prefetch_draft_ple(const std::vector<int32_t>& history, const int32_t* guesses, int i) {
+    if (ple_ahead_raw_.empty() || rows_of_ || i < 0 || i >= kPleDraftTickets ||
+        history.empty() || (int64_t) history.size() != pos_ + 1) return;
+    if (i == 0) collect_ple();  // stale round after a cancelled proposal
+    if (i != ple_pending_count_) return;
+    // Look back from the token being drafted. Never append speculative IDs
+    // to the session or reuse a previous round's guesses after a rejection.
+    const auto at = [&](int j) -> int32_t {
+        if (j > 0) return guesses[j - 1];
+        const int64_t p = pos_ + j;
+        return p >= 0 ? history[(size_t) p] : 248044;
+    };
+    const float prev[] = {float(at(i - 2)), float(at(i - 1))};
+    uint64_t hashes[2];
+    ple_hashes(at(i), prev, hashes);
+    uint32_t ids[16];
+    for (int h = 0; h < 16; ++h) ids[h] = (uint32_t) (offset_[h] + hashes[h / 8] % vocab_[h]);
+    ple_pending_[i] = ple_reader_->issue(ids, 16, ple_ahead_raw_.data() + i * 16 * row_bytes_);
+    ++ple_pending_count_;
+    ple_draft_rows_ += 16;
+}
+
 void Qwen4::collect_ple() {
-    if (!ple_pending_.id) return;
+    if (!ple_pending_count_) return;
     std::string err;
-    const bool ok = ple_reader_->collect(ple_pending_, err);
-    ple_pending_ = {};
+    bool ok = true;
+    // All destinations must be free before the next prompt or draft round.
+    for (int i = 0; i < ple_pending_count_; ++i)
+        if (!ple_reader_->collect(ple_pending_[i], err)) ok = false;
+    ple_pending_count_ = 0;
     if (!ok) throw std::runtime_error("Qwen4 PLE read-ahead failed: " + err);
 }
 

@@ -282,7 +282,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA7000004;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000005;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -518,6 +518,9 @@ public:
     virtual void dflash_commit(int) { throw std::logic_error("DFlash2 unavailable"); }
     virtual class Qwen4Taps* probe_taps() { return nullptr; }
     bool qwen4_mtp_enabled() const { return opt_.qwen4_mtp; }
+    bool direct_mtp() const { return opt_.qwen4_mtp && opt_.ple_io == "direct"; }
+    // history includes the known token; guesses[0..i) belong only to this round.
+    virtual void prefetch_draft_ple(const std::vector<int32_t>&, const int32_t*, int) {}
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
     /// Single-proposal families that can keep greedy verification on the GPU.
     virtual bool draft_card_picks() const { return false; }

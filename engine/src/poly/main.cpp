@@ -794,6 +794,7 @@ struct Session {
             dec_win_st = cur;
             dec_win_tok0 = r.produced;
         };
+        const bool direct_mtp = engine.direct_mtp();
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
         if (look) {
@@ -1070,6 +1071,7 @@ struct Session {
                     if (probe > 1 || (!probe && timing.start(joined_token >= 0))) {
                         do {
                             const int i = width - 1;
+                            if (direct_mtp) engine.prefetch_draft_ple(history, d, i);
                             if (!i && joined_token >= 0) {
                                 d[i] = joined_token;
                                 dp[i] = joined_prob;
@@ -1119,6 +1121,7 @@ struct Session {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             const bool ready = n_d == 0 && joined_token >= 0;
+                            if (direct_mtp) engine.prefetch_draft_ple(history, d, n_d);
                             if (ready) {
                                 d[n_d] = joined_token;
                                 p = joined_prob;
