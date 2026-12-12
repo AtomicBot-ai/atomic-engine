@@ -1,6 +1,7 @@
 // Curated draft vocabulary validation from PolyStrata 9fb8d0ce0016.
 #pragma once
 
+#include <charconv>
 #include <cstdint>
 #include <fstream>
 #include <stdexcept>
@@ -26,6 +27,22 @@ inline void resolve_draft_head(std::string& file, bool& q4, int prefix, const ch
         throw std::invalid_argument("--draft-vocab-file and --draft-vocab are mutually exclusive");
     if (head2 && (q4 || !file.empty()))
         throw std::invalid_argument("STRATA_QWEN4_DRAFT_HEAD2 excludes --draft-head-q4 and --draft-vocab-file");
+}
+
+// The legacy DFlash2 environment prefix overrides the numeric worker option.
+// A file is exclusive even on MTP, as in the upstream Qwen4 option checks.
+inline int dflash_vocab_prefix(int prefix, bool dflash, const std::string& file, const char* env) {
+    if (!env || !*env) return prefix;
+    if (!file.empty())
+        throw std::invalid_argument("--draft-vocab-file cannot be combined with STRATA_POLY_DF2_VOCAB");
+    if (!dflash) return prefix;
+    const std::string_view value(env);
+    const char* end = env + value.size();
+    unsigned n = 0;
+    const auto parsed = std::from_chars(env, end, n);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || (n && n < 16))
+        throw std::invalid_argument("STRATA_POLY_DF2_VOCAB expects 0 or an integer of at least 16");
+    return n >= 248320 ? 0 : int(n);
 }
 
 /// Loads and strictly validates a raw little-endian int32 draft vocabulary file (such as `terminal/data/draft_vocab.bin`).

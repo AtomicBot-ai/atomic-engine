@@ -428,6 +428,13 @@ verifier keeps all 248,320 tokens. CUDA gathers a separate copy of the
 selected rows. Metal indexes the original unscaled native weights directly.
 Changing the set of candidates can change how many guesses are accepted.
 
+For native DFlash2, a nonempty `STRATA_POLY_DF2_VOCAB` overrides the
+numeric `--draft-vocab`. Set it to 0 for all tokens or to a decimal
+integer of at least 16 for a prefix. Values at or above the vocabulary
+size use every token. Unset it when supplying a vocabulary file, including
+with embedded MTP. The worker rejects the combination before loading
+the drafter.
+
 On CUDA, add `--draft-head-q4` to pack the selected DFlash2 rows directly
 into Q4_0. This works with a prefix or a file. Packing a prefix costs
 extra memory because the ordinary prefix shares the original weights.

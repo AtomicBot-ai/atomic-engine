@@ -7638,7 +7638,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_dflash2.inc",
-     "line": 246,
+     "line": 285,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -36144,11 +36144,48 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:439"
+    "docs/QWEN4_POLY.md:446"
    ],
    "status": "opt-in",
    "owner": "poly",
    "note": "Select the best 16 rows per block during native Qwen4 DFlash2 CUDA Q4_0 projection.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_DF2_VOCAB",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3130,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3130,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:431"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Override the native DFlash2 prefix. Select all rows with 0. Excludes Qwen4 proposal vocabulary files.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -43898,7 +43935,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 3124,
+     "line": 3128,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -43929,13 +43966,13 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 3123,
+     "line": 3127,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 3123,
+     "line": 3127,
      "backend": "metal",
      "fn": "getenv"
     }

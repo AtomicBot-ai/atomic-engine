@@ -34,7 +34,35 @@ static void draft_options() {
     check("", false, -1, nullptr, "yes", false, nullptr, false);
 }
 
+static void dflash_prefix_options() {
+    using strata::poly::dflash_vocab_prefix;
+    if (dflash_vocab_prefix(-1, true, "", nullptr) != -1 ||
+        dflash_vocab_prefix(-1, true, "file", "") != -1 ||
+        dflash_vocab_prefix(16, false, "", "128") != 16 ||
+        dflash_vocab_prefix(16, true, "", "32769") != 32769 ||
+        dflash_vocab_prefix(-1, true, "", "16") != 16 ||
+        dflash_vocab_prefix(16, true, "", "0") != 0 ||
+        dflash_vocab_prefix(-1, true, "", "248320") != 0 ||
+        dflash_vocab_prefix(128, true, "", "300000") != 0)
+        throw std::runtime_error("DFlash2 prefix precedence");
+    const auto reject = [](bool native, const char* file, const char* env) {
+        try {
+            dflash_vocab_prefix(-1, native, file, env);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        throw std::runtime_error("ambiguous or invalid DFlash2 prefix accepted");
+    };
+    reject(false, "file", "128");
+    reject(true, "file", "0");
+    for (const char* value : {"-1", "15", "16x", "abc", "4294967296"}) reject(true, "", value);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--df-prefix") {
+        dflash_prefix_options();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--options") {
         draft_options();
         return 0;

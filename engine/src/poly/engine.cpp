@@ -3126,6 +3126,8 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
         resolve_draft_head(o.draft_vocab_file, o.draft_head_q4, o.draft_vocab,
                            std::getenv("STRATA_QWEN4_DRAFT_VOCAB_FILE"),
                            std::getenv("STRATA_QWEN4_DRAFT_HEAD_Q4"), head2);
+        o.draft_vocab = dflash_vocab_prefix(o.draft_vocab, !o.qwen4_dflash.empty(), o.draft_vocab_file,
+                                           std::getenv("STRATA_POLY_DF2_VOCAB"));
     }
     if (o.draft_head_q4 || !o.draft_vocab_file.empty()) {
 #if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
