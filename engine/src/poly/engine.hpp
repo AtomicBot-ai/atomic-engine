@@ -971,6 +971,9 @@ protected:
 #if defined(STRATA_GPU_METAL)
     bool metal_poll_decode_ = false;
     bool metal_stage_ring_ = false;
+    bool metal_stage_sort_ = false;
+    int metal_stagers_ = 4;
+    std::vector<int> metal_stage_order_;
     uint64_t metal_stage_rounds_ = 0, metal_stage_reuses_ = 0;
     void metal_stage_copy(const Layer&, const int32_t*, int, unsigned, bool);
     bool metal_bell_requested_ = false;

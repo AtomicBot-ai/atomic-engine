@@ -24611,6 +24611,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_STAGERS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5027,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:495"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Copy threads while the CPU computes experts, from 1 to 16 including the caller. Defaults to 4.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_STAGE_RING",
    "backends": [
     "metal"
@@ -24637,6 +24667,36 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Stage mapped experts directly in alternating Metal buffer halves for eager prompt batches.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_STAGE_SORT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5026,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:494"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Read prompt weights in expert order per projection while keeping destination slots unchanged.",
    "retire_after": "",
    "retired_in": ""
   },

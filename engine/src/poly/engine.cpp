@@ -35,6 +35,7 @@
 #include "strata/poly/vram_budget.hpp"
 #include "strata/poly/vmm_rollback.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "metal_stage.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/gpu/metal.hpp"
 #endif
@@ -5022,6 +5023,8 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
 #if defined(STRATA_GPU_METAL)
+    metal_stage_sort_ = metal_stage::sort_enabled(std::getenv("STRATA_METAL_STAGE_SORT"));
+    metal_stagers_ = metal_stage::threads(std::getenv("STRATA_METAL_STAGERS"));
     if (const char* v = std::getenv("STRATA_METAL_MUL_AT"); v && std::strcmp(v, "1") == 0)
         expert_tiles_ = opt_.metal_optimize && !opt_.graphs;
     if (const char* v = std::getenv("STRATA_METAL_STAGE_RING"); v && std::strcmp(v, "1") == 0) {
@@ -9162,7 +9165,7 @@ void Engine::metal_stage_copy(const Layer& l, const int32_t* experts, int m, uns
         throw std::logic_error("invalid Metal staging half");
     auto* dst = static_cast<uint8_t*>(gpu::host_view(stage_ + size_t(slot) * ring_stride_));
     if (!dst) throw std::runtime_error("unmapped Metal staging half");
-    (alone ? *stagers_ : *workers_).run(3 * m, [&](int i) {
+    metal_stage::run(alone ? *stagers_ : *workers_, experts, m, metal_stage_sort_, metal_stage_order_, [&](int i) {
         const size_t j = size_t(i) / 3, e = size_t(experts[j]);
         if (i % 3 == 0) std::memcpy(dst + j * l.gu_step, l.exp_gate + e * l.gu_stride, l.gu_bytes);
         else if (i % 3 == 1) std::memcpy(dst + j * l.gu_step + l.gu_bytes, l.exp_up + e * l.u_stride, l.u_bytes);
@@ -9255,7 +9258,11 @@ void Engine::stage(const Layer& L, const int32_t* experts, int m, void* stream, 
             else if (i % 3 == 1) get(h + j * step + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes, L.gu_bytes);
             else get(h + c * step + j * L.d_bytes, L.exp_down + e * L.d_bytes, L.d_bytes, L.gu2());
         };
+#if defined(STRATA_GPU_METAL)
+        metal_stage::run(alone ? *stagers_ : *workers_, experts + j0, int(c), metal_stage_sort_, metal_stage_order_, copy);
+#else
         (alone ? *stagers_ : *workers_).run((int) (3 * c), copy);
+#endif
         ck(cudaMemcpyAsync(sb + (size_t) j0 * step, h, c * step, cudaMemcpyHostToDevice, cs(stream)),
            "expert staging");
         ck(cudaMemcpyAsync(sb + down_at + (size_t) j0 * L.d_bytes, h + c * step, c * L.d_bytes,
@@ -10690,7 +10697,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[h], 0), "expert staging");
         }
     } else {   // the card's part on a thread of its own, and the CPU's on the workers
+#if defined(STRATA_GPU_METAL)
+        if (!stagers_) {
+            stagers_ = std::make_unique<Workers>(metal_stagers_);
+            if (metal_stage_sort_ || metal_stagers_ != 4)
+                std::fprintf(stderr, "strata-poly: Metal stage sort=%d stagers=%d\n",
+                             int(metal_stage_sort_), stagers_->threads());
+        }
+#else
         if (!stagers_) stagers_ = std::make_unique<Workers>(4);   // one thread copied slower than the bus
+#endif
         Clock::time_point done;
         Behind behind;
         const Clock::time_point start = Clock::now();
