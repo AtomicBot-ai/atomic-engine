@@ -191,7 +191,7 @@ static int check_mul_at(g::Stream stream) {
     return bad != 0;
 }
 
-// #647 and #652. Actual packed weights, shared input rows, nonzero offsets,
+// #498, #647 and #652. Actual packed weights, shared input rows, nonzero offsets,
 // a pruned slot, output padding and a partial last threadgroup.
 static int check_routed_k1(int type, int ni, int no, int count, g::Stream stream) {
     const auto t = ggml_type(type);
@@ -240,17 +240,20 @@ static int check_routed_k1(int type, int ni, int no, int count, g::Stream stream
     }
     auto got = fast.read(ref.size()), prev = old.read(ref.size());
     const auto label = std::string(ggml_type_name(t)) + " K1 " + std::to_string(ni);
+    const bool routed = type == 12 || type == 17 || type == 18 || type == 22;
     return compare(got, ref, (label + " vs CPU").c_str(), 1e-4f) +
-           compare(got, prev, (label + " vs regular").c_str(), 1e-4f);
+           compare(got, prev, (label + " vs regular").c_str(), routed ? 0.f : 1e-4f);
 }
 
 int main(int argc, char** argv){
-    if (argc == 2 && std::string(argv[1]) == "--q568-k1") {
-        if (setenv("STRATA_METAL_Q568_K1", "1", 1)) return 1;
+    const bool routed=argc==2 && std::string(argv[1])=="--routed-k1";
+    if (routed || (argc == 2 && std::string(argv[1]) == "--q568-k1")) {
+        if (setenv(routed ? "STRATA_METAL_ROUTED_K1" : "STRATA_METAL_Q568_K1", "1", 1)) return 1;
         g::Stream stream;
         ck(g::stream_create(&stream));
         int bad = 0;
-        for (int t : {8, 13, 14}) {
+        const std::vector<int> types = routed ? std::vector<int>{12, 17, 18, 22} : std::vector<int>{8, 13, 14};
+        for (int t : types) {
             bad += check_routed_k1(t, 512, 516, 16, stream);
             bad += check_routed_k1(t, 2048, 1024, 8, stream);
         }

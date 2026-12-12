@@ -643,6 +643,51 @@ MULR2(nvfp4,64,split_nvfp4)
 MV_TYPES_DEQ(DEQDOT)
 MV_TYPES(MUL)
 
+#if defined(STRATA_METAL_ROUTED_K1)
+// PolyStrata #498's routed-only launch. Preserve Atomic's floating-point
+// scale placement and dot order: reducing signed codes first can change
+// the greedy continuation even when the per-matrix error is small.
+template<typename Block,typename Dot,int NSG,int NR>
+kernel void poly_mul_routed(constant QArgs& a [[buffer(0)]],uint2 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    const uint row=group.y,lane=tid%32;
+    const int eid=static_cast<device int*>(a.p[3])[row];
+    const int o0=(int(group.x)*NSG+int(tid/32))*NR;
+    if(eid<0 || o0>=a.no) return;
+    const ulong per=ulong(a.ni/256);
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[eid]+a.offset;
+    device const Block* weights=reinterpret_cast<device const Block*>(w)+ulong(o0)*per;
+    device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(row/a.every)*a.xstride;
+    device float* out=static_cast<device float*>(a.p[2])+ulong(row)*a.ystride+o0;
+    float acc[NR]={};
+    const int nr=min(NR,a.no-o0);
+    for(int start=int(lane)*16;start<a.ni;start+=32*16) {
+        device const uchar* block=x+(start/32)*36;
+        const float d=float(*reinterpret_cast<device const half*>(block));
+        device const char4* q=reinterpret_cast<device const char4*>(block+4+start%32);
+        float xv[16];
+        for(int j=0;j<4;++j) {
+            const float4 v=d*float4(q[j]);
+            xv[4*j]=v[0]; xv[4*j+1]=v[1]; xv[4*j+2]=v[2]; xv[4*j+3]=v[3];
+        }
+        float xs=0;
+        if(Dot::kSum) for(int j=0;j<16;++j) xs+=xv[j];
+        for(int r=0;r<nr;++r)
+            acc[r]+=Dot::run(weights+r*per+start/256,short((start%256)/16),xv,xs);
+    }
+    for(int r=0;r<nr;++r) {
+        const float sum=simd_sum(acc[r]);
+        if(!lane) out[r]=sum;
+    }
+}
+#define ROUTED_K1(name,NSG,NR) template [[host_name("poly_mul_" #name "_k1")]] kernel decltype(poly_mul_routed<block_##name,dot_##name,NSG,NR>) poly_mul_routed<block_##name,dot_##name,NSG,NR>;
+ROUTED_K1(q4_K,4,4)
+ROUTED_K1(iq2_xs,8,8)
+ROUTED_K1(iq2_s,8,8)
+ROUTED_K1(iq3_xxs,8,8)
+#undef ROUTED_K1
+#endif
+
 // --draft-vocab-file's MTP head, zero-copy: output o is weight row ids[o] (a.p[3]), x row group.y.  poly_mul's dot
 // with NR 1, kept apart so the default kernels stay as they are.
 template<typename Block,int QK,typename Dot>
