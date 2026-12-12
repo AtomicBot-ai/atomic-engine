@@ -68,6 +68,22 @@ unavailable in this mode.
   continue beyond that window. Increase the window in multiples of 256
   or use native KV for a longer prompt.
 
+#### Smaller resident cache on Metal Qwen3.5
+
+Add `--basinkv-hot-quant q8_0` to the Metal Qwen3.5 options above. Keep
+`--kv fp16`. The new switch changes only the resident attention rows.
+`--basinkv-kv-quant` still selects the host archive format. The default
+resident format is `fp16`.
+
+Q8_0 stores 32 one-byte codes and a two-byte scale for each group of 32
+values. That takes 34 bytes instead of 64. The index, history and prompt
+buffers still need their own memory. Check `hot=q8_0` and `hot_bytes`
+in the startup log for the resident format and its calculated size.
+
+Generation can change with quantization. Load each saved session with
+the same resident format. Q8_0 snapshots keep the original codes and scales.
+The worker rejects a format mismatch before replacing the current history.
+
 ### Server memory guard
 
 For a single discrete GPU, set `"memory_guard": true` in the Qwen4 Poly run

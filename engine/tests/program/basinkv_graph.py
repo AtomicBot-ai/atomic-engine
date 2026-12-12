@@ -14,16 +14,16 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def snapshot(path, count):
+def snapshot(path, count, hot_q8=False):
     # Skip the per-session metadata and the outer file checksum. Keep the entire
     # native pool including page tables, decode counters and its own checksum.
     data = path.read_bytes()
-    start = data.index(b"BASINKV1")
+    start = data.index(b"BASINKV2" if hot_q8 else b"BASINKV1")
     require(struct.unpack_from("<Q", data, start + 20 * 8)[0] == count, "stale archive length")
     return hashlib.sha256(data[start:-8]).hexdigest()
 
 
-def run(engine, model, index, mode, folder):
+def run(engine, model, index, mode, folder, hot_q8=False):
     cmd = [engine, "--model", model, "--serve", "--max-context", "1024", "--prompt-batch", "32",
            "--no-draft", "--kv", "fp16", "--threads", "4", "--vram-reserve-mib", "1536",
            "--expert-swaps", "0", "--basinkv-index", index, "--basinkv-resident", "256",
@@ -33,6 +33,8 @@ def run(engine, model, index, mode, folder):
     env.pop("STRATA_POLY_RECORD_FAIL", None)
     if mode == "metal":
         cmd.append("--no-graphs")
+        if hot_q8:
+            cmd += ["--basinkv-hot-quant", "q8_0"]
         if index == "sphere":
             cmd[cmd.index("--basinkv-kv-quant") + 1] = "wht_int4"
     elif mode == "direct":
@@ -68,7 +70,7 @@ def run(engine, model, index, mode, folder):
         def save(tag):
             path = folder / (mode + tag + ".bin")
             count = int(reply("SAVE " + str(path), "SAVED")[-1][1])
-            return path, count, snapshot(path, count)
+            return path, count, snapshot(path, count, hot_q8)
 
         try:
             reply(None, "READY")
@@ -103,6 +105,9 @@ def run(engine, model, index, mode, folder):
             trace = log.read_text(errors="replace")
             print(trace[-2500:], flush=True)
     require(proc.returncode == 0, proc.returncode)
+    if mode == "metal":
+        hot = "q8_0" if hot_q8 else "fp16"
+        require("Qwen35 BasinKV: hot=" + hot + " " in trace, "requested hot format not active")
     if mode == "graph":
         dropped = re.search(r"recordings: dropped (\d+)", trace)
         require(dropped and int(dropped[1]) >= 2, "no layer recordings retired on restore")
@@ -126,9 +131,12 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--index", choices=("quest", "sphere"), default="quest")
     parser.add_argument("--metal", action="store_true", help="check Metal qwen35moe without CUDA graphs")
+    parser.add_argument("--hot-q8", action="store_true", help="use Metal Q8_0 resident rows and native v2 snapshots")
     args = parser.parse_args()
+    if args.hot_q8 and not args.metal:
+        parser.error("--hot-q8 requires --metal")
     if args.metal:
         with tempfile.TemporaryDirectory() as tmp:
-            print(run(args.engine, args.model, args.index, "metal", Path(tmp)))
+            print(run(args.engine, args.model, args.index, "metal", Path(tmp), args.hot_q8))
     else:
         check_graphs(args.engine, args.model, args.index)

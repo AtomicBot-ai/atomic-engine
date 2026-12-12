@@ -2917,6 +2917,7 @@ void usage() {
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
 #ifdef STRATA_GPU_METAL
+                 "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe only) for resident rows\n"
                  "  --basinkv-index quest|sphere  qwen35moe (--tokens or --serve), Inkling 2 (--tokens only)\n"
                  "                         --no-graphs --no-draft --kv fp16. Inkling 2 prompts must fit --basinkv-resident\n"
                  "  --basinkv-resident N   hot rows (2048), --basinkv-cap N cold blocks per head (8)\n"
@@ -3210,6 +3211,9 @@ int main(int argc, char** argv) {
         else if (a == "--basinkv-resident") { basin_options = true; o.basin_resident = std::atoi(val()); }
         else if (a == "--basinkv-cap") { basin_options = true; o.basin_cap = std::atoi(val()); }
         else if (a == "--basinkv-index") { basin_options = true; o.basin_index = val(); }
+#ifdef STRATA_GPU_METAL
+        else if (a == "--basinkv-hot-quant") { basin_options = true; o.basin_hot_quant = val(); }
+#endif
         else if (a == "--basinkv-kv-quant") { basin_options = true; o.basin_quant = val(); }
         else if (a == "--kv-resident") o.kv_resident = std::atoi(val());
         else if (a == "--kv") {

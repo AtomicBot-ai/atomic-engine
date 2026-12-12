@@ -318,6 +318,9 @@ void Qwen35::alloc_caches() {
         cfg.transfer_cap = opt_.basin_cap;
         cfg.index_mode = basinkv_parse_index_mode(opt_.basin_index);
         cfg.host_quant = basinkv_parse_host_quant(opt_.basin_quant);
+#ifdef STRATA_GPU_METAL
+        cfg.hot_quant = basinkv_parse_hot_quant(opt_.basin_hot_quant);
+#endif
         basinkv_validate_config(cfg);
         require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
         archive_ = std::make_unique<BasinKvPool>();
@@ -328,6 +331,11 @@ void Qwen35::alloc_caches() {
         kv_stage_[0].vals = (uint16_t*) dmalloc(archive_rows_ * row, "BasinKV prompt values");
         std::fprintf(stderr, "Qwen35 BasinKV: layers=%d resident=%d stage=%d\n",
                      cfg.n_layers, cfg.resident_tokens(), archive_rows_);
+#ifdef STRATA_GPU_METAL
+        std::fprintf(stderr, "Qwen35 BasinKV: hot=%s hot_bytes=%zu host=%s\n",
+                     basinkv_hot_quant_name(cfg.hot_quant), archive_->footprint().gpu_hot_kv_bytes,
+                     basinkv_host_quant_name(cfg.host_quant));
+#endif
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -1191,7 +1199,14 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
             archive_->submit_lookahead_graph_f32(layer, q, st_);
         } else if (n == 1 || total <= archive_->resident_tokens()) {
             const int64_t end = n == 1 ? archive_->effective_pos((int32_t) pos) : pos;
-            attn_piece(q, archive_->hot_k(layer), archive_->hot_v(layer), {}, {}, end, n, false,
+            Kvq8 kq{}, vq{};
+#ifdef STRATA_GPU_METAL
+            if (archive_->config().hot_is_q8()) {
+                kq = {archive_->hot_k_q8(layer), archive_->hot_k_scale(layer), kv_stride};
+                vq = {archive_->hot_v_q8(layer), archive_->hot_v_scale(layer), kv_stride};
+            }
+#endif
+            attn_piece(q, archive_->hot_k(layer), archive_->hot_v(layer), kq, vq, end, n, false,
                        out, nullptr, fdec_ && end >= fdec_from_);
             if (n == 1) archive_->submit_lookahead_f32(layer, q, st_);
         } else {
@@ -1264,9 +1279,10 @@ void Qwen35::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, 
     const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
     if (n >= kStageRows) {
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
-        uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
+        // Metal reads codes and scales directly, with no dequantization workspace.
+        uint16_t* vw = kw ? kw + work_halves_ : nullptr;
         attend_batch(blas_, q, kc, vc, pos, n, score_, score_floats, awork_, out, head_dim_, n_head_, n_kv_, scale, st_, 0,
-                     0, whole, kq8, vq8, kw, vw, q8 ? work_halves_ : 0, nullptr, ml_out);
+                     0, whole, kq8, vq8, kw, vw, kw ? work_halves_ : 0, nullptr, ml_out);
         return;
     }
     if (!(fd && (q8 ? fdec_q8(q, kq8, vq8, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, scale, score_, score_floats,
