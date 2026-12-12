@@ -11,11 +11,13 @@ def require(ok, detail):
         raise RuntimeError(detail)
 
 
-def check(engine, model, folder, pressure=False, cuda=False, graph=None):
+def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=False):
     cmd = [engine, "--model", model, "--serve", "--max-context", "1024", "--prompt-batch", "32",
            "--no-graphs", "--no-draft", "--kv", "fp16", "--threads", "4", "--expert-swaps", "0",
            "--basinkv-index", "quest", "--basinkv-resident", "256", "--basinkv-cap", "4",
            "--basinkv-paged", "--batch", "2", "--conversation-cache-mib", "0", "--stage-mib", "8"]
+    if hot_q8:
+        cmd += ["--basinkv-hot-quant", "q8_0"]
     if cuda:
         cmd.remove("--basinkv-paged")
         cmd += ["--host-budget-mib", "1024", "--vram-reserve-mib", "1536"]
@@ -112,6 +114,8 @@ def check(engine, model, folder, pressure=False, cuda=False, graph=None):
             trace = log.read_text(errors="replace")
             print(trace[-1800:])
     require(proc.returncode == 0 and "sequences=3" in trace, trace)
+    if hot_q8:
+        require("Qwen35 BasinKV: hot=q8_0 " in trace, trace)
     if graph:
         launched = "CUDA batch graph launched for 2 slots" in trace
         require(launched == (graph == "replay"), trace)
@@ -129,10 +133,11 @@ if __name__ == "__main__":
     parser.add_argument("--pressure", action="store_true", help="test idle slot reclaim with the 1-layer fixture")
     parser.add_argument("--cuda", action="store_true", help="use independent static archives on CUDA")
     parser.add_argument("--graph", choices=("replay", "fallback"), help="CUDA batch graph or forced direct fallback")
+    parser.add_argument("--hot-q8", action="store_true", help="use Qwen35 Q8_0 resident rows")
     args = parser.parse_args()
     if args.graph and not args.cuda:
         parser.error("--graph needs --cuda")
     if args.cuda and args.pressure:
         parser.error("--pressure requires paged Metal")
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda, args.graph)
+        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda, args.graph, args.hot_q8)

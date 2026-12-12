@@ -143,9 +143,9 @@ struct Options {
     std::string basin_index = "quest", basin_quant = "int8";
     int kv_resident = 0;          ///< attention-cache cells kept resident in VRAM (--kv-resident N); 0 = all of them (default)
     bool freeze_experts = false;  ///< the experts' split held still for the whole run, as STRATA_FREEZE_EXPERTS=1
+    std::string basin_hot_quant = "fp16";   ///< Independent of the native cache and the compressed host archive.
 #if defined(STRATA_GPU_METAL)
     int64_t basin_pool_mib = 0;  ///< Static by default, -1 for automatic sizing, positive for a capped pool.
-    std::string basin_hot_quant = "fp16";   ///< Independent of the native cache and the compressed host archive.
     KvFmt kv_format = KvFmt::kAuto;   ///< Q8 for compatible Qwen35MoE geometry, otherwise fp16
 #else
     KvFmt kv_format = KvFmt::kFp16;   ///< the K and V caches' format; fp16 by default (byte-identical path)

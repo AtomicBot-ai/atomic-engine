@@ -333,9 +333,7 @@ void Qwen35::alloc_caches() {
         cfg.transfer_cap = opt_.basin_cap;
         cfg.index_mode = basinkv_parse_index_mode(opt_.basin_index);
         cfg.host_quant = basinkv_parse_host_quant(opt_.basin_quant);
-#ifdef STRATA_GPU_METAL
         cfg.hot_quant = basinkv_parse_hot_quant(opt_.basin_hot_quant);
-#endif
         basinkv_validate_config(cfg);
         const int slots = opt_.batch + 1;   // The lead reads the prompt before handing off to a slot.
 #ifdef STRATA_GPU_METAL
@@ -374,11 +372,9 @@ void Qwen35::alloc_caches() {
         kv_stage_[0].vals = (uint16_t*) dmalloc(archive_rows_ * row, "BasinKV prompt values");
         std::fprintf(stderr, "Qwen35 BasinKV: layers=%d resident=%d stage=%d\n",
                      cfg.n_layers, cfg.resident_tokens(), archive_rows_);
-#ifdef STRATA_GPU_METAL
         std::fprintf(stderr, "Qwen35 BasinKV: hot=%s hot_bytes=%zu host=%s\n",
                      basinkv_hot_quant_name(cfg.hot_quant), archive_->footprint().gpu_hot_kv_bytes,
                      basinkv_host_quant_name(cfg.host_quant));
-#endif
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -502,7 +498,12 @@ void Qwen35::assign_scratch() {
         score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);   // else alloc_caches()'s
 #endif
         if (!scratch_alias && buf_rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
-        if (buf_rows_ >= kStageRows && codes_read()) {
+        bool needs_q8_work = codes_read();
+#ifdef STRATA_ARV_CUDA
+        // The archive can have Q8 rows even with --kv fp16.
+        needs_q8_work |= archive_ && archive_->config().hot_is_q8();
+#endif
+        if (buf_rows_ >= kStageRows && needs_q8_work) {
             // the K and V blocks a q8 prompt batch dequantizes, side by side; work_halves_ halves each
             work_halves_ = kQ8WorkRows * (size_t) n_kv_ * head_dim_;
             q8w_ = fbuf((2 * work_halves_ + 1) / 2);
@@ -1153,6 +1154,30 @@ void Qwen35::attn_run(Block& B, int il, int64_t pos, int n, bool whole) {
     lin(B.wo, att_, ao_, n);
 }
 
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+void Qwen35::archive_graph_attention(BasinKvPool& pool, int layer, const float* q, int64_t pos, int capacity, float* out) {
+    // RoPE uses the logical position. Replay reads the compact position after each block rotation.
+    const auto* at = pool.d_eff_pos(layer);
+    const auto* keys = pool.hot_k(layer);
+    const auto* vals = pool.hot_v(layer);
+    const size_t sf = size_t(chunk_) * n_head_ * opt_.max_context;
+    const float scale = 1.f / std::sqrt(float(head_dim_));
+    const bool q8 = pool.config().hot_is_q8();
+    Kvq8 kq{}, vq{};
+    if (q8) {
+        const size_t stride = size_t(n_kv_) * head_dim_;
+        kq = {pool.hot_k_q8(layer), pool.hot_k_scale(layer), stride};
+        vq = {pool.hot_v_q8(layer), pool.hot_v_scale(layer), stride};
+    }
+    if (!(fdec_ && pool.effective_pos(int32_t(pos)) >= fdec_from_ &&
+          (q8 ? fdec_q8(q, kq, vq, pos, 1, at, capacity, out, head_dim_, n_head_, n_kv_, scale, score_, sf, st_)
+              : fdec_f16(q, keys, vals, pos, 1, at, capacity, out, head_dim_, n_head_, n_kv_, scale, score_, sf, st_))))
+        attend(q, keys, vals, pos, 1, score_, chunk_, out, head_dim_, n_head_, n_kv_, scale, st_,
+               0, 0, false, at, capacity, sf, kq, vq, nullptr, sf);
+    pool.submit_lookahead_graph_f32(layer, q, st_);
+}
+#endif
+
 // The attention of n tokens from position pos, from q (n_head * head_dim floats a token) into out.  Whatever rows fit
 // the ring are attended in their slots, as the caches lie.  The rows before the ring are cold: they come from the host
 // copy through the two staging buffers, a chunk at a time, and each chunk's result is merged into out by its (max,
@@ -1228,27 +1253,14 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
     if (archive_) {
         const int layer = B.archive_layer;
         if (recording_ && !direct_) {
-            // RoPE uses the logical position. Attention sees only the compact hot slab,
-            // whose last occupied slot changes at each block rotation.
-            const auto* at = archive_->d_eff_pos(layer);
-            const int capacity = std::min(room(1), archive_->resident_tokens());
-            const auto* keys = archive_->hot_k(layer);
-            const auto* vals = archive_->hot_v(layer);
-            if (!(fdec_ && archive_->effective_pos((int32_t) pos) >= fdec_from_ &&
-                  fdec_f16(q, keys, vals, pos, 1, at, capacity, out, head_dim_, n_head_, n_kv_, scale, score_,
-                           score_floats, st_)))
-                attend(q, keys, vals, pos, 1, score_, chunk_, out, head_dim_, n_head_, n_kv_, scale, st_,
-                       0, 0, false, at, capacity, score_floats, {}, {}, nullptr, score_floats);
-            archive_->submit_lookahead_graph_f32(layer, q, st_);
+            archive_graph_attention(*archive_, layer, q, pos, std::min(room(1), archive_->resident_tokens()), out);
         } else if (n == 1 || total <= archive_->resident_tokens()) {
             const int64_t end = n == 1 ? archive_->effective_pos((int32_t) pos) : pos;
             Kvq8 kq{}, vq{};
-#ifdef STRATA_GPU_METAL
             if (archive_->config().hot_is_q8()) {
                 kq = {archive_->hot_k_q8(layer), archive_->hot_k_scale(layer), kv_stride};
                 vq = {archive_->hot_v_q8(layer), archive_->hot_v_scale(layer), kv_stride};
             }
-#endif
             attn_piece(q, archive_->hot_k(layer), archive_->hot_v(layer), kq, vq, end, n, false,
                        out, nullptr, fdec_ && end >= fdec_from_);
             if (n == 1) archive_->submit_lookahead_f32(layer, q, st_);
@@ -1621,19 +1633,11 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
                 const auto* qi = q_ + i * hq;
                 auto* out = att_ + i * hq;
                 pool.append_decode_token_graph_f32(layer, k_ + i * kv, v_ + i * kv, ai, st_);
-                const auto* eff = pool.d_eff_pos(layer);
-                const auto* hk = pool.hot_k(layer);
-                const auto* hv = pool.hot_v(layer);
                 const int64_t keep = pos_;
                 pos_ = r.pos;
                 const int cap = std::min(room(1), pool.resident_tokens());
                 pos_ = keep;
-                const size_t sf = size_t(chunk_) * n_head_ * opt_.max_context;
-                if (!(fdec_ && pool.effective_pos(int32_t(r.pos)) >= fdec_from_ &&
-                      fdec_f16(qi, hk, hv, r.pos, 1, eff, cap, out, head_dim_, n_head_, n_kv_, scale, score_, sf, st_)))
-                    attend(qi, hk, hv, r.pos, 1, score_, chunk_, out, head_dim_, n_head_, n_kv_, scale, st_,
-                           0, 0, false, eff, cap, sf, {}, {}, nullptr, sf);
-                pool.submit_lookahead_graph_f32(layer, qi, st_);
+                archive_graph_attention(pool, layer, qi, r.pos, cap, out);
                 pool.join_bg_in_capture(st_);
                 continue;
             }
@@ -1642,12 +1646,10 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
             // The input position is absolute for RoPE. The attention position is local to this slot.
             const int end = pool.effective_pos(int32_t(r.pos));
             Kvq8 keys{}, vals{};
-#ifdef STRATA_GPU_METAL
             if (pool.config().hot_is_q8()) {
                 keys = {pool.hot_k_q8(layer), pool.hot_k_scale(layer), kv};
                 vals = {pool.hot_v_q8(layer), pool.hot_v_scale(layer), kv};
             }
-#endif
             attn_piece(q_ + i * hq, pool.hot_k(layer), pool.hot_v(layer), keys, vals, end, 1, false,
                        att_ + i * hq, nullptr, fdec_ && end >= fdec_from_);
             pool.submit_lookahead_f32(layer, q_ + i * hq, st_);

@@ -42,6 +42,7 @@ protected:
     BasinKvPool* archive_ = nullptr;  // Follows bound() for prompt reads and resets.
     BasinKvPool* packed_session_pool() override { return archive_; }
     void copy_sequence_cache(int from, int to, int64_t pos) override;
+    void archive_graph_attention(BasinKvPool& pool, int layer, const float* q, int64_t pos, int capacity, float* out);
     int archive_rows_ = 0;
     void reset_archive() override { if (archive_) archive_->reset_all(st_); }
 #endif

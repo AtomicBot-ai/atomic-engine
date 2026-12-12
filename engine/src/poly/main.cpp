@@ -2971,6 +2971,7 @@ void usage() {
                  "                        quest/sphere serve one sequence with --no-draft and packed SAVE/RESTORE\n"
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
                  "                        qwen35moe and Inkling 2 support --serve --batch N --no-graphs without session files\n"
+                 "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe only) for resident rows\n"
                  "  --basinkv-batch-graphs  opt into CUDA graph replay for these batches instead of --no-graphs\n"
 #endif
                  "                        Qwen4 quest/sphere require --no-graphs. Inkling 2 and qwen35moe use FP16 and optional UVA graphs\n"
@@ -3270,6 +3271,8 @@ int main(int argc, char** argv) {
             }
             if (o.basin_pool_mib) basin_options = true;
         }
+#endif
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
         else if (a == "--basinkv-hot-quant") { basin_options = true; o.basin_hot_quant = val(); }
 #endif
         else if (a == "--basinkv-kv-quant") { basin_options = true; o.basin_quant = val(); }
