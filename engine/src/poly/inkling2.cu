@@ -4229,8 +4229,11 @@ void ink_qkv_rows(const InkQkv& a, const InkQkvRows& r, int rows, void* stream) 
     if (rows < 1 || rows > kInkRows || !a.at) throw std::invalid_argument("ink_qkv_rows: 1 to kInkRows tokens, positions on the card");
     QkvArgs g{a, 1.0f / std::sqrt((float) ((a.kdyn ? 2 : 1) * a.taps + 1)),   // ink_qkv()'s
               1.0f / std::sqrt((float) ((a.vdyn ? 2 : 1) * a.taps + 1))};
-    launch_pdl(a.kv8 ? ink_qkv_rows_kernel<kKvFp8> : ink_qkv_rows_kernel<kKvF16>, dim3(2 * a.n_head + 2 * a.n_kv, rows),
-               dim3(128), 0, cs(stream), g, r);
+    launch_pdl(a.kvq8   ? ink_qkv_rows_kernel<kKvQ8>
+               : a.kvq4 ? ink_qkv_rows_kernel<kKvQ4>
+               : a.kv8  ? ink_qkv_rows_kernel<kKvFp8>
+                        : ink_qkv_rows_kernel<kKvF16>,
+               dim3(2 * a.n_head + 2 * a.n_kv, rows), dim3(128), 0, cs(stream), g, r);
     launched("ink_qkv_rows");
 }
 
@@ -4442,7 +4445,10 @@ static void attend(const InkAttn& a, const InkAttnRows* rows, void* stream) {
         const bool win_full = false, score_win = false;
 #endif
         if (rows)
-            launch_pdl(a.kv8 ? ink_score_rows_kernel<kKvFp8> : ink_score_rows_kernel<kKvF16>,
+            launch_pdl(a.kvq8   ? ink_score_rows_kernel<kKvQ8>
+                       : a.kvq4 ? ink_score_rows_kernel<kKvQ4>
+                       : a.kv8  ? ink_score_rows_kernel<kKvFp8>
+                                : ink_score_rows_kernel<kKvF16>,
                        dim3(m * a.n_kv, score_blocks), dim3(kScoreWarps * 32), 0, cs(stream), a, t0, nk_max, *rows);
 #if !defined(__HIPCC__)
         else if (score_win) {
@@ -4470,8 +4476,12 @@ static void attend(const InkAttn& a, const InkAttnRows* rows, void* stream) {
         launch_pdl(ink_softmax_kernel, dim3(m * a.n_head), dim3(kAttnThreads), 0, cs(stream), a, t0, nk_max, norm);
         launched("ink_softmax");
         if (rows)
-            launch_pdl(a.kv8 ? ink_value_rows_kernel<kKvFp8> : ink_value_rows_kernel<kKvF16>, dim3(m * a.n_kv, n_parts),
-                       dim3(warps * 32), value_shared, cs(stream), a, t0, nk_max, parts, n_parts, *rows);
+            launch_pdl(a.kvq8   ? ink_value_rows_kernel<kKvQ8>
+                       : a.kvq4 ? ink_value_rows_kernel<kKvQ4>
+                       : a.kv8  ? ink_value_rows_kernel<kKvFp8>
+                                : ink_value_rows_kernel<kKvF16>,
+                       dim3(m * a.n_kv, n_parts), dim3(warps * 32), value_shared, cs(stream), a, t0, nk_max, parts,
+                       n_parts, *rows);
 #if !defined(__HIPCC__)
         else if (win_full)
             launch_pdl(a.kvq8  ? ink_value_win_kernel<kKvQ8>
