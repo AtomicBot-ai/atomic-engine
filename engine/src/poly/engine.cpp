@@ -4,6 +4,7 @@
 #if defined(STRATA_GPU_METAL)
 #include "wide_cap.hpp"
 #endif
+#include "ranked_route.hpp"
 #include "device_pick.hpp"
 #include "expert_layout.hpp"
 #include "prompt_budget.hpp"
@@ -2678,6 +2679,10 @@ void Engine::load_shape() {
     };
     need(n_layer_ > 0 && n_embd_ > 0 && n_embd_ % 32 == 0 && n_vocab_ > 0, "bad block_count or embedding_length");
     need(n_used_ >= 1 && n_used_ <= kMaxUsed && n_used_ <= n_expert_, "bad expert_used_count");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (opt_.cache_bias_from_rank < 0 || opt_.cache_bias_from_rank >= n_used_)
+        throw std::runtime_error("--cache-bias-from-rank must be below the number of experts used per token");
+#endif
 
     // a block from another file must be this model's: a pruned model's has fewer experts to choose among
     if (block_ && block_ != gg_.get()) {
@@ -2881,6 +2886,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     // route_cached(): the engine's is qwen35moe's router (softmax weights); Inkling 2 has its own
     const bool qwen4_bias = name == "qwen4exp" && !o.draft && !o.qwen4_mtp && !o.batch_mtp &&
                             !o.qwen4_probe && o.qwen4_dflash.empty() && o.draft_model.empty();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (o.cache_bias_from_rank && ((!qwen35 && !qwen4_bias) || !(o.cache_bias > 0.f)))
+        throw std::runtime_error("--cache-bias-from-rank requires positive --cache-bias and qwen35moe or Qwen4 with --no-draft");
+#endif
     if (o.cache_bias > 0.f && !qwen35 && !inkling && !qwen4_bias)
         throw std::runtime_error("--cache-bias needs qwen35moe, Inkling 2 or Qwen4 with --no-draft; this is a '" + name +
                                  "' model");
@@ -7142,6 +7151,13 @@ void Engine::pool_queue(const Layer& L, size_t e, int32_t s, bool first) {
 // qwen35moe's: the router's scores with Options::cache_bias added to the ones of the experts in VRAM choose the
 // experts; the weights are the router's own, a softmax of the scores it gave the chosen ones.
 void Engine::route_cached(const Layer& L, int il, const float* scores, int32_t token, int* ids, float* w, float* tmp) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (opt_.cache_bias_from_rank > 0) {
+        ranked_route(scores, n_expert_, n_used_, opt_.cache_bias_from_rank,
+                     [&](int e) { return L.slot[e] ? opt_.cache_bias : 0.f; }, ids, w, bias_rl_.data(), tmp);
+        return;
+    }
+#endif
     for (int e = 0; e < n_expert_; ++e) bias_rl_[(size_t) e] = scores[e] + (L.slot[(size_t) e] ? opt_.cache_bias : 0.f);
     route(il, bias_rl_.data(), token, ids, w, tmp);
     float mx = scores[ids[0]], sum = 0.f;

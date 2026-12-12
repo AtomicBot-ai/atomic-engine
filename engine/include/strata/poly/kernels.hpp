@@ -280,6 +280,11 @@ inline constexpr int kGateSoftmaxLogitAdd = 4;
 /// Throws std::invalid_argument past 512 experts.
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+/// CUDA gate 4 with the first keep choices unbiased. Sort the remaining choices by raw score.
+void route_rows_ranked(const float* logits, int n_expert, int n_used, int rows, int keep,
+                       const float* bias, int32_t* ids, float* w, void* stream);
+#endif
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);

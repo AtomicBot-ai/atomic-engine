@@ -1453,6 +1453,65 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
     w[size_t(row) * n_used + lane] = v;
 }
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+// #645. Separate from route_kernel so the default gates pay no extra registers.
+template<int PER>
+__global__ void ranked_route_kernel(const float* logits, int experts, int used, int rows, int keep,
+                                    const float* bias, int32_t* ids, float* w) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / WARP, lane = threadIdx.x % WARP;
+    if (row >= rows) return;
+    float raw[PER];
+    bool available[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        available[k] = e < experts;
+        const float x = e < experts ? logits[size_t(row) * experts + e] : -INFINITY;
+        raw[k] = isfinite(x) ? x : -INFINITY;
+    }
+    int id = experts;
+    float mine = -INFINITY;
+    for (int j = 0; j < used; ++j) {
+        int at = experts;
+        float best = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            if (!available[k]) continue;
+            const int e = lane + k * WARP;
+            const float score = raw[k] + (j < keep ? 0.f : bias[e]);
+            if (score > best || (score == best && e < at)) best = score, at = e;
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) {
+            const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+            const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+            if (b > best || (b == best && a < at)) best = b, at = a;
+        }
+        float x = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+            if (lane + k * WARP == at) x = raw[k], available[k] = false;
+        x = __shfl_sync(0xffffffff, x, at % WARP, WARP);
+        if (lane == j) id = at, mine = x;
+    }
+    // Rank the selected tail by raw logit, breaking ties by expert ID. All lanes
+    // participate in the shuffles, including the ones with no output slot.
+    int rank = keep;
+    for (int j = keep; j < used; ++j) {
+        const float x = __shfl_sync(0xffffffff, mine, j, WARP);
+        const int other = __shfl_sync(0xffffffff, id, j, WARP);
+        rank += x > mine || (x == mine && other < id);
+    }
+    const float top = __shfl_sync(0xffffffff, mine, 0, WARP);
+    const float weight = isfinite(mine) ? expf(mine - top) : 0.f;
+    const float sum = warp_sum(weight);
+    if (lane >= used) return;
+    const size_t dst = size_t(row) * used + (lane < keep ? lane : rank);
+    ids[dst] = id;
+    w[dst] = weight / fmaxf(sum, 6.103515625e-5f);
+}
+#endif
+
 __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ acc,
                                int n, int n_used) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4277,6 +4336,20 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     else if (n_expert <= 8 * WARP) launch(route_kernel<8>);
     else launch(route_kernel<ROUTE_PER>);
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+void route_rows_ranked(const float* logits, int n_expert, int n_used, int rows, int keep,
+                       const float* bias, int32_t* ids, float* w, void* stream) {
+    if (rows <= 0) return;
+    if (n_expert > ROUTE_PER * WARP || n_used > WARP || n_used > n_expert || keep <= 0 || keep >= n_used || !bias)
+        throw std::invalid_argument("route_rows_ranked: invalid routing shape, rank or bias");
+    const auto launch = [&](auto kernel) {
+        kernel<<<grid(rows * WARP, 256), 256, 0, cs(stream)>>>(logits, n_expert, n_used, rows, keep, bias, ids, w);
+    };
+    if (n_expert <= 8 * WARP) launch(ranked_route_kernel<8>);
+    else launch(ranked_route_kernel<ROUTE_PER>);
+}
+#endif
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
     moe_sum_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n, n_used);

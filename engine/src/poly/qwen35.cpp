@@ -1610,6 +1610,13 @@ void Qwen35::slots_moved() {
 bool Qwen35::route_card(int il, int n, int32_t* ids, float* w) {
     if (block_pass_ && coreset_ > 0.f) coreset_mask(rl_, n_expert_, n_used_, n, coreset_, st_);   // route_block()'s
     if (opt_.cache_bias > 0.f && cache_b_ && !all_cached() && n < kStageRows && !block_pass_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (opt_.cache_bias_from_rank) {
+            route_rows_ranked(rl_, n_expert_, n_used_, n, opt_.cache_bias_from_rank,
+                              cache_b_ + (size_t) il * n_expert_, ids, w, st_);
+            return true;
+        }
+#endif
         route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, cache_b_ + (size_t) il * n_expert_, nullptr,
                    true, 0.f, ids, w, st_);
         return true;

@@ -3031,6 +3031,9 @@ void usage() {
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                 "  --cache-bias-from-rank K  CUDA Qwen: keep the first K choices unbiased (default 0)\n"
+#endif
                  "environment: STRATA_ROUTE_TAIL_SKIP=N  in place of --tail-skip (0 turns it off)\n"
                  "environment: STRATA_FREEZE_EXPERTS=1  hold the split of the routed experts between the card\n"
                  "                         and the CPU still, so the same request gives the same greedy answer\n"
@@ -3270,6 +3273,18 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-int8") o.prompt_int8 = 1;
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        else if (a == "--cache-bias-from-rank") {
+            const char* value = val();
+            char* end = nullptr;
+            const long rank = std::strtol(value, &end, 10);
+            if (end == value || *end || rank < 0 || rank >= 32) {
+                std::fprintf(stderr, "--cache-bias-from-rank requires an integer in 0..31\n");
+                return 2;
+            }
+            o.cache_bias_from_rank = (int) rank;
+        }
+#endif
         else if (a == "--cache-bias") o.cache_bias = (float) std::atof(val());
         else if (a == "--layer-split") o.layer_split = val();
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
@@ -3509,6 +3524,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: %lld MiB of RAM for the %.1f GiB of experts outside VRAM; the others "
                                  "come from the file cache when a token needs them (--ram-experts-mib, -1 for all)\n",
                          (long long) engine.ram_experts_mib(), engine.outside_gib());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (o.cache_bias_from_rank)
+            std::fprintf(stderr, "strata-poly: cache bias starts at rank %d (zero-based)\n", o.cache_bias_from_rank);
+#endif
         if (o.cache_bias > 0)
             std::fprintf(stderr, "strata-poly: cache bias %.2f: a token that comes a few at a time routes with %.2f "
                                  "added to the score of each expert in VRAM; the weights stay the router's own\n",
@@ -3600,6 +3619,9 @@ int main(int argc, char** argv) {
             key.str("prefix", "atomic-v1");
             key.i64("ctx", engine.max_context());
             key.f64("cache_bias", o.cache_bias);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+            if (o.cache_bias_from_rank) key.i64("cache_bias_from_rank", o.cache_bias_from_rank);
+#endif
             key.f64("skip_weight", o.skip_weight);
             key.i64("tail_skip", o.tail_skip);
             key.i64("basin_cap", o.basin_cap);

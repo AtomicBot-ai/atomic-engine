@@ -6,6 +6,7 @@
 //
 // usage: poly_route_test   (exit 0: every pick the same and every weight close)
 #include "strata/poly/kernels.hpp"
+#include "ranked_route.hpp"
 
 #include <cuda_runtime.h>
 
@@ -64,7 +65,7 @@ void host_route(const float* lg, int n_expert, int n_used, int gate, float in_sc
 }
 
 int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bool with_escale, bool norm,
-          float w_scale, std::mt19937& rng) {
+          float w_scale, std::mt19937& rng, int keep = 0) {
     const int rows = 4096;
     std::normal_distribution<float> nd(0.f, 2.f);
     std::vector<float> lg((size_t) rows * n_expert), bias(n_expert), escale(n_expert);
@@ -85,6 +86,11 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
     cudaMemcpy(d_lg, lg.data(), lg.size() * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_bias, bias.data(), n_expert * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_escale, escale.data(), n_expert * sizeof(float), cudaMemcpyHostToDevice);
+#if !defined(STRATA_USE_HIP)
+    if (keep)
+        route_rows_ranked(d_lg, n_expert, n_used, rows, keep, d_bias, d_ids, d_w, nullptr);
+    else
+#endif
     route_rows(d_lg, n_expert, n_used, rows, gate, in_scale, with_bias ? d_bias : nullptr,
                with_escale ? d_escale : nullptr, norm, w_scale, d_ids, d_w, nullptr);
     std::vector<int32_t> ids((size_t) rows * n_used);
@@ -98,15 +104,31 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
     int bad_ids = 0, ties = 0;
     double worst = 0.0;
     std::vector<int> hi(n_used);
-    std::vector<float> hw(n_used), by;
+    std::vector<float> hw(n_used), by, pick(n_expert), chosen(n_expert);
+    std::vector<int> order(n_expert);
     for (int t = 0; t < rows; ++t) {
-        host_route(lg.data() + (size_t) t * n_expert, n_expert, n_used, gate, in_scale,
+        if (keep) {
+            const float* raw = lg.data() + (size_t) t * n_expert;
+            ranked_route(raw, n_expert, n_used, keep, [&](int e) { return bias[e]; },
+                         hi.data(), hw.data(), pick.data(), chosen.data());
+            // Independent index-sort oracle for protected choices, tail set and final order.
+            for (int e = 0; e < n_expert; ++e) order[e] = e;
+            auto plain = [&](int a, int b) { return raw[a] != raw[b] ? raw[a] > raw[b] : a < b; };
+            std::partial_sort(order.begin(), order.begin() + keep, order.end(), plain);
+            std::partial_sort(order.begin() + keep, order.begin() + n_used, order.end(), [&](int a, int b) {
+                const float x = raw[a] + bias[a], y = raw[b] + bias[b];
+                return x != y ? x > y : a < b;
+            });
+            std::sort(order.begin() + keep, order.begin() + n_used, plain);
+            if (!std::equal(hi.begin(), hi.end(), order.begin())) ++bad_ids;
+        } else host_route(lg.data() + (size_t) t * n_expert, n_expert, n_used, gate, in_scale,
                    with_bias ? bias.data() : nullptr, with_escale ? escale.data() : nullptr, norm, w_scale, hi.data(),
                    hw.data(), by);
         for (int k = 0; k < n_used; ++k) {
             const size_t i = (size_t) t * n_used + k;
             if (ids[i] < 0 || ids[i] >= n_expert || !std::isfinite(w[i])) { ++bad_ids; break; }
             if (ids[i] != hi[k]) {
+                if (keep) { ++bad_ids; break; }
                 const double a = by[(size_t) hi[k]], b = by[(size_t) ids[i]];
                 if (std::abs(a - b) <= 4e-7 * std::max(std::abs(a), std::abs(b))) ++ties;
                 else ++bad_ids;
@@ -121,7 +143,7 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
     return ok ? 0 : 1;
 }
 
-int check_nonfinite(int gate) {
+int check_nonfinite(int gate, int keep = 0) {
     constexpr int experts = 37, used = 4, rows = 2;
     const float nan = std::numeric_limits<float>::quiet_NaN();
     std::vector<float> logits(rows * experts, -INFINITY), scales(experts, 1.0f);
@@ -140,6 +162,11 @@ int check_nonfinite(int gate) {
                   cudaMemcpy(d_logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
                   cudaMemcpy(d_scales, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
     if (copied) {
+#if !defined(STRATA_USE_HIP)
+        if (keep)
+            route_rows_ranked(d_logits, experts, used, rows, keep, d_scales, d_ids, d_weights, nullptr);
+        else
+#endif
         route_rows(d_logits, experts, used, rows, gate, 1.0f, nullptr, d_scales, gate == 4, 0.0f,
                    d_ids, d_weights, nullptr);
         copied = cudaMemcpy(ids, d_ids, sizeof ids, cudaMemcpyDeviceToHost) == cudaSuccess &&
@@ -171,6 +198,15 @@ int check_nonfinite(int gate) {
 int main(int argc, char** argv) {
     std::mt19937 rng(1234);
     int bad = 0;
+#if !defined(STRATA_USE_HIP)
+    if (argc == 1 || (argc == 2 && std::strcmp(argv[1], "--rank-bias") == 0)) {
+        auto ranks = rng;
+        bad += check(4, 256, 8, 1.f, true, false, true, 0.f, ranks, 2);
+        bad += check(4, 384, 8, 1.f, true, false, true, 0.f, ranks, 7);
+        bad += check_nonfinite(4, 1);
+        if (argc == 2) return cudaGetLastError() != cudaSuccess ? 2 : (bad ? 1 : 0);
+    }
+#endif
     if (argc == 1 || (argc == 2 && std::strcmp(argv[1], "--cache-bias") == 0)) {
         auto bias_rng = rng;
         bad += check(4, 256, 8, 1.f, true, false, true, 0.f, bias_rng);

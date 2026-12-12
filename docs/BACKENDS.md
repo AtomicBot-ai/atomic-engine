@@ -1974,6 +1974,13 @@ cache the Qwen GPU router now uses the same selection rule as the CPU router. Pr
 batches and a full cache keep their usual GPU path. With `--tail-skip`, the places
 it counts are in the biased order.
 
+On CUDA, `--cache-bias-from-rank 2` keeps the two highest-scoring experts
+and applies `--cache-bias` only when picking the others. The engine then
+orders those remaining experts by their original scores before applying
+`--tail-skip`. Use a positive bias with Qwen35MoE or Qwen4 with `--no-draft`.
+The rank must be smaller than the number of experts used per token.
+Zero keeps the original bias behavior. Answers can still change.
+
 The idea and these numbers are from issue 81, measured on the author's TensorRT Edge-LLM fork (RTX 4060 laptop,
 Qwen3.6-35B-A3B, own INT4 GPTQ weights, a simulated LRU cache for the misses): F = 0.5 gave about 65% fewer cache
 misses for +0.09% held-out perplexity, and F = 1 about 85% fewer for +1.5%. On this engine a miss costs CPU time and
