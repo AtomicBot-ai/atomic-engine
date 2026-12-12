@@ -2917,7 +2917,8 @@ void usage() {
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
 #ifdef STRATA_GPU_METAL
-                 "  --basinkv-index quest|sphere  qwen35moe --tokens only, --no-graphs --no-draft --kv fp16\n"
+                 "  --basinkv-index quest|sphere  qwen35moe or Inkling 2, --tokens --no-graphs --no-draft --kv fp16\n"
+                 "                         Inkling 2 prompts must fit --basinkv-resident\n"
                  "  --basinkv-resident N   hot rows (2048), --basinkv-cap N cold blocks per head (8)\n"
 #else
                  "  --basinkv / --no-basinkv  INT8 QSA by default for compatible CUDA Qwen4 text requests\n"

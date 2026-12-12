@@ -1943,7 +1943,7 @@ void Inkling2::alloc_caches() {
     keep_ = std::min(window_, ring_);
     const size_t row = kv_row();
     float* st = state_;
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     int basin_layers = 0, max_extent = 0;
 #endif
     for (Slot& s : slots_) {
@@ -1953,7 +1953,7 @@ void Inkling2::alloc_caches() {
         if (blocks_[(size_t) s.il].swa) {
             s.keys = (uint16_t*) seq_alloc((size_t) ring_ * row, "the attention cache");
             s.vals = (uint16_t*) seq_alloc((size_t) ring_ * row, "the attention cache");
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
         } else if (opt_.basinkv) {
             // Leave both destinations null. The pool consumes the clipped float rows directly.
             s.basin_layer = basin_layers++;
@@ -1964,7 +1964,7 @@ void Inkling2::alloc_caches() {
             s.vals = (uint16_t*) kv_alloc(row, 1);
         }
     }
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (opt_.basinkv) {
         if (!basin_layers) throw std::invalid_argument("Inkling 2 BasinKV needs full attention layers");
         BasinKvConfig cfg;
@@ -1998,6 +1998,7 @@ void Inkling2::alloc_caches() {
         require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
         basin_ = std::make_unique<BasinKvPool>();
         basin_->init(cfg);
+#ifdef STRATA_ARV_CUDA
         // Share a fixed pair of buffers across layers and prompt batches. Preserve the recent
         // blocks above so learned relative positions remain exact during sparse decode.
         const auto align64 = [](int64_t n) { return (n + 63) & ~int64_t(63); };
@@ -2008,6 +2009,9 @@ void Inkling2::alloc_caches() {
         basin_ml_ = (float*) dmalloc((size_t) 2 * rows_ * n_head_ * sizeof(float), "BasinKV softmax");
         std::fprintf(stderr, "Inkling 2 BasinKV: layers=%d resident=%d stage=%d\n",
                      basin_layers, cfg.resident_tokens(), basin_stage_rows_);
+#else
+        std::fprintf(stderr, "Inkling 2 BasinKV: layers=%d resident=%d\n", basin_layers, cfg.resident_tokens());
+#endif
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
@@ -3052,7 +3056,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
     // which a chunk of fewer than kStageRows also brings here (a short turn, the end of a long prompt)
     a.int8_dot = int8_dot_ && (n == 1 || windowed_);
     bool att_q8 = false;
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     const int layer = S.basin_layer;
     if (layer >= 0) {
         if (per_row || (at && n != 1)) throw std::logic_error("Inkling 2 BasinKV records one token at a time");
@@ -3069,6 +3073,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         }
     }
     if (layer >= 0 && n > 1 && pos_ + n > basin_->resident_tokens()) {
+#ifdef STRATA_ARV_CUDA
         // A prompt can span both the host archive and the resident tail.
         const int64_t total_kv = pos_ + n;
         for (int64_t r0 = 0; r0 < total_kv; r0 += basin_stage_rows_) {
@@ -3086,6 +3091,9 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         }
         const int prime = std::min(64, basin_->config().sparse_blocks);
         if (prime) basin_->submit_lookahead_f32(layer, q_ + (size_t) (n - 1) * hq, st_, prime);
+#else
+        throw std::invalid_argument("Inkling 2 Metal BasinKV needs the prompt to fit --basinkv-resident");
+#endif
     } else
 #endif
     if (rows_launch) {   // step()'s rows: each over its own sequence's caches, at its position, as it is alone
@@ -3163,7 +3171,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         }
         ink_attend(a, st_);
     }
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (layer >= 0 && n == 1) {
         if (at && !direct_) basin_->submit_lookahead_graph_f32(layer, q_, st_);
         else basin_->submit_lookahead_f32(layer, q_, st_);
@@ -3788,7 +3796,7 @@ void Inkling2::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
 }
 
 void Inkling2::load_extra(const uint8_t* src, int64_t pos) {
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (basin_ && opt_.graphs) basin_->sync_host_state(st_);
     if (basin_ && pos < basin_->seq_len(0)) basin_->truncate_all((int32_t) pos, st_);
 #endif

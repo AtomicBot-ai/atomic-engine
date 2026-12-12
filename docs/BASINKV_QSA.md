@@ -45,18 +45,23 @@ prompt checkpoints and conversation parking in this mode. Prefix pins,
 batching, QSA, Horizon and adaptive VRAM lending are unavailable here.
 The Qwen4 settings below apply to Qwen4 only.
 
-### Opt-in Metal archive for Qwen3.5 MoE
+### Opt-in Metal archive for Qwen3.5 MoE and Inkling 2
 
-For a single text prompt, use a `qwen35moe` model with `--tokens` and add
+For one text prompt, use `qwen35moe`, `inkling2` or `inkling2_loop` with
+`--tokens` and add
 
 ```text
 --basinkv-index quest --basinkv-kv-quant int8 --kv fp16 --no-graphs --no-draft
 ```
 
-You can also use `sphere` or `wht_int4`. Look for `Qwen35 BasinKV` in the
-startup log. Prompts that exceed the resident window use the archive in
-chunks. The worker combines the attention weights across chunks. This mode
-does not support `--serve`, packed sessions, QSA or batching.
+You can also use `sphere` or `wht_int4`. Look for `Qwen35 BasinKV` or
+`Inkling 2 BasinKV` in the startup log. This mode does not support `--serve`,
+packed sessions, QSA or batching.
+
+* Qwen3.5 reads longer prompts in chunks and combines the attention weights.
+* Inkling 2 needs the prompt to fit `--basinkv-resident`. Generation can
+  continue beyond that window. Increase the window in multiples of 256
+  or use native KV for a longer prompt.
 
 ### Server memory guard
 
