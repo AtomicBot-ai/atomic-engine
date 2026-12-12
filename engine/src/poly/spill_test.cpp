@@ -312,9 +312,45 @@ void test_spill_no_spill_env() {
           "STRATA_NO_SPILL=1 returns identical heap data");
 }
 
+#if defined(__linux__) && defined(O_TMPFILE)
+// Point at an actual filesystem. This isolates the native open and fallback
+// from heap pinning and the background conversation writer.
+static void check_linux_open(const char* root) {
+    using namespace strata::poly::detail;
+    std::string dir = std::string(root) + "/poly-spill-XXXXXX";
+    check(mkdtemp(dir.data()) != nullptr, "create native probe directory");
+    static int open_error;
+    const int fd = open_spill_file_with_fallback(dir.c_str(), [](const char* path) {
+        const int file = open(path, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+        open_error = file < 0 ? errno : 0;
+        return file;
+    }, open_unlinked_spill_file);
+    check(fd >= 0, "native open or fallback");
+    check(open_error == 0 || otmpfile_unsupported_errno(open_error), "only unsupported errors fall back");
+    const int flags = fcntl(fd, F_GETFD);
+    check(flags >= 0 && (flags & FD_CLOEXEC), "close on exec");
+    check(count_dir_entries(dir) == 0, "no visible file while open");
+    std::vector<uint8_t> data(4096), back(data.size());
+    fill_pattern(data.data(), data.size(), 0x4a);
+    check(pwrite_all(fd, data.data(), data.size()), "write anonymous file");
+    check(pread_all(fd, back.data(), back.size()) && back == data, "read anonymous file");
+    check(close(fd) == 0, "close anonymous file");
+    check(rmdir(dir.c_str()) == 0, "remove empty probe directory");
+    std::printf("spill %s errno=%d, %d checks passed\n",
+                open_error ? "unlinked fallback" : "O_TMPFILE", open_error, checks);
+}
+#endif
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(__linux__) && defined(O_TMPFILE)
+    if (argc == 3 && std::strcmp(argv[1], "--linux-file") == 0) {
+        check_linux_open(argv[2]);
+        return 0;
+    }
+#endif
+    if (argc != 1) return 2;
 #ifndef _WIN32
     ScopedTempDir temp_dir;
     test_make_spill_template();
