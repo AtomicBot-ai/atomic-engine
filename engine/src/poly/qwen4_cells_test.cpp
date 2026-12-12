@@ -210,9 +210,9 @@ static void check_prefill_g8() {
 
 // Compare raw FP32 scores before top-k, including the untouched suffix.
 // Repeated summaries create ties across warp and block boundaries.
-static void check_grouped_scores() {
+static void check_grouped_scores(bool tiled = false) {
     using namespace strata::poly;
-    constexpr int nmax = 1024, stride = 1027, cap = 2052;
+    const int nmax = tiled ? 65 : 1024, stride = tiled ? 8209 : 1027, cap = 2052;
     float *q, *index, *scores[2];
     int *ids[2], *steps[2];
     check(cudaMallocManaged(&q, nmax * 512 * sizeof(float)));
@@ -227,14 +227,25 @@ static void check_grouped_scores() {
     for (int i = 0; i < nmax * 512; ++i) q[i] = sample(rng);
     for (int i = 0; i < (stride + 4) * 128; ++i)
         index[i] = i < 41 * 128 ? sample(rng) : index[i - 37 * 128];
-    for (int n : {17, 31, 65, 1024}) {
-        const int pos = 3071 + n % 4;
+    struct Shape { int pos, n; };
+    const Shape grouped[] = {{3072, 17}, {3074, 31}, {3072, 65}, {3071, 1024}};
+    // Cross the dense cutoff, the last full 32K pool, and both tile tails.
+    const Shape boundary[] = {{2047, 17}, {32736, 32}, {32767, 33}, {32768, 65}};
+    for (int j = 0; j < 4; ++j) {
+        const auto [pos, n] = tiled ? boundary[j] : grouped[j];
+        if (tiled && j == 3) check(cudaMemset(q, 0, n * 512 * sizeof(float)));  // all scores tie
         const int pools = (pos + n + 3) / 4;
         for (auto s : scores) check(cudaMemset(s, 0xff, n * pools * sizeof(float)));
-        q4_index_score(nullptr, q, index, scores[0], pos, n, pools);
-        q4_index_score_grouped(nullptr, q, index, scores[1], pos, n, pools);
-        for (int i = 0; i < 2; ++i)
-            q4_cells(nullptr, scores[i], pools, nullptr, pos, n, ids[i], steps[i], true);
+        if (tiled) {
+            q4_index_score_grouped(nullptr, q, index, scores[0], pos, n, pools);
+            q4_index_score_tiled(nullptr, q, index, scores[1], pos, n, pools);
+            q4_cells_tiled(nullptr, scores[1], pools, pos, n, ids[1], steps[1]);
+        } else {
+            q4_index_score(nullptr, q, index, scores[0], pos, n, pools);
+            q4_index_score_grouped(nullptr, q, index, scores[1], pos, n, pools);
+            q4_cells(nullptr, scores[1], pools, nullptr, pos, n, ids[1], steps[1], true);
+        }
+        q4_cells(nullptr, scores[0], pools, nullptr, pos, n, ids[0], steps[0], true);
         check(cudaDeviceSynchronize());
         if (std::memcmp(scores[0], scores[1], n * pools * sizeof(float)) ||
             std::memcmp(steps[0], steps[1], n * 4 * sizeof(int)))
@@ -250,7 +261,8 @@ static void check_grouped_scores() {
         check(cudaFree(ids[i]));
         check(cudaFree(steps[i]));
     }
-    std::puts("Grouped QSA scores, metadata and selected rows match bytewise");
+    std::puts(tiled ? "Tiled QSA at 32K: scores, metadata and selected rows match bytewise"
+                    : "Grouped QSA scores, metadata and selected rows match bytewise");
 }
 
 static void check_wide_retry() {
@@ -394,6 +406,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-rollback") {
         check_wide_retry();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-tiled") {
+        check_grouped_scores(true);
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-grouped-scores") {

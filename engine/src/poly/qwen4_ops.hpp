@@ -168,6 +168,9 @@ void q4_live_score(void* stream, float* query, float* index, float* scores,
                    const long long* live, int n, int pools);
 void q4_index_append(void* stream, const float* raw, const float* norm, float* index,
                      int pos, int n, float theta, float eps);
+void q4_index_score_tiled(void* stream, const float* query, const float* index, float* scores,
+                          int pos, int n, int pools);
+void q4_cells_tiled(void* stream, const float* scores, int stride, int pos, int n, int* ids, int* steps);
 void q4_index_score_grouped(void* stream, const float* query, const float* index, float* scores,
                             int pos, int n, int pools);
 void q4_index_score(void* stream, float* query, float* index, float* scores, int pos, int n, int pools);

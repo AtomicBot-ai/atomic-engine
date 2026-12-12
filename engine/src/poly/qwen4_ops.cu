@@ -478,7 +478,7 @@ void q4_pages(void* stream, int* pages, int n) {
 // Keep 512 groups, breaking ties chronologically. Native attention always
 // includes the current group. Basin QSA ranks it once the fourth key arrives.
 // Strata's attention consumes ascending cell IDs and the live count per row.
-template <int Threads>
+template <int Threads, bool Coalesced = false>
 static __device__ void select_groups(const float* scores, int last, int* ids, int* steps, bool complete) {
     using Scan = cub::BlockScan<int, Threads>;
     __shared__ typename Scan::TempStorage temp;
@@ -523,6 +523,46 @@ static __device__ void select_groups(const float* scores, int last, int* ids, in
         __syncthreads();
         if (done) break;
     }
+    if constexpr (Coalesced) {
+        // #563. Keep Atomic's radix cutoff and tie budget. Consecutive
+        // lanes scan consecutive groups and emit in chronological order.
+        static_assert(Threads == 256);
+        __shared__ int s_wg[8], s_we[8];
+        const int lane = i & 31, warp = i >> 5;
+        const unsigned lt = (1u << lane) - 1u;
+        int eq_seen = 0, written = 0;
+        for (int base = 0; base < count; base += 256) {
+            const int b = base + i;
+            const uint32_t k = b < count ? __float_as_uint(scores[b]) : 0u;
+            const bool g = b < count && k > prefix;
+            const bool e = b < count && k == prefix;
+            const unsigned me = __ballot_sync(0xffffffffu, e);
+            if (lane == 0) s_we[warp] = __popc(me);
+            __syncthreads();
+            int e_before = eq_seen, e_round = 0;
+            for (int w = 0; w < 8; ++w) {
+                e_before += w < warp ? s_we[w] : 0;
+                e_round += s_we[w];
+            }
+            const bool sel = g || (e && e_before + __popc(me & lt) < need);
+            const unsigned ms = __ballot_sync(0xffffffffu, sel);
+            if (lane == 0) s_wg[warp] = __popc(ms);
+            __syncthreads();
+            int s_before = written, s_round = 0;
+            for (int w = 0; w < 8; ++w) {
+                s_before += w < warp ? s_wg[w] : 0;
+                s_round += s_wg[w];
+            }
+            if (sel) {
+                const int j = s_before + __popc(ms & lt);
+                reinterpret_cast<int4*>(ids)[j] = make_int4(4*b, 4*b+1, 4*b+2, 4*b+3);
+            }
+            eq_seen += e_round;
+            written += s_round;
+            __syncthreads();   // s_we / s_wg are rewritten next round
+        }
+        return;
+    }
     int lo = int((long long)count * i / Threads), hi = int((long long)count * (i + 1) / Threads);
     int equal = 0, greater = 0, before, offset;
     for (int j = lo; j < hi; ++j) {
@@ -549,6 +589,15 @@ static __global__ void compact_cells(const float* scores, int stride, const long
     const int row = blockIdx.x;
     select_groups<Threads>(scores + size_t(row) * stride, (live ? int(*live) : pos) + row,
                            ids + row * 2052, steps + row * 4, complete);
+}
+
+static __global__ void prefill_cells_tiled(const float* scores, int stride, int pos, int* ids, int* steps) {
+    const int row = blockIdx.x;
+    select_groups<256, true>(scores + size_t(row) * stride, pos + row, ids + row * 2052, steps + row * 4, true);
+}
+
+void q4_cells_tiled(void* stream, const float* scores, int stride, int pos, int n, int* ids, int* steps) {
+    prefill_cells_tiled<<<n, 256, 0, static_cast<cudaStream_t>(stream)>>>(scores, stride, pos, ids, steps);
 }
 
 static __global__ void restore_parent(float* past, const float* snap, size_t stride, int count,
@@ -680,6 +729,99 @@ void q4_index_append(void* stream, const float* raw, const float* norm, float* i
     const int tail = (pos + n) % 4, keep = tail < n ? tail : n;
     if (keep) cudaMemcpyAsync(index + (tail - keep) * 128, raw + (n - keep) * 128,
                               keep * 128 * sizeof(float), cudaMemcpyDeviceToDevice, st);
+}
+
+// Adapted from PolyStrata #563 (0e9f8b600928). A 32-query by 64-group
+// tile reuses both inputs. Bit-reversed lanes and the binary carry tree
+// reproduce the 16, 8, 4, 2, 1 reduction in score_tile. Horizon consumes
+// unscaled scores and leaves invisible groups untouched.
+constexpr int kScT = 32, kScB = 64;
+__device__ __forceinline__ int sc_swz(int r, int l) { return ((l ^ r) & 31) * 4; }   // a row's quad l in shared memory
+
+__global__ void __launch_bounds__(256)
+score_tiled(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
+            float* __restrict__ score, int score_stride, int rows, int pos) {
+    __shared__ __align__(16) float sk[kScB][128];
+    __shared__ __align__(16) float sq[kScT][128];
+    const int tid = threadIdx.x;
+    const int tx = tid & 15, ty = tid >> 4;
+    const int b0 = blockIdx.x * kScB, t0 = blockIdx.y * kScT;
+    constexpr int idx_heads = 4, idx_block = 4;
+    // the pooled blocks this CTA can see: none past the last row's
+    const long long nv_last = (pos + min(t0 + kScT, rows)) / idx_block;
+    for (int i = tid; i < kScB * 32; i += 256) {
+        const int r = i >> 5, l = i & 31;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (b0 + r < score_stride && b0 + r < nv_last)
+            v = *reinterpret_cast<const float4*>(idx_pool + (size_t) (b0 + r) * 128 + l * 4);
+        *reinterpret_cast<float4*>(&sk[r][sc_swz(r, l)]) = v;
+    }
+    float total[2][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) total[a][c] = 0.0f;
+
+    for (int h = 0; h < idx_heads; ++h) {
+        __syncthreads();
+        for (int i = tid; i < kScT * 32; i += 256) {
+            const int r = i >> 5, l = i & 31;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t0 + r < rows)
+                v = *reinterpret_cast<const float4*>(idx_q + ((size_t) (t0 + r) * idx_heads + h) * 128 + l * 4);
+            *reinterpret_cast<float4*>(&sq[r][sc_swz(r, l)]) = v;
+        }
+        __syncthreads();
+        float st[2][4][5];   // a binary counter's partial sums, by level
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int l = ((j & 1) << 4) | ((j & 2) << 2) | (j & 4) | ((j & 8) >> 2) | ((j & 16) >> 4);
+            float4 qv[2], kv[4];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                const int r = ty + 16 * a;
+                qv[a] = *reinterpret_cast<const float4*>(&sq[r][sc_swz(r, l)]);
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int r = tx + 16 * c;
+                kv[c] = *reinterpret_cast<const float4*>(&sk[r][sc_swz(r, l)]);
+            }
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float4 k4 = kv[c], q4 = qv[a];
+                    float v = fmaf(q4.x, k4.x, 0.f);
+                    v = fmaf(q4.y, k4.y, v);
+                    v = fmaf(q4.z, k4.z, v);
+                    v = fmaf(q4.w, k4.w, v);
+                    int lvl = 0;
+#pragma unroll
+                    for (; lvl < 5 && ((j >> lvl) & 1); ++lvl) v = st[a][c][lvl] + v;
+                    if (lvl < 5) st[a][c][lvl] = v;
+                    else total[a][c] += (v > 0.0f ? v : 0.0f);
+                }
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        const int t = t0 + ty + 16 * a;
+        if (t >= rows) continue;
+        const long long nv = (pos + t + 1) / idx_block;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int b = b0 + tx + 16 * c;
+            if (b < score_stride && b < nv) score[(size_t) t * score_stride + b] = total[a][c];
+        }
+    }
+}
+
+void q4_index_score_tiled(void* stream, const float* query, const float* index, float* scores,
+                          int pos, int n, int pools) {
+    const dim3 grid((pools + kScB - 1) / kScB, (n + kScT - 1) / kScT);
+    score_tiled<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        query, index + 4 * 128, scores, pools, n, pos);
 }
 
 // As in PolyStrata c297bf19c, each lane reads four adjacent FP32 components.

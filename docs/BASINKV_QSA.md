@@ -364,6 +364,23 @@ graph positions keep the original path. The Qwen4 cells test option
 `--qsa-grouped-scores` compares scores, untouched slots, metadata and
 selected IDs byte for byte, including tied scores and partial tiles.
 
+### Tiled QSA scores on CUDA
+
+Set `STRATA_QSA_TILED=1` to try the tiled scorer and selector from
+PolyStrata #563 with Qwen4 BasinKV QSA. It takes precedence over
+`STRATA_BASINKV_GROUPED_SCORES` during selective prefill of more than
+16 queries. Leave it unset for the usual grouped scorer. Decode, graph
+replay and deferred compression keep their usual paths.
+
+A block scores up to 32 queries against 64 summaries in shared memory.
+The selector reads consecutive groups together and keeps earlier groups
+first on ties. The four unfinished key positions in the index stay separate
+from the summaries. The option uses the existing score and ID buffers.
+
+Run `poly_qwen4_cells_test --qsa-tiled` to compare the score buffers,
+row metadata and selected IDs with the grouped path at the sparse cutoff
+and on both sides of 32K.
+
 ### Smaller i8m tiles on Ada
 
 The desktop RTX 4090 uses its measured tile sizes automatically. Set

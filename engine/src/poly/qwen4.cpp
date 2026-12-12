@@ -1980,7 +1980,9 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
         return !value || !std::strcmp(value, "1");
     };
     const bool use_g8 = selective && sparse_batch_ && n > 16 && !prompt_mma_ && enabled("STRATA_BASINKV_PREFILL_G8");
-    const bool grouped_scores = selective && n > 16 && enabled("STRATA_BASINKV_GROUPED_SCORES");
+    const char* tile = selective && n > 16 ? std::getenv("STRATA_QSA_TILED") : nullptr;
+    const bool tiled = tile && !std::strcmp(tile, "1");
+    const bool grouped_scores = !tiled && selective && n > 16 && enabled("STRATA_BASINKV_GROUPED_SCORES");
     if (archive) {
         if ((recording_ && !basin_decode_) || store_only) throw std::logic_error("BasinKV host attention cannot be captured or used as a draft layer");
         if (opt_.basin_index != "qsa") return basin_attention(il, pos, n);
@@ -2049,7 +2051,12 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                        nullptr, nullptr, 1, position ? at_ + 1 : nullptr);
 #ifdef STRATA_ARV_CUDA
         if (archive && position) q4_live_score(st_, gate_, idx.rows, selection_, position, n, pools);
-        else if (grouped_scores) {
+        else if (tiled) {
+            q4_index_score_tiled(st_, gate_, idx.rows, selection_, pos, n, pools);
+            ck(cudaGetLastError(), "QSA tiled scores");
+            if (!selective_logged_)
+                std::fprintf(stderr, "BasinKV tiled scores and selection active at pos=%d n=%d\n", pos, n);
+        } else if (grouped_scores) {
             q4_index_score_grouped(st_, gate_, idx.rows, selection_, pos, n, pools);
             ck(cudaGetLastError(), "QSA grouped scores");
             if (!selective_logged_)
@@ -2086,7 +2093,8 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                 if (selective) {
                     // Append first: a newly sealed block must use the same INT8 snapshot as full staging.
                     // Each query keeps its own causal list. Only the set of rows to restore is shared.
-                    q4_cells(st_, selection_, pools, nullptr, pos, n, prefill_ids_, prefill_steps_, complete);
+                    if (tiled) q4_cells_tiled(st_, selection_, pools, pos, n, prefill_ids_, prefill_steps_);
+                    else q4_cells(st_, selection_, pools, nullptr, pos, n, prefill_ids_, prefill_steps_, complete);
                     ck(cudaMemsetAsync(prefill_rows_, 0xff, size_t(stride) * sizeof(int), cs(st_)), "clear QSA row map");
                     q4_mark_selected(st_, prefill_ids_, prefill_steps_, n, prefill_rows_);
                     ck(cudaGetLastError(), "mark QSA rows");
