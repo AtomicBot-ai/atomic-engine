@@ -1728,14 +1728,22 @@ int serve(Session& ss) {
     }
     if (!ss.pin_dir.empty()) load_pin_dir(ss);
     engine.trim();
+    // The full cache is the startup allocation, which can still be a fraction
+    // of the model. Report actual coverage for the server's auto decode cap.
+    auto batch_cache_info = [&]() -> std::string {
+        if (slots.empty()) return {};
+        const int total = engine.total_experts();
+        const bool all = total > 0 && engine.cached_experts() >= total;
+        return " experts=" + std::to_string(total) + " all_cached=" + (all ? "1" : "0");
+    };
     const std::string host_info = engine.host_budget() ? " " + engine.host_status("ready", "loaded") : "";
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "%s\n",
+                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "%s%s\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(), host_info.c_str());
+                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(), host_info.c_str(), batch_cache_info().c_str());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
     // READY goes to the server alone: without this line the log of an engine that waits for its first request ends
@@ -2131,10 +2139,10 @@ int serve(Session& ss) {
                              engine.reserve_mib(), before, engine.cached_experts(), engine.full_experts(),
                              engine.cached_gib(), engine.full_gib(), free_mib, ms_since(t0));
                 std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d expert_cache_mib=%lld "
-                            "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%d\n",
+                            "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%d%s\n",
                             engine.reserve_mib(), engine.cached_experts(), engine.full_experts(),
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
-                            free_mib, engine.max_rows());
+                            free_mib, engine.max_rows(), batch_cache_info().c_str());
             } catch (const std::exception& e) {
                 std::printf("ERR VRAM: %s\n", e.what());
             }
