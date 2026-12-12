@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -131,6 +132,21 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[3] = {(kind ? 2ULL : 4ULL) * size_t(ni) * size_t(no),
                              4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows)};
+    static const bool fast_gemv = [] {
+        const char* v = std::getenv("STRATA_METAL_FAST_GEMV");
+        return v && std::string_view(v) == "1";
+    }();
+    if (fast_gemv && ni >= 256 && ni % 4 == 0 &&
+        !(reinterpret_cast<uintptr_t>(w) & (kind ? 7u : 15u)) && !(reinterpret_cast<uintptr_t>(x) & 15u)) {
+        static const bool announced = [] {
+            std::fprintf(stderr, "strata-poly: Metal vector GEMV active\n");
+            return true;
+        }();
+        (void) announced;
+        launch("poly_gemv_v4", a, stream, {uint32_t((uint32_t(no) + 3) / 4), uint32_t(rows), 1}, 128,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
     launch("poly_gemv", a, stream, {uint32_t(no), uint32_t(rows), 1}, ni < 128 ? 32 : sum_threads(ni),
            {a.p, 3, true, nullptr, modes, sizes});
 }

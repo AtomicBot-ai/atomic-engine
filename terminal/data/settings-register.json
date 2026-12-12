@@ -22639,6 +22639,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_FAST_GEMV",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/basic.cpp",
+     "line": 136,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:490"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use vector reads and four outputs per Metal threadgroup for eligible FP32 and BF16 GEMV.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_FUSE",
    "backends": [
     "metal"
