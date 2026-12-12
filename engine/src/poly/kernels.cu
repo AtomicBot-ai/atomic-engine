@@ -4165,9 +4165,12 @@ __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, co
                                        int n, int rows, ExpertBell* bell, uint32_t* seq) {
     __shared__ int s_n_imm, s_n_def;
     __shared__ uint32_t s_ring;
+    // Only lane zero builds the list. One copy per block avoids a
+    // kBellJobs-sized local stack frame for every thread in the launch.
+    __shared__ int e_all[kBellJobs], r_all[kBellJobs], rk_all[kBellJobs];
+    __shared__ float w_all[kBellJobs];
+    __shared__ uint8_t is_def[kBellJobs];
     if (threadIdx.x == 0) {
-        int e_all[kBellJobs], r_all[kBellJobs], rk_all[kBellJobs];
-        float w_all[kBellJobs];
         int total_m = 0;
         for (int t = 0; t < rows && total_m < kBellJobs; ++t) {
             for (int u = 0; u < n_used && total_m < kBellJobs; ++u) {
@@ -4183,7 +4186,6 @@ __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, co
             }
         }
         int n_imm = 0, n_def = 0;
-        uint8_t is_def[kBellJobs];
         for (int i = 0; i < total_m; ++i) {
             bool d = defer_from < n_used;
             for (int j = 0; j < total_m && d; ++j)

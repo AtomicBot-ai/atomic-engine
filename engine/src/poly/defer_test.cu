@@ -256,7 +256,8 @@ bool serve_legacy(DeferRig& g, int round, int* answered) {
 
 int main(int argc, char** argv) {
     const bool sentinel_only = argc == 2 && std::strcmp(argv[1], "--sentinel") == 0;
-    if (argc != 1 && !sentinel_only) return 2;
+    const bool full_slot = argc == 2 && std::strcmp(argv[1], "--bell-capacity") == 0;
+    if (argc != 1 && !sentinel_only && !full_slot) return 2;
     int devices = 0;
     const cudaError_t de = cudaGetDeviceCount(&devices);
 #if defined(STRATA_USE_HIP)
@@ -298,6 +299,46 @@ int main(int argc, char** argv) {
 
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.f, 1.f);
+
+    // Fill every job entry. The final low-priority occurrence of expert
+    // zero belongs in the immediate group because earlier rows rank it first.
+    const auto check_capacity = [&] {
+        constexpr int rows = kBellJobs / kUsed, width = 32;
+        static_assert(rows * kUsed == kBellJobs && rows * width <= 8 * kEmbd);
+        g.missing.assign(kExperts, 1);
+        g.h_ids.resize(kBellJobs);
+        g.h_w.resize(kBellJobs);
+        for (int i = 0; i < kBellJobs; ++i) {
+            g.h_ids[i] = i % kExperts;
+            g.h_w[i] = float(i + 1) / kBellJobs;
+        }
+        g.h_ids.back() = 0;
+        const auto want = expected_split(g, 0, rows, 4);
+        ck(cudaMemsetAsync(g.slots, 0, kExperts * sizeof(void*), g.st));
+        ck(cudaMemsetAsync(g.seq, 0, 4 * sizeof(uint32_t), g.st));
+        ck(cudaMemsetAsync(g.x, 0, rows * width * sizeof(float), g.st));
+        ck(cudaMemcpyAsync(g.ids, g.h_ids.data(), kBellJobs * sizeof(int32_t), cudaMemcpyHostToDevice, g.st));
+        ck(cudaMemcpyAsync(g.w, g.h_w.data(), kBellJobs * sizeof(float), cudaMemcpyHostToDevice, g.st));
+        bell_ring_defer(g.slots, g.ids, g.w, kExperts, kUsed, kUsed, 4, 0, g.x,
+                        g.hx_def[0], g.hx_def[1], width, g.bell, g.seq, g.st, rows);
+        ck(cudaStreamSynchronize(g.st));
+        const auto& slot = g.bell->dslot[1];
+        const int imm = (int) want.imm_e.size(), def = (int) want.def_e.size();
+        expect(g.bell->ring == 1 && slot.rows == rows && slot.layer == 0 &&
+               slot.n_imm == imm && slot.n_def == def && imm + def == kBellJobs,
+               "full deferred slot: ring, row count and partition sizes");
+        bool same = true;
+        for (int j = 0; j < imm; ++j)
+            same &= slot.e[j] == want.imm_e[j] && slot.row[j] == want.imm_r[j] && slot.w[j] == want.imm_w[j];
+        for (int j = 0; j < def; ++j)
+            same &= slot.e[imm+j] == want.def_e[j] && slot.row[imm+j] == want.def_r[j] && slot.w[imm+j] == want.def_w[j];
+        expect(same, "full deferred slot: expert ids, rows and weights including a cross-row promotion");
+    };
+    if (full_slot) {
+        check_capacity();
+        std::printf("%d checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
 
     // #418 / #483: bell_ring_defer ignores sentinel expert ids (kExperts and -1) without reading slots[kExperts]
     //    or enqueuing invalid jobs into either immediate or deferred shares.
@@ -694,6 +735,7 @@ int main(int argc, char** argv) {
     }
 
     check_sentinel();
+    check_capacity();
 
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess && e != cudaErrorNotReady) {
         std::printf("CUDA: %s\n", cudaGetErrorString(e));
