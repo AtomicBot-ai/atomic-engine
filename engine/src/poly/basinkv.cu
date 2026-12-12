@@ -2352,7 +2352,14 @@ __device__ __forceinline__ void quantize_token_int8_from_q8_warp(
 
 __global__ void qsa_seal_q8(const int8_t* keys, const int8_t* values, const half* ks, const half* vs,
                             int8_t* k, int8_t* v, float* sk, float* sv,
-                            int slot, int block, int valid, int H, int M, int B, int D) {
+                            int slot, int block, int valid, int H, int M, int B, int D,
+                            int pos = 0, const long long* live = nullptr, int W = 0) {
+    if (W) {
+        if (live) pos += int(*live);
+        if ((pos + 1) % B) return;
+        block = pos / B;
+        slot = min(block, W - 1);
+    }
     const int h = blockIdx.x;
     for (int t = threadIdx.x / 32; t < valid; t += blockDim.x / 32) {
         const int64_t src = ((int64_t(slot) * B + t) * H + h) * D;
@@ -2538,13 +2545,18 @@ __device__ __forceinline__ void seal_sphere_block_from_q8_warp(
     }
 }
 
-template <typename IN_T>
+template <typename IN_T, bool Decode = false>
 __global__ void copy_to_q8_rows_kernel(
     const IN_T* __restrict__ k_in, const IN_T* __restrict__ v_in,
     int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
     half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
-    int64_t in_row0, int64_t dst_row0, int32_t count, int32_t row_elems
+    int64_t in_row0, int64_t dst_row0, int32_t count, int32_t row_elems,
+    const long long* live = nullptr, int B = 0, int W = 0
 ) {
+    if constexpr (Decode) {
+        const int pos = int(dst_row0) + (live ? int(*live) : 0);
+        dst_row0 = min(pos / B, W - 1) * B + pos % B;
+    }
     const int warp_id = threadIdx.x >> 5;
     const int lane    = threadIdx.x & 31;
     const int64_t row_groups = static_cast<int64_t>(row_elems >> 5);
@@ -3121,6 +3133,7 @@ __global__ void seal_hot_slot_block_q8_kernel(
     }
 }
 
+template<bool Decode = false>
 __global__ void materialize_range_int8_q8_kernel(
     const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
     const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
@@ -3129,8 +3142,15 @@ __global__ void materialize_range_int8_q8_kernel(
     half* __restrict__ dst_k, half* __restrict__ dst_v,
     int32_t H_kv, int32_t M, int32_t B, int32_t D,
     int32_t row0, int32_t count, int32_t flushed_rows, int32_t tail_slot,
-    const int32_t* selected = nullptr, int32_t limit = 0
+    const int32_t* selected = nullptr, int32_t limit = 0,
+    const long long* live = nullptr, int slots = 0
 ) {
+    if constexpr (Decode) {
+        if (live) limit += int(*live);
+        count = selected ? 2048 + limit % 4 : limit;
+        flushed_rows = limit / B * B;
+        tail_slot = min(limit / B, slots - 1);
+    }
     const int32_t r = static_cast<int32_t>(blockIdx.x);
     const int32_t h = static_cast<int32_t>(blockIdx.y);
     if (r >= count || h >= H_kv) return;
@@ -4594,7 +4614,7 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
             }
 
             const char* cache = std::getenv("STRATA_BASINKV_REUSE");
-            if (cfg.fit_int8_scale && (!cache || !std::strcmp(cache, "1")) && W > 1) {
+            if (cfg.fit_int8_scale && !cfg.hot_is_q8() && (!cache || !std::strcmp(cache, "1")) && W > 1) {
                 bck(cudaMalloc(&st.qsa_tags, kQsaTagWords * sizeof(int)), "QSA tags");
                 bck(cudaMemset(st.qsa_tags, 0, sizeof(int)), "QSA empty cache");
             }
@@ -5228,7 +5248,6 @@ void BasinKvPool::qsa_open_row(int layer, const float* k, const float* v, int po
 
 void BasinKvPool::qsa_row(int layer, const float* k, const float* v, int pos, const long long* live,
                           const int* rows, uint16_t* keys, uint16_t* values, void* stream) {
-    if (impl_->cfg.hot_is_q8()) throw std::logic_error("BasinKV device QSA requires FP16 hot rows");
     const auto& c = impl_->cfg;
     if (!impl_->use_uva || c.host_quant != BasinHostQuant::kInt8 || (live && !rows))
         throw std::logic_error("QSA device decode requires UVA INT8 and live sparse IDs during replay");
@@ -5236,6 +5255,23 @@ void BasinKvPool::qsa_row(int layer, const float* k, const float* v, int pos, co
     a.archive_prefix_valid = false;
     auto ms = to_stream(stream);
     const int H = c.n_head_kv, M = c.max_blocks(), B = c.block_size, W = c.resident_blocks(), D = c.head_dim;
+    if (c.hot_is_q8()) {
+        // A captured graph reads its position at launch. Never reuse the
+        // FP16 group cache here: the active slab contains codes and scales.
+        if (!c.fit_int8_scale) throw std::logic_error("Q8_0 QSA requires fitted scales");
+        copy_to_q8_rows_kernel<float, true><<<(H * D + 255) / 256, 256, 0, ms>>>(
+            k, v, a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale, 0, pos, 1, H * D, live, B, W);
+        qsa_seal_q8<<<H, 256, 0, ms>>>(a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale,
+            a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv, 0, 0, B, H, M, B, D, pos, live, W);
+        if (rows || pos >= W * B)
+            materialize_range_int8_q8_kernel<true><<<dim3(rows ? 2051 : pos + 1, H), 128, 0, ms>>>(
+                a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv,
+                a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale,
+                reinterpret_cast<half*>(keys), reinterpret_cast<half*>(values), H, M, B, D,
+                0, 0, 0, 0, rows, pos + 1, live, W);
+        bck(cudaGetLastError(), "BasinKV Q8_0 QSA row");
+        return;
+    }
     // Speculation only touches rows after the sealed prompt prefix.
     // Restoring an older checkpoint invalidates the mirror in load_qsa_state.
     qsa_write<<<1, 256, 0, ms>>>(a.hot_k, a.hot_v, k, v, pos, live, H * D, B, W);

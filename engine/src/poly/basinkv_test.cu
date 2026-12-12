@@ -1050,14 +1050,21 @@ void test_qsa_q8_resume() {
         live.resume_qsa(pos, nullptr);
         expect_true(save(live, pos) == checkpoint, "QSA Q8 codes and scales round trip");
         for (int i = pos; i < pos + 3; ++i) {
-            for (auto* pool : {&ref, &live})
-                pool->append_qsa_token(0, src + i * width, src + (i + 1) * width, i, nullptr);
+            const float* k = src + i * width;
+            ref.append_qsa_token(0, k, k + width, i, nullptr);
+            if (i == pos && i < cfg.resident_tokens()) {
+                // In the dense window attention reads Q8 directly, without staging.
+                live.qsa_row(0, k, k + width, i, nullptr, nullptr, nullptr, nullptr, nullptr);
+                live.resume_qsa(i + 1, nullptr);
+            } else {
+                live.append_qsa_token(0, k, k + width, i, nullptr);
+            }
             expect_true(save(ref, i + 1) == save(live, i + 1), "QSA Q8 active tail after seal");
             expect_true(archive(ref, i + 1) == archive(live, i + 1), "QSA Q8 fitted archive after seal");
         }
     }
     check_cuda(cudaFree(src), "free QSA source");
-    std::puts("QSA Q8_0: saved codes, scales and INT8 archive matched after resuming at 31 and 2063");
+    if (!g_failures) std::puts("QSA Q8_0: saved codes, scales and INT8 archive matched after resuming at 31 and 2063");
 }
 
 // Both the compact selection and the Horizon mask write to logical offsets.
@@ -1115,12 +1122,12 @@ void test_q8_selected() {
     for (auto p : out) check_cuda(cudaFree(p), "free output");
     check_cuda(cudaFree(ids), "free map");
     check_cuda(cudaFree(src), "free input");
-    std::puts("Q8 selected rows: compact IDs and masks matched dense K/V, unselected rows untouched");
+    if (!g_failures) std::puts("Q8 selected rows: compact IDs and masks matched dense K/V, unselected rows untouched");
 }
 
 // Replay the same graph with a changing position. Reject the row that seals
 // a block, then the first row of the next block. Neither may leak into K/V.
-void test_qsa_retry(bool mirror = false) {
+void test_qsa_retry(bool mirror = false, bool q8 = false) {
     BasinKvConfig cfg;
     cfg.n_layers = 1;
     cfg.n_head_q = 16;
@@ -1128,6 +1135,7 @@ void test_qsa_retry(bool mirror = false) {
     cfg.head_dim = 256;
     cfg.max_seq_len = 4096;
     cfg.fit_int8_scale = true;
+    if (q8) cfg.hot_quant = BasinHotQuant::kQ8_0;
     BasinKvPool ref, live;
     ref.init(cfg);
     live.init(cfg);
@@ -1182,7 +1190,8 @@ void test_qsa_retry(bool mirror = false) {
         check_cuda(cudaMemcpyAsync(src, data.data() + p * width, 2 * width * sizeof(float),
                                    cudaMemcpyHostToDevice, stream), "accepted row");
         check_cuda(cudaGraphLaunch(exec, stream), "accept");
-        ref.append_decode_token_f32(0, src, src + width, int(p), stream);
+        if (q8) ref.append_qsa_token(0, src, src + width, int(p), stream);
+        else ref.append_decode_token_f32(0, src, src + width, int(p), stream);
         ref.stage_selected_f16(0, ids, count, out[2], out[3], stream);
         check_cuda(cudaStreamSynchronize(stream), "compare");
         for (int i = 0; i < 2; ++i) {
@@ -2493,11 +2502,11 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--replay-sync") return test_replay_sync();
     if (argc == 2 && std::string(argv[1]) == "--qsa-q8-resume") {
         test_qsa_q8_resume();
-        return 0;
+        return g_failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--hot-q8-selected") {
         test_q8_selected();
-        return 0;
+        return g_failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--hot-q8-short") {
         test_q8_hot_short_context_parity();
@@ -2521,6 +2530,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-mirror") {
         test_qsa_retry(true);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-q8-retry") {
+        test_qsa_retry(false, true);
         return g_failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-retry") {

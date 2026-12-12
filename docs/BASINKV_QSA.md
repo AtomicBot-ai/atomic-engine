@@ -72,11 +72,18 @@ For a single Qwen4 conversation on CUDA, use these options together.
 --basinkv-index quest --basinkv-kv-quant int8 --basinkv-resident 512 --basinkv-hot-quant q8_0 --kv fp16 --no-graphs --no-draft
 ```
 
-Sphere with `wht_int4` also supports Q8_0. For host-managed QSA, change
-`quest` to `qsa` and keep INT8. This requires CUDA access to host memory
-(UVA). Leave `STRATA_BASINKV_DEVICE` and `STRATA_BASINKV_PREFILL_PREFIX_ROWS`
-unset or set both to zero. Selective prefill can read the archive directly.
-Keep FP16 for device QSA, deferred compression, MTP and DFlash2.
+Sphere with `wht_int4` also supports Q8_0. For QSA, change `quest` to
+`qsa` and keep INT8. This requires CUDA access to host memory (UVA).
+Leave `STRATA_BASINKV_PREFILL_PREFIX_ROWS` unset or set it to zero.
+
+* For host-managed QSA keep `--no-graphs` and leave `STRATA_BASINKV_DEVICE`
+  unset or set it to zero.
+* For device-managed QSA set `STRATA_BASINKV_DEVICE=1`. You can then drop
+  `--no-graphs`. The worker reads selected groups from the archive each
+  step. It skips the FP16 group cache and prefix mirror.
+
+Keep `--no-draft` in both cases. Selective prefill can read the archive
+directly. Keep FP16 for deferred compression, MTP and DFlash2.
 
 Check `hot=q8_0` and `hot_bytes` in the startup log.
 On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS and 512 resident rows,
@@ -236,7 +243,7 @@ tokens and total rounds. The width counts include copies.
 
 ### Draft windows
 
-The CUDA worker keeps QSA on the GPU even without drafting. For the
+With FP16 resident rows the CUDA worker keeps QSA on the GPU even without drafting. For the
 eager host control set `STRATA_BASINKV_DEVICE=0` and use
 `--no-graphs --no-draft --no-horizon`. Deferred compression needs eager
 host decode. On compatible device QSA layouts the worker selects two rows
@@ -335,9 +342,9 @@ checkpoint. Without a matching checkpoint it rereads the prompt.
 
 The standard prompt and conversation cache settings control checkpoints
 and parking in RAM. A checkpoint keeps the recurrent state, the unfinished
-four-key QSA group and the live FP16 window or tail. With the default
-2048-row window, the latter reserves 40 MiB of host memory per checkpoint
-across the ten attention layers. Saved rows carry the original INT8 codes,
+four-key QSA group and the live window or tail. With the default
+2048-row window, the latter reserves 40 MiB in FP16 or 21.25 MiB in Q8_0
+per checkpoint across the ten attention layers. Saved rows carry the original INT8 codes,
 scales, completed summaries and any embedded draft history. Restoring a
 checkpoint invalidates the device mirror and selected-row tags.
 
@@ -372,7 +379,7 @@ can be rejected. Its replacement overwrites that position, including the
 four-key summary and the sealed INT8 block when it completes either one.
 The source tail stays in FP16. The normal recurrent checkpoint handles GDN.
 
-QSA retains selected groups across steps by default. Set
+With FP16 resident rows, QSA retains selected groups across steps by default. Set
 `STRATA_BASINKV_REUSE=0` to disable reuse. Once the
 resident window fills, QSA reuses its earlier FP16 slots and reserves the
 last slot for the live tail. At the standard size this fits 508 groups per

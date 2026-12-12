@@ -2978,7 +2978,7 @@ void usage() {
                  "                        quest/sphere serve one sequence with --no-draft and packed SAVE/RESTORE\n"
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
                  "                        qwen35moe and Inkling 2 support --serve --batch N --no-graphs without session files\n"
-                 "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe or single-sequence Qwen4 quest/sphere/host QSA)\n"
+                 "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe or single-sequence Qwen4 quest/sphere/QSA)\n"
                  "  --basinkv-batch-graphs  opt into CUDA graph replay for these batches instead of --no-graphs\n"
 #endif
                  "                        Qwen4 quest/sphere require --no-graphs. Inkling 2 and qwen35moe use FP16 and optional UVA graphs\n"

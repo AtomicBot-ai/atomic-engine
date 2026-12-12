@@ -201,9 +201,10 @@ void Qwen4::load_geometry() {
     }
     const char* device = std::getenv("STRATA_BASINKV_DEVICE");
     const bool q8_qsa = qsa_hot_q8();
-    if (q8_qsa && (opt_.draft || opt_.graphs || opt_.batch || opt_.qwen4_mtp || !opt_.qwen4_dflash.empty() ||
-                   opt_.qwen4_probe || (device && !std::strcmp(device, "1"))))
-        throw std::invalid_argument("Q8_0 QSA requires single-sequence host decode, --no-graphs and --no-draft");
+    if (q8_qsa && (opt_.draft || opt_.batch || opt_.qwen4_mtp || !opt_.qwen4_dflash.empty() || opt_.qwen4_probe))
+        throw std::invalid_argument("Q8_0 QSA requires single-sequence decode and --no-draft");
+    if (q8_qsa && opt_.graphs && (!device || std::strcmp(device, "1")))
+        throw std::invalid_argument("Q8_0 QSA graphs require STRATA_BASINKV_DEVICE=1");
     const bool use_device = opt_.qwen4_mtp || (!opt_.qwen4_dflash.empty() && opt_.basin_index == "qsa") ||
                             (!q8_qsa && opt_.cli_kernel_defaults && device_qsa_default(opt_));
     if (opt_.batch && device && !std::strcmp(device, "1"))
@@ -1963,8 +1964,13 @@ void Qwen4::basin_attention(int il, int pos, int n) {
             basin_->qsa_row(layer, k_ + i * width, v_ + i * width, p, nullptr, nullptr,
                             basin_stage_k_, basin_stage_v_, st_);
             const bool hot = p < basin_->resident_tokens();
+            Kvq8 kq{}, vq{};
+            if (hot && basin_->config().hot_is_q8()) {
+                kq = {basin_->hot_k_q8(layer), basin_->hot_k_scale(layer), size_t(width)};
+                vq = {basin_->hot_v_q8(layer), basin_->hot_v_scale(layer), size_t(width)};
+            }
             attn_piece(q_ + i * h, hot ? basin_->hot_k(layer) : basin_stage_k_,
-                       hot ? basin_->hot_v(layer) : basin_stage_v_, {}, {}, p, 1, false,
+                       hot ? basin_->hot_v(layer) : basin_stage_v_, kq, vq, p, 1, false,
                        att_ + i * h, nullptr, fdec_ && p >= fdec_from_);
         }
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
