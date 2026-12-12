@@ -152,10 +152,16 @@ static void check_prefill_union() {
     std::puts("QSA prefill row union matches tiled selection");
 }
 
-// Compare every head against scalar FP64 attention. Odd KV rows are NaNs,
+namespace strata::poly {
+void q4_g8_reference(const float*, const void*, const void*, const int*, const int*, float*, int);
+void deferred_attention(void*, const float*, const void*, const void*, const int*, const int*, float*, float*, int, size_t);
+}
+
+// Compare every head against scalar FP64 attention or the general batch kernel. Odd KV rows are NaNs,
 // unused IDs point to them, and each query has a different causal list.
-static void check_prefill_g8() {
-    constexpr int n = 17, rows = 4112, cap = 2052;
+static void check_prefill_g8(bool bits = false) {
+    const int n = bits ? 40 : 17;
+    constexpr int rows = 4112, cap = 2052;
     constexpr int widths[] = {1, 3, 63, 64, 65, 2048, 2049, 2050, 2051, 2052};
     float *q, *out;
     uint16_t *k, *v;
@@ -167,22 +173,51 @@ static void check_prefill_g8() {
     check(cudaMallocManaged(&ids, n * cap * sizeof(int)));
     check(cudaMallocManaged(&steps, n * 4 * sizeof(int)));
     std::mt19937 rng(87);
+    auto sample = [&]() -> uint16_t {
+        if (!bits) return rng() & 1 ? 0xbc00 : 0x3c00;
+        const auto sign = rng() & 0x8000u;
+        return uint16_t(sign | (0x2800u + rng() % 0x1400u));
+    };
     for (int i = 0; i < rows * 512; ++i) {
-        k[i] = (i / 512) % 2 ? 0x7e00 : (rng() & 1 ? 0xbc00 : 0x3c00);
-        v[i] = (i / 512) % 2 ? 0x7e00 : (rng() & 1 ? 0xbc00 : 0x3c00);
+        k[i] = (i / 512) % 2 ? 0x7e00 : sample();
+        v[i] = (i / 512) % 2 ? 0x7e00 : sample();
     }
-    for (int i = 0; i < n * 4096; ++i) q[i] = (int(rng() % 129) - 64) / 32.f;
+    std::uniform_real_distribution<float> query(-2.f, 2.f);
+    for (int i = 0; i < n * 4096; ++i) q[i] = bits ? query(rng) : (int(rng() % 129) - 64) / 32.f;
     std::fill_n(ids, n * cap, 1);
     std::fill_n(steps, n * 4, 0);
     for (int i = 0; i < n; ++i) {
-        int count = steps[4 * i + 3] = widths[i % 10];
-        for (int j = 0; j < count; ++j) ids[i * cap + j] = 2 * (j + i % 4);
+        int count = steps[4 * i + 3] = bits && i >= 10 ? 1 + int(rng() % cap) : widths[i % 10];
+        for (int j = 0; j < count; ++j) ids[i * cap + j] = bits ? 2 * int(rng() % (rows / 2)) : 2 * (j + i % 4);
     }
-    strata::poly::q4_prefill_g8(nullptr, q, k, v, ids, steps, out, n);
+    if (!bits) {
+        strata::poly::q4_prefill_g8(nullptr, q, k, v, ids, steps, out, n);
+    } else {
+        check(cudaMemset(out, 0xff, n * 4096 * sizeof(float)));
+        strata::poly::deferred_attention(nullptr, q, k, v, ids, steps, out, nullptr, n, 0);
+    }
     check(cudaGetLastError());
     check(cudaDeviceSynchronize());
+    if (bits) {
+        float* expected;
+        const size_t bytes = n * 4096 * sizeof(float);
+        check(cudaMallocManaged(&expected, bytes));
+        strata::poly::q4_g8_reference(q, k, v, ids, steps, expected, n);
+        check(cudaGetLastError());
+        check(cudaDeviceSynchronize());
+        int differ = 0;
+        for (int j = 0; j < n * 4096; ++j) {
+            if (!std::isfinite(out[j]) || std::memcmp(out + j, expected + j, sizeof(float))) {
+                if (!differ) std::fprintf(stderr, "First G8 mismatch at %d: %.9g vs %.9g\n", j, out[j], expected[j]);
+                ++differ;
+            }
+        }
+        check(cudaFree(expected));
+        std::printf("G8 FP16 vs general CUDA batch: %d of %d differ\n", differ, n * 4096);
+        if (differ) throw std::runtime_error("G8 bit mismatch");
+    }
     double worst = 0.;
-    for (int i = 0; i < n; ++i) for (int h = 0; h < 16; ++h) {
+    for (int i = 0; !bits && i < n; ++i) for (int h = 0; h < 16; ++h) {
         const int base = (i * 16 + h) * 256;
         double sum = 0., acc[256] = {};
         for (int j = 0; j < steps[4 * i + 3]; ++j) {
@@ -205,7 +240,7 @@ static void check_prefill_g8() {
     check(cudaFree(v));
     check(cudaFree(ids));
     check(cudaFree(steps));
-    std::printf("G8 max absolute error %.9g\n", worst);
+    if (!bits) std::printf("G8 max absolute error %.9g\n", worst);
 }
 
 // Compare raw FP32 scores before top-k, including the untouched suffix.
@@ -416,8 +451,13 @@ int main(int argc, char** argv) {
         check_grouped_scores();
         return 0;
     }
-    if (argc == 2 && std::string(argv[1]) == "--qsa-g8") {
-        check_prefill_g8();
+    if (argc == 2 && (std::string(argv[1]) == "--qsa-g8" || std::string(argv[1]) == "--qsa-g8-bits")) {
+        try {
+            check_prefill_g8(std::string(argv[1]) == "--qsa-g8-bits");
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 1;
+        }
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-union") {

@@ -320,6 +320,11 @@ and the prompt batch identical in both runs.
 G8 changes the order of floating-point sums. Generated tokens can change.
 The focused `--qsa-g8` case in the Qwen4 cells test compares the result
 with scalar FP64 attention and fills unused KV rows with NaNs.
+Run `poly_qwen4_cells_test --qsa-g8-bits` to check the eight-head
+kernel for deferred attention against its general CUDA batch kernel.
+It compares all FP32 output bits for 40 queries with FP16 keys and values
+and 256 dimensions per head. Horizon uses a different accumulation order.
+This check does not cover Horizon or decode.
 
 ### Reuse sealed INT8 blocks during selective prefill
 

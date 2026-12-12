@@ -710,6 +710,15 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
     }
 }
 }
+#ifdef STRATA_Q4_CELLS_TEST
+// Instantiate the general batch kernel only in the parity test.
+void q4_g8_reference(const float* q, const void* keys, const void* vals,
+                     const int* ids, const int* steps, float* out, int n) {
+    q4_qsa_attend_batch_kernel<false, 8, false><<<dim3(2, n), 256>>>(
+        q, static_cast<const uint16_t*>(keys), static_cast<const uint16_t*>(vals),
+        {}, {}, ids, 2052, steps, out, 256, 16, 2, 0.0625f, 0);
+}
+#endif
 void deferred_attention(void* stream,const float* q,const void* k,const void* v,const int* ids,const int* counts,float* out,float* scratch,int rows,size_t capacity){
     auto st=static_cast<cudaStream_t>(stream);
     auto keys=static_cast<const uint16_t*>(k);
