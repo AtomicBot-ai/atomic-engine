@@ -1805,11 +1805,12 @@ int serve(Session& ss) {
     const std::string host_info = engine.host_budget() ? " " + engine.host_status("ready", "loaded") : "";
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
-                "batch_slots=%d co_read=%d sessions=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "%s%s%s\n",
+                "batch_slots=%d co_read=%d sessions=%d vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu engine=" STRATA_VERSION "%s%s%s\n",
                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (int) slots.size(),
-                !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
+                !slots.empty() && engine.co_reads() ? 1 : 0, slots.empty() || !engine.packed_sessions_enabled() ? 1 : 0,
+                (long long) ss.kept.pinned_tokens(), ss.kept.pinned_count(),
                 host_info.c_str(), batch_cache_info().c_str(), prefix_info.c_str());
     std::printf("READY %d stop\n", engine.max_context());
     std::fflush(stdout);
@@ -1864,6 +1865,22 @@ int serve(Session& ss) {
             bdec_st0 = cur;
         }
     };
+#ifdef STRATA_GPU_METAL
+    // The lead has already adopted any matching history. Only finished slots may be reclaimed.
+    const auto reclaim_idle = [&] {
+        bool reclaimed = false;
+        for (size_t b = 0; b < slots.size(); ++b) {
+            if (slots[b].active || slots[b].held.empty()) continue;
+            engine.bind(int(b) + 1);
+            slots[b] = Slot{};
+            engine.reset();
+            reclaimed = true;
+        }
+        engine.bind(0);
+        if (reclaimed) std::fprintf(stderr, "BasinKV: reclaimed idle batch histories\n");
+        return reclaimed;
+    };
+#endif
     const auto step = [&] {
         if (ss.trace_events && !bdec_open) {
             bdec_open = true;
@@ -1897,8 +1914,20 @@ int serve(Session& ss) {
                 if (on_card) engine.step_picks();
                 engine.step(seqs.data(), feed.data(), (int) seqs.size(), guess.data());
             } else {
-                if (on_card) engine.step_picks();
-                engine.step(seqs.data(), feed.data(), (int) seqs.size());
+                const auto decode = [&] {
+                    if (on_card) engine.step_picks();
+                    engine.step(seqs.data(), feed.data(), (int) seqs.size());
+                };
+#ifdef STRATA_GPU_METAL
+                try {
+                    decode();
+                } catch (const strata::poly::KvFull&) {
+                    if (!engine.packed_sessions_enabled() || !reclaim_idle()) throw;
+                    decode();  // KvFull comes from preflight, before any row was appended.
+                }
+#else
+                decode();
+#endif
             }
         } catch (const strata::poly::KvFull& e) {
             flush_batch_decode_window(true);
@@ -2478,6 +2507,13 @@ int serve(Session& ss) {
             } else {
                 engine.bind(0);
                 from_slot(ids);
+#ifdef STRATA_GPU_METAL
+                if (engine.packed_sessions_enabled() && !slots.empty()) {
+                    const auto& held = ss.kept.seq();
+                    const bool extends = held.size() < ids.size() && std::equal(held.begin(), held.end(), ids.begin());
+                    if (engine.paged_prompt_pressure(ids.size(), extends)) reclaim_idle();
+                }
+#endif
                 // The BCO prompts of idle slots go with this read when it is text and they all fit in the read with
                 // it.  A slot's sequence starts again for its prompt: what it held is gone (the server gave the slot
                 // to them).
@@ -2921,7 +2957,7 @@ void usage() {
                  "                         the conversation grows, the expert cache having the rest until then)\n"
 #ifdef STRATA_GPU_METAL
                  "  --basinkv-pool-mib N    paged cold storage on qwen35moe (MiB, auto, or off by default)\n"
-                 "  --basinkv-paged         same as --basinkv-pool-mib auto\n"
+                 "  --basinkv-paged         same as --basinkv-pool-mib auto, enables optional --batch with no session files\n"
                  "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe only) for resident rows\n"
                  "  --basinkv-index quest|sphere  qwen35moe (--tokens or --serve), Inkling 2 (--tokens only)\n"
                  "                         --no-graphs --no-draft --kv fp16. Inkling 2 prompts must fit --basinkv-resident\n"
@@ -3473,8 +3509,13 @@ int main(int argc, char** argv) {
     const bool auto_basin = !native_kv && !o.basinkv && !explicit_kv && !check && !deferred_server &&
                             (want_serve || !ids.empty()) && images.empty() && !o.kv_resident && !o.batch && !o.dump &&
                             o.layer_split.empty() && o.draft_model.empty();
+#ifdef STRATA_GPU_METAL
+    const bool unsupported_check = check && !o.basin_pool_mib;
+#else
+    const bool unsupported_check = check != 0;
+#endif
     if ((basin_options && !o.basinkv) ||
-        (o.basinkv && (check || (!want_serve && ids.empty()) || !images.empty() || o.kv_resident ||
+        (o.basinkv && (unsupported_check || (!want_serve && ids.empty()) || !images.empty() || o.kv_resident ||
                        o.basin_cap < 1 || o.basin_cap > 64))) {
         std::fprintf(stderr, "BasinKV needs text, cap 1..64 and no KV ring\n");
         return 2;

@@ -3112,6 +3112,11 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
     const bool native_archive = inkling || name == "qwen35moe";
+#ifdef STRATA_GPU_METAL
+    const bool paged_batch = o.basinkv && name == "qwen35moe" && o.basin_pool_mib && !o.graphs;
+#else
+    constexpr bool paged_batch = false;
+#endif
     if (o.basinkv) {
 #if !defined(STRATA_ARV_CUDA) && !defined(STRATA_GPU_METAL)
         throw std::runtime_error("--basinkv requires a CUDA or Metal build");
@@ -3125,11 +3130,13 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
             throw std::invalid_argument("Metal BasinKV requires --no-graphs --no-draft and qwen35moe or Inkling 2 (--tokens only)");
 #endif
         if (native_archive) {
+            if (o.batch && !paged_batch)
+                throw std::invalid_argument("native BasinKV --batch requires paged Metal qwen35moe with --no-graphs");
             if ((o.basin_index != "quest" && o.basin_index != "sphere") || o.draft ||
-                !o.draft_model.empty() || o.batch || o.batch_mtp || o.kv_resident || o.dump || o.qwen4_mtp ||
+                !o.draft_model.empty() || o.batch_mtp || o.kv_resident || o.dump || o.qwen4_mtp ||
                 o.qwen4_probe || !o.qwen4_dflash.empty() || !o.layer_split.empty() ||
                 (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
-                throw std::invalid_argument(name + " BasinKV requires one sequence, quest or sphere, "
+                throw std::invalid_argument(name + " BasinKV requires quest or sphere, "
                                             "--kv fp16 --no-draft");
         } else if (name != "qwen4exp" || (o.graphs && o.basin_index != "qsa") || (o.draft && o.basin_index != "qsa") ||
             o.kv_resident || (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
@@ -3137,7 +3144,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
 #endif
     }
     if (o.basin_packed_sessions && (!o.basinkv || o.basin_index == "qsa" || (o.graphs && !native_archive) || o.draft ||
-                                   o.batch || o.batch_mtp || o.qwen4_mtp || o.qwen4_probe || o.dump ||
+                                   (o.batch && !paged_batch) || o.batch_mtp || o.qwen4_mtp || o.qwen4_probe || o.dump ||
                                    !o.layer_split.empty() || !o.qwen4_dflash.empty() || !o.draft_model.empty()))
         throw std::invalid_argument("native BasinKV sessions require one sequence with --no-draft");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
@@ -6339,6 +6346,19 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
 }
 
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+#ifdef STRATA_GPU_METAL
+bool Engine::paged_prompt_pressure(size_t tokens, bool extends) {
+    if (!opt_.basinkv || !opt_.basin_pool_mib || tokens > size_t(opt_.max_context)) return false;
+    OnCard here(device_, split_);
+    auto& pool = *packed_session_pool();
+    const auto& c = pool.config();
+    const size_t need = extends ? size_t(pool.blocks_needed_to(int32_t(tokens)))
+                                : (tokens / c.block_size) * c.n_layers;
+    // Do not discard other conversations for a prompt too large even for an empty store.
+    return need <= size_t(pool.store()->capacity_blocks()) && need > size_t(pool.store()->free_blocks(st_));
+}
+#endif
+
 size_t Engine::packed_session_bytes() {
     auto& pool = *packed_session_pool();
     if (opt_.graphs) pool.sync_host_state(st_);
@@ -11315,11 +11335,18 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     std::vector<int32_t> rtok;
     std::vector<int64_t> at;
     std::vector<float*> rsnap;
+#ifdef STRATA_GPU_METAL
+    int64_t cold_blocks = 0;
+#endif
     for (int i = 0; i < n; ++i) {
         use(seqs[i]);
         const int m = guesses && guesses[i] >= 0 ? 2 : 1;
         if (pos_ + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+#ifdef STRATA_GPU_METAL
+        if (opt_.basinkv && opt_.basin_pool_mib)
+            cold_blocks += packed_session_pool()->blocks_needed_to(int32_t(pos_ + m));
+#endif
         cover(pos_ + m);
         for (int j = 0; j < m; ++j) {
             rseq.push_back(seqs[i]);
@@ -11330,6 +11357,17 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     }
     const int R = (int) rseq.size();
     if (R > rows_) throw std::logic_error("step: more rows than a call takes");
+#ifdef STRATA_GPU_METAL
+    // Reserve all slots together. A failed reservation must leave every answer at the old position.
+    if (opt_.basinkv && opt_.basin_pool_mib) {
+        if (cold_blocks > INT32_MAX) throw KvFull("BasinKV batch exceeds the block count limit");
+        try {
+            packed_session_pool()->store()->reserve(int32_t(cold_blocks), st_);
+        } catch (const BasinKvPoolExhausted& e) {
+            throw KvFull(e.what());
+        }
+    }
+#endif
     picks_ = picks;
     graph_room();
 

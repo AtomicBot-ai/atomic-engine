@@ -202,7 +202,21 @@ size_t Qwen35::recurrent_floats() const {
 int Qwen35::widest() const { return std::max(d_inner_, n_head_ * head_dim_); }
 
 // The attention layers' caches, and each recurrent layer's convolution and delta-rule state in state_.
+#ifdef STRATA_GPU_METAL
+void Qwen35::copy_sequence_cache(int from, int to, int64_t pos) {
+    if (archives_.empty()) return;
+    auto& dst = *archives_.at(to);
+    auto& src = *archives_.at(from);
+    if (!pos) return dst.reset_all(st_);
+    if (src.seq_len(0) != pos) throw std::logic_error("Qwen35 BasinKV: stale sequence position");
+    dst.copy_from(src, st_);
+}
+#endif
+
 void Qwen35::alloc_caches() {
+#ifdef STRATA_GPU_METAL
+    if (!archives_.empty()) archive_ = archives_.at(bound()).get();
+#endif
     const int ring = kv_ring();
     if (ring > 0 && !axes_)
         std::fprintf(stderr,
@@ -322,21 +336,31 @@ void Qwen35::alloc_caches() {
         cfg.hot_quant = basinkv_parse_hot_quant(opt_.basin_hot_quant);
 #endif
         basinkv_validate_config(cfg);
-        archive_ = std::make_unique<BasinKvPool>();
 #ifdef STRATA_GPU_METAL
+        const int slots = opt_.batch + 1;   // The lead reads the prompt before handing off to a slot.
+        std::shared_ptr<BasinKvBlockStore> store;
         if (opt_.basin_pool_mib) {
-            const int32_t capacity = basinkv_resolve_pool_blocks(cfg, 1, opt_.basin_pool_mib);
+            const int32_t capacity = basinkv_resolve_pool_blocks(cfg, slots, opt_.basin_pool_mib);
             require_host(HostUse::scratch, size_t(capacity) * cfg.phys_block_bytes());
-            auto store = BasinKvBlockStore::create(cfg, 1, opt_.basin_pool_mib);
-            archive_->init(cfg, store);
-            archive_->set_seq_tag(0);
-            std::fprintf(stderr, "Qwen35 BasinKV: paged blocks=%d cold_bytes=%zu\n", capacity, store->host_bytes());
-        } else
-#endif
-        {
+            store = BasinKvBlockStore::create(cfg, slots, opt_.basin_pool_mib);
+            std::fprintf(stderr, "Qwen35 BasinKV: paged blocks=%d cold_bytes=%zu sequences=%d\n",
+                         capacity, store->host_bytes(), slots);
+        } else {
             require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
-            archive_->init(cfg);
         }
+        for (int seq = 0; seq < slots; ++seq) {
+            auto pool = std::make_unique<BasinKvPool>();
+            if (store) pool->init(cfg, store);
+            else pool->init(cfg);
+            pool->set_seq_tag(seq);
+            archives_.push_back(std::move(pool));
+        }
+        archive_ = archives_.at(bound()).get();
+#else
+        require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
+        archive_ = std::make_unique<BasinKvPool>();
+        archive_->init(cfg);
+#endif
         // --kv-resident is mutually exclusive. Use its first staging pair for materialized FP16 rows.
         archive_rows_ = std::min(opt_.max_context, std::max(4096, rows_));
         kv_stage_[0].keys = (uint16_t*) dmalloc(archive_rows_ * row, "BasinKV prompt keys");
@@ -1368,6 +1392,9 @@ int64_t Qwen35::turn(int64_t row) const {
 void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) {
+#ifdef STRATA_GPU_METAL
+        if (rows_of_ && opt_.batch && !recording_) return attn_rows(B, il, n);
+#endif
         if (rows_of_ || (recording_ && n != 1)) throw std::logic_error("Qwen35 BasinKV records one token at a time");
         return attn_run(B, il, pos, n, false);
     }
@@ -1573,6 +1600,25 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
                        theta_scale_, 0, m, rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
         head_norm_rope(kraw_ + i * kv, head_dim_, fp(B.k_norm), k_ + i * kv, head_dim_, n_kv_, n_rot_, theta_scale_, 0, m,
                        rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
+#ifdef STRATA_GPU_METAL
+        if (archive_) {
+            if (m != 1 || B.archive_layer < 0) throw std::logic_error("Qwen35 BasinKV needs one row per slot");
+            auto& pool = *archives_.at(r.seq);
+            const int layer = B.archive_layer;
+            pool.append_decode_token_f32(layer, k_ + i * kv, v_ + i * kv, int32_t(r.pos), st_);
+            // The input position is absolute for RoPE. The attention position is local to this slot.
+            const int end = pool.effective_pos(int32_t(r.pos));
+            Kvq8 keys{}, vals{};
+            if (pool.config().hot_is_q8()) {
+                keys = {pool.hot_k_q8(layer), pool.hot_k_scale(layer), kv};
+                vals = {pool.hot_v_q8(layer), pool.hot_v_scale(layer), kv};
+            }
+            attn_piece(q_ + i * hq, pool.hot_k(layer), pool.hot_v(layer), keys, vals, end, 1, false,
+                       att_ + i * hq, nullptr, fdec_ && end >= fdec_from_);
+            pool.submit_lookahead_f32(layer, q_ + i * hq, st_);
+            continue;
+        }
+#endif
         if (ring > 0) {
             // a streamed layer: the rows go to the ring and the host copy, and attend from there (attn_stream())
             store_ring(B, r.pos, m, k_ + i * kv, v_ + i * kv);

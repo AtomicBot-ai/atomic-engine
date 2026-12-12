@@ -369,6 +369,9 @@ public:
     static std::unique_ptr<Engine> open(const Options& o);
     static std::unique_ptr<Engine> open(const Options& o, bool auto_basin);
     bool basinkv_enabled() const { return opt_.basinkv; }
+#ifdef STRATA_GPU_METAL
+    bool paged_prompt_pressure(size_t tokens, bool extends);
+#endif
     bool packed_sessions_enabled() const { return opt_.basin_packed_sessions; }
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     size_t packed_session_bytes();

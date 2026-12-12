@@ -55,8 +55,8 @@ For one text prompt, use `qwen35moe`, `inkling2` or `inkling2_loop` with
 ```
 
 You can also use `sphere` or `wht_int4`. Look for `Qwen35 BasinKV` or
-`Inkling 2 BasinKV` in the startup log. QSA, batching and prefix pins are
-unavailable in this mode.
+`Inkling 2 BasinKV` in the startup log. QSA and prefix pins are unavailable in this mode.
+Batch decoding requires the paged Qwen3.5 mode below.
 
 * Qwen3.5 reads longer prompts in chunks and combines the attention weights.
   You can also use `--serve` for one conversation with packed `SAVE` and
@@ -98,6 +98,20 @@ the model and context. Leave the switch out or use `off` for the default
 static allocation. Single-conversation snapshots keep the same logical
 block order in both modes. Restore needs space for a second pool of
 the configured size and rejects a history that cannot fit.
+
+#### Batched generation on Metal Qwen3.5
+
+Add `--basinkv-paged --batch 2` to the Qwen3.5 worker options above
+for two simultaneous answers. The log shows `sequences=3`. One sequence
+reads prompts and hands them to the two slots. Each sequence keeps its
+own resident rows and index. Compressed blocks are shared until a slot
+writes to them. A numeric pool limit applies to all three together.
+
+When space runs low, the worker can discard cached histories of finished
+slots. If the next step still cannot fit, active answers end with
+`length`. Batch mode disables session files. Keep `--no-graphs` and
+`--no-draft`. This mode does not support batch MTP or simultaneous
+prompt reads.
 
 ### Server memory guard
 
