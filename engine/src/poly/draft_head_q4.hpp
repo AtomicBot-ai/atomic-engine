@@ -1,0 +1,59 @@
+// CUDA Qwen4 single-token MTP projection, adapted from PolyStrata 9fb8d0ce0016.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace strata::poly {
+
+/// Returns true when `gguf_type` is supported by `q4_draft_head_pack()` GPU dequantization:
+/// F32 (0), F16 (1), Q4_0 (2), Q5_0 (6), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), IQ4_NL (20), IQ4_XS (23), BF16 (30).
+inline bool q4_draft_head_type_supported(uint32_t gguf_type) noexcept {
+    switch (gguf_type) {
+    case 0u:
+    case 1u:
+    case 2u:
+    case 6u:
+    case 8u:
+    case 12u:
+    case 13u:
+    case 14u:
+    case 20u:
+    case 23u:
+    case 30u:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// Minimum block-size alignment of `n_in` required by `q4_draft_head_pack()` for `gguf_type`.
+inline int q4_draft_head_type_align(uint32_t gguf_type) noexcept {
+    switch (gguf_type) {
+    case 12u:
+    case 13u:
+    case 14u:
+    case 23u:
+        return 256;
+    default:
+        return 32;
+    }
+}
+
+/// Bytes required for planar Q4_0 draft head of `n_rows` rows of `n_in` elements (`n_in % 32 == 0`).
+size_t q4_draft_head_bytes(int n_in, int64_t n_rows);
+
+/// Bytes required for planar Q8_0 activation scratch of up to `max_cols` columns of `n_in` elements.
+size_t q4_draft_head_act_bytes(int n_in, int max_cols);
+
+/// Packs `out_rows` rows directly from device `head_src` (in GGUF format `src_type`, `[src_rows, n_in]`) into planar
+/// ggml Q4_0 at `dst_q4`. When `vocab_dev != nullptr`, row `r` is gathered from `head_src[vocab_dev[r]]`; otherwise
+/// contiguous prefix row `r` (`0 .. out_rows - 1`) is packed. Zero intermediate full-precision gather allocation.
+void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64_t src_rows,
+                        const int32_t* vocab_dev, int64_t out_rows, void* dst_q4, void* stream);
+
+// The embedded MTP head consumes one 2048-element hidden vector per proposal.
+void q4_draft_head_step(const void* weights, const float* x, void* scratch, float* logits,
+                        int rows, float scale, void* stream);
+
+}  // namespace strata::poly

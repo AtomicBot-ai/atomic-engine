@@ -3111,12 +3111,14 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     const std::string name = arch ? arch->s : std::string();
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
-    if (!o.draft_vocab_file.empty()) {
+    if (o.draft_head_q4 || !o.draft_vocab_file.empty()) {
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
-        if (name != "qwen4exp" || !o.qwen4_dflash.empty() || !o.draft || o.batch || o.draft_vocab >= 0)
-            throw std::invalid_argument("--draft-vocab-file requires Qwen4 MTP without --draft-vocab, DFlash2 or batch");
+        if (name != "qwen4exp" || !o.qwen4_dflash.empty() || !o.draft || o.batch)
+            throw std::invalid_argument("--draft-head-q4 and --draft-vocab-file require single-sequence Qwen4 MTP");
+        if (!o.draft_vocab_file.empty() && o.draft_vocab >= 0)
+            throw std::invalid_argument("--draft-vocab-file and --draft-vocab are mutually exclusive");
 #else
-        throw std::invalid_argument("--draft-vocab-file requires CUDA");
+        throw std::invalid_argument("the Qwen4 MTP head options require CUDA");
 #endif
     }
     const bool native_archive = inkling || name == "qwen35moe";
@@ -5160,7 +5162,7 @@ void Engine::load(const Options& o) {
                              kAnyMat);
         }
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
-        if (!draft_vocab_ids_.empty()) {
+        if (!opt_.draft_head_q4 && !draft_vocab_ids_.empty()) {
             // Reserve the same rows on both passes. Gather after any type conversion, before graph recording.
             const size_t row = strata::quant::row_bytes(int(output_.type), output_.n_in);
             if (!row || row % 16 || output_.n_out != n_vocab_)

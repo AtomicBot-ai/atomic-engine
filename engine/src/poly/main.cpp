@@ -2950,6 +2950,7 @@ void usage() {
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+                 "  --draft-head-q4        pack a separate Q4_0 output matrix for CUDA Qwen4 MTP proposals\n"
                  "  --draft-vocab-file FILE  CUDA Qwen4 MTP proposal IDs (little-endian int32, replaces --draft-vocab)\n"
 #endif
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
@@ -3404,6 +3405,7 @@ int main(int argc, char** argv) {
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        else if (a == "--draft-head-q4") o.draft_head_q4 = true;
         else if (a == "--draft-vocab-file") {
             o.draft_vocab_file = val();
             if (o.draft_vocab_file.empty()) {

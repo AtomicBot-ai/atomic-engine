@@ -2,6 +2,7 @@
 #include "dflash_budget.hpp"
 #include "dflash_rank.hpp"
 #include "draft_vocab.hpp"
+#include "draft_head_q4.hpp"
 #include <fstream>
 #ifdef STRATA_ARV_CUDA
 #include "mmq.hpp"
@@ -310,9 +311,10 @@ void Qwen4::load_geometry() {
     parallel_ple_ = parallel ? std::strcmp(parallel, "1") == 0 : qwen4_auto_cuda_;
     Qwen35::load_geometry();
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    if ((opt_.draft_head_q4 || !opt_.draft_vocab_file.empty()) &&
+        (!draft_ || !opt_.qwen4_mtp || !opt_.qwen4_dflash.empty()))
+        throw std::invalid_argument("the draft head options need an embedded Qwen4 MTP block");
     if (!opt_.draft_vocab_file.empty()) {
-        if (!draft_ || !opt_.qwen4_mtp || !opt_.qwen4_dflash.empty())
-            throw std::invalid_argument("--draft-vocab-file needs an embedded Qwen4 MTP block");
         std::string error;
         if (!load_draft_vocab_file(opt_.draft_vocab_file, n_vocab_, draft_vocab_ids_, error))
             throw std::invalid_argument(error);
@@ -1206,6 +1208,29 @@ void Qwen4::load_drafter() {
     d_proj_ = part("nextn.eh_proj.weight", 2 * E, E, kAnyMat);
     d_enorm_ = part("nextn.enorm.weight", E, 1, kF32);
     d_hnorm_ = part("nextn.hnorm.weight", H, 1, kF32);
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    if (opt_.draft_head_q4 && output_.p) {
+        static_assert(E == 2048);
+        if (!q4_draft_head_type_supported(output_.type))
+            throw std::invalid_argument("--draft-head-q4 cannot pack this output weight format");
+        const int rows = Engine::draft_rows();
+        const size_t bytes = q4_draft_head_bytes(E, rows);
+        mtp_q4_ = dmalloc(bytes, "MTP Q4_0 head");
+        mtp_q4_act_ = dmalloc(q4_draft_head_act_bytes(E, 1), "MTP Q4_0 activation");
+        // The small ID map is used once, by the packing kernel. Keep only the CPU remap for each guess.
+        int32_t* ids = nullptr;
+        if (!draft_vocab_ids_.empty()) {
+            const size_t n = draft_vocab_ids_.size() * sizeof(int32_t);
+            ids = static_cast<int32_t*>(hmalloc(n, "MTP Q4_0 gather indices"));
+            std::memcpy(ids, draft_vocab_ids_.data(), n);
+        }
+        q4_draft_head_pack(output_.p, output_.type, E, n_vocab_, ids, rows, mtp_q4_, st_);
+        ck(cudaStreamSynchronize(cs(st_)), "MTP Q4_0 pack");
+        hfree(ids);
+        std::fprintf(stderr, "Qwen4 MTP Q4_0 rows=%d bytes=%zu verifier=%d source=%u\n",
+                     rows, bytes, n_vocab_, output_.type);
+    }
+#endif
 }
 
 void Qwen4::project_draft(int first, int n, bool store_only, int offset) {
@@ -1336,9 +1361,16 @@ void Qwen4::run_draft(bool resident, int rows, bool chained) {
             ck(cudaMemcpyAsync(hn_ + H, r_, H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                "chain MTP residual");
         mix(draft_head_, r_, 1, xn_);
-        Dev head = draft_output_.p ? draft_output_ : output_;
-        head.n_out = Engine::draft_rows();
-        lin(head, xn_, logits_, 1);
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        if (mtp_q4_)
+            q4_draft_head_step(mtp_q4_, xn_, mtp_q4_act_, logits_, Engine::draft_rows(), output_.scale, st_);
+        else
+#endif
+        {
+            Dev head = draft_output_.p ? draft_output_ : output_;
+            head.n_out = Engine::draft_rows();
+            lin(head, xn_, logits_, 1);
+        }
         finish_logits(logits_, 1);
     };
     if (resident) {

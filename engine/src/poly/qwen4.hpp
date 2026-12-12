@@ -132,6 +132,8 @@ class Qwen4 final : public Qwen35 {
     };
     std::vector<Pair> mixes_;
     Mix head_, draft_head_;
+    void* mtp_q4_ = nullptr;
+    void* mtp_q4_act_ = nullptr;
     int draft_width() const override { return 8192; }
     float* draft_output() override { return xn_; }
     void load_drafter() override;
