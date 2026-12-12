@@ -467,6 +467,21 @@ effect of batch size or check eviction. In the earlier MSI Strata comparison
 with context limit 9216, the log reported an 8192-token auto chunk despite
 the argument `--prefill auto:256`.
 
+### Optional MTP proposal vocabulary on Metal
+
+For one conversation with embedded MTP, add
+`--draft-vocab-file terminal/data/draft_vocab.bin` to
+`--qwen4-metal-fast --qwen4-mtp --window 2 --lookup 0` from the repository
+root. The file format is the same as on CUDA. Metal reads the selected
+rows of the original output matrix directly. It needs a native quantized
+matrix with a global scale of 1. Check for `MTP indexed draft vocab` in
+the log. The 106,299 IDs take 425,196 bytes on the GPU. The full model
+still checks the proposals.
+
+On an M4 Max with 48 GiB and Qwen4 AD-IQ2_XS, a 43-token prompt gave
+the same 32 output tokens with and without the file. Both runs accepted
+12 of 17 proposals. This single comparison does not establish a speedup.
+
 ### Metal prompt and decode changes after 0ff479204
 
 Strata's Metal window prepares the token lookups before submitting the

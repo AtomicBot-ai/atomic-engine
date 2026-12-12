@@ -132,6 +132,9 @@ class Qwen4 final : public Qwen35 {
     };
     std::vector<Pair> mixes_;
     Mix head_, draft_head_;
+#ifdef STRATA_GPU_METAL
+    int32_t* mtp_row_ids_ = nullptr;
+#endif
     void* mtp_q4_ = nullptr;
     void* mtp_q4_act_ = nullptr;
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)

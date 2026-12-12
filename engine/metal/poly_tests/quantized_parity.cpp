@@ -6,6 +6,7 @@
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
 #include <cstring>
+#include <string>
 namespace k=strata::kernels;
 namespace p=strata::poly;
 // The rows' values as Mmq::mul() saw them: q8_1 decoded, or fp16 on the matrix-unit path
@@ -16,7 +17,8 @@ std::vector<float> mmq_rows(Buffer& q,const std::vector<float>& x,int ni,int row
     for(size_t i=0;i<x.size();++i){_Float16 d;std::memcpy(&d,qb.data()+(i/32)*36,2);v[i]=float(d)*reinterpret_cast<int8_t*>(qb.data())[(i/32)*36+4+i%32];}
     return v;
 }
-int main(){
+int main(int argc, char** argv){
+    const bool indexed=argc==2 && std::string(argv[1])=="--indexed";
     int bad=0;g::Stream stream;ck(g::stream_create(&stream));
     const int ni=256,no=5,rows=3,matrices=2;auto wf=values(matrices*no*ni),x=values(rows*ni,.8f);std::vector<float> importance(ni,1);
     Buffer dx(x),q(p::Mmq::q8_bytes(rows,ni)),y(rows*no*4);k::native_quantize_q8_1(dx.as(),q.ptr,ni,rows,stream);ck(g::stream_synchronize(stream));
@@ -24,12 +26,29 @@ int main(){
     for(size_t i=0;i<x.size();++i){_Float16 d;std::memcpy(&d,qb.data()+(i/32)*36,2);xq[i]=float(d)*reinterpret_cast<int8_t*>(qb.data())[(i/32)*36+4+i%32];}
     // (optimized, matrix units): plain, the compact dispatch of poly_mul, and mm.metal where matmul2d compiles
     for(auto [optimized,units]:{std::pair{false,false},{true,false},{true,true}}) { g::metal::set_optimize(optimized);p::metal_detail::allow_mm_rows(units);
+    if(indexed && (optimized || units)) continue;
     for(int type:{2,3,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,23,29,39,42}){
         auto t=ggml_type(type);ggml_quantize_init(t);size_t size=k::native_mmvq_weight_bytes(type,ni,no);
         std::vector<unsigned char> weights(size*matrices);
         ggml_quantize_chunk(t,wf.data(),weights.data(),0,matrices*no,ni,importance.data());
         auto traits=ggml_get_type_traits(t);std::vector<float> dwf(wf.size());traits->to_float(weights.data(),dwf.data(),dwf.size());
         Buffer dw(weights.size());dw.put(weights.data(),weights.size());
+        if(indexed) {
+            const std::vector<int32_t> pick={no+4,no,no+2};
+            const int np=int(pick.size());
+            Buffer dp(pick.size()*4),yi(rows*np*4);
+            dp.put(pick.data(),pick.size()*4);
+            p::mmvq_rows_indexed(type,dw.ptr,dp.as<int32_t>(),q.ptr,yi.as(),ni,np,rows,stream);
+            ck(g::stream_synchronize(stream));
+            std::vector<float> ref(rows*np);
+            for(int r=0;r<rows;++r)for(int o=0;o<np;++o){
+                double sum=0;
+                for(int i=0;i<ni;++i)sum+=double(dwf[pick[o]*ni+i])*xq[r*ni+i];
+                ref[r*np+o]=sum;
+            }
+            bad+=compare(yi.read(rows*np),ref,ggml_type_name(t),1e-4f);
+            continue;
+        }
         // the products of rows of `in` (the inputs' values as read) with matrices experts[r], into rows outputs[r]
         auto product=[&](const std::vector<float>& in,bool half_weights,const std::vector<int>& experts,const std::vector<int>& inputs,const std::vector<int>& outputs){
             std::vector<float> ref(rows*no);
@@ -59,6 +78,11 @@ int main(){
         // Restore the input ordering for the next weight format.
         k::native_quantize_q8_1(dx.as(),q.ptr,ni,rows,stream);
     }
+    }
+    if(indexed) {
+        ck(g::stream_destroy(stream));
+        ggml_quantize_free();
+        return bad?1:0;
     }
     // Empty first expert and nonzero bounds: the untouched row and columns stay as they were, the global gather and
     // scatter indices hold, and the plain and compact poly_mul agree to the bit.

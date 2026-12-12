@@ -32,3 +32,9 @@ void allow_mm_rows(bool on);
 /// mm.metal's tile as "rows,outputs,values,simdgroups" (an instance mm.metal has); null: the default.  For benchmarks.
 void set_mm_tile(const char* tile);
 }
+
+namespace strata::poly {
+/// Read validated vocabulary rows directly from the resident verifier matrix.
+void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int rows, void* stream);
+}

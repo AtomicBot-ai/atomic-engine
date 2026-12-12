@@ -310,7 +310,7 @@ void Qwen4::load_geometry() {
     const char* parallel = std::getenv("STRATA_POLY_QWEN4_PARALLEL_PLE");
     parallel_ple_ = parallel ? std::strcmp(parallel, "1") == 0 : qwen4_auto_cuda_;
     Qwen35::load_geometry();
-#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
     if ((opt_.draft_head_q4 || !opt_.draft_vocab_file.empty()) &&
         (!draft_ || !opt_.qwen4_mtp || !opt_.qwen4_dflash.empty()))
         throw std::invalid_argument("the draft head options need an embedded Qwen4 MTP block");
@@ -1208,7 +1208,17 @@ void Qwen4::load_drafter() {
     d_proj_ = part("nextn.eh_proj.weight", 2 * E, E, kAnyMat);
     d_enorm_ = part("nextn.enorm.weight", E, 1, kF32);
     d_hnorm_ = part("nextn.hnorm.weight", H, 1, kF32);
-#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_GPU_METAL)
+    if (output_.p && !draft_vocab_ids_.empty()) {
+        if (!kernels::native_mmvq_supported(output_.type) || output_.scale != 1.f)
+            throw std::invalid_argument("--draft-vocab-file needs native unscaled Metal output weights");
+        const size_t bytes = draft_vocab_ids_.size() * sizeof(int32_t);
+        mtp_row_ids_ = static_cast<int32_t*>(dmalloc(bytes, "MTP vocabulary rows"));
+        h2d(mtp_row_ids_, draft_vocab_ids_.data(), bytes);
+        std::fprintf(stderr, "Qwen4 MTP indexed draft vocab rows=%zu bytes=%zu verifier=%d\n",
+                     draft_vocab_ids_.size(), bytes, n_vocab_);
+    }
+#elif defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
     const char* head2 = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
     if (head2 && !std::strcmp(head2, "1")) {
         if (opt_.draft_head_q4 || !draft_vocab_ids_.empty())
@@ -1385,7 +1395,12 @@ void Qwen4::run_draft(bool resident, int rows, bool chained) {
             ck(cudaMemcpyAsync(hn_ + H, r_, H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                "chain MTP residual");
         mix(draft_head_, r_, 1, xn_);
-#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_GPU_METAL)
+        if (mtp_row_ids_) {
+            kernels::native_quantize_q8_1(xn_, q8_, E, 1, st_);
+            mmvq_rows_indexed(output_.type, output_.p, mtp_row_ids_, q8_, logits_, E, Engine::draft_rows(), 1, st_);
+        } else
+#elif defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
         if (head2_) return;  // pick_guess scores xn_ after the draft step, including replay.
         if (mtp_q4_)
             q4_draft_head_step(mtp_q4_, xn_, mtp_q4_act_, logits_, Engine::draft_rows(), output_.scale, st_);

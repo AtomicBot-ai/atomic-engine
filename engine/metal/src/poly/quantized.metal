@@ -444,6 +444,35 @@ MULR2(nvfp4,64,split_nvfp4)
     M(iq2_xs,256) M(iq3_xxs,256) M(iq4_nl,32) M(iq3_s,256) M(iq4_xs,256) M(iq1_m,256)
 MV_TYPES_DEQ(DEQDOT)
 MV_TYPES(MUL)
+
+// --draft-vocab-file's MTP head, zero-copy: output o is weight row ids[o] (a.p[3]), x row group.y.  poly_mul's dot
+// with NR 1, kept apart so the default kernels stay as they are.
+template<typename Block,int QK,typename Dot>
+kernel void poly_mul_idx(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]]) {
+    const int o=int(group.x);
+    if(o>=a.no || int(group.y)>=a.rows) return;
+    const ulong per=a.ni/QK;
+    device const Block* weights=reinterpret_cast<device const Block*>(a.p[0])+
+                                ulong(reinterpret_cast<device const int*>(a.p[3])[o])*per;
+    device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(group.y)*a.xstride;
+    float acc=0;
+    for(int start=lane*16;start<a.ni;start+=32*16) {
+        float xv[16];
+        device const uchar* block=x+(start/32)*36;
+        const float d=float(*reinterpret_cast<device const half*>(block));
+        device const char4* q=reinterpret_cast<device const char4*>(block+4+start%32);
+        for(int j=0;j<4;++j) { const float4 v=d*float4(q[j]); xv[4*j]=v[0];xv[4*j+1]=v[1];xv[4*j+2]=v[2];xv[4*j+3]=v[3]; }
+        float xs=0;
+        if(Dot::kSum) for(int j=0;j<16;++j) xs+=xv[j];
+        acc+=Dot::run(weights+start/QK,short((start%QK)/16),xv,xs);
+    }
+    const float sum=simd_sum(acc);
+    if(!lane) static_cast<device float*>(a.p[2])[ulong(group.y)*a.ystride+o]=sum;
+}
+#define MULIDX(name,QK) template [[host_name("poly_mul_idx_" #name)]] kernel decltype(poly_mul_idx<block_##name,QK,dot_##name>) poly_mul_idx<block_##name,QK,dot_##name>;
+MV_TYPES(MULIDX)
+#undef MULIDX
 #define DEQSPLIT(name,QK) typedef SplitDeq<block_##name,dequantize_##name<float4x4>> split_##name; MULR2(name,QK,split_##name)
 MV_TYPES_DEQ(DEQSPLIT)
 // Fast uint4-load split for Q5_K: decodes 16 weights once for all rows (bit-identical to dequantize_q5_K) with 2 uint4

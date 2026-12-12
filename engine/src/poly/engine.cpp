@@ -3112,7 +3112,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
     if (o.draft_head_q4 || !o.draft_vocab_file.empty()) {
-#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
+#ifdef STRATA_GPU_METAL
+        if (o.draft_head_q4) throw std::invalid_argument("--draft-head-q4 requires CUDA");
+#endif
         if (name != "qwen4exp" || !o.qwen4_dflash.empty() || !o.draft || o.batch)
             throw std::invalid_argument("--draft-head-q4 and --draft-vocab-file require single-sequence Qwen4 MTP");
         if (!o.draft_vocab_file.empty() && o.draft_vocab >= 0)

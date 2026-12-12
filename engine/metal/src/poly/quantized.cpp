@@ -459,6 +459,27 @@ Mmq::Mmq() {
         gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
 }
 Mmq::~Mmq() = default;
+
+void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int rows, void* stream) {
+    const char* type_name = metal_detail::quant_name(ggml_type);
+    if (!type_name || !row_ids || n_out <= 0 || rows <= 0 || rows > 8 || n_in <= 0)
+        throw std::invalid_argument("mmvq_rows_indexed: unsupported type or shape");
+    (void) kernels::native_mmvq_weight_bytes(ggml_type, n_in, n_out);
+    static const auto source = metal_detail::quant_source();
+    metal_detail::QArgs a;
+    a.p[0] = weights; a.p[1] = x_q8_1; a.p[2] = y; a.p[3] = row_ids;
+    a.ni = n_in; a.no = n_out; a.rows = rows;
+    a.xstride = kernels::native_q8_1_bytes(n_in); a.ystride = uint64_t(n_out);
+    // the head is read in place at rows the index picks: its whole buffer is the dependency
+    const gpu::metal::Access modes[4] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W,
+                                         gpu::metal::Access::R};
+    const size_t sizes[4] = {0, a.xstride * size_t(rows), 4ULL * size_t(n_out) * size_t(rows), 4ULL * size_t(n_out)};
+    const std::string kernel = std::string("poly_mul_idx_") + type_name;
+    dispatch("poly_quantized", source, kernel.c_str(), a, stream, {uint32_t(n_out), uint32_t(rows), 1}, 32,
+             {a.p, 4, true, nullptr, modes, sizes, true});
+}
+
 bool Mmq::fits(int t,int64_t rows,int64_t cols) {
     return kernels::native_mmvq_supported(t) && rows>0 && rows<=INT32_MAX && cols>0 && cols<=INT32_MAX && cols%block_values(t)==0;
 }
