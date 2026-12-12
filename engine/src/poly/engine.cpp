@@ -3117,6 +3117,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
         throw std::runtime_error("--basinkv requires a CUDA or Metal build");
 #else
 #ifdef STRATA_GPU_METAL
+        if (o.basin_pool_mib && name != "qwen35moe")
+            throw std::invalid_argument("--basinkv-pool-mib requires qwen35moe on Metal");
         if (basinkv_parse_hot_quant(o.basin_hot_quant) == BasinHotQuant::kQ8_0 && name != "qwen35moe")
             throw std::invalid_argument("--basinkv-hot-quant q8_0 requires qwen35moe on Metal");
         if (!native_archive || o.graphs || (inkling && o.basin_packed_sessions))
@@ -6356,7 +6358,7 @@ bool Engine::restore_packed_session(size_t bytes, int32_t pos, const std::functi
     const auto fp = pool.footprint();
     const auto& c = pool.config();
     const size_t h = c.n_head_kv, slots = c.resident_blocks();
-    const size_t host = fp.host_pinned_bytes +
+    size_t host = fp.host_pinned_bytes +
         size_t(c.resident_tokens()) * h * c.head_dim * sizeof(uint16_t) +
         h * (slots + c.max_blocks()) * sizeof(int32_t);
     size_t gpu = fp.gpu_total_bytes;
@@ -6366,6 +6368,10 @@ bool Engine::restore_packed_session(size_t bytes, int32_t pos, const std::functi
         gpu += stage * (2 * c.block_size * (c.host_kv_dim() + sizeof(float)) + 2 * sizeof(int32_t));
     }
 #ifdef STRATA_GPU_METAL
+    if (pool.is_paged()) {
+        host += pool.store()->host_bytes();
+        gpu += (2 * size_t(pool.store()->capacity_blocks()) + 2) * sizeof(int32_t);
+    }
     // The pinned archive, staging scratch and GPU buffers share physical memory.
     metal_sync_memory();
     size_t available = 0, total = 0;
@@ -10828,6 +10834,16 @@ void Engine::run(const int32_t* tokens, int n) {
     if (n >= kStageRows) take_prompt();
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+#ifdef STRATA_GPU_METAL
+    if (opt_.basinkv && opt_.basin_pool_mib) {
+        auto* pool = packed_session_pool();
+        try {
+            pool->store()->reserve(pool->blocks_needed_to(int32_t(pos_ + n)), st_);
+        } catch (const BasinKvPoolExhausted& e) {
+            throw KvFull(e.what());
+        }
+    }
+#endif
     cover(pos_ + n);
     graph_room();
 

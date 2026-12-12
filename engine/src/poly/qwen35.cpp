@@ -322,9 +322,21 @@ void Qwen35::alloc_caches() {
         cfg.hot_quant = basinkv_parse_hot_quant(opt_.basin_hot_quant);
 #endif
         basinkv_validate_config(cfg);
-        require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
         archive_ = std::make_unique<BasinKvPool>();
-        archive_->init(cfg);
+#ifdef STRATA_GPU_METAL
+        if (opt_.basin_pool_mib) {
+            const int32_t capacity = basinkv_resolve_pool_blocks(cfg, 1, opt_.basin_pool_mib);
+            require_host(HostUse::scratch, size_t(capacity) * cfg.phys_block_bytes());
+            auto store = BasinKvBlockStore::create(cfg, 1, opt_.basin_pool_mib);
+            archive_->init(cfg, store);
+            archive_->set_seq_tag(0);
+            std::fprintf(stderr, "Qwen35 BasinKV: paged blocks=%d cold_bytes=%zu\n", capacity, store->host_bytes());
+        } else
+#endif
+        {
+            require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
+            archive_->init(cfg);
+        }
         // --kv-resident is mutually exclusive. Use its first staging pair for materialized FP16 rows.
         archive_rows_ = std::min(opt_.max_context, std::max(4096, rows_));
         kv_stage_[0].keys = (uint16_t*) dmalloc(archive_rows_ * row, "BasinKV prompt keys");

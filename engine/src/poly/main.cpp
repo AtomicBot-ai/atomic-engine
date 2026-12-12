@@ -10,6 +10,9 @@
 #include "dflash_window.hpp"
 #include "dflash_budget.hpp"
 #include "engine.hpp"
+#ifdef STRATA_GPU_METAL
+#include "basinkv.hpp"
+#endif
 #include "guesses.hpp"
 #include "mtp_window.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -2917,6 +2920,8 @@ void usage() {
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
 #ifdef STRATA_GPU_METAL
+                 "  --basinkv-pool-mib N    paged cold storage on qwen35moe (MiB, auto, or off by default)\n"
+                 "  --basinkv-paged         same as --basinkv-pool-mib auto\n"
                  "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe only) for resident rows\n"
                  "  --basinkv-index quest|sphere  qwen35moe (--tokens or --serve), Inkling 2 (--tokens only)\n"
                  "                         --no-graphs --no-draft --kv fp16. Inkling 2 prompts must fit --basinkv-resident\n"
@@ -3212,6 +3217,16 @@ int main(int argc, char** argv) {
         else if (a == "--basinkv-cap") { basin_options = true; o.basin_cap = std::atoi(val()); }
         else if (a == "--basinkv-index") { basin_options = true; o.basin_index = val(); }
 #ifdef STRATA_GPU_METAL
+        else if (a == "--basinkv-paged") { basin_options = true; o.basin_pool_mib = -1; }
+        else if (a == "--basinkv-pool-mib") {
+            try {
+                o.basin_pool_mib = strata::poly::basinkv_parse_pool_mib(val());
+            } catch (const std::invalid_argument& e) {
+                std::fprintf(stderr, "strata-poly: %s\n", e.what());
+                return 2;
+            }
+            if (o.basin_pool_mib) basin_options = true;
+        }
         else if (a == "--basinkv-hot-quant") { basin_options = true; o.basin_hot_quant = val(); }
 #endif
         else if (a == "--basinkv-kv-quant") { basin_options = true; o.basin_quant = val(); }

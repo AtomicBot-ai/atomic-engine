@@ -84,6 +84,21 @@ Generation can change with quantization. Load each saved session with
 the same resident format. Q8_0 snapshots keep the original codes and scales.
 The worker rejects a format mismatch before replacing the current history.
 
+#### Limit history storage on Metal Qwen3.5
+
+Add `--basinkv-pool-mib N` to cap the space reserved for compressed
+history in MiB. The engine rounds down to whole blocks and rejects a cap
+too small for the model. The log shows `paged blocks` and `cold_bytes`.
+This limit excludes the index, resident rows and temporary buffers.
+A small pool can fill up before `--max-context`. If that happens, raise
+the cap or shorten the input.
+
+Use `--basinkv-paged` or `--basinkv-pool-mib auto` to size the pool from
+the model and context. Leave the switch out or use `off` for the default
+static allocation. Single-conversation snapshots keep the same logical
+block order in both modes. Restore needs space for a second pool of
+the configured size and rejects a history that cannot fit.
+
 ### Server memory guard
 
 For a single discrete GPU, set `"memory_guard": true` in the Qwen4 Poly run

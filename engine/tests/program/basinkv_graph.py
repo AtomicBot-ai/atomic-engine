@@ -23,7 +23,7 @@ def snapshot(path, count, hot_q8=False):
     return hashlib.sha256(data[start:-8]).hexdigest()
 
 
-def run(engine, model, index, mode, folder, hot_q8=False):
+def run(engine, model, index, mode, folder, hot_q8=False, paged=False):
     cmd = [engine, "--model", model, "--serve", "--max-context", "1024", "--prompt-batch", "32",
            "--no-draft", "--kv", "fp16", "--threads", "4", "--vram-reserve-mib", "1536",
            "--expert-swaps", "0", "--basinkv-index", index, "--basinkv-resident", "256",
@@ -33,6 +33,8 @@ def run(engine, model, index, mode, folder, hot_q8=False):
     env.pop("STRATA_POLY_RECORD_FAIL", None)
     if mode == "metal":
         cmd.append("--no-graphs")
+        if paged:
+            cmd.append("--basinkv-paged")
         if hot_q8:
             cmd += ["--basinkv-hot-quant", "q8_0"]
         if index == "sphere":
@@ -106,6 +108,7 @@ def run(engine, model, index, mode, folder, hot_q8=False):
             print(trace[-2500:], flush=True)
     require(proc.returncode == 0, proc.returncode)
     if mode == "metal":
+        require(("Qwen35 BasinKV: paged blocks=" in trace) == paged, "wrong cold storage mode")
         hot = "q8_0" if hot_q8 else "fp16"
         require("Qwen35 BasinKV: hot=" + hot + " " in trace, "requested hot format not active")
     if mode == "graph":
@@ -131,12 +134,15 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--index", choices=("quest", "sphere"), default="quest")
     parser.add_argument("--metal", action="store_true", help="check Metal qwen35moe without CUDA graphs")
+    parser.add_argument("--paged", action="store_true", help="use a paged Metal cold archive")
     parser.add_argument("--hot-q8", action="store_true", help="use Metal Q8_0 resident rows and native v2 snapshots")
     args = parser.parse_args()
+    if args.paged and not args.metal:
+        parser.error("--paged requires --metal")
     if args.hot_q8 and not args.metal:
         parser.error("--hot-q8 requires --metal")
     if args.metal:
         with tempfile.TemporaryDirectory() as tmp:
-            print(run(args.engine, args.model, args.index, "metal", Path(tmp), args.hot_q8))
+            print(run(args.engine, args.model, args.index, "metal", Path(tmp), args.hot_q8, args.paged))
     else:
         check_graphs(args.engine, args.model, args.index)

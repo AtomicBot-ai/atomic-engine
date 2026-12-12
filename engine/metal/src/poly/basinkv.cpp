@@ -14,6 +14,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -445,8 +446,8 @@ PackedHeader packed_header(const BasinKvConfig& c) {
             bits(c.effective_alpha()), bits(c.sphere_beta)};
 }
 
-template<class L, class Host, class Device>
-bool packed_planes(const BasinKvConfig& c, L& st, Host&& host, Device&& gpu) {
+template<class Pool, class L, class Host, class Device>
+bool packed_planes(const Pool& pool, const BasinKvConfig& c, L& st, Host&& host, Device&& gpu, bool sizing = false) {
     const size_t h = c.n_head_kv, d = c.head_dim, w = c.resident_blocks();
     const size_t elements = h * d * std::min(st.seq_len, c.resident_tokens());
     const size_t sealed = st.flushed_blks, b = c.block_size;
@@ -465,11 +466,19 @@ bool packed_planes(const BasinKvConfig& c, L& st, Host&& host, Device&& gpu) {
     if (!sealed) return true;
     for (size_t head = 0; head < h; ++head) {
         const size_t base = head * c.max_blocks();
-        if (!host(st.host_k_i8 + base * codes, sealed * codes) ||
-            !host(st.host_v_i8 + base * codes, sealed * codes) ||
-            !host(st.host_k_scale + base * b, sealed * b * sizeof(float)) ||
-            !host(st.host_v_scale + base * b, sealed * b * sizeof(float)))
-            return false;
+        // The archive uses logical block order even when physical pages are scattered.
+        const auto plane = [&](auto* p, size_t stride) {
+            const size_t bytes = stride * sizeof(std::remove_pointer_t<decltype(p)>);
+            if (sizing) return host(nullptr, sealed * bytes);
+            if (!st.h_block_table) return host(p + base * stride, sealed * bytes);
+            for (size_t block = 0; block < sealed; ++block) {
+                const auto i = pool.cold_index_or_throw(st, int32_t(head), int32_t(block));
+                if (!host(p + i * stride, bytes)) return false;
+            }
+            return true;
+        };
+        if (!plane(pool.cold_k(st), codes) || !plane(pool.cold_v(st), codes) ||
+            !plane(pool.cold_sk(st), b) || !plane(pool.cold_sv(st), b)) return false;
         if (st.sphere_packed) {
             if (!gpu(st.sphere_packed + base * (d / 2), sealed * (d / 2)) ||
                 !gpu(st.sphere_scale + base, sealed * sizeof(float)) ||
@@ -3092,7 +3101,7 @@ void BasinKvPool::import_rows_f16(int32_t layer, const uint16_t* src_k_host, con
 }
 
 size_t BasinKvPool::packed_bytes(int32_t pos) const {
-    if (!is_initialized() || is_paged() || impl_->cfg.summary_first_layer)
+    if (!is_initialized() || impl_->cfg.summary_first_layer)
         return 0;
     const auto& c = impl_->cfg;
     size_t bytes = sizeof(PackedHeader) + sizeof(uint64_t);
@@ -3102,21 +3111,22 @@ size_t BasinKvPool::packed_bytes(int32_t pos) const {
         bytes += sizeof(PackedLayer);
         if (st.seq_len) {
             bytes += size_t(c.n_head_kv) * c.resident_blocks() * sizeof(int32_t);
-            packed_planes(c, st, account, account);
+            packed_planes(*impl_, c, st, account, account, true);
         }
     }
     return bytes;
 }
 
 bool BasinKvPool::save_packed(const PackedWrite& put, void* main_stream) {
-    if (!is_initialized() || is_paged() || impl_->cfg.summary_first_layer ||
+    if (!is_initialized() || impl_->cfg.summary_first_layer ||
         std::any_of(impl_->layers.begin(), impl_->layers.end(), [](const LayerState& st) { return st.device_state_dirty; }))
         return false;
     const auto& c = impl_->cfg;
     ScopedDevice dev(c.device_id);
     const auto ms = to_stream(main_stream);
     join_all_pending(main_stream);
-    bck(gpu::stream_synchronize(ms), "packed snapshot wait");
+    if (impl_->S) impl_->S->fence(ms);
+    else bck(gpu::stream_synchronize(ms), "packed snapshot wait");
     core::SessionHasher hash;
     std::vector<uint8_t> scratch;
     const auto host = [&](const void* src, size_t n) {
@@ -3135,14 +3145,14 @@ bool BasinKvPool::save_packed(const PackedWrite& put, void* main_stream) {
         // Metal always rebuilds the sparse prefix. CUDA differential reseed flags stay clear.
         const PackedLayer record{uint64_t(st.seq_len), uint64_t(st.flushed_blks), uint64_t(st.step), 0};
         if (!host(record.data(), sizeof record)) return false;
-        if (st.seq_len && (!gpu(st.gpu_to_cpu, map_bytes) || !packed_planes(c, st, host, gpu))) return false;
+        if (st.seq_len && (!gpu(st.gpu_to_cpu, map_bytes) || !packed_planes(*impl_, c, st, host, gpu))) return false;
     }
     const uint64_t check = hash.digest();
     return put(&check, sizeof check);
 }
 
 bool BasinKvPool::restore_packed(size_t bytes, const PackedRead& get, void* main_stream, int32_t pos) {
-    if (!is_initialized() || is_paged() || impl_->cfg.summary_first_layer ||
+    if (!is_initialized() || impl_->cfg.summary_first_layer ||
         std::any_of(impl_->layers.begin(), impl_->layers.end(), [](const LayerState& st) { return st.device_state_dirty; }))
         return false;
     const auto& c = impl_->cfg;
@@ -3161,7 +3171,14 @@ bool BasinKvPool::restore_packed(size_t bytes, const PackedRead& get, void* main
     const auto ms = to_stream(main_stream);
     bck(gpu::stream_synchronize(ms), "packed snapshot before staging");
     BasinKvPool staged;
-    staged.init(c);
+    if (impl_->S) {
+        // A restore replaces the entire backing store. Never detach other sequences or live prefixes.
+        if (impl_->S->pools.size() != 1 || !impl_->S->snaps.empty()) return false;
+        staged.init(c, BasinKvBlockStore::create(c, 1, 0, store()->capacity_blocks()));
+        staged.set_seq_tag(seq_tag());
+    } else {
+        staged.init(c);
+    }
     std::vector<uint8_t> scratch;
     const auto gpu = [&](void* dst, size_t n) {
         if (scratch.size() < n) scratch.resize(n);
@@ -3202,7 +3219,11 @@ bool BasinKvPool::restore_packed(size_t bytes, const PackedRead& get, void* main
                 inverse = int32_t(s);
             }
         }
-        if (!packed_planes(c, st, host, gpu)) return false;
+        if (staged.is_paged()) {
+            if (st.flushed_blks > staged.store()->free_blocks(ms)) return false;
+            staged.impl_->prepare_write_range(st, 0, st.flushed_blks, 0, ms);
+        }
+        if (!packed_planes(*staged.impl_, c, st, host, gpu)) return false;
         bck(gpu::memcpy_sync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), gpu::kHostToDevice),
             "packed snapshot page table");
         const size_t width = active_blocks * sizeof(int32_t);
@@ -3219,6 +3240,10 @@ bool BasinKvPool::restore_packed(size_t bytes, const PackedRead& get, void* main
     join_all_pending(main_stream);
     bck(gpu::stream_synchronize(ms), "packed snapshot commit");
     impl_.swap(staged.impl_);
+    if (impl_->S) {
+        impl_->S->pools.front().pool = this;
+        staged.impl_->S->pools.front().pool = &staged;
+    }
     return true;
 }
 
