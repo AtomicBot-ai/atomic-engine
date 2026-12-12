@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (379)
+## Switches you can turn on (383)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -29,6 +29,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_ATTN_PRE75` | on / off | NVIDIA and AMD, Intel Arc | [NVIDIA_V100.md](NVIDIA_V100.md), [OLDER_GPUS.md](OLDER_GPUS.md), [README.md](bench-results/2026-10-04-rdna2-pre75-attention/README.md) |
 | `STRATA_ATTN_PRE75_SLOTS` | number | NVIDIA and AMD | - |
 | `STRATA_ATTN_RS` | number | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_AUTO_WINDOW` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_AUX_CPUS` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_AUX_STAGER` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md) |
 | `STRATA_BATCH_DECODE_SHARE` | number | NVIDIA and AMD, Intel Arc | [BATCHING.md](BATCHING.md) |
@@ -271,6 +272,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_DECODE_SHARE` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_MIXED_BATCH` | on / off | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
+| `STRATA_POLY_PIN_WORKERS` | text | NVIDIA and AMD | [BACKENDS.md](BACKENDS.md) |
+| `STRATA_POLY_POOL_SPIN_1MS` | on / off | NVIDIA and AMD | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_PREFILL_MAX_CHUNK` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_PREFILL_MIN_CHUNK` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_PREFILL_SLICE_MS` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
@@ -327,6 +330,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_Q8_V70` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
 | `STRATA_QSA_CLUSTER` | number | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_QSA_SPLIT_ATTN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_QWEN4_PLE_AHEAD` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
 | `STRATA_RDNA2_SGEMM` | number | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-04-rdna2-fp16-prompt/README.md) |
@@ -466,7 +470,7 @@ version made it the default.
 | `STRATA_NO_DOT_X4` | on / off | CPU | v0.2.20 | - |
 | `STRATA_NO_IQ512` | on / off | CPU | v0.2.16 | - |
 | `STRATA_NO_KQ512` | on / off | CPU | v0.2.17 | [DETAILS.md](DETAILS.md) |
-| `STRATA_NUMA_CARD` | text | NVIDIA and AMD | v0.2.16 | - |
+| `STRATA_NUMA_CARD` | text | NVIDIA and AMD | v0.2.16 | [BACKENDS.md](BACKENDS.md) |
 | `STRATA_NUMA_POOL` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_NUMA_SPLIT` | on / off | NVIDIA and AMD, CPU | v0.2.16 | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_NVFP4_LANES` | on / off | NVIDIA and AMD | - | - |
