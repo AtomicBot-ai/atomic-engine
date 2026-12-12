@@ -36123,6 +36123,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DF2_FUSED_TOPK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_dflash2.inc",
+     "line": 216,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:439"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Select the best 16 rows per block during native Qwen4 DFlash2 CUDA Q4_0 projection.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_EXPERT_TILES",
    "backends": [
     "cuda-hip"

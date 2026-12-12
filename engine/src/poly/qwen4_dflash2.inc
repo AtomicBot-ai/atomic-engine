@@ -38,6 +38,7 @@ struct Qwen4::DFlash {
                      rows, size, vocab, head.type);
     }
 #endif
+    int fused_groups = 0;
     int rank_flags = 0, ranked = 0, changed = 0;
     int commit_rows = batch;
     bool short_graph = false;
@@ -210,14 +211,28 @@ struct Qwen4::DFlash {
         up = buffer(batch * 6144);
         scores = buffer(batch * 16 * ring);
         // CUDA also uses logits for 32 partial attention reductions per head.
-        logits = buffer(std::max(proposals * e.Engine::draft_rows(), batch * 16 * 32 * 130));
+        constexpr int attention_words = batch * 16 * 32 * 130;
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        const char* fused = std::getenv("STRATA_POLY_DF2_FUSED_TOPK");
+        if (e.opt_.draft_head_q4 && fused && !std::strcmp(fused, "1")) {
+            int device = 0, sms = 0;
+            ck(cudaGetDevice(&device), "DFlash2 current device");
+            ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), "DFlash2 SM count");
+            fused_groups = std::min(256, (e.Engine::draft_rows() + 255) / 256);
+            if (sms > 0 && sms <= fused_groups) fused_groups -= fused_groups % sms;
+            std::fprintf(stderr, "DFlash2 fused Q4_0 top-16 groups=%d SMs=%d\n", fused_groups, sms);
+        }
+#endif
+        // Attention finishes before projection. Fused lists fit in its scratch.
+        static_assert(proposals * 256 * 32 <= attention_words);
+        logits = buffer(fused_groups ? attention_words : std::max(proposals * e.Engine::draft_rows(), attention_words));
         if (!e.draft_vocab_ids_.empty()) {
             const size_t size = e.draft_vocab_ids_.size() * sizeof(int32_t);
             row_ids = static_cast<int32_t*>(allocate(size));
             e.h2d(row_ids, e.draft_vocab_ids_.data(), size);
             std::fprintf(stderr, "DFlash2 GPU vocabulary map rows=%zu bytes=%zu\n", e.draft_vocab_ids_.size(), size);
         }
-        parts = buffer(proposals * tiles * 32);
+        parts = fused_groups ? logits : buffer(proposals * tiles * 32);
         top = buffer(proposals * 32);
         codes = buffer(proposals * 256);
         // DfSelect packs IDs, probabilities, trace pairs and joint edges in that order.
@@ -437,7 +452,8 @@ struct Qwen4::DFlash {
                 e.lin(selector, normalized, codes, count);
             else
                 linear(selector, normalized, codes, count);
-            const int rows = e.Engine::draft_rows(), groups = (rows + 1023) / 1024;
+            const int rows = e.Engine::draft_rows();
+            const int groups = fused_groups ? fused_groups : (rows + 1023) / 1024;
 #if defined(STRATA_GPU_METAL)
             if (row_ids) {
                 if (!kernels::native_mmvq_supported(e.output_.type) || e.output_.scale != 1.f)
@@ -447,7 +463,8 @@ struct Qwen4::DFlash {
             } else
 #elif defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
             if (packed_head) {
-                q4_draft_head_columns(packed_head, normalized, head_scratch, logits, rows, count, e.output_.scale, e.st_);
+                q4_draft_head_columns(packed_head, normalized, head_scratch, logits, rows, count,
+                                      e.output_.scale, e.st_, fused_groups);
             } else
 #endif
             {
@@ -458,7 +475,7 @@ struct Qwen4::DFlash {
                 e.lin(head, normalized, logits, count);
             }
             mark();
-            run(count * groups, {{logits, parts}, Q4Op::DfTop, rows, 0, groups});
+            if (!fused_groups) run(count * groups, {{logits, parts}, Q4Op::DfTop, rows, 0, groups});
             run(count, {{parts, top, row_ids}, Q4Op::DfTop, groups * 16, 1, 1});
             Q4Args select{{top, codes, predecessor.p, successor.p, chosen}, Q4Op::DfSelect, count, anchor, int(trace_top || e.opt_.qwen4_tree)};
             if (e.opt_.qwen4_tree && count > 1) {

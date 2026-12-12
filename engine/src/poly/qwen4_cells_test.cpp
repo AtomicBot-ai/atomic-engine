@@ -437,9 +437,10 @@ static void check_routes() {
 
 // Q6_K rows with unit scale and integral weights in [-8,7] are exactly representable in Q4_0.
 // Exercise a partial final warp, a non-contiguous vocabulary and the original source head.
-static void check_draft_head_q4(bool dflash = false) {
+static void check_draft_head_q4(bool dflash = false, bool fused = false) {
     using namespace strata::poly;
-    constexpr int width = 2048, full = 53, rows = 35;
+    constexpr int width = 2048;
+    const int full = fused ? 1031 : 53, rows = fused ? 1025 : 35;
     const int columns = dflash ? 7 : 1;
     std::vector<uint8_t> src(full * 8 * 210);
     std::vector<int32_t> ids(rows);
@@ -458,7 +459,7 @@ static void check_draft_head_q4(bool dflash = false) {
                 reference[c * full + r] += w * x[c * width + i] * 0.5f;
         }
     }
-    for (int r = 0; r < rows; ++r) ids[r] = (52 - r * 7 % full);
+    for (int r = 0; r < rows; ++r) ids[r] = full - 1 - r * 7 % full;
     void *head, *packed, *scratch;
     int32_t* map;
     float *input, *out;
@@ -472,8 +473,31 @@ static void check_draft_head_q4(bool dflash = false) {
     check(cudaMemcpy(map, ids.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice));
     check(cudaMemcpy(input, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
     for (bool sparse : {false, true}) {
-        q4_draft_head_pack(head, 14, width, full, sparse ? map : nullptr, rows, packed, nullptr);
+        const int size = fused && !sparse ? 16 : rows;
+        q4_draft_head_pack(head, 14, width, full, sparse ? map : nullptr, size, packed, nullptr);
         for (int n = 1; n <= columns; ++n) {
+            if (fused) {
+                // A minimum prefix and a non-contiguous vocabulary with ties
+                // across three unequal tiles. Merge with the production kernel.
+                const int groups = sparse ? 3 : 1;
+                float* top = out + columns * groups * 32;
+                q4_draft_head_columns(packed, input, scratch, out, size, n, 0.5f, nullptr, groups);
+                q4_run(nullptr, n, {{out, top, sparse ? map : nullptr}, Q4Op::DfTop, groups * 16, 1, 1});
+                check(cudaMemcpy(got.data(), top, n * 32 * sizeof(float), cudaMemcpyDeviceToHost));
+                for (int c = 0; c < n; ++c) {
+                    const auto id = [&](int r) { return sparse ? ids[r] : r; };
+                    const auto score = [&](int r) { return reference[c * full + id(r)]; };
+                    std::vector<int> order(size);
+                    std::iota(order.begin(), order.end(), 0);
+                    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score(a) > score(b); });
+                    for (int k = 0; k < 16; ++k) {
+                        const int pos = 32 * c + 2 * k;
+                        if (got[pos] != score(order[k]) || got[pos + 1] != id(order[k]))
+                            throw std::runtime_error("DFlash2 fused score or ID mismatch at " + std::to_string(pos));
+                    }
+                }
+                continue;
+            }
             if (dflash) {
                 check(cudaMemset(out, 0xff, got.size() * sizeof(float)));
                 q4_draft_head_columns(packed, input, scratch, out, rows, n, 0.5f, nullptr);
@@ -495,6 +519,10 @@ static void check_draft_head_q4(bool dflash = false) {
     check(cudaMemcpy(after.data(), head, src.size(), cudaMemcpyDeviceToHost));
     if (after != src) throw std::runtime_error("Q4_0 packing modified the verifier");
     for (void* p : {head, packed, scratch, (void*) input, (void*) out, (void*) map}) check(cudaFree(p));
+    if (fused) {
+        std::puts("DFlash2 Q4_0 fused: 896 exact score and token pairs, verifier unchanged");
+        return;
+    }
     std::puts(dflash ? "DFlash2 Q4_0: 1960 exact scores, verifier unchanged" :
                        "MTP Q4_0: 70 exact scores, verifier unchanged");
 }
@@ -624,6 +652,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--head2") {
         test_head2_pick(nullptr);
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--df-fused") {
+        check_draft_head_q4(true, true);
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--df-q4") {

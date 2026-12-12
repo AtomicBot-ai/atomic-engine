@@ -436,6 +436,11 @@ Gufo Q4_K_M, the additional matrix took 36.0 MiB packed versus 52.5 MiB
 in Q6_K. These sizes exclude scratch buffers and the token ID map.
 The verifier always uses the original weights.
 
+With that CUDA Q4_0 head, `STRATA_POLY_DF2_FUSED_TOPK=1` selects
+16 candidates per block while computing scores. This reuses the attention
+buffer and skips writing the full list of draft scores. File order still
+breaks ties. Leave the variable unset or set it to `0` for separate steps.
+
 Poly keeps four residual streams, the recurrent layers, the two previous token IDs and nine
 convolution rows. The attention index groups four positions at a time. A query sees up to 512
 earlier groups and its own causal tail. The first query that must drop a group is at zero-based

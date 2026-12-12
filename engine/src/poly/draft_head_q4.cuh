@@ -1,6 +1,6 @@
 // Qwen4 CUDA subset of PolyStrata draft_head_q4.cuh at 0903bdb96a62.
 // Atomic orders packing, activation quantization and projection on one stream.
-// No programmatic dependent launch or fused selection.
+// The optional fused shortlist uses the same stream and the Atomic DfTop merge.
 // Layout of planar Q4_0 draft head (`dst_q4`, `nb = n_in / 32`):
 //   - codes  [0 .. align256(n_rows * n_in / 2)):  16 bytes (uint4) per 32-element block, standard ggml Q4_0 nibble
 //     order (byte i low nibble = q[i], high nibble = q[i + 16], unsigned 0..15 representing (q - 8) * d).
@@ -344,7 +344,7 @@ __global__ void __launch_bounds__(256) dhq4_gemv_k2048_c1_kernel(const uint4* __
 // Specialize the upstream multi-column kernel to one 2048-element tile.
 // A warp loads two blocks per lane and reuses them across the entire window.
 // Keep the two-block FMA order identical to the single-column MTP projection.
-template<int NC>
+template<int NC, bool Fused>
 __global__ void __launch_bounds__(256) dhq4_gemv_columns(const uint4* codes, const uint16_t* scales,
                                                         const int32_t* xq, const float* xd, const int32_t* xs,
                                                         int rows, float scale, float* y) {
@@ -360,8 +360,22 @@ __global__ void __launch_bounds__(256) dhq4_gemv_columns(const uint4* codes, con
         bias[i / nb][i % nb] = xs[i];
     }
     __syncthreads();
-    const int first = blockIdx.x * 32 + (tid >> 5) * 4;
-    for (int row = first; row < first + 4 && row < rows; ++row) {
+    const int warp = tid >> 5;
+    // The fused variant owns one contiguous slice per CTA. Lanes 0..15
+    // of each warp hold the best compact rows, including ties in file order.
+    float top_v[NC], min_v[NC];
+    int32_t top_i[NC];
+    if constexpr (Fused) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            top_v[c] = min_v[c] = -INFINITY;
+            top_i[c] = 0x7fffffff;
+        }
+    }
+    const int chunk = Fused ? (rows + gridDim.x - 1) / gridDim.x : 32;
+    const int first = blockIdx.x * chunk + (Fused ? warp : warp * 4);
+    const int end = Fused ? int(blockIdx.x + 1) * chunk : first + 4;
+    for (int row = first; row < end && row < rows; row += Fused ? 8 : 1) {
         const int offset = row * nb + lane;
         const uint4 w0 = dhq4_ldg(codes + offset), w1 = dhq4_ldg(codes + offset + 32);
         const float d0 = __half2float(__ushort_as_half(dhq4_ldg(scales + offset)));
@@ -377,8 +391,68 @@ __global__ void __launch_bounds__(256) dhq4_gemv_columns(const uint4* codes, con
             const int s0 = dhq4_dp4a_block(w0, a, bias[c][lane]);
             const int s1 = dhq4_dp4a_block(w1, b, bias[c][lane + 32]);
             const float dot = fmaf(d0 * delta[c][lane], float(s0), d1 * delta[c][lane + 32] * float(s1));
-            const float sum = dhq4_warp_sum_f32(dot);
-            if (lane == 0) y[c * rows + row] = sum * scale;
+            const float val = dhq4_warp_sum_f32(dot) * scale;
+            if constexpr (!Fused) {
+                if (lane == 0) y[c * rows + row] = val;
+            } else {
+                if (val >= min_v[c]) {
+                    const int32_t min_i = __shfl_sync(0xffffffffu, top_i[c], 15, 32);
+                    if (val > min_v[c] || row < min_i) {
+                        const bool beat = (lane < 16) && (val > top_v[c] || (val == top_v[c] && row < top_i[c]));
+                        const unsigned mask = __ballot_sync(0xffffffffu, beat) & 0xFFFFu;
+                        const int pos = __ffs(mask) - 1;
+                        const float prev_v = __shfl_up_sync(0xffffffffu, top_v[c], 1, 32);
+                        const int32_t prev_i = __shfl_up_sync(0xffffffffu, top_i[c], 1, 32);
+                        if (lane == pos) {
+                            top_v[c] = val;
+                            top_i[c] = row;
+                        } else if (lane > pos && lane < 16) {
+                            top_v[c] = prev_v;
+                            top_i[c] = prev_i;
+                        }
+                        min_v[c] = __shfl_sync(0xffffffffu, top_v[c], 15, 32);
+                    }
+                }
+            }
+        }
+    }
+    if constexpr (Fused) {
+        __shared__ float wv[NC][8][16];
+        __shared__ int32_t wi[NC][8][16];
+        if (lane < 16) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                wv[c][warp][lane] = top_v[c];
+                wi[c][warp][lane] = top_i[c];
+            }
+        }
+        __syncthreads();
+
+        if (warp < NC) {
+            int head = 0;
+            for (int k = 0; k < 16; ++k) {
+                float bv = (lane < 8 && head < 16) ? wv[warp][lane][head] : -INFINITY;
+                int32_t bi = (lane < 8 && head < 16) ? wi[warp][lane][head] : 0x7fffffff;
+                int bwho = lane;
+#pragma unroll
+                for (int o = 4; o >= 1; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o, 32);
+                    const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o, 32);
+                    const int owho = __shfl_xor_sync(0xffffffffu, bwho, o, 32);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                        bwho = owho;
+                    }
+                }
+                if (lane == 0) {
+                    const size_t out_o = ((size_t) warp * gridDim.x + blockIdx.x) * 16u + (size_t) k;
+                    // Atomic DfTop reads interleaved scores and compact row IDs.
+                    y[2 * out_o] = bv == -INFINITY ? -3.40282346e38f : bv;
+                    y[2 * out_o + 1] = float(bi);
+                }
+                if (lane == bwho && head < 16) ++head;
+            }
         }
     }
 }
@@ -443,10 +517,10 @@ void q4_draft_head_step(const void* weights, const float* x, void* scratch, floa
 }
 
 void q4_draft_head_columns(const void* weights, const float* x, void* scratch, float* logits,
-                           int rows, int columns, float scale, void* stream) {
-    if (columns < 1 || columns > 7 || rows < 1 || rows > 248320)
+                           int rows, int columns, float scale, void* stream, int fused_groups) {
+    if (fused_groups < 0 || fused_groups > 256 || columns < 1 || columns > 7 || rows < 1 || rows > 248320)
         throw std::invalid_argument("invalid Qwen4 DFlash2 head dimensions");
-    if (columns == 1) return q4_draft_head_step(weights, x, scratch, logits, rows, scale, stream);
+    if (!fused_groups && columns == 1) return q4_draft_head_step(weights, x, scratch, logits, rows, scale, stream);
     constexpr int width = 2048, blocks = width / 32;
     const auto* codes = static_cast<const uint4*>(weights);
     const auto* scales = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(weights) +
@@ -458,10 +532,15 @@ void q4_draft_head_columns(const void* weights, const float* x, void* scratch, f
     dhq4_quant_act_kernel<<<dim3(blocks / 8, columns), 256, 0, st>>>(x, width, xq, xd, xs);
     dhq4_launched("q4_draft_head_quant_act");
     const auto launch = [&](auto nc) {
-        dhq4_gemv_columns<decltype(nc)::value><<<(rows + 31) / 32, 256, 0, st>>>(
-            codes, scales, reinterpret_cast<const int32_t*>(xq), xd, xs, rows, scale, logits);
+        constexpr int count = decltype(nc)::value;
+        const auto* words = reinterpret_cast<const int32_t*>(xq);
+        if (fused_groups)
+            dhq4_gemv_columns<count, true><<<fused_groups, 256, 0, st>>>(codes, scales, words, xd, xs, rows, scale, logits);
+        else if constexpr (count > 1)
+            dhq4_gemv_columns<count, false><<<(rows + 31) / 32, 256, 0, st>>>(codes, scales, words, xd, xs, rows, scale, logits);
     };
     switch (columns) {
+        case 1: launch(std::integral_constant<int, 1>{}); break;
         case 2: launch(std::integral_constant<int, 2>{}); break;
         case 3: launch(std::integral_constant<int, 3>{}); break;
         case 4: launch(std::integral_constant<int, 4>{}); break;

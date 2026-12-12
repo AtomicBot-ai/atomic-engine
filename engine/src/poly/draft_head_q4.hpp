@@ -56,9 +56,10 @@ void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64
 void q4_draft_head_step(const void* weights, const float* x, void* scratch, float* logits,
                         int rows, float scale, void* stream);
 
-// DFlash2 processes 1..7 hidden vectors of width 2048. Output is [columns, rows].
+// DFlash2 processes 1..7 hidden vectors of width 2048. Output is [columns, rows]
+// or [columns, groups, 16, 2] (score, compact row) when fused_groups is positive.
 void q4_draft_head_columns(const void* weights, const float* x, void* scratch, float* logits,
-                           int rows, int columns, float scale, void* stream);
+                           int rows, int columns, float scale, void* stream, int fused_groups = 0);
 
 /// Bytes of the 2-bit copy of n_rows rows of 2,048 (640 a row).
 size_t q4_head2_bytes(int64_t n_rows);
