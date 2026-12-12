@@ -1278,6 +1278,18 @@ uses engine time. Time to first token and decode use streamed token times.
 The latter excludes the first token. The JSON lines include generated IDs,
 input hashes and draft counts. Single runs can vary with GPU load and text.
 
+## Checking a Looped Qwen4 adapter on the CPU
+
+Build the `poly_qwen4_loop_test` target with tests enabled. Run the binary
+to check synthetic MLX and Sushi adapters. To check a local adapter too,
+set `STRATA_TEST_LOOP_ADAPTER_DIR` to a directory containing
+`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`. The loader
+reads the weights into host memory, prepares the projections and gates,
+and reports the pass count and ranks. It rejects layer LoRA tensors.
+
+This check runs outside the server. Recurrent generation, snapshots and
+MTP with these adapters are still unsupported.
+
 ## Reproducing the measurements
 
 Run `tools/bench/qwen4_metal.py` once per engine and quantization, sequentially. Give it the

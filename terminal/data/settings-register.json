@@ -52021,6 +52021,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TEST_LOOP_ADAPTER_DIR",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_loop_test.cpp",
+     "line": 270,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1285"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Optional local Looped Qwen4 adapter directory for the host-only loader test.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TEST_PAGEABLE",
    "backends": [
     "cuda-hip",
