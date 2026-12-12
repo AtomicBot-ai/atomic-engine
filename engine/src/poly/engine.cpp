@@ -2845,8 +2845,10 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
         throw std::runtime_error("--kv int8 and --kv int8k are Gemma 4's; for a qwen35moe or kolibri1 model use "
                                  "--kv q8_0 (this is a '" + name + "' model)");
     // route_cached(): the engine's is qwen35moe's router (softmax weights); Inkling 2 has its own
-    if (o.cache_bias > 0.f && !qwen35 && !inkling)
-        throw std::runtime_error("--cache-bias is supported for qwen35moe and Inkling 2 models; this is a '" + name +
+    const bool qwen4_bias = name == "qwen4exp" && !o.draft && !o.qwen4_mtp && !o.batch_mtp &&
+                            !o.qwen4_probe && o.qwen4_dflash.empty() && o.draft_model.empty();
+    if (o.cache_bias > 0.f && !qwen35 && !inkling && !qwen4_bias)
+        throw std::runtime_error("--cache-bias needs qwen35moe, Inkling 2 or Qwen4 with --no-draft; this is a '" + name +
                                  "' model");
     if ((!o.attn_requant.empty() || o.loop_bf16 || o.prompt_int8 >= 0 || o.loopcd_hidden != 0.f) && !inkling)
         throw std::runtime_error("--attn-requant, --loop-bf16, --loopcd-hidden and --prompt-int8 / --no-prompt-int8 are Inkling 2's; this is a '" + name + "' model");

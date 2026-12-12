@@ -1389,7 +1389,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
             p[k] = e < n_expert ? 1.0f / (1.0f + expf(-p[k])) : -INFINITY;
         }
-    } else {
+    } else if (gate != kGateSoftmaxLogitAdd) {
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const float x = p[k];
@@ -1409,7 +1409,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         const int e = lane + k * WARP;
         if (e < n_expert && (!isfinite(p[k]) || !(pick[k] > -INFINITY))) {
             pick[k] = -FLT_MAX;
-            p[k] = 0.0f;
+            p[k] = gate == kGateSoftmaxLogitAdd ? -INFINITY : 0.0f;
         }
     }
     float sum = 0.0f, mine = 0.0f;
@@ -1433,6 +1433,16 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
+    }
+    if (gate == kGateSoftmaxLogitAdd) {
+        // Only the selection sees the bias. Keep the whole warp in both reductions.
+        const bool valid = lane < n_used && isfinite(mine);
+        float top = valid ? mine : -INFINITY;
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1)
+            top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, o, WARP));
+        mine = valid ? expf(mine - top) : 0.0f;
+        sum = warp_sum(mine);
     }
     if (lane >= n_used) return;
     float v = mine;

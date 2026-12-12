@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <vector>
@@ -35,7 +36,7 @@ void host_route(const float* lg, int n_expert, int n_used, int gate, float in_sc
              : gate == 2 ? std::sqrt(x > 20.0f ? x : std::log(1.0f + std::exp(x)))
                          : 1.f / (1.f + std::exp(-x));
         all += p[e];
-        pick[e] = (gate == 3 ? x : p[e]) + (bias ? bias[e] : 0.f);
+        pick[e] = (gate == 3 || gate == 4 ? x : p[e]) + (bias ? bias[e] : 0.f);
     }
     by = pick;
     const float inv = gate == 0 ? (float) (1.0 / all) : 1.f;
@@ -48,6 +49,12 @@ void host_route(const float* lg, int n_expert, int n_used, int gate, float in_sc
         ids[k] = best;
         w[k] = p[best] * inv;
         sum += w[k];
+    }
+    if (gate == 4) {
+        float top = -INFINITY;
+        for (int k = 0; k < n_used; ++k) top = std::max(top, lg[ids[k]] * in_scale);
+        sum = 0.f;
+        for (int k = 0; k < n_used; ++k) sum += w[k] = std::exp(lg[ids[k]] * in_scale - top);
     }
     for (int k = 0; k < n_used; ++k) {
         if (norm) w[k] /= std::max(sum, 6.103515625e-5f);
@@ -65,6 +72,8 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
     for (int t = 0; t < rows; t += 7)   // ties at the top: the lower expert goes first on both sides
         lg[(size_t) t * n_expert + 5] = lg[(size_t) t * n_expert + 9] = 9.f;
     for (float& b : bias) b = with_bias ? 0.05f * nd(rng) : 0.f;
+    if (gate == 4 && with_bias)
+        for (int e = 0; e < n_expert; ++e) bias[e] = e % 2 ? 0.f : 2.f;
     for (float& s : escale) s = 0.5f + std::abs(nd(rng)) * 0.1f;
     float *d_lg, *d_bias, *d_escale, *d_w;
     int32_t* d_ids;
@@ -96,6 +105,7 @@ int check(int gate, int n_expert, int n_used, float in_scale, bool with_bias, bo
                    hw.data(), by);
         for (int k = 0; k < n_used; ++k) {
             const size_t i = (size_t) t * n_used + k;
+            if (ids[i] < 0 || ids[i] >= n_expert || !std::isfinite(w[i])) { ++bad_ids; break; }
             if (ids[i] != hi[k]) {
                 const double a = by[(size_t) hi[k]], b = by[(size_t) ids[i]];
                 if (std::abs(a - b) <= 4e-7 * std::max(std::abs(a), std::abs(b))) ++ties;
@@ -116,7 +126,7 @@ int check_nonfinite(int gate) {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     std::vector<float> logits(rows * experts, -INFINITY), scales(experts, 1.0f);
     logits[0] = logits[experts] = nan;
-    if (gate == 3) {
+    if (gate == 3 || gate == 4) {
         logits[experts + 36] = INFINITY;
         logits[experts + 34] = 1.0f;
     }
@@ -130,7 +140,7 @@ int check_nonfinite(int gate) {
                   cudaMemcpy(d_logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
                   cudaMemcpy(d_scales, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
     if (copied) {
-        route_rows(d_logits, experts, used, rows, gate, 1.0f, nullptr, d_scales, false, 0.0f,
+        route_rows(d_logits, experts, used, rows, gate, 1.0f, nullptr, d_scales, gate == 4, 0.0f,
                    d_ids, d_weights, nullptr);
         copied = cudaMemcpy(ids, d_ids, sizeof ids, cudaMemcpyDeviceToHost) == cudaSuccess &&
                  cudaMemcpy(weights, d_weights, sizeof weights, cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -143,11 +153,13 @@ int check_nonfinite(int gate) {
             const int id = ids[row][i];
             if (id < 0 || id >= experts || seen[id]) { ok = false; continue; }
             seen[id] = true;
-            const float expected = row == 1 && gate == 3 && id == 36 ? 1.0f
+            const float expected = row == 1 && gate == 4 && id == 34 ? 1.0f
+                                 : row == 1 && gate == 3 && id == 36 ? 1.0f
                                  : row == 1 && gate == 3 && id == 34 ? 1.0f / (1.0f + std::exp(-1.0f))
                                  : 0.0f;
             ok &= std::abs(weights[row][i] - expected) < 1e-6f;
         }
+        if (row == 1 && gate == 4) ok &= seen[34];
         if (row == 1 && gate == 3) ok &= seen[34] && seen[36];
     }
     std::printf("gate %d nonfinite scores, distinct IDs and safe weights: %s\n", gate, ok ? "ok" : "FAIL");
@@ -156,9 +168,17 @@ int check_nonfinite(int gate) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     std::mt19937 rng(1234);
     int bad = 0;
+    if (argc == 1 || (argc == 2 && std::strcmp(argv[1], "--cache-bias") == 0)) {
+        auto bias_rng = rng;
+        bad += check(4, 256, 8, 1.f, true, false, true, 0.f, bias_rng);
+        bad += check_nonfinite(4);
+        if (argc == 2) return cudaGetLastError() != cudaSuccess ? 2 : (bad ? 1 : 0);
+    } else {
+        return 2;
+    }
     bad += check(0, 256, 8, 1.f, false, false, true, 0.f, rng);                     // Qwen3.6
     bad += check(0, 128, 8, 1.f / std::sqrt(2816.f), false, true, true, 0.f, rng);  // Gemma 4
     bad += check(1, 256, 8, 1.f, true, false, true, 2.5f, rng);                    // GLM 5.3 Flash

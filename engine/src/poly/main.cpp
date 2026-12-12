@@ -2986,7 +2986,7 @@ void usage() {
                  "                         (STRATA_POLY_EXPERT_TILES=0: a launch a run of slots again)\n"
                  "  --skip-weight F        in place of --tail-skip: an expert outside VRAM that every token of a\n"
                  "                         window weighs under F of its experts' weight is left out (default 0 = off)\n"
-                 "  --cache-bias F         qwen35moe and Inkling 2: a token's router scores (Inkling 2: its gate\n"
+                 "  --cache-bias F         qwen35moe, Qwen4 (--no-draft) and Inkling 2: router scores (Inkling 2: gate\n"
                  "                         plus bias) get F added for each expert in VRAM before it picks, as it\n"
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"

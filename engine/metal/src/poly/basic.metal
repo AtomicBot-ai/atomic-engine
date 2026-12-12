@@ -191,7 +191,7 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
             pick[k]=e<a.experts ? p[k]+(a.bias?a.bias[e]:0): -INFINITY;
             p[k]=e<a.experts ? 1.0f/(1.0f+exp(-p[k])) : -INFINITY;
         }
-    } else {
+    } else if(a.gate!=4) {
         for(int k=0;k<per;++k) { float x=p[k]; p[k]=a.gate==1 ? 1.0f/(1.0f+exp(-x)) : sqrt(x>20 ? x:log(1.0f+exp(x))); }
     }
     if(a.gate!=3) for(int k=0;k<per;++k) {
@@ -204,7 +204,7 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
         const int e = int(lane) + 32 * k;
         if (e < a.experts && (!isfinite(p[k]) || !(pick[k] > -INFINITY))) {
             pick[k] = -FLT_MAX;
-            p[k] = 0.0f;
+            p[k] = a.gate==4 ? -INFINITY : 0.0f;
         }
     }
     float sum=0, mine=0; int my_id=0;
@@ -219,6 +219,13 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
         for(int k=0;k<per;++k) if(int(lane)+32*k==at) {pw=p[k];pick[k]=-INFINITY;}
         pw=simd_shuffle(pw,at%32); sum+=pw;
         if(int(lane)==j) {mine=pw;my_id=at;}
+    }
+    if(a.gate==4) {
+        // Qwen cache bias affects the picks, never the final softmax.
+        const bool valid = int(lane)<a.used && isfinite(mine);
+        const float top = simd_max(valid ? mine : -INFINITY);
+        mine = valid ? exp(mine-top) : 0.0f;
+        sum = simd_sum(mine);
     }
     if(int(lane)>=a.used) return;
     if(a.norm) mine/=max(sum,6.103515625e-5f);

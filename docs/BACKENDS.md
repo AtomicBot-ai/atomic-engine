@@ -1950,11 +1950,14 @@ At about the same mean KL the weight is 10% to 12% faster; at 0.095 it moves the
 on every figure and leaves out 17% more experts. At 0.06 the most likely token agrees less often than at
 `--tail-skip 7`. With `--skip-weight` above 0, `--tail-skip` is not used. Other models were not measured.
 
-`--cache-bias F` (opt-in, off by default, `qwen35moe` and Inkling 2 models) adds F to the router score of each expert that is in
-the VRAM cache before a token that comes a few at a time picks its experts, so a pick that was close goes to the
-cached expert and not to one the CPU has to compute. The weights stay the softmax of the scores the router gave the
-chosen experts, not of the biased ones. A prompt batch and a call routed on the card (every expert in VRAM) route as before, and
-with the option at 0 nothing in the path changes. With `--tail-skip`, the places it counts are the biased order's.
+With `--cache-bias F`, an expert in VRAM gets F added to its router score for selection.
+This can change which experts run and what the model answers. It is off by default (0).
+It works with `qwen35moe`, Inkling 2, and Qwen4 with `--no-draft`. For Qwen the final
+weights are the softmax of the original scores of the selected experts. With a partial
+cache the Qwen GPU router now uses the same selection rule as the CPU router. Prompt
+batches and a full cache keep their usual GPU path. With `--tail-skip`, the places
+it counts are in the biased order.
+
 The idea and these numbers are from issue 81, measured on the author's TensorRT Edge-LLM fork (RTX 4060 laptop,
 Qwen3.6-35B-A3B, own INT4 GPTQ weights, a simulated LRU cache for the misses): F = 0.5 gave about 65% fewer cache
 misses for +0.09% held-out perplexity, and F = 1 about 85% fewer for +1.5%. On this engine a miss costs CPU time and

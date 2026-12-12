@@ -44,6 +44,8 @@ protected:
     void prefetch_layer(int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+    void slots_moved() override;
+    float* cache_b_ = nullptr;  ///< bias for the GPU router, refreshed with the expert slot table
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
     void shared_with_router(const Layer& L, int il, int n, bool route, bool defer_gate = false, bool pack_shared = false);
