@@ -5,12 +5,12 @@
 // for strata-poly's row-major NHD FP16 attention caches ([row, H_kv, D]).
 //
 // Core design invariants:
-//   1. Fixed GPU Hot Slab: each managed full-attention layer owns a static FP16 NHD buffer of
+//   1. Fixed GPU Hot Slab: each managed full-attention layer owns a static NHD buffer (FP16 by default, optionally Q8_0 on Metal) of
 //      `W * B` rows (`W = sink_blocks + sparse_blocks + local_blocks`, default `B = 16`, `W = 128`
 //      -> 2,048 tokens).
 //   2. Short-context bit-identicality: while `seq_len <= W * B`, logical block `b` maps 1:1 to
 //      slot `b` (flat row `t = b * B + off`), so unmodified attend() / fdec_f16() / fattn_f16()
-//      produce bit-identical outputs to dense FP16 KV caches.
+//      produce bit-identical outputs to dense FP16 KV caches in the default format.
 //   3. Zero-hole sparse steady state (`seq_len > W * B`): slots `[0, sink)` hold fixed sink blocks,
 //      `[sink, lstart)` hold per-KV-head top-K sparse blocks, `[lstart, W - 1)` hold the local ring
 //      of `local - 1` most recently sealed blocks, and slot `W - 1` holds the open tail block with
@@ -49,6 +49,13 @@ enum class BasinHostQuant : int32_t {
     kWhtInt4 = 1,  ///< Per-token randomized WHT + symmetric INT4 host KV (D/2 bytes + FP32 scale)
 };
 
+#ifdef STRATA_GPU_METAL
+enum class BasinHotQuant : int32_t {
+    kF16  = 0,  ///< Native FP16 GPU hot slab (default, byte-identical to baseline)
+    kQ8_0 = 1,  ///< Opt-in Q8_0 GPU hot slab (32-elem symmetric INT8 + FP16 scale, matches Kvq8)
+};
+#endif
+
 enum class BasinGqaReduce : int32_t {
     kMax  = 0,  ///< Max over G = H_q / H_kv query heads sharing a KV head (default)
     kMean = 1,  ///< Mean over G query heads sharing a KV head
@@ -77,6 +84,11 @@ struct BasinKvConfig {
     uint64_t wht_seed         = 2026ULL;
     bool    fit_int8_scale    = false; ///< Minimize squared reconstruction error for the stored INT8 codes.
     int32_t summary_first_layer = 0;  ///< Layers below this use external scores and don't keep a block summary.
+
+#ifdef STRATA_GPU_METAL
+    BasinHotQuant hot_quant = BasinHotQuant::kF16;
+    bool hot_is_q8() const noexcept { return hot_quant == BasinHotQuant::kQ8_0; }
+#endif
 
     int32_t resident_blocks() const noexcept { return sink_blocks + sparse_blocks + local_blocks; }
     int32_t local_slot_start() const noexcept { return sink_blocks + sparse_blocks; }
@@ -135,6 +147,10 @@ const char* basinkv_index_mode_name(BasinIndexMode mode) noexcept;
 const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept;
 
 #ifdef STRATA_GPU_METAL
+/// Parse GPU hot-slab quant mode string ("fp16" or "q8_0"); throws std::invalid_argument on unknown value.
+BasinHotQuant basinkv_parse_hot_quant(const std::string& name);
+const char* basinkv_hot_quant_name(BasinHotQuant mode) noexcept;
+
 /// Reduce contiguous QSA groups to one score per archive block and broadcast to the KV heads.
 void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, float* out,
                                int32_t n_out_blocks, int32_t out_stride, int32_t ratio,
@@ -145,7 +161,7 @@ void basinkv_qsa_reduce_blocks(const float* qsa_scores, int32_t n_qsa_blocks, fl
 bool basinkv_gpu_available() noexcept;
 
 /// Multi-layer BasinKV GPU Hot-Slab + Compressed Block Index + Pinned Host KV Pool.
-/// Hot slabs are FP16 row-major NHD `[W * B, H_kv, D]`, matching strata-poly's attend() and fdec_f16().
+/// Hot slabs default to FP16 row-major NHD `[W * B, H_kv, D]`, matching strata-poly's attend() and fdec_f16().
 class BasinKvPool {
 public:
     BasinKvPool();
@@ -182,9 +198,19 @@ public:
     void truncate_all(int32_t new_seq_len, void* main_stream = nullptr);
     void truncate_layer(int32_t layer, int32_t new_seq_len, void* main_stream = nullptr);
 
-    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers for `layer`.
+    /// FP16 NHD `[W * B, H_kv, D]` GPU hot-slab pointers, null for a Q8_0 hot slab.
     uint16_t* hot_k(int32_t layer) const noexcept;
     uint16_t* hot_v(int32_t layer) const noexcept;
+
+#ifdef STRATA_GPU_METAL
+    /// Q8_0 GPU hot-slab pointers for `layer` matching `Kvq8` (`[W * B, H_kv, D]` INT8 codes +
+    /// `[W * B, H_kv, D / 32]` FP16 scales; nullptr when `hot_quant() == kF16`).
+    BasinHotQuant hot_quant() const noexcept;
+    int8_t*   hot_k_q8(int32_t layer) const noexcept;
+    int8_t*   hot_v_q8(int32_t layer) const noexcept;
+    uint16_t* hot_k_scale(int32_t layer) const noexcept;
+    uint16_t* hot_v_scale(int32_t layer) const noexcept;
+#endif
 
     /// Device-side effective position for attend()/fdec_f16() inside CUDA Graphs:
     /// `*d_eff_pos = (pos < W * B) ? pos : ((W - 1) * B + (pos % B))`.
@@ -294,8 +320,8 @@ public:
     void import_rows_f16(int32_t layer, const uint16_t* src_k_host, const uint16_t* src_v_host,
                          int32_t first, int32_t count, void* main_stream = nullptr);
 
-    /// Stream a native Quest/Sphere snapshot (packed archive plus exact live FP16 state).
-    /// Trusted little-endian v1; identity and checksum detect mismatches and accidental damage.
+    /// Stream a native Quest/Sphere snapshot (packed archive plus exact live slots).
+    /// Trusted little-endian v1 (FP16) or Metal v2 (Q8_0), identity and checksum detect mismatches and accidental damage.
     /// No QSA, deferred prompts, or outstanding graph state. The stream orders all pool access.
     using PackedWrite = std::function<bool(const void*, size_t)>;
     using PackedRead = std::function<bool(void*, size_t)>;

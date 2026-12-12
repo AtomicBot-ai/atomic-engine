@@ -78,6 +78,17 @@ const char* basinkv_host_quant_name(BasinHostQuant mode) noexcept {
     return mode == BasinHostQuant::kWhtInt4 ? "wht_int4" : "int8";
 }
 
+#ifdef STRATA_GPU_METAL
+BasinHotQuant basinkv_parse_hot_quant(const std::string& name) {
+    if (name == "fp16" || name == "f16") return BasinHotQuant::kF16;
+    if (name == "q8_0" || name == "q8") return BasinHotQuant::kQ8_0;
+    throw std::invalid_argument("--basinkv-hot-quant " + name + ": unknown format (use fp16 or q8_0)");
+}
+const char* basinkv_hot_quant_name(BasinHotQuant mode) noexcept {
+    return mode == BasinHotQuant::kQ8_0 ? "q8_0" : "fp16";
+}
+#endif
+
 void basinkv_validate_config(const BasinKvConfig& cfg) {
     if (cfg.n_layers < 1) throw std::invalid_argument("BasinKV: n_layers must be >= 1");
     if (cfg.n_head_kv < 1 || cfg.n_head_q < cfg.n_head_kv || (cfg.n_head_q % cfg.n_head_kv) != 0)
@@ -108,6 +119,11 @@ void basinkv_validate_config(const BasinKvConfig& cfg) {
         !basinkv_wht_dim_supported(cfg.head_dim)) {
         throw std::invalid_argument("BasinKV: SphereIndex / WHT-INT4 require head_dim in {64, 128, 192, 256, 320, 512}");
     }
+#ifdef STRATA_GPU_METAL
+    if (cfg.hot_quant == BasinHotQuant::kQ8_0 && (cfg.head_dim % 32) != 0) {
+        throw std::invalid_argument("BasinKV: Q8_0 hot slab requires head_dim to be a multiple of 32");
+    }
+#endif
 }
 
 BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
@@ -124,8 +140,12 @@ BasinKvFootprint basinkv_estimate_footprint(const BasinKvConfig& cfg) noexcept {
     const size_t C  = static_cast<size_t>(cfg.transfer_cap);
     const size_t plan_cap = std::max<size_t>(C, static_cast<size_t>(kMaxTransferCap));
 
-    // FP16 hot slab: K and V, [W * B, H_kv, D] per layer
-    fp.gpu_hot_kv_bytes = L * 2u * W * B * Hk * D * sizeof(uint16_t);
+    // K and V each store D halves, or D codes plus one half per 32 codes.
+    size_t hot_row = D * sizeof(uint16_t);
+#ifdef STRATA_GPU_METAL
+    if (cfg.hot_is_q8()) hot_row = D + (D / 32u) * sizeof(uint16_t);
+#endif
+    fp.gpu_hot_kv_bytes = L * 2u * W * B * Hk * hot_row;
 
     const size_t summary_layers = static_cast<size_t>(cfg.n_layers -
         std::clamp(cfg.summary_first_layer, int32_t{0}, cfg.n_layers));
