@@ -487,6 +487,11 @@ and a partial cache such as `STRATA_GPU_EXPERTS=8192`. Leave
 Only frozen, single-row passes use the hand-off. At shutdown the log
 reports the number of layers and CPU picks that used it.
 
+For embedded MTP, replace `--no-draft --window 1` with
+`--qwen4-mtp --window 2`. A separate table tracks the draft experts.
+The log reports draft steps and their CPU picks separately as a subset
+of the totals. Verification of two rows still uses ordinary routing.
+
 On an M4 Max with 48 GiB and AD-IQ2_XS, 8,192 of 10,240 experts cached,
 mmap PLE and FP16 KV, one 24-token continuation matched ordinary routing
 before and after restoring 28 tokens. Decode took 703 vs 611 ms before
@@ -501,7 +506,8 @@ root. The file format is the same as on CUDA. Metal reads the selected
 rows of the original output matrix directly. It needs a native quantized
 matrix with a global scale of 1. Check for `MTP indexed draft vocab` in
 the log. The 106,299 IDs take 425,196 bytes on the GPU. The full model
-still checks the proposals.
+still checks the proposals. Use the file to restrict Metal MTP, since
+Qwen4 resets a numeric `--draft-vocab` to the full vocabulary in this mode.
 
 On an M4 Max with 48 GiB and Qwen4 AD-IQ2_XS, a 43-token prompt gave
 the same 32 output tokens with and without the file. Both runs accepted

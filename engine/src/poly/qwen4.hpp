@@ -155,6 +155,10 @@ class Qwen4 final : public Qwen35 {
     void draft_step(int32_t, int) override;
     void project_draft(int first, int n, bool store_only, int offset);
     bool resident_draft();
+    void refresh_draft_slots();
+#if defined(STRATA_GPU_METAL)
+    uint64_t draft_bell_steps_ = 0, draft_bell_misses_ = 0;
+#endif
     bool joined_draft(const int32_t*, int) override;
     void run_draft(bool resident, int rows, bool chained = false);
     void** draft_slots_ = nullptr;

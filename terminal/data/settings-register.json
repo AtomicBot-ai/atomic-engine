@@ -22375,7 +22375,7 @@
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Use a shared event for Qwen4 single-row CPU expert misses with a frozen partial cache. Requires eager Metal optimization, mapped CPU experts and no draft.",
+   "note": "Use a shared event for Qwen4 single-row CPU expert misses with a frozen partial cache. Requires eager Metal optimization, mapped CPU experts and either no draft or MTP window 2.",
    "retire_after": "",
    "retired_in": ""
   },

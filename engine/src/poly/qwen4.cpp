@@ -116,6 +116,9 @@ void Qwen4::stage_exact_prompt(int layer, int pos, int n) {
 Qwen4::~Qwen4() {
     drain_model_stream();
 #ifdef STRATA_GPU_METAL
+    if (draft_bell_steps_)
+        std::fprintf(stderr, "strata-poly: Metal draft steps=%llu CPU picks=%llu\n",
+                     (unsigned long long) draft_bell_steps_, (unsigned long long) draft_bell_misses_);
     if (metal_bell_layers_)
         std::fprintf(stderr, "strata-poly: Metal single-slot layers=%llu CPU picks=%llu\n",
                      (unsigned long long) metal_bell_layers_, (unsigned long long) metal_bell_misses_);
@@ -343,10 +346,10 @@ void Qwen4::load_geometry() {
     const char* bell = std::getenv("STRATA_METAL_BELL");
     metal_bell_requested_ = bell && std::strcmp(bell, "1") == 0;
     if (metal_bell_requested_ &&
-        (draft_ || opt_.batch || opt_.graphs || !opt_.metal_optimize || split_ || opt_.basinkv || opt_.dump ||
+        ((draft_ && opt_.window != 2) || opt_.batch || opt_.graphs || !opt_.metal_optimize || split_ || opt_.basinkv || opt_.dump ||
          opt_.cache_bias != 0 || opt_.defer_rank >= 0 || opt_.skip_weight != 0 || opt_.route_top || opt_.tail_skip ||
          !opt_.qwen4_dflash.empty() || opt_.ram_experts_mib >= 0 || opt_.qwen4_metal_fast))
-        throw std::invalid_argument("STRATA_METAL_BELL needs Qwen4 single-sequence --no-graphs --no-draft "
+        throw std::invalid_argument("STRATA_METAL_BELL needs Qwen4 single-sequence --no-graphs (no draft or MTP window 2) "
                                     "with ordinary routing, Metal optimization and mapped CPU experts");
 #endif
     if (draft_) {
@@ -1396,7 +1399,13 @@ bool Qwen4::resident_draft() {
                           !opt_.dump && kernels::native_mmvq_ids_supported((int) l.gu_type) &&
                           kernels::native_mmvq_ids_supported((int) l.u_type) &&
                           kernels::native_mmvq_ids_supported((int) l.d_type);
-    if (resident && last_draft_slots_ != l.slot) {
+    if (resident) refresh_draft_slots();
+    return resident;
+}
+
+void Qwen4::refresh_draft_slots() {
+    const auto& l = layers_[n_layer_];
+    if (last_draft_slots_ != l.slot) {
         last_draft_slots_ = l.slot;
         h2d(draft_slots_, last_draft_slots_.data(), last_draft_slots_.size() * sizeof(void*));
 #if defined(STRATA_GPU_METAL)
@@ -1407,7 +1416,6 @@ bool Qwen4::resident_draft() {
             std::fprintf(stderr, "Qwen4 Metal refreshed draft slots\n");
 #endif
     }
-    return resident;
 }
 
 void Qwen4::run_draft(bool resident, int rows, bool chained) {
@@ -1438,6 +1446,22 @@ void Qwen4::run_draft(bool resident, int rows, bool chained) {
             ck(cudaEventRecord((cudaEvent_t)ev_, cs(st_)), "MTP router");
             moe_shared(l, n_layer_, 1);
             tok_ = nullptr;
+#if defined(STRATA_GPU_METAL)
+            // Draft experts live beyond the trunk table. Never index d_slots_ at n_layer_.
+            if (bell_on(1) && draft_slots_ && rows == 1 && !kv_ring() && card_rows() >= n_used_ &&
+                l.slot.size() == size_t(n_expert_) && kernels::native_mmvq_ids_supported((int) l.gu_type) &&
+                kernels::native_mmvq_ids_supported((int) l.u_type) &&
+                kernels::native_mmvq_ids_supported((int) l.d_type)) {
+                refresh_draft_slots();
+                const auto before = metal_bell_misses_;
+                // Unlike run(), the draft has not charged these picks to the GPU.
+                // bell_job transfers each miss to the CPU counter.
+                stats_.gpu_experts += n_used_;
+                metal_bell_layer(l, n_layer_, draft_slots_);
+                draft_bell_misses_ += metal_bell_misses_ - before;
+                ++draft_bell_steps_;
+            } else
+#endif
             if (moe(l, n_layer_, 1)) moe_add(1);
         }
         layer_tail(l, n_layer_, 1);
@@ -1569,7 +1593,11 @@ void Qwen4::alloc_caches() {
         }
     }
 #endif
-    if (draft_card_picks() || df_replay()) {
+    if (draft_card_picks() || df_replay()
+#if defined(STRATA_GPU_METAL)
+        || (draft_ && metal_bell_requested_)
+#endif
+    ) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         if (group_pairs_) {
             pair_plan_ = dmalloc(sizeof(Q4PairPlan), "Qwen4 expert groups");
