@@ -257,6 +257,10 @@ target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host stra
 # the decode window on its own (probe/window_probe.cpp): the engine's process state without the engine, for looking at a Metal fault
 add_executable(window_probe probe/window_probe.cpp)
 target_link_libraries(window_probe PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
+# Standalone profiling tool. Do not add a Metal 4 dependency to the engine.
+add_executable(mtl4_barrier_probe EXCLUDE_FROM_ALL probe/mtl4_barrier_probe.cpp)
+target_link_libraries(mtl4_barrier_probe PRIVATE strata_gpu_metal)
+
 
 # The smaller-family engine keeps the shared line protocol, expert cache, CPU
 # experts, batching, conversations and speculative decoding.
