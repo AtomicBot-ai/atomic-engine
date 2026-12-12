@@ -813,6 +813,12 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
   prompt has it ready from the first start on, and a changed file is read at the next start. The file may come
   later (the agent can write it): until it is there the server starts as it would without it.
 
+  On a single strata-poly engine with batch slots and named prefix pins, warm start
+  saves the prefix next to the config as `strata-<model>.warm-start-<hash>.bin`.
+  It loads this file into the `_warm_start` pin on the next launch. Treat both warm
+  files as private. A busy slot or an interrupted read skips the save. Replicas and
+  native packed BasinKV sessions (`quest` and `sphere`) skip batch pinning.
+
   With strata-poly answering one request at a time, the server also saves the kept start as a session file,
   `strata-<model>.warm-start-<hash>.bin` next to the config, right after it read it, and has the engine pin it
   (a pinned session, further down). A later start takes it from the file and reads nothing, and so does an engine
