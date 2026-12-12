@@ -168,7 +168,12 @@ kernel void poly_mul(constant QArgs& a [[buffer(0)]],uint3 group [[threadgroup_p
         no=int(outputs[mj]);
         yrow=0;
     }
-    else if(a.kind==1) { w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset; }
+    else if(a.kind==1) {
+        // Pruned and missed slots have no matrix. Keep the existing output row.
+        const int id=static_cast<device int*>(a.p[3])[row];
+        if(id<0) return;
+        w=static_cast<device const uchar* device const*>(a.p[0])[id]+a.offset;
+    }
     else if(a.kind==2 || a.kind==6) {
         if(a.kind==6 && a.p[4]) row+=static_cast<device int*>(a.p[4])[group.z];
         if(row>=uint(a.rows)) return;
@@ -405,7 +410,9 @@ kernel void poly_mul_nvfp4_k1(constant QArgs& a [[buffer(0)]],uint3 group [[thre
     constexpr int NR=4;
     uint row=group.y,gx=group.x; ulong yrow=row;
     int no=a.no;
-    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[static_cast<device int*>(a.p[3])[row]]+a.offset;
+    const int id=static_cast<device int*>(a.p[3])[row];
+    if(id<0) return;
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[id]+a.offset;
     device float* out_y=static_cast<device float*>(a.p[2]);
     ulong xrow=row;
     device const uchar* x=static_cast<device uchar*>(a.p[1])+ulong(xrow/a.every)*a.xstride;

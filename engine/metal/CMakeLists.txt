@@ -317,6 +317,9 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_DEQUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dequant.metal"
     STRATA_POLY_QUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/quantized.metal")
   if(BUILD_TESTING)
+    add_test(NAME poly_quantized_parity_pruned COMMAND poly_quantized_parity --pruned)
+    set_tests_properties(poly_quantized_parity_pruned PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
     add_executable(poly_qwen4_parity EXCLUDE_FROM_ALL poly_tests/qwen4_parity.cpp)
     target_include_directories(poly_qwen4_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
     target_compile_definitions(poly_qwen4_parity PRIVATE STRATA_POLY_Q4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal")

@@ -5,6 +5,7 @@
 #include "../src/poly/quantized.hpp"
 #include "ggml.h"
 #include "strata/gpu/metal.hpp"
+#include <algorithm>
 #include <cstring>
 #include <string>
 namespace k=strata::kernels;
@@ -17,7 +18,41 @@ std::vector<float> mmq_rows(Buffer& q,const std::vector<float>& x,int ni,int row
     for(size_t i=0;i<x.size();++i){_Float16 d;std::memcpy(&d,qb.data()+(i/32)*36,2);v[i]=float(d)*reinterpret_cast<int8_t*>(qb.data())[(i/32)*36+4+i%32];}
     return v;
 }
+// #662: missed slots have no matrix. Valid rows overwrite their sentinel with
+// a zero product, while missed rows and the output stride padding stay intact.
+static int check_pruned(int type, int outputs, g::Stream stream) {
+    constexpr int rows = 4, inputs = 256;
+    const int stride = outputs + 3;
+    const int32_t ids[rows] = {-1, 0, -2, 0};
+    std::vector<uint8_t> weights(k::native_mmvq_weight_bytes(type, inputs, outputs));
+    std::vector<uint8_t> x(k::native_q8_1_bytes(inputs, rows));
+    std::vector<float> expected(rows * stride, 37.f);
+    Buffer w(weights.size()), q(x.size()), tab(sizeof(void*)), di(sizeof(ids)), y(expected);
+    w.put(weights.data(), weights.size());
+    q.put(x.data(), x.size());
+    tab.put(&w.ptr, sizeof(w.ptr));
+    di.put(ids, sizeof(ids));
+    k::MmvqIds selected{tab.as<const void*>(), di.as<int32_t>(), 0, q.ptr,
+                        k::native_q8_1_bytes(inputs), 1, y.as(), size_t(stride)};
+    if (!k::native_mmvq_ids(type, selected, rows, inputs, outputs, stream)) return 1;
+    ck(g::stream_synchronize(stream));
+    for (int i = 0; i < rows; ++i)
+        if (ids[i] >= 0) std::fill_n(expected.data() + i * stride, outputs, 0.f);
+    const auto label = "pruned type " + std::to_string(type) + " outputs " + std::to_string(outputs);
+    return compare(y.read(expected.size()), expected, label.c_str(), 0.f);
+}
+
 int main(int argc, char** argv){
+    if (argc == 2 && std::string(argv[1]) == "--pruned") {
+        g::Stream stream;
+        ck(g::stream_create(&stream));
+        g::metal::set_optimize(true);
+        int bad = check_pruned(2, 5, stream);        // poly_mul, one output
+        bad += check_pruned(2, 2048, stream);        // poly_mul, four outputs
+        bad += check_pruned(40, 2048, stream);       // poly_mul_nvfp4_k1
+        ck(g::stream_destroy(stream));
+        return bad != 0;
+    }
     const bool indexed=argc==2 && std::string(argv[1])=="--indexed";
     int bad=0;g::Stream stream;ck(g::stream_create(&stream));
     const int ni=256,no=5,rows=3,matrices=2;auto wf=values(matrices*no*ni),x=values(rows*ni,.8f);std::vector<float> importance(ni,1);
