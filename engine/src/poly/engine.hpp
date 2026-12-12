@@ -162,6 +162,7 @@ struct Options {
     bool qwen4_cuda_fast = false;
     bool cli_kernel_defaults = false; // Only the single-model executable may set process-wide kernel flags.
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
+    std::string draft_vocab_file; ///< Optional little-endian token IDs for the Qwen4 MTP projection.
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
@@ -1472,6 +1473,12 @@ protected:
     // The draft block reads the model's output for the token before each of its tokens.  Row 0 is the output of
     // the last token of the sequence, and the outputs of the tokens of the call under way follow it.
     float* hn_ = nullptr;
+    // A compact output row is a proposal index only. The verifier always uses output_ and full token IDs.
+    std::vector<int32_t> draft_vocab_ids_;
+    Dev draft_output_;
+    int32_t draft_token(int32_t row) const {
+        return draft_vocab_ids_.empty() ? row : draft_vocab_ids_.at(size_t(row));
+    }
     Likeliest* h_guess_ = nullptr;   ///< a guess and its probability, pinned
     int32_t win_tok_[8] = {};           ///< the window's tokens, for keep()
     int64_t ahead_pos_ = -1;            ///< draft() has left the block's row of this position as its token leaves it,

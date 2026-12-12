@@ -2949,6 +2949,9 @@ void usage() {
                  "  --no-draft             do not run the block that guesses ahead\n"
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+                 "  --draft-vocab-file FILE  CUDA Qwen4 MTP proposal IDs (little-endian int32, replaces --draft-vocab)\n"
+#endif
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for DFlash2, CUDA BasinKV device MTP, Qwen3.6, Ornith and Tiel; 0 = all)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
@@ -3400,6 +3403,15 @@ int main(int argc, char** argv) {
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        else if (a == "--draft-vocab-file") {
+            o.draft_vocab_file = val();
+            if (o.draft_vocab_file.empty()) {
+                std::fprintf(stderr, "strata-poly: --draft-vocab-file needs a file\n");
+                return 2;
+            }
+        }
+#endif
         else if (a == "--prompt-batch") {
             const std::string v = val();
             o.auto_prompt = v == "auto";

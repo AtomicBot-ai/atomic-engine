@@ -1,6 +1,7 @@
 #include "qwen4.hpp"
 #include "dflash_budget.hpp"
 #include "dflash_rank.hpp"
+#include "draft_vocab.hpp"
 #include <fstream>
 #ifdef STRATA_ARV_CUDA
 #include "mmq.hpp"
@@ -217,7 +218,7 @@ void Qwen4::load_geometry() {
         if (opt_.window > 4 && (opt_.qwen4_dflash.empty() || !basin_device_))
             throw std::invalid_argument("windows above 4 require native DFlash2 with CUDA device BasinKV QSA");
     } else opt_.window = opt_.draft ? 2 : 1;
-    // Only the proposal head may use a vocabulary prefix. The verifier
+    // Only the proposal head may use a vocabulary subset. The verifier
     // always scores the full vocabulary, including tokens outside it.
     if (!opt_.qwen4_dflash.empty()) {
         if (opt_.draft_vocab < 0) opt_.draft_vocab = 131072;
@@ -308,6 +309,16 @@ void Qwen4::load_geometry() {
     const char* parallel = std::getenv("STRATA_POLY_QWEN4_PARALLEL_PLE");
     parallel_ple_ = parallel ? std::strcmp(parallel, "1") == 0 : qwen4_auto_cuda_;
     Qwen35::load_geometry();
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    if (!opt_.draft_vocab_file.empty()) {
+        if (!draft_ || !opt_.qwen4_mtp || !opt_.qwen4_dflash.empty())
+            throw std::invalid_argument("--draft-vocab-file needs an embedded Qwen4 MTP block");
+        std::string error;
+        if (!load_draft_vocab_file(opt_.draft_vocab_file, n_vocab_, draft_vocab_ids_, error))
+            throw std::invalid_argument(error);
+        opt_.draft_vocab = int(draft_vocab_ids_.size());
+    }
+#endif
     if (opt_.draft && !draft_)
         throw std::runtime_error("missing embedded Qwen4 draft block");
     if (n_layer_ != 40 || n_embd_ != E || n_vocab_ != 248320 || n_expert_ != 256 || n_used_ != 8 || n_ff_exp_ != 512 ||
@@ -1325,7 +1336,7 @@ void Qwen4::run_draft(bool resident, int rows, bool chained) {
             ck(cudaMemcpyAsync(hn_ + H, r_, H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
                "chain MTP residual");
         mix(draft_head_, r_, 1, xn_);
-        Dev head = output_;
+        Dev head = draft_output_.p ? draft_output_ : output_;
         head.n_out = Engine::draft_rows();
         lin(head, xn_, logits_, 1);
         finish_logits(logits_, 1);

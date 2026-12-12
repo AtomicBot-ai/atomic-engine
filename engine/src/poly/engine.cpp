@@ -3111,6 +3111,14 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     const std::string name = arch ? arch->s : std::string();
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
+    if (!o.draft_vocab_file.empty()) {
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        if (name != "qwen4exp" || !o.qwen4_dflash.empty() || !o.draft || o.batch || o.draft_vocab >= 0)
+            throw std::invalid_argument("--draft-vocab-file requires Qwen4 MTP without --draft-vocab, DFlash2 or batch");
+#else
+        throw std::invalid_argument("--draft-vocab-file requires CUDA");
+#endif
+    }
     const bool native_archive = inkling || name == "qwen35moe";
 #ifdef STRATA_GPU_METAL
     const bool archive_batch = o.basinkv && name == "qwen35moe" && o.basin_pool_mib && !o.graphs;
@@ -5151,6 +5159,33 @@ void Engine::load(const Options& o) {
             output_ = upload(head ? head : gg_->find("token_embd.weight"), "output.weight", n_embd_, n_vocab_,
                              kAnyMat);
         }
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        if (!draft_vocab_ids_.empty()) {
+            // Reserve the same rows on both passes. Gather after any type conversion, before graph recording.
+            const size_t row = strata::quant::row_bytes(int(output_.type), output_.n_in);
+            if (!row || row % 16 || output_.n_out != n_vocab_)
+                throw std::invalid_argument("Qwen4 MTP needs aligned output rows for --draft-vocab-file");
+            const size_t bytes = draft_vocab_ids_.size() * row;
+            const size_t offset = dense_at_;
+            dense_at_ += pad(bytes) + kTail;
+            if (dense_) {
+                if (dense_at_ > dense_bytes_) throw std::logic_error("MTP output exceeds dense arena");
+                draft_output_ = output_;
+                draft_output_.p = dense_ + offset;
+                draft_output_.n_out = int(draft_vocab_ids_.size());
+                auto* pieces = static_cast<GatherPiece*>(hmalloc(draft_vocab_ids_.size() * sizeof(GatherPiece),
+                                                                 "MTP vocabulary rows"));
+                for (size_t i = 0; i < draft_vocab_ids_.size(); ++i)
+                    pieces[i] = {static_cast<const uint8_t*>(output_.p) + size_t(draft_vocab_ids_[i]) * row,
+                                 dense_ + offset + i * row, row, 0};
+                gather_pieces(pieces, draft_output_.n_out, st_);
+                ck(cudaStreamSynchronize(cs(st_)), "gather MTP vocabulary rows");
+                hfree(pieces);
+                std::fprintf(stderr, "Qwen4 MTP curated draft vocab rows=%d bytes=%zu verifier=%d\n",
+                             draft_output_.n_out, bytes, n_vocab_);
+            }
+        }
+#endif
         if (draft_) load_drafter();
         if (pass == 0) {
             dense_bytes_ = dense_at_;
@@ -13010,7 +13045,7 @@ int Engine::keep_predict(int n, int32_t anchor, float* prob) {
             stats_.tokens += n;
             win_ = 0;
             *prob = h_guess_->prob;
-            return h_guess_->token;
+            return draft_token(h_guess_->token);
         }
         --pos_;
     }
@@ -13201,7 +13236,7 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
         ahead_tok_ = token;
     }
     *prob = h_guess_->prob;
-    return h_guess_->token;
+    return draft_token(h_guess_->token);
 }
 
 int most_likely(const float* logits, int n) {
