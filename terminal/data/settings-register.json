@@ -43650,7 +43650,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1212,
+     "line": 1292,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3119,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -43664,11 +43670,78 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:222"
+    "docs/QWEN4_POLY.md:228"
    ],
    "status": "opt-in",
    "owner": "poly",
    "note": "Set to 1 to screen Qwen4 MTP proposals with a two-bit copy of a Q6_K output matrix.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_DRAFT_HEAD_Q4",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3124,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:221"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Enable Q4_0 weights for the Qwen4 MTP proposal head. Metal rejects this switch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QWEN4_DRAFT_VOCAB_FILE",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3123,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3123,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:219"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Select Qwen4 MTP proposal IDs from a file unless --draft-vocab-file supplies a path.",
    "retire_after": "",
    "retired_in": ""
   },

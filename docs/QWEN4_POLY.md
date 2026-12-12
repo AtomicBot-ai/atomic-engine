@@ -216,6 +216,12 @@ graphs off. Fewer proposals may be accepted on other inputs. Look for
 `MTP Q4_0 rows=` or `MTP curated draft vocab rows=` in the startup log.
 These options exclude DFlash2 and batch mode.
 
+The worker also reads `STRATA_QWEN4_DRAFT_VOCAB_FILE` on CUDA and
+Metal. A file passed on the command line takes precedence. On CUDA,
+`STRATA_QWEN4_DRAFT_HEAD_Q4=1` enables Q4_0 packing. Set it to `0` or
+leave it unset to use the command line alone. Metal rejects Q4_0
+packing. Neither setting can be combined with two-bit selection on CUDA.
+
 #### Two-bit candidate selection
 
 With a Q6_K output matrix, CUDA Qwen4 MTP can use

@@ -3,11 +3,30 @@
 
 #include <cstdint>
 #include <fstream>
+#include <stdexcept>
+#include <string_view>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace strata::poly {
+
+// Resolve before CUDA defaults can replace an unspecified vocabulary size.
+// The explicit file wins. A zero environment switch never disables a CLI flag.
+inline void resolve_draft_head(std::string& file, bool& q4, int prefix, const char* env_file,
+                               const char* env_q4, bool head2) {
+    if (env_q4 && *env_q4) {
+        const std::string_view flag(env_q4);
+        if (flag != "0" && flag != "1")
+            throw std::invalid_argument("STRATA_QWEN4_DRAFT_HEAD_Q4 expects 0 or 1");
+        if (flag == "1") q4 = true;
+    }
+    if (file.empty() && env_file) file = env_file;
+    if (!file.empty() && prefix >= 0)
+        throw std::invalid_argument("--draft-vocab-file and --draft-vocab are mutually exclusive");
+    if (head2 && (q4 || !file.empty()))
+        throw std::invalid_argument("STRATA_QWEN4_DRAFT_HEAD2 excludes --draft-head-q4 and --draft-vocab-file");
+}
 
 /// Loads and strictly validates a raw little-endian int32 draft vocabulary file (such as `terminal/data/draft_vocab.bin`).
 /// Fails with a descriptive message in `err` when the file is missing, empty, misaligned, contains out-of-range IDs,

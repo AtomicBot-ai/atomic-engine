@@ -6,6 +6,7 @@
 #endif
 #include "ranked_route.hpp"
 #include "device_pick.hpp"
+#include "draft_vocab.hpp"
 #include "expert_layout.hpp"
 #include "prompt_budget.hpp"
 #include "stage_copy.hpp"
@@ -3105,12 +3106,23 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     return open(o, false);
 }
 
-std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
+std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) {
+    Options o = requested;
     const Shards file(o.model, false, o.model_shards, !o.ple_gguf.empty());
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
+    if (name == "qwen4exp") {
+        bool head2 = false;
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        const char* screen = std::getenv("STRATA_QWEN4_DRAFT_HEAD2");
+        head2 = screen && std::strcmp(screen, "1") == 0;
+#endif
+        resolve_draft_head(o.draft_vocab_file, o.draft_head_q4, o.draft_vocab,
+                           std::getenv("STRATA_QWEN4_DRAFT_VOCAB_FILE"),
+                           std::getenv("STRATA_QWEN4_DRAFT_HEAD_Q4"), head2);
+    }
     if (o.draft_head_q4 || !o.draft_vocab_file.empty()) {
 #if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
 #ifdef STRATA_GPU_METAL
@@ -3118,8 +3130,6 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
 #endif
         if (name != "qwen4exp" || !o.qwen4_dflash.empty() || !o.draft || o.batch)
             throw std::invalid_argument("--draft-head-q4 and --draft-vocab-file require single-sequence Qwen4 MTP");
-        if (!o.draft_vocab_file.empty() && o.draft_vocab >= 0)
-            throw std::invalid_argument("--draft-vocab-file and --draft-vocab are mutually exclusive");
 #else
         throw std::invalid_argument("the Qwen4 MTP head options require CUDA");
 #endif

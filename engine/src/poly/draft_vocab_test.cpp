@@ -8,7 +8,37 @@
 
 namespace fs = std::filesystem;
 
+static void draft_options() {
+    const auto check = [](const char* path, bool cli, int prefix, const char* env_file, const char* flag,
+                          bool screen, const char* expected_file, bool expected_q4) {
+        std::string file = path;
+        bool q4 = cli;
+        try {
+            strata::poly::resolve_draft_head(file, q4, prefix, env_file, flag, screen);
+        } catch (const std::invalid_argument&) {
+            if (!expected_file) return;
+            throw;
+        }
+        if (!expected_file || file != expected_file || q4 != expected_q4)
+            throw std::runtime_error("incorrect Qwen4 draft option resolution");
+    };
+    check("", false, -1, nullptr, nullptr, false, "", false);
+    check("", false, -1, "env", "1", false, "env", true);
+    check("cli", true, -1, "env", "0", false, "cli", true);
+    check("", false, 16, "", "", true, "", false);
+    check("", false, 0, "env", nullptr, false, nullptr, false);
+    check("cli", false, 16, nullptr, nullptr, false, nullptr, false);
+    check("", false, -1, "env", nullptr, true, nullptr, false);
+    check("", false, -1, nullptr, "1", true, nullptr, false);
+    check("", true, -1, nullptr, "01", false, nullptr, false);
+    check("", false, -1, nullptr, "yes", false, nullptr, false);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--options") {
+        draft_options();
+        return 0;
+    }
     if (argc != 2) throw std::invalid_argument("expected the packaged draft vocabulary path");
     const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto dir = fs::temp_directory_path() / ("qwen4-vocab-" + std::to_string(id));
