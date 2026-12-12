@@ -2510,14 +2510,14 @@ struct BasinKvPool::Impl {
         if (l < 0 || l >= cfg.n_layers) throw std::out_of_range("BasinKV: layer index out of range");
     }
 
-    void sync_layer_if_dirty(int32_t l, cudaStream_t stream) {
-        LayerState& st = layers[static_cast<size_t>(l)];
-        if (!st.device_state_dirty) return;
-        st.publish_mirror(0, stream);
-        if (stream) bck(cudaStreamSynchronize(stream), "sync_layer_if_dirty(main)");
-        if (bg_stream) bck(cudaStreamSynchronize(bg_stream), "sync_layer_if_dirty(bg)");
-        bck(cudaMemcpy(&st.seq_len, st.d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToHost), "sync d_seq_len");
-        bck(cudaMemcpy(&st.step, st.d_step, sizeof(int64_t), cudaMemcpyDeviceToHost), "sync d_step");
+    struct ReplayState {
+        int64_t step;
+        int32_t seq_len;
+    };
+    ReplayState* replay = nullptr;
+    bool batch_sync = false;
+
+    void commit_replay(LayerState& st) {
         if (st.seq_len <= 0) {
             st.flushed_blks = 0;
         } else {
@@ -2529,6 +2529,49 @@ struct BasinKvPool::Impl {
         }
         st.lookahead_pending = false;
         st.device_state_dirty = false;
+    }
+
+    void sync_layer_if_dirty(int32_t l, cudaStream_t stream) {
+        LayerState& st = layers[static_cast<size_t>(l)];
+        if (!st.device_state_dirty) return;
+        st.publish_mirror(0, stream);
+        if (stream) bck(cudaStreamSynchronize(stream), "sync_layer_if_dirty(main)");
+        if (bg_stream) bck(cudaStreamSynchronize(bg_stream), "sync_layer_if_dirty(bg)");
+        bck(cudaMemcpy(&st.seq_len, st.d_seq_len, sizeof(int32_t), cudaMemcpyDeviceToHost), "sync d_seq_len");
+        bck(cudaMemcpy(&st.step, st.d_step, sizeof(int64_t), cudaMemcpyDeviceToHost), "sync d_step");
+        commit_replay(st);
+    }
+
+    // Only an explicit whole-pool sync can batch layers. Layer-local callers
+    // may still be updating the other layers, possibly on different streams.
+    void sync_replay(cudaStream_t stream) {
+        if (!replay) bck(cudaMallocHost(&replay, layers.size() * sizeof(ReplayState)), "replay counters");
+        try {
+            for (size_t i = 0; i < layers.size(); ++i) {
+                auto& st = layers[i];
+                if (!st.device_state_dirty) continue;
+                if (st.lookahead_pending)
+                    bck(cudaStreamWaitEvent(stream, st.ready_event, 0), "replay wait for lookahead");
+                st.publish_mirror(0, stream);
+                bck(cudaMemcpyAsync(&replay[i].seq_len, st.d_seq_len, sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, stream), "replay length");
+                bck(cudaMemcpyAsync(&replay[i].step, st.d_step, sizeof(int64_t),
+                                    cudaMemcpyDeviceToHost, stream), "replay step");
+            }
+            bck(cudaStreamSynchronize(stream), "replay counters(main)");
+            if (bg_stream) bck(cudaStreamSynchronize(bg_stream), "replay counters(bg)");
+        } catch (...) {
+            // Do not reuse the pinned buffer while a partial read is in flight.
+            (void) cudaStreamSynchronize(stream);
+            throw;
+        }
+        for (size_t i = 0; i < layers.size(); ++i) {
+            auto& st = layers[i];
+            if (!st.device_state_dirty) continue;
+            st.seq_len = replay[i].seq_len;
+            st.step = replay[i].step;
+            commit_replay(st);
+        }
     }
 
     // If single-token decode left a completed block at `seq_len % B == 0` unflushed in the hot slab,
@@ -3151,6 +3194,8 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
     cudaDeviceProp prop{};
     bck(cudaGetDeviceProperties(&prop, cfg.device_id), "cudaGetDeviceProperties");
     impl_->use_uva = (!cfg.disable_uva) && (prop.canMapHostMemory != 0);
+    const char* batch = std::getenv("STRATA_BASINKV_BATCH_SYNC");
+    impl_->batch_sync = batch && std::strcmp(batch, "1") == 0 && !cfg.fit_int8_scale;
     const char* differential = std::getenv("STRATA_BASINKV_DIFFERENTIAL_RESEED");
     // Qwen4 QSA uses its own live FP16 window; do not infer archive provenance for it.
     const bool request_differential = differential && std::strcmp(differential, "1") == 0 &&
@@ -3325,6 +3370,7 @@ void BasinKvPool::destroy() {
     if (impl_->stage_sv_dev) { cudaFree(impl_->stage_sv_dev); impl_->stage_sv_dev = nullptr; }
     if (impl_->stage_h_dev) { cudaFree(impl_->stage_h_dev); impl_->stage_h_dev = nullptr; }
     if (impl_->stage_s_dev) { cudaFree(impl_->stage_s_dev); impl_->stage_s_dev = nullptr; }
+    if (impl_->replay) { cudaFreeHost(impl_->replay); impl_->replay = nullptr; }
     if (impl_->io_scratch) cudaFree(impl_->io_scratch);
     impl_->io_scratch = nullptr;
     impl_->io_scratch_bytes = 0;
@@ -3345,6 +3391,7 @@ BasinKvFootprint BasinKvPool::footprint() const noexcept {
     fp.gpu_hot_kv_bytes += impl_->prefix_bytes;
     fp.gpu_total_bytes += impl_->prefix_bytes;
     fp.gpu_total_bytes += impl_->io_scratch_bytes;
+    if (impl_->replay) fp.host_pinned_bytes += impl_->layers.size() * sizeof(Impl::ReplayState);
     for (const auto& layer : impl_->layers)
         if (layer.reseed_prefix) {
             const size_t bytes = static_cast<size_t>(impl_->cfg.n_head_kv) * impl_->cfg.local_slot_start();
@@ -3419,6 +3466,11 @@ void BasinKvPool::mark_device_state_dirty() noexcept {
 void BasinKvPool::sync_host_state(void* main_stream) {
     if (!impl_->initialized) return;
     ScopedDevice dev(impl_->cfg.device_id);
+    if (impl_->batch_sync && std::count_if(impl_->layers.begin(), impl_->layers.end(),
+            [](const LayerState& st) { return st.device_state_dirty; }) > 1) {
+        impl_->sync_replay(to_stream(main_stream));
+        return;
+    }
     for (int32_t l = 0; l < impl_->cfg.n_layers; ++l) impl_->sync_layer_if_dirty(l, to_stream(main_stream));
 }
 

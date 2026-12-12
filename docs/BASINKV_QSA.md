@@ -424,3 +424,15 @@ For a focused CUDA check, run
 `python engine/tests/program/horizon_batch.py EXE MODEL TOKENS` on a
 machine with room for batch 1024. Supply a CSV of at least 4096 token IDs.
 The check uses a context of 132096 and a reserve of 2048 MiB by default.
+
+### Checking pool counters after graph replay
+
+For the CUDA BasinKV pool test, set `STRATA_BASINKV_BATCH_SYNC=1` before
+creating a pool to read the lengths and step counters of multiple changed
+layers together. The first such read allocates a small pinned host buffer
+for that pool. Idle pools and single-layer reads need no extra storage.
+The switch is off by default. It leaves Qwen4's own QSA recovery path alone.
+
+Run `poly_basinkv_test --replay-sync` with the switch off and on. Compare
+the final snapshot hashes. The timing covers the counter read after GPU
+work has finished. It excludes the first allocation and the final clone.

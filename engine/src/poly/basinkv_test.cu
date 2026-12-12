@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -788,6 +789,101 @@ void test_cuda_graph_replay() {
     cudaFree(d_q);
     cudaFree(d_v);
     cudaFree(d_k);
+}
+
+// Adapted from PolyStrata #648. The caller marks only the pool in the graph.
+// Compare the packed state (including step counters) across off/on runs.
+int test_replay_sync() {
+    BasinKvConfig cfg;
+    cfg.n_layers = 4;
+    cfg.n_head_q = 8;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = cfg.rope_dim = 64;
+    cfg.sink_blocks = 2;
+    cfg.sparse_blocks = cfg.local_blocks = 4;
+    cfg.max_seq_len = 512;
+    cfg.transfer_cap = 2;
+    BasinKvPool active, idle, clone;
+    active.init(cfg);
+    if (!active.is_using_uva()) return 77;
+    idle.init(cfg);
+    clone.init(cfg);
+    const auto pinned = active.footprint().host_pinned_bytes;
+    const int width = cfg.n_head_kv * cfg.head_dim;
+    constexpr int first = 155, steps = 34, untouched = 137;
+    cudaStream_t stream;
+    check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "replay stream");
+    float* data;
+    long long* pos;
+    std::vector<float> rows(size_t(first + cfg.n_layers + 8) * width);
+    for (size_t j = 0; j < rows.size(); ++j) rows[j] = float(int((13*j + j/width) % 97) - 48) / 32;
+    check_cuda(cudaMalloc(&data, rows.size() * sizeof(float)), "replay rows");
+    check_cuda(cudaMalloc(&pos, sizeof(long long)), "replay position");
+    check_cuda(cudaMemcpy(data, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice), "replay upload");
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        const float* k = data + l * width;
+        active.append_prefill_chunk_f32(l, k, k + width, 0, first, stream);
+        idle.append_prefill_chunk_f32(l, k + width, k, 0, untouched, stream);
+    }
+    const auto save = [&](BasinKvPool& pool) {
+        std::vector<uint8_t> bytes;
+        expect_true(pool.save_packed([&](const void* src, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(src);
+            bytes.insert(bytes.end(), p, p + n);
+            return true;
+        }, stream), "committed pool can be saved");
+        return bytes;
+    };
+    const auto before = save(idle);
+    active.join_all_pending(stream);
+    check_cuda(cudaStreamSynchronize(stream), "before replay capture");
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "replay capture");
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        const float* k = data + l * width;
+        active.append_decode_token_graph_f32(l, k, k + width, pos, stream);
+        active.submit_lookahead_graph_f32(l, k + 2 * width, stream);
+    }
+    active.join_bg_in_capture(stream);
+    check_cuda(cudaStreamEndCapture(stream, &graph), "end replay capture");
+    check_cuda(cudaGraphInstantiateWithFlags(&exec, graph, 0), "replay instantiate");
+    double micros = 0;
+    for (int i = 0; i < steps; ++i) {
+        const long long at = first + i;
+        check_cuda(cudaMemcpyAsync(pos, &at, sizeof(at), cudaMemcpyHostToDevice, stream), "replay position");
+        active.mark_device_state_dirty();
+        check_cuda(cudaGraphLaunch(exec, stream), "replay launch");
+        expect_true(!active.packed_bytes(int(at)), "dirty counters block snapshots");
+        if (i == steps - 1) {
+            clone.copy_from(active, stream);
+        } else {
+            check_cuda(cudaStreamSynchronize(stream), "isolate counter readback");
+            const auto start = std::chrono::steady_clock::now();
+            active.sync_host_state(stream);
+            if (i) micros += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        }
+        expect_true(active.packed_bytes(int(at + 1)) != 0, "all graph layers committed");
+        expect_true(idle.packed_bytes(untouched) == before.size(), "idle pool stays clean");
+    }
+    const auto after = save(active);
+    expect_true(save(idle) == before, "idle open tail and counters unchanged");
+    expect_true(save(clone) == after, "dirty-source clone preserves KV, maps and counters");
+    const auto extra = active.footprint().host_pinned_bytes - pinned;
+    const char* mode = std::getenv("STRATA_BASINKV_BATCH_SYNC");
+    const bool batch = mode && std::strcmp(mode, "1") == 0;
+    expect_true(batch ? extra > 0 : extra == 0, "staging only for batched readback");
+    expect_true(idle.footprint().host_pinned_bytes == pinned, "no staging for idle pool");
+    uint64_t hash = 0;
+    if (after.size() >= sizeof(hash)) std::memcpy(&hash, after.data() + after.size() - sizeof(hash), sizeof(hash));
+    std::printf("replay sync batch=%d steps=%d pinned=%zu mean_us=%.2f snapshot=%016llx\n",
+                int(batch), steps, extra, micros / (steps - 2), static_cast<unsigned long long>(hash));
+    check_cuda(cudaGraphExecDestroy(exec), "replay destroy exec");
+    check_cuda(cudaGraphDestroy(graph), "replay destroy graph");
+    check_cuda(cudaFree(data), "replay free data");
+    check_cuda(cudaFree(pos), "replay free position");
+    check_cuda(cudaStreamDestroy(stream), "replay destroy stream");
+    return g_failures ? 1 : 0;
 }
 
 // ---- Test 7: Materialize, Truncate, Reset, and Export/Import FP16 rows ----
@@ -1763,6 +1859,7 @@ int main(int argc, char** argv) {
     check_cuda(cudaGetDeviceProperties(&prop, 0), "getDeviceProperties");
     std::printf("poly_basinkv_test: running on GPU 0 (%s, CC %d.%d)\n", prop.name, prop.major, prop.minor);
 
+    if (argc == 2 && std::string(argv[1]) == "--replay-sync") return test_replay_sync();
     if (argc == 2 && std::string(argv[1]) == "--transfer-cap") {
         test_cap_override_exceeds_transfer_cap();
         return g_failures ? 1 : 0;

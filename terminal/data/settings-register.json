@@ -2174,6 +2174,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BASINKV_BATCH_SYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/basinkv.cu",
+     "line": 3197,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:430"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Batch device counter reads on explicit multi-layer BasinKV pool sync after graph replay.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BASINKV_DEFER",
    "backends": [
     "cuda",
@@ -2266,7 +2296,7 @@
    "reads": [
     {
      "file": "engine/src/poly/basinkv.cu",
-     "line": 3154,
+     "line": 3199,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2354,7 +2384,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BASINKV_QSA.md:332"
+    "docs/BASINKV_QSA.md:337"
    ],
    "status": "research",
    "owner": "poly",
@@ -2370,7 +2400,7 @@
    "reads": [
     {
      "file": "engine/src/poly/basinkv.cu",
-     "line": 3238,
+     "line": 3283,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -16734,7 +16764,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BASINKV_QSA.md:370"
+    "docs/BASINKV_QSA.md:392"
    ],
    "status": "research",
    "owner": "kernels",
@@ -43389,7 +43419,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BASINKV_QSA.md:369"
+    "docs/BASINKV_QSA.md:374"
    ],
    "status": "opt-in",
    "owner": "poly",
