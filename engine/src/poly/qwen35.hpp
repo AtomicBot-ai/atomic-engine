@@ -41,9 +41,7 @@ protected:
     std::unique_ptr<BasinKvPool> archive_;
     int archive_rows_ = 0;
     void reset_archive() override { if (archive_) archive_->reset_all(st_); }
-#ifdef STRATA_ARV_CUDA
     BasinKvPool* packed_session_pool() override { return archive_.get(); }
-#endif
 #endif
     void assign_scratch() override;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)

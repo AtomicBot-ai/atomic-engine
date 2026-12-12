@@ -1,4 +1,4 @@
-"""Single-sequence CUDA replay check for a small synthetic Inkling 2 or qwen35moe GGUF."""
+"""Single-sequence CUDA graph replay and Metal Qwen35 packed session checks on small synthetic GGUFs."""
 import argparse
 import hashlib
 import os
@@ -31,7 +31,11 @@ def run(engine, model, index, mode, folder):
            "--stage-mib", "8"]
     env = os.environ.copy()
     env.pop("STRATA_POLY_RECORD_FAIL", None)
-    if mode == "direct":
+    if mode == "metal":
+        cmd.append("--no-graphs")
+        if index == "sphere":
+            cmd[cmd.index("--basinkv-kv-quant") + 1] = "wht_int4"
+    elif mode == "direct":
         cmd.append("--no-graphs")
     elif mode == "fallback":
         env["STRATA_POLY_RECORD_FAIL"] = "1"
@@ -78,7 +82,16 @@ def run(engine, model, index, mode, folder):
             answer = generate(follow, 24, saved)
             _, count, final = save("second")
             require(count == len(follow) + len(answer) - 1, count)
-            # Restore over a live worker that has cached graphs for the old pool.
+            if mode == "metal":
+                # A late checksum failure must leave the current conversation intact.
+                bad = folder / "damaged.bin"
+                data = bytearray(path.read_bytes())
+                data[-17] ^= 1
+                bad.write_bytes(data)
+                err = reply("RESTORE " + str(bad), "SERR")[-1]
+                require("invalid" in " ".join(err).lower(), err)
+                require(save("preserved")[1:] == (count, final), "damaged restore replaced live KV")
+            # Restore over a live worker, including graphs recorded against the old CUDA pool.
             require(int(reply("RESTORE " + str(path), "RESTORED")[-1][1]) == saved, "restore length")
             require(generate(follow, 24, saved) == answer, "changed continuation after restore")
             require(save("again")[1:] == (count, final), "changed archive after restore")
@@ -112,5 +125,10 @@ if __name__ == "__main__":
     parser.add_argument("--engine", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--index", choices=("quest", "sphere"), default="quest")
+    parser.add_argument("--metal", action="store_true", help="check Metal qwen35moe without CUDA graphs")
     args = parser.parse_args()
-    check_graphs(args.engine, args.model, args.index)
+    if args.metal:
+        with tempfile.TemporaryDirectory() as tmp:
+            print(run(args.engine, args.model, args.index, "metal", Path(tmp)))
+    else:
+        check_graphs(args.engine, args.model, args.index)

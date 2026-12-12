@@ -368,7 +368,7 @@ public:
     static std::unique_ptr<Engine> open(const Options& o, bool auto_basin);
     bool basinkv_enabled() const { return opt_.basinkv; }
     bool packed_sessions_enabled() const { return opt_.basin_packed_sessions; }
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     size_t packed_session_bytes();
     bool save_packed_session(const std::function<bool(const void*, size_t)>& put);
     bool restore_packed_session(size_t bytes, int32_t pos, const std::function<bool(void*, size_t)>& get);
@@ -712,7 +712,7 @@ protected:
     virtual void reset_archive() {}
     /// Copy architecture-owned cache state not registered with kv_alloc() or seq_alloc().
     virtual void copy_sequence_cache(int, int, int64_t) {}
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     virtual BasinKvPool* packed_session_pool() { return nullptr; }
 #endif
     virtual void finish_placement() {}

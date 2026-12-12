@@ -1597,7 +1597,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
         if (!count || engine.pos() != int64_t(count))
             return refuse(SessionError::invalid, "no complete conversation to save");
         uint64_t body = ss.kept.save_bytes();
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
         if (packed) {
             const size_t archive = engine.packed_session_bytes();
             if (!archive) return refuse(SessionError::invalid, "native BasinKV archive is not committed");
@@ -1629,7 +1629,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
         std::string why;
         bool ok = out.is_open() && put(kSessionMagic, sizeof kSessionMagic) && put(&binds, 8), no_memory = false;
         try {
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
             if (ok && packed) {
                 strata::poly::Spill state(engine.state_bytes(), engine.host_budget());
                 if (auto* buf = state.data()) {
@@ -1688,7 +1688,7 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
     if (const std::string why = session_starts(total, binds, get); !why.empty())
         return refuse(SessionError::invalid, why);
     Restored r = Restored::other;
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (packed) {
         try {
             uint64_t count = 0;
@@ -2917,8 +2917,8 @@ void usage() {
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
 #ifdef STRATA_GPU_METAL
-                 "  --basinkv-index quest|sphere  qwen35moe or Inkling 2, --tokens --no-graphs --no-draft --kv fp16\n"
-                 "                         Inkling 2 prompts must fit --basinkv-resident\n"
+                 "  --basinkv-index quest|sphere  qwen35moe (--tokens or --serve), Inkling 2 (--tokens only)\n"
+                 "                         --no-graphs --no-draft --kv fp16. Inkling 2 prompts must fit --basinkv-resident\n"
                  "  --basinkv-resident N   hot rows (2048), --basinkv-cap N cold blocks per head (8)\n"
 #else
                  "  --basinkv / --no-basinkv  INT8 QSA by default for compatible CUDA Qwen4 text requests\n"

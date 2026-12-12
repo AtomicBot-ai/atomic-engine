@@ -3117,8 +3117,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
         throw std::runtime_error("--basinkv requires a CUDA or Metal build");
 #else
 #ifdef STRATA_GPU_METAL
-        if (!native_archive || o.graphs || o.basin_packed_sessions)
-            throw std::invalid_argument("Metal BasinKV requires qwen35moe or Inkling 2 with --tokens --no-graphs --no-draft");
+        if (!native_archive || o.graphs || (inkling && o.basin_packed_sessions))
+            throw std::invalid_argument("Metal BasinKV requires --no-graphs --no-draft and qwen35moe or Inkling 2 (--tokens only)");
 #endif
         if (native_archive) {
             if ((o.basin_index != "quest" && o.basin_index != "sphere") || o.draft ||
@@ -3135,7 +3135,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     if (o.basin_packed_sessions && (!o.basinkv || o.basin_index == "qsa" || (o.graphs && !native_archive) || o.draft ||
                                    o.batch || o.batch_mtp || o.qwen4_mtp || o.qwen4_probe || o.dump ||
                                    !o.layer_split.empty() || !o.qwen4_dflash.empty() || !o.draft_model.empty()))
-        throw std::invalid_argument("native BasinKV sessions require one CUDA sequence with --no-draft");
+        throw std::invalid_argument("native BasinKV sessions require one sequence with --no-draft");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     if (!o.ple_gguf.empty() && name != "qwen4exp")
         throw std::invalid_argument("--ple-gguf requires Qwen4");
@@ -6334,7 +6334,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     if (next_) next_->load_state(src + card_state_bytes(), pos);
 }
 
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
 size_t Engine::packed_session_bytes() {
     auto& pool = *packed_session_pool();
     if (opt_.graphs) pool.sync_host_state(st_);
@@ -6363,8 +6363,19 @@ bool Engine::restore_packed_session(size_t bytes, int32_t pos, const std::functi
         const size_t stage = h * std::max({size_t(c.transfer_cap), size_t(64), std::min(size_t(c.max_blocks()), size_t(256))});
         gpu += stage * (2 * c.block_size * (c.host_kv_dim() + sizeof(float)) + 2 * sizeof(int32_t));
     }
+#ifdef STRATA_GPU_METAL
+    // The pinned archive, staging scratch and GPU buffers share physical memory.
+    metal_sync_memory();
+    size_t available = 0, total = 0;
+    ck(cudaMemGetInfo(&available, &total), "Metal BasinKV restore budget");
+    const size_t reserve = size_t(std::max(reserve_mib_, 256)) << 20;
+    const size_t room = std::min(available > reserve ? available - reserve : 0, metal_host_headroom());
+    if (gpu > room || host > room - gpu)
+        throw KvFull("not enough unified memory for a staged BasinKV restore");
+#else
     if (!evaluate_vram_budget(vram_budget_config(), query_vram_snapshot(gpu, /*force=*/true)).can_cover_need)
         throw KvFull("not enough VRAM beside the configured reserve for a staged BasinKV restore");
+#endif
 
     if (host_budget_) {
         const char* reason = nullptr;
