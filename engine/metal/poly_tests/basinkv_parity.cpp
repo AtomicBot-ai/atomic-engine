@@ -447,6 +447,192 @@ void test_inkling2_basinkv_metal() {
     }
 }
 
+void test_chunked_attention_ml_out() {
+    std::printf("Test 8: Chunked attend() & attend_batch() with ml_out + merge_attn_piece() (FP16 & Q8_0, D=128 & D=256)...\n");
+    struct Shape { int Hq, Hk, D; };
+    const Shape shapes[] = {
+        {8,  2, 128},
+        {16, 2, 256},
+    };
+    constexpr int kTotalRows = 768;
+    constexpr int kCuts[] = {0, 256, 512, kTotalRows};
+
+    for (const Shape& sh : shapes) {
+        const int Hq = sh.Hq, Hk = sh.Hk, D = sh.D;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        const size_t kv_row = static_cast<size_t>(Hk) * D;
+        const size_t q_row  = static_cast<size_t>(Hq) * D;
+        const size_t s_row  = kv_row / 32;
+        const int max_n = 128;
+
+        std::mt19937 rng(8800u + static_cast<unsigned>(D));
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> h_k(static_cast<size_t>(kTotalRows) * kv_row);
+        std::vector<float> h_v(static_cast<size_t>(kTotalRows) * kv_row);
+        std::vector<float> h_q(static_cast<size_t>(max_n) * q_row);
+        for (float& x : h_k) x = nd(rng);
+        for (float& x : h_v) x = nd(rng);
+        for (float& x : h_q) x = 2.0f * nd(rng);
+
+        float *d_kf = nullptr, *d_vf = nullptr, *d_q = nullptr;
+        uint16_t *d_k16 = nullptr, *d_v16 = nullptr;
+        int8_t *d_kc = nullptr, *d_vc = nullptr;
+        uint16_t *d_ks = nullptr, *d_vs = nullptr;
+        float *d_ref = nullptr, *d_acc = nullptr, *d_piece = nullptr;
+        float *d_acc_ml = nullptr, *d_piece_ml = nullptr;
+
+        check_gpu(gpu::malloc_device(&d_kf, h_k.size() * sizeof(float)), "t8 dkf");
+        check_gpu(gpu::malloc_device(&d_vf, h_v.size() * sizeof(float)), "t8 dvf");
+        check_gpu(gpu::malloc_device(&d_q,  h_q.size() * sizeof(float)), "t8 dq");
+        check_gpu(gpu::malloc_device(&d_k16, h_k.size() * sizeof(uint16_t)), "t8 dk16");
+        check_gpu(gpu::malloc_device(&d_v16, h_v.size() * sizeof(uint16_t)), "t8 dv16");
+        check_gpu(gpu::malloc_device(&d_kc, h_k.size() * sizeof(int8_t)), "t8 dkc");
+        check_gpu(gpu::malloc_device(&d_vc, h_v.size() * sizeof(int8_t)), "t8 dvc");
+        check_gpu(gpu::malloc_device(&d_ks, static_cast<size_t>(kTotalRows) * s_row * sizeof(uint16_t)), "t8 dks");
+        check_gpu(gpu::malloc_device(&d_vs, static_cast<size_t>(kTotalRows) * s_row * sizeof(uint16_t)), "t8 dvs");
+        check_gpu(gpu::malloc_device(&d_ref,      static_cast<size_t>(max_n) * q_row * sizeof(float)), "t8 ref");
+        check_gpu(gpu::malloc_device(&d_acc,      static_cast<size_t>(max_n) * q_row * sizeof(float)), "t8 acc");
+        check_gpu(gpu::malloc_device(&d_piece,    static_cast<size_t>(max_n) * q_row * sizeof(float)), "t8 piece");
+        check_gpu(gpu::malloc_device(&d_acc_ml,   static_cast<size_t>(max_n) * Hq * 2 * sizeof(float)), "t8 acc_ml");
+        check_gpu(gpu::malloc_device(&d_piece_ml, static_cast<size_t>(max_n) * Hq * 2 * sizeof(float)), "t8 piece_ml");
+
+        check_gpu(gpu::memcpy_sync(d_kf, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t8 h2d k");
+        check_gpu(gpu::memcpy_sync(d_vf, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t8 h2d v");
+        check_gpu(gpu::memcpy_sync(d_q,  h_q.data(), h_q.size() * sizeof(float), gpu::kHostToDevice), "t8 h2d q");
+
+        store_f16(d_kf, d_k16, static_cast<int>(kv_row), 0, kTotalRows, nullptr);
+        store_f16(d_vf, d_v16, static_cast<int>(kv_row), 0, kTotalRows, nullptr);
+        store_q8(d_kf, d_kc, d_ks, static_cast<int>(kv_row), 0, kTotalRows, nullptr);
+        store_q8(d_vf, d_vc, d_vs, static_cast<int>(kv_row), 0, kTotalRows, nullptr);
+
+        for (bool use_q8 : {false, true}) {
+            auto run_one = [&](bool use_batch, const float* q_ptr, int r0, int64_t pos, int n, bool whole,
+                               float* out_ptr, float* ml_ptr) {
+                const uint16_t* k16 = use_q8 ? nullptr : (d_k16 + static_cast<size_t>(r0) * kv_row);
+                const uint16_t* v16 = use_q8 ? nullptr : (d_v16 + static_cast<size_t>(r0) * kv_row);
+                const Kvq8 kq = use_q8 ? Kvq8{d_kc + static_cast<size_t>(r0) * kv_row,
+                                              d_ks + static_cast<size_t>(r0) * s_row} : Kvq8{};
+                const Kvq8 vq = use_q8 ? Kvq8{d_vc + static_cast<size_t>(r0) * kv_row,
+                                              d_vs + static_cast<size_t>(r0) * s_row} : Kvq8{};
+                if (use_batch) {
+                    attend_batch(nullptr, q_ptr, k16, v16, pos, n, nullptr, 0, nullptr, out_ptr,
+                                 D, Hq, Hk, scale, nullptr, 0, 0, whole, kq, vq,
+                                 nullptr, nullptr, 0, nullptr, ml_ptr);
+                } else {
+                    attend(q_ptr, k16, v16, pos, n, nullptr, n, out_ptr,
+                           D, Hq, Hk, scale, nullptr, 0, 0, whole, nullptr, 0, 0,
+                           kq, vq, nullptr, 0, ml_ptr);
+                }
+            };
+
+            // (a) Split attend() (n=8 < 32 -> poly_attention + poly_attention_join)
+            // (b) Non-split attend() (n=40 >= 32 -> poly_attention)
+            // (c) Flash attend_batch() (n=40, optimize=true -> poly_flash_g_*)
+            // (d) Flash attend_batch() spanning chunk boundary (n=128 at pos=448 -> [448..576), optimize=true)
+            // (e) Non-flash attend_batch() fallback (n=40, optimize=false -> attend(..., ml_out))
+            struct Case { bool batch; bool opt; int n; int64_t pos; const char* tag; };
+            const Case cases[] = {
+                {false, false, 8,   kTotalRows - 8,  "attend_split"},
+                {false, false, 40,  kTotalRows - 40, "attend_nonsplit"},
+                {true,  true,  40,  kTotalRows - 40, "attend_batch_flash"},
+                {true,  true,  128, 448,             "attend_batch_flash_span"},
+                {true,  false, 40,  kTotalRows - 40, "attend_batch_fallback"},
+            };
+
+            const bool prev_opt = gpu::metal::optimize();
+            for (const Case& c : cases) {
+                gpu::metal::set_optimize(c.opt);
+                const size_t n_vals = static_cast<size_t>(c.n) * q_row;
+                run_one(c.batch, d_q, 0, c.pos, c.n, false, d_ref, nullptr);
+
+                const int64_t total = c.pos + c.n;
+                for (int p = 0; p < 3; ++p) {
+                    const int r0 = kCuts[p];
+                    if (r0 >= total) break;
+                    const int m = static_cast<int>(std::min<int64_t>(total - r0, kCuts[p + 1] - r0));
+                    const bool first_piece = (p == 0);
+                    const int t0 = static_cast<int>(std::clamp<int64_t>(r0 - c.pos, 0, c.n));
+                    const int t1 = static_cast<int>(std::clamp<int64_t>(r0 + m - c.pos, 0, c.n));
+                    const int n_causal = t1 - t0;
+                    const int n_full = c.n - t1;
+                    if (n_causal > 0) {
+                        float* dst_o  = first_piece ? (d_acc + static_cast<size_t>(t0) * q_row) : d_piece;
+                        float* dst_ml = first_piece ? (d_acc_ml + 2 * static_cast<size_t>(t0) * Hq) : d_piece_ml;
+                        run_one(c.batch, d_q + static_cast<size_t>(t0) * q_row, r0, (c.pos + t0) - r0,
+                                n_causal, false, dst_o, dst_ml);
+                        if (!first_piece) {
+                            merge_attn_piece(d_acc + static_cast<size_t>(t0) * q_row,
+                                             d_acc_ml + 2 * static_cast<size_t>(t0) * Hq,
+                                             d_piece, d_piece_ml, n_causal, Hq, D, nullptr);
+                        }
+                    }
+                    if (n_full > 0) {
+                        float* dst_o  = first_piece ? (d_acc + static_cast<size_t>(t1) * q_row) : d_piece;
+                        float* dst_ml = first_piece ? (d_acc_ml + 2 * static_cast<size_t>(t1) * Hq) : d_piece_ml;
+                        run_one(c.batch, d_q + static_cast<size_t>(t1) * q_row, r0,
+                                static_cast<int64_t>(m) - n_full, n_full, true, dst_o, dst_ml);
+                        if (!first_piece) {
+                            merge_attn_piece(d_acc + static_cast<size_t>(t1) * q_row,
+                                             d_acc_ml + 2 * static_cast<size_t>(t1) * Hq,
+                                             d_piece, d_piece_ml, n_full, Hq, D, nullptr);
+                        }
+                    }
+                }
+                check_gpu(gpu::device_synchronize(), "t8 sync");
+                std::vector<float> h_ref(n_vals), h_acc(n_vals);
+                check_gpu(gpu::memcpy_sync(h_ref.data(), d_ref, n_vals * sizeof(float), gpu::kDeviceToHost), "t8 d2h ref");
+                check_gpu(gpu::memcpy_sync(h_acc.data(), d_acc, n_vals * sizeof(float), gpu::kDeviceToHost), "t8 d2h acc");
+
+                float max_diff = 0.0f;
+                bool any_nan = false;
+                for (size_t i = 0; i < n_vals; ++i) {
+                    if (!std::isfinite(h_acc[i])) any_nan = true;
+                    max_diff = std::max(max_diff, std::fabs(h_acc[i] - h_ref[i]));
+                }
+                if (any_nan || max_diff >= 1e-3f) {
+                    std::fprintf(stderr, "  t8 mismatch D=%d q8=%d case=%s max_diff=%.6e nan=%d\n",
+                                 D, use_q8 ? 1 : 0, c.tag, max_diff, any_nan ? 1 : 0);
+                }
+                expect_true(!any_nan && max_diff < 1e-3f, "chunked ml_out + merge_attn_piece matches full attention (< 1e-3)");
+            }
+
+            // Empty-key piece sentinel check: whole=true with pos=-n -> hi = -1 < lo = 0 -> [-INFINITY, 0.0f], out=0.0f
+            gpu::metal::set_optimize(true);
+            for (bool use_batch : {false, true}) {
+                const int n_emp = 8;
+                run_one(use_batch, d_q, 0, -n_emp, n_emp, true, d_piece, d_piece_ml);
+                check_gpu(gpu::device_synchronize(), "t8 empty sync");
+                std::vector<float> emp_o(static_cast<size_t>(n_emp) * q_row);
+                std::vector<float> emp_ml(static_cast<size_t>(n_emp) * Hq * 2);
+                check_gpu(gpu::memcpy_sync(emp_o.data(), d_piece, emp_o.size() * sizeof(float), gpu::kDeviceToHost), "t8 emp o");
+                check_gpu(gpu::memcpy_sync(emp_ml.data(), d_piece_ml, emp_ml.size() * sizeof(float), gpu::kDeviceToHost), "t8 emp ml");
+                bool emp_ok = true;
+                for (float v : emp_o) if (v != 0.0f) emp_ok = false;
+                for (size_t i = 0; i < emp_ml.size(); i += 2) {
+                    if (!(std::isinf(emp_ml[i]) && emp_ml[i] < 0.0f) || emp_ml[i + 1] != 0.0f) emp_ok = false;
+                }
+                expect_true(emp_ok, "empty-key attention piece emits out=0 and ml=[-INFINITY, 0]");
+            }
+            gpu::metal::set_optimize(prev_opt);
+        }
+
+        gpu::free_device(d_piece_ml);
+        gpu::free_device(d_acc_ml);
+        gpu::free_device(d_piece);
+        gpu::free_device(d_acc);
+        gpu::free_device(d_ref);
+        gpu::free_device(d_vs);
+        gpu::free_device(d_ks);
+        gpu::free_device(d_vc);
+        gpu::free_device(d_kc);
+        gpu::free_device(d_v16);
+        gpu::free_device(d_k16);
+        gpu::free_device(d_q);
+        gpu::free_device(d_vf);
+        gpu::free_device(d_kf);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -464,8 +650,9 @@ int main(int argc, char** argv) {
 
     if (argc == 2 && !std::strcmp(argv[1], "inkling")) test_inkling2_basinkv_metal();
     else if (argc == 2 && !std::strcmp(argv[1], "archive")) test_truncate_materialize_export_import();
+    else if (argc == 2 && !std::strcmp(argv[1], "pieces")) test_chunked_attention_ml_out();
     else {
-        std::fprintf(stderr, "usage: poly_basinkv_parity inkling|archive\n");
+        std::fprintf(stderr, "usage: poly_basinkv_parity inkling|archive|pieces\n");
         return 2;
     }
     return g_failures ? 1 : 0;

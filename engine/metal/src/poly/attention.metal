@@ -1,7 +1,7 @@
 #include <metal_stdlib>
 using namespace metal;
 struct Args {
-    device void* p[10]; long pos;
+    device void* p[11]; long pos;
     int dim,heads,kv,rows,window,ring,whole,stride,rot,sections,kind;
     float scale,eps;
 };
@@ -101,6 +101,12 @@ inline float cache_value(device void* raw,device void* codes,device void* scales
 }
 // One threadgroup per (kv head * gqa_tile, token, split), grouping up to G_MAX query heads in VGPRs so K and V are
 // read & dequantized once across G_MAX query heads.
+inline void write_stats(constant Args& a,ulong head,float maximum,float denom) {
+    if(!a.p[10]) return;
+    device float* ml=static_cast<device float*>(a.p[10])+2*head;
+    ml[0]=denom>0.0f?maximum:-INFINITY;
+    ml[1]=denom;
+}
 template<int PER,int G_MAX>
 kernel void poly_attention(constant Args& a [[buffer(0)]],threadgroup float* part [[threadgroup(0)]],
                            uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
@@ -157,7 +163,8 @@ kernel void poly_attention(constant Args& a [[buffer(0)]],threadgroup float* par
                 for(int d=lane;d<a.dim;d+=32) run[2+d]=acc[hp][d/32];
             } else {
                 device float* out=static_cast<device float*>(a.p[3])+(head0+hp)*a.dim;
-                for(int d=lane;d<a.dim;d+=32) out[d]=acc[hp][d/32]/denom[hp];
+                if(!lane) write_stats(a,head0+hp,maximum[hp],denom[hp]);
+                for(int d=lane;d<a.dim;d+=32) out[d]=denom[hp]>0.0f?acc[hp][d/32]/denom[hp]:0.0f;
             }
         }
         return;
@@ -179,11 +186,12 @@ kernel void poly_attention(constant Args& a [[buffer(0)]],threadgroup float* par
         device float* run=splits>1?static_cast<device float*>(a.p[9])+((head0+hp)*splits+group.z)*(a.dim+2):nullptr;
         device float* out=static_cast<device float*>(a.p[3])+(head0+hp)*a.dim;
         if(run && !lane) { run[0]=top;run[1]=total; }
+        if(!run && !lane) write_stats(a,head0+hp,top,total);
         for(int d=lane;d<a.dim;d+=32) {
             float sum=0;
             for(uint g=0;g<used;++g) sum+=v[(ulong(hp)*used+g)*a.dim+d]*exp(m[ulong(hp)*used+g]-top);
             if(run) run[2+d]=sum;
-            else out[d]=sum/total;
+            else out[d]=total>0.0f?sum/total:0.0f;
         }
     }
 }
@@ -197,10 +205,11 @@ kernel void poly_attention_join(constant Args& a [[buffer(0)]],uint2 group [[thr
     float top=-INFINITY,total=0;
     for(int s=0;s<splits;++s) top=max(top,run[s*n]);
     for(int s=0;s<splits;++s) if(run[s*n+1]>0) total+=run[s*n+1]*exp(run[s*n]-top);
+    if(!lane) write_stats(a,ulong(t)*a.heads+h,top,total);
     for(int d=lane;d<a.dim;d+=32) {
         float sum=0;
         for(int s=0;s<splits;++s) if(run[s*n+1]>0) sum+=run[s*n+2+d]*exp(run[s*n]-top);
-        out[d]=sum/total;
+        out[d]=total>0.0f?sum/total:0.0f;
     }
 }
 template [[host_name("poly_attention")]] kernel decltype(poly_attention<32,1>) poly_attention<32,1>;
