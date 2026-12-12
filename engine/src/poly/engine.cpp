@@ -4151,7 +4151,6 @@ void Engine::take_prompt() {
         const size_t over_alone = alone_cut > alone ? alone_cut - alone : 0;
         if (over > over_alone) work_over_ = over - over_alone;
     }
-    if (!pool_on_) budget_ -= std::min(budget_, want);
     if (pool_on_ && pool_claimed_ && vpool_bytes() < want) {
         size_t claimed = 0;
         const VramBudgetConfig cfg = vram_budget_config();
@@ -4160,9 +4159,17 @@ void Engine::take_prompt() {
         const size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
         vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
     }
-    if (prompt_lent_) vmm_map(prompt_map_, prompt_bytes_, SIZE_MAX, "a prompt's buffers");
-    if (work_lent_) vmm_map(work_map_, work_bytes_, SIZE_MAX, "the prompt products' work memory");
-    prompt_lent_ = work_lent_ = false;
+    // A failed second map must not charge the first mapping again on retry.
+    if (prompt_lent_) {
+        vmm_map(prompt_map_, prompt_bytes_, SIZE_MAX, "a prompt's buffers");
+        if (!pool_on_) budget_ -= std::min(budget_, mine);
+        prompt_lent_ = false;
+    }
+    if (work_lent_) {
+        vmm_map(work_map_, work_bytes_, SIZE_MAX, "the prompt products' work memory");
+        if (!pool_on_) budget_ -= std::min(budget_, want - mine);
+        work_lent_ = false;
+    }
     if (two_scratch_) use_scratch(true);
 }
 
@@ -4404,6 +4411,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
     }
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+    std::vector<std::pair<int, int>> to_give;
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
         uint8_t* s = exp_ + exp_at_;
@@ -4416,7 +4424,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
         const size_t e = (size_t) c.e;
         if (const uint8_t* m = mirror(c.il, c.e)) {
             h2d(s, m, L.gu2() + L.d_bytes);
-            if (!refills_mirror()) mirror_give(c.il, c.e);
+            if (!refills_mirror()) to_give.emplace_back(c.il, c.e);
         } else {
             h2d(s, L.exp_gate + e * L.gu_stride, L.gu_bytes);
             h2d(s + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
@@ -4424,6 +4432,13 @@ int Engine::grow_cache(size_t bytes, bool later) {
         }
         L.slot[e] = s;
         ++cached_;
+    }
+    if (!to_give.empty()) {
+        // h2d reads the mirror on st_. mirror_give only waits for prefetch on up_.
+        sync_st("the expert cache");
+        for (const auto& [il, e] : to_give) mirror_give(il, e);
+        if (std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+            std::fprintf(stderr, "stage-ring grow released=%zu after upload\n", to_give.size());
     }
     staged_il_ = -1;
     ring_il_ = -1;
@@ -4433,12 +4448,13 @@ int Engine::grow_cache(size_t bytes, bool later) {
 
 // Fill pending uploads that survived shrink_cache()'s cut before ranking the remaining slots.
 void Engine::fill_now() {
+    std::vector<std::pair<int, int>> to_give;
     for (const Refill& r : refill_) {
         Layer& L = layers_[(size_t) r.il];
         const size_t e = (size_t) r.e;
         if (const uint8_t* m = mirror(r.il, r.e)) {
             h2d(r.slot, m, L.gu2() + L.d_bytes);
-            if (!refills_mirror()) mirror_give(r.il, r.e);
+            if (!refills_mirror()) to_give.emplace_back(r.il, r.e);
         } else {
             h2d(r.slot, L.exp_gate + e * L.gu_stride, L.gu_bytes);
             h2d(r.slot + L.gu_bytes, L.exp_up + e * L.u_stride, L.u_bytes);
@@ -4447,6 +4463,13 @@ void Engine::fill_now() {
         L.slot[e] = r.slot;
         coming_[(size_t) r.il * n_expert_ + e] = 0;
         ++cached_;
+    }
+    if (!to_give.empty()) {
+        // h2d reads the mirror on st_. mirror_give only waits for prefetch on up_.
+        sync_st("the expert cache");
+        for (const auto& [il, e] : to_give) mirror_give(il, e);
+        if (std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+            std::fprintf(stderr, "stage-ring fill released=%zu after upload\n", to_give.size());
     }
     refill_.clear();
 }
@@ -12294,7 +12317,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 
     sync_read_streams();
     lock_settle();
-    if (n_swap_ > 0) follow(0);
+    // The swap stream is independent of the two read streams.
+    settle_swaps();
     if (groups) return read_groups(marks, n_marks, turn, n);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
