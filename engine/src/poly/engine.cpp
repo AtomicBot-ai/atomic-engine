@@ -3174,6 +3174,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
                                    o.expert_gpu >= 0 || !o.layer_split.empty()))
         throw std::runtime_error("--consensus-bias needs positive --cache-bias-from-rank, --batch 2..7, "
                                  "--no-draft --no-graphs and one GPU without expert deferral");
+    if (o.stage_next && (!qwen4_bias || o.batch || o.graphs))
+        throw std::runtime_error("--stage-next needs single-sequence CUDA Qwen4 --no-draft --no-graphs");
     if (o.tail_renorm && ((!qwen35 && !qwen4_bias) || o.draft || o.batch || o.batch_mtp || !o.draft_model.empty() ||
                           o.expert_gpu >= 0 || !o.layer_split.empty() || o.tail_skip <= 0 ||
                           o.skip_weight != 0.f || o.route_top != 0))
@@ -4928,6 +4930,8 @@ void Engine::load(const Options& o) {
 
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
+    if (opt_.stage_next && (!opt_.stage_ring || !kernel_tables_ || opt_.stage_ahead <= 0))
+        throw std::runtime_error("--stage-next needs --stage-ring 1, positive --stage-ahead and STRATA_QWEN4_KERNEL_TABLES=1");
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
     // experts of up to 8 rows in one launch, up to 16 in the next, up to 32 in the next, the rest in the last.  One
     // launch takes its tile width from its largest expert, and a tile computes that many columns whatever rows
@@ -9776,9 +9780,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     unsigned ring_base = ring_seq_;   // (a call that finds its experts in the halves keeps their places: below)
     const auto ring_copy = [&](Layer& LL, const int32_t* ex, int m, unsigned slot, bool alone = false) {
         ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_slot_free_[slot], 0), "expert staging");
-        ring_staging_ = true;
+        // An interrupted copy must not leave the old tag valid or make
+        // a later ordinary stage() look like a ring copy.
+        if (opt_.stage_next) ring_il_ = -1;
+        struct EndCopy {
+            bool& active;
+            ~EndCopy() { active = false; }
+        } end_copy{ring_staging_ = true};
         stage(LL, ex, m, up_, alone, (size_t) slot * ring_stride_);
-        ring_staging_ = false;
         ck(cudaEventRecord((cudaEvent_t) ev_slot_ready_[slot], cs(up_)), "expert staging");
     };
     const bool spare = !ahead && opt_.cpu_share != 0 && !all_cached();   // the CPU may take some (below)
@@ -9829,14 +9838,21 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // same, nothing is copied and the rounds keep their halves.
     const bool ring_mine = ring && n_ahead > 0 && ring_il_ == il && ring_ahead_.size() == (size_t) n_ahead &&
                            std::equal(L.ahead.begin(), L.ahead.begin() + n_ahead, ring_ahead_.begin());
-    if (ring_mine) ring_base = ring_held_base_;
+    // A next-layer copy only covers its first round. Require an exact
+    // length as well as an ID match: down_at depends on that length.
+    const bool first_ready = opt_.stage_next && ring && n_ahead > ring_n && ring_il_ == il &&
+                             ring_ahead_.size() == (size_t) ring_n &&
+                             std::equal(ring_ahead_.begin(), ring_ahead_.end(), L.ahead.begin());
+    if (ring_mine || first_ready) ring_base = ring_held_base_;
+    if (first_ready && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+        std::fprintf(stderr, "stage-next reuse: layer=%d experts=%d\n", il, ring_n);
     const bool mine = !ring && ahead && staged_il_ == il &&
                       (staged_ == L.ahead || (freeze_experts_ ? true : 2 * route_ms_ < ahead_ms_));
     const bool early = n_ahead > 0 && !mine;
     int n_early = 0;   // the ring's rounds copied already
     if (early && ring) {
         for (int c = 0; c * ring_n < n_ahead; ++c, ++n_early)
-            if (!ring_mine)
+            if (!ring_mine && !(first_ready && c == 0))
                 ring_copy(L, L.ahead.data() + (size_t) c * ring_n, std::min(ring_n, n_ahead - c * ring_n),
                           (ring_base + (unsigned) c) & 1u);
     } else if (early) {
@@ -10113,6 +10129,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             g0 = g1;
         }
     };
+    // #538 precursor 837329d59809. Reuse a freed half without mapping
+    // more VRAM. Keep the end-of-call waits on BOTH ready events so no
+    // new upload lifetime crosses cancellation, a resize or another read.
+    int next_il = -1, next_count = 0;
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
@@ -10235,6 +10255,20 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         };
         if (ring && !short_ring) prime_ring();
         for (int turn = 0; turn < n_round; ++turn) {
+            // At the last round, its opposite half is either unused or
+            // has just recorded ev_slot_free_. ring_copy waits on it.
+            if (ring_last_call_ && ring && ahead && !n_cpu && n_early == n_round &&
+                turn == n_round - 1 && il + 1 < hi_) {
+                Layer& next = layers_[(size_t) il + 1];
+                if (next.moe && next.mmq) {
+                    plan_ahead(next, il + 1);
+                    next_count = std::min(ring_n, (int) next.ahead.size());
+                    if (next_count) {
+                        next_il = il + 1;
+                        ring_copy(next, next.ahead.data(), next_count, (ring_base + (unsigned) n_round) & 1u);
+                    }
+                }
+            }
             const int r = kept < 0 ? (turn + from) % n_round : turn == 0 ? kept : turn - (turn <= kept ? 1 : 0);
             const int g0 = round_[(size_t) r], m = round_[(size_t) r + 1] - g0;
             const size_t down_at = pad((size_t) m * step);
@@ -10311,7 +10345,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         card();
         if (ring && !short_ring) {   // finish ahead-of-routing copies even for experts that were not picked
             const bool all_ahead = n_ahead > 0 && n_round == n_early;
-            if (all_ahead) {
+            if (next_il >= 0) {
+                const auto& ids = layers_[(size_t) next_il].ahead;
+                ring_ahead_.assign(ids.begin(), ids.begin() + next_count);
+                ring_held_base_ = ring_base + (unsigned) n_round;
+                ring_il_ = next_il;
+                if (std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+                    std::fprintf(stderr, "stage-next: layer=%d experts=%d\n", next_il, next_count);
+            } else if (all_ahead) {
                 ring_il_ = il;
                 ring_ahead_.assign(L.ahead.begin(), L.ahead.begin() + n_ahead);
                 ring_held_base_ = ring_base;
@@ -12329,6 +12370,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             if (turn && k > 0 && !(*turn)(k, turns)) {
                 if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
                 sync_read_streams();
+                if (opt_.stage_next) ring_il_ = -1;
                 shared_ahead_ = false;
                 rebind.now(false);
                 r_ = r0;
@@ -12337,6 +12379,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
+                struct EndPack {
+                    bool& last;
+                    ~EndPack() { last = false; }
+                } end_pack{ring_last_call_};
+                ring_last_call_ = opt_.stage_next && !host && !n_co && p + 1 == n_packs && shared_ahead_;
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
                 if (il < n_layer_ && pk.n > 1) {
                     layer_pack(il, pk, half(p));
@@ -12408,6 +12455,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
     } catch (...) {
         if (host) cudaStreamSynchronize(cs(rs_));
+        if (opt_.stage_next) {
+            ring_il_ = -1;
+            if (up_) cudaStreamSynchronize(cs(up_));
+        }
         shared_ahead_ = false;
         try {
             rebind.now(false);

@@ -99,6 +99,7 @@ struct Options {
                                   ///< done (end_read()), so that each layer's experts are copied once a read, not
                                   ///< once a call; 0 (or no more than stage_mib): never; below 0: 2048 with the
                                   ///< 128 MiB default of stage_mib, else never
+    bool stage_next = false;      ///< CUDA Qwen4: prefetch one round of the next layer in the existing ring
     bool stage_ring = false;      ///< a prompt batch's staged experts go through the staging buffer's two halves in turn:
                                   ///< the copy of a round (and of the next layer's first) goes on while the round before
                                   ///< it is multiplied, where one buffer holds the card until a layer's rounds are done
@@ -284,7 +285,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA7000007;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000008;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1606,6 +1607,7 @@ protected:
     size_t ring_stride_ = 0, ring_for_ = 0;       ///< stage_ring: a half's bytes, for the stage_bytes_ they were made for
     int ring_half_ = 0;                           ///< stage_ring: the experts a half holds (0: too few for it)
     unsigned ring_seq_ = 0;                       ///< stage_ring: the rounds so far, the half of the next is its parity
+    bool ring_last_call_ = false;                ///< last pack of an eligible multi-call read
     bool ring_staging_ = false;                   ///< stage_ring: stage() is filling a half for the ring
     int ring_il_ = -1;                            ///< stage_ring: the layer whose experts the two halves hold, or -1: the last call
                                                   ///< copied them all ahead and nothing else, so the next call of it finds them

@@ -2967,6 +2967,10 @@ void usage() {
                  "                         each round copied while the one before it is multiplied (default 0; also\n"
                  "                         STRATA_POLY_STAGE_RING=1); CUDA also uses it below --stage-ahead when the\n"
                  "                         expert kernels preserve results across splits. Needs nonzero --stage-ahead.\n"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                 "  --stage-next 0|1       CUDA Qwen4: copy the next layer's first round into a free ring half\n"
+                 "                         (needs --stage-ring 1 and STRATA_QWEN4_KERNEL_TABLES=1, default 0)\n"
+#endif
                  "  --stage-read-mib N     a prompt read of several batches grows the staging buffer to N MiB (at\n"
                  "                         most a layer's experts) with VRAM the expert cache lends it until the\n"
                  "                         answer starts (default 2048 with the 128 MiB --stage-mib default; 0 = never)\n"
@@ -3331,6 +3335,16 @@ int main(int argc, char** argv) {
         }
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        else if (a == "--stage-next") {
+            const std::string v(val());
+            if (v != "0" && v != "1") {
+                std::fprintf(stderr, "--stage-next requires 0 or 1\n");
+                return 2;
+            }
+            o.stage_next = v == "1";
+        }
+#endif
         else if (a == "--stage-ring") o.stage_ring = std::atoi(val()) != 0;
         else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());

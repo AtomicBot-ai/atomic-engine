@@ -178,6 +178,19 @@ ahead of routing. A single call keeps the regular copy. The default is off.
 With `STRATA_POLY_TRACE_STAGE_RING=1`, the first expert layer logs
 `stage-ring tables: kernel` when it uses this path.
 
+With that setting, add `--stage-ring 1 --stage-next 1` to let a layer
+upload the first group of experts for the next layer while it finishes
+its own work. The group must fit in the free half of the existing staging
+buffer. The upload waits for its last reader. Both halves finish uploading
+before the compute stream moves on. If the list of experts changes, the
+engine loads the group again.
+
+This option is off by default. It requires a single Qwen4 request on CUDA,
+`--no-draft --no-graphs` and a positive `--stage-ahead`. It applies to
+multi-call reads with up to two packs that stay on the GPU. Longer reads
+that move intermediate rows to RAM keep regular staging. No extra VRAM
+is requested for this option.
+
 ### CUDA auto measurements
 
 [Per-request results](qwen4-cuda-auto.csv) compare the previous worker
