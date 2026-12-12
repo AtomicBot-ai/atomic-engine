@@ -355,6 +355,7 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   find_package(Threads REQUIRED)
   add_executable(poly_conversations_test ${S}/poly/conversations_test.cpp ${S}/poly/spill.cpp)
   target_link_libraries(poly_conversations_test PRIVATE Threads::Threads)
+  add_test(NAME poly_conversations_disk_prefix COMMAND poly_conversations_test --disk-prefix)
   add_test(NAME poly_conversations_shared_prefix COMMAND poly_conversations_test --shared-prefix)
   set_tests_properties(poly_conversations_shared_prefix PROPERTIES LABELS "metal;poly;cpu")
   add_executable(poly_cpu_x4_test ${S}/poly/cpu_x4_test.cpp ${S}/poly/cpu_experts.cpp)
@@ -389,6 +390,11 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
     set_tests_properties(poly_tiny_${arch}_protocol PROPERTIES LABELS "metal;gpu;poly;synthetic"
       RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_${arch})
   endforeach()
+  add_test(NAME poly_tiny_qwen_disk_prefix COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/disk_prefix_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf)
+  set_tests_properties(poly_tiny_qwen_disk_prefix PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen35moe)
   add_test(NAME poly_tiny_qwen_batch_shared_prefix COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/batch_prefix_test.py
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf --no-draft --kv fp16)

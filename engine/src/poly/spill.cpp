@@ -247,6 +247,33 @@ uint8_t* Spill::data() const {
     return view_;
 }
 
+const uint8_t* Spill::pin_read() const {
+    std::lock_guard<std::mutex> l(m_);
+    if (heap_) {
+        ++readers_;
+        return heap_;
+    }
+    if (!filed_) return nullptr;   // null: no memory for it
+    if (!view_) map();
+    if (!view_) return nullptr;
+    if (cold_) bring_in(view_, n_);
+    cold_ = false;
+    ++readers_;
+    return view_;
+}
+
+void Spill::unpin_read() const {
+    std::lock_guard<std::mutex> l(m_);
+    if (readers_ > 0) --readers_;
+    if (readers_ == 0 && !used_ && !pinned_ram_) {
+        if (heap_ && filed_) {
+            free_heap();
+        } else if (view_ && !cold_) {
+            drop();
+        }
+    }
+}
+
 void Spill::release() const {
     std::lock_guard<std::mutex> l(m_);
     if (pinned_ram_) return;
@@ -254,14 +281,14 @@ void Spill::release() const {
     used_ = false;
     if (heap_) {
         if (filed_) {   // written out while a request used it
-            free_heap();
+            if (!readers_) free_heap();
         } else if (!queued_ && n_ > 0) {
             queued_ = true;
             writer().add([s = shared_from_this()] { s->write(); });
         }
         return;
     }
-    if (view_ && used) drop();
+    if (view_ && used && !readers_) drop();
 }
 
 bool Spill::pin_ram() const {
@@ -315,7 +342,7 @@ void Spill::write() const {
     }
     file_ = f;
     filed_ = true;
-    if (!used_ && !pinned_ram_) {
+    if (!used_ && !pinned_ram_ && !readers_) {
         free_heap();
     }
 }

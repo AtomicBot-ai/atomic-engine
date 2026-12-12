@@ -1078,7 +1078,74 @@ void shared_prefix_host_limit() {
     check(chat.ask(a, 1) == 300, "previous prefix survived failed host allocation");
 }
 
+void disk_prefix_snapshot() {
+    using Cache = Conversations<Fake>;
+    using R = Cache::Restored;
+    CacheOptions o = options(0, 0);
+    o.auto_prefix_mib = 2;
+    o.auto_prefix_slots = 1;
+    auto first = text(219, 300);
+    auto longer = first + text(220, 100);
+    Cache::PrefixSnapshot snap;
+    {
+        Chat c(o);
+        auto a = first + text(221, 12);
+        c.ask(a, 2, -1, 300, true);
+        auto b = longer + text(222, 14);
+        check(c.ask(b, 2, -1, 400, true) >= 300, "extended the original prefix");
+        const auto saves = c.e.save_rows_calls;
+        check(c.kept.capture_prefix_snapshot(400, snap), "snapshot of a two-block prefix");
+        check(c.e.save_rows_calls == saves + 1, "layer-major fragments repacked into one block");
+        c.kept.release();
+        c.kept.clear_auto_prefixes();
+    }
+    std::vector<uint8_t> body;
+    auto put = [&](const void* data, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        body.insert(body.end(), p, p + n);
+    };
+    const int64_t at = 400;
+    put(&snap.head, sizeof snap.head);
+    put(snap.tokens.data(), snap.tokens.size() * 4);
+    put(&at, 8);
+    put(snap.state.data(), snap.state.bytes());
+    put(snap.rows.data(), snap.rows.bytes());
+    snap = {};
+    auto other = text(223, 301);
+    auto query = longer + text(224, 10);
+    bool allow = true;
+    o.auto_prefix_admit = [&](size_t) { return allow; };
+    Chat c(o);
+    c.ask(other, 2, -1, 300, true);
+    auto restore = [&](bool intact) {
+        size_t pos = 0;
+        auto get = [&](void* dst, size_t n) {
+            if (n > body.size() - pos) return false;
+            std::memcpy(dst, body.data() + pos, n);
+            pos += n;
+            return true;
+        };
+        return c.kept.load_auto_prefix(query, at, body.size(), get, [&] { return intact && pos == body.size(); });
+    };
+    allow = false;
+    check(restore(true) == R::memory, "disk load honors memory pressure");
+    allow = true;
+    check(restore(false) == R::cut, "bad checksum rejected before publication");
+    query[33] ^= 1;
+    check(restore(true) == R::other, "different tokens rejected");
+    query[33] ^= 1;
+    check(c.kept.auto_prefix_tokens() == 300 && c.e.holds(other), "failed loads preserve LRU and live state");
+    check(restore(true) == R::ok && c.kept.auto_prefix_tokens() == 400, "verified replacement");
+    check(c.ask(query, 2) == at, "exact restored state and all row planes");
+    check(restore(true) == R::other, "skip disk read when memory reaches further");
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--disk-prefix") {
+        disk_prefix_snapshot();
+        std::printf("disk prefix: %d checks passed\n", checks);
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--shared-prefix") {
         auto_shared_prefix();
         shared_prefix_host_limit();

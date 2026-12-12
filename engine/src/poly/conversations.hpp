@@ -482,7 +482,8 @@ public:
     /// Automatically capture the first `at` tokens of the current conversation as a Spill-backed shared prefix.
     /// Explicit `pinned_` entries are never evicted; only `auto_prefixes_` is LRU-managed within `auto_prefix_mib`,
     /// `auto_prefix_slots`, and `auto_prefix_admit`.
-    Restored pin_auto_prefix(int64_t at) {
+    Restored pin_auto_prefix(int64_t at, bool* captured = nullptr) {
+        if (captured) *captured = false;
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || at < o_.auto_prefix_min) return Restored::other;
         Slot& s = cur();
@@ -545,6 +546,7 @@ public:
             if (r.first < at) in.rows.push_back({r.blob, r.first, r.count, std::min(r.keep, at - r.first)});
         const size_t entry_bytes = slot_bytes(in);
         auto_prefixes_.push_back({"", /*resident=*/false, ++clock_, std::move(in)});
+        if (captured) *captured = true;
         if (o_.log) {
             std::fprintf(o_.log,
                          "strata-poly: shared prefix cache: captured %lld tokens (%zu MiB); slots=%zu bytes=%zu MiB\n",
@@ -552,6 +554,81 @@ public:
         }
         return Restored::ok;
     }
+    // A disk entry holds exactly the boundary checkpoint and one complete row block.
+    // Atomic interleaves layers by block, so a byte prefix of a longer block is not
+    // a valid shorter one. Repack fragmented / trimmed rows while the engine is here.
+    struct PrefixSnapshot {
+        Saved head{};
+        std::vector<int32_t> tokens;
+        Spill::ReadPin state, rows;
+    };
+
+    bool capture_prefix_snapshot(int64_t at, PrefixSnapshot& out) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        const Slot& s = cur();
+        if (at < o_.auto_prefix_min || at > len(s)) return false;
+        for (const auto& entry : auto_prefixes_) {
+            const Slot& p = entry.slot;
+            if (len(p) != at || !std::equal(p.seq.begin(), p.seq.end(), s.seq.begin()) || !at_end(p)) continue;
+            const size_t row = e_.row_bytes(), state = e_.state_bytes();
+            const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+            if (state > budget || row > (budget - state) / (size_t) at) return false;
+            PrefixSnapshot snap;
+            snap.head = {row, state, (uint64_t) at, (uint64_t) at, 1, (uint64_t) at};
+            snap.tokens = p.seq;
+            snap.state = Spill::ReadPin(p.marks.back().state);
+            if (!snap.state || snap.state.bytes() != state) return false;
+            if (p.rows.size() == 1 && p.rows[0].first == 0 && p.rows[0].count == at && p.rows[0].keep == at) {
+                snap.rows = Spill::ReadPin(p.rows[0].blob);
+            } else {
+                const size_t bytes = row * (size_t) at;
+                const auto& admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
+                if (admit && !admit(bytes)) return false;
+                const auto copy = blob(bytes);
+                if (!copy) return false;
+                e_.save_rows(0, at, copy->data());
+                snap.rows = Spill::ReadPin(copy);
+            }
+            if (!snap.rows || snap.rows.bytes() != (size_t) at * row) return false;
+            out = std::move(snap);
+            return true;
+        }
+        return false;  // never turn a manual pin into a persistent automatic entry
+    }
+
+    // Only publish after validating the exact tokens, frame and trailing checksum.
+    // Until then even a corrupt file must leave the current conversation and LRU intact.
+    template<class Get, class Finish>
+    Restored load_auto_prefix(const std::vector<int32_t>& ids, int64_t at, uint64_t bytes, Get&& get, Finish&& finish) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || at < o_.auto_prefix_min ||
+            at >= (int64_t) ids.size() || max_reach(ids) >= at) return Restored::other;
+        const size_t budget = (size_t) o_.auto_prefix_mib << 20;
+        const size_t row = e_.row_bytes(), state = e_.state_bytes();
+        if (state > budget || row > (budget - state) / (size_t) at) return Restored::memory;
+        const size_t rows = (size_t) at * row;
+        if (bytes != sizeof(Saved) + (uint64_t) at * 4 + 8 + state + rows) return Restored::other;
+        const auto& admit = o_.auto_prefix_admit ? o_.auto_prefix_admit : o_.admit;
+        if (admit && !admit(state + rows)) return Restored::memory;
+        Slot in;
+        Saved h{};
+        if (!get(&h, sizeof h) || h.tokens != (uint64_t) at || h.prompt != h.tokens || h.piece_rows != h.tokens ||
+            h.marks != 1 || h.row_bytes != row || h.state_bytes != state) return Restored::other;
+        in.seq.resize((size_t) at);
+        int64_t pos = 0;
+        if (!get(in.seq.data(), (size_t) at * 4) || !std::equal(in.seq.begin(), in.seq.end(), ids.begin()) ||
+            !get(&pos, 8) || pos != at) return Restored::other;
+        const auto checkpoint = blob(state), data = blob(rows);
+        if (!checkpoint || !data) return Restored::memory;
+        if (!get(checkpoint->data(), state) || !get(data->data(), rows) || !finish()) return Restored::cut;
+        in.prompt = at;
+        in.marks.push_back({at, checkpoint});
+        in.rows.push_back({data, 0, at, at});
+        if (!fit_auto_pins({}, state + rows)) return Restored::memory;
+        auto_prefixes_.push_back({"", false, ++clock_, std::move(in)});
+        return Restored::ok;
+    }
+
     size_t auto_prefix_count() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         return auto_prefixes_.size();

@@ -47,9 +47,24 @@ the first reply is still running. The server needs a system prefix of at least
 
 The budget covers saved rows and checkpoints in RAM or temporary spill files.
 The engine can skip a capture under memory pressure. It drops the least recently
-used automatic entries first and leaves named pins alone. Automatic entries
-do not survive a restart. Keep prompt checkpoints on and use unpacked sessions.
-Image requests skip automatic capture.
+used automatic entries first and leaves named pins alone. Keep prompt checkpoints
+on and use unpacked sessions. Image requests skip automatic capture.
+
+To reuse these prefixes after a restart, also set `--shared-prefix-dir DIR`
+(config `shared_prefix_dir`). With no folder set, automatic entries disappear at
+shutdown. Use a private, trusted local folder for each deployment. The files
+contain the actual system and tool tokens and model state. They are unencrypted.
+The checksum detects accidental damage. Only load files you trust.
+
+Each worker writes one snapshot at a time in the background. It skips new
+saves when busy or when a write would leave less than 4 GiB free. The
+`atomic-prefix-v1` subfolder keeps the four most recently used files per model
+and configuration identity. A worker looks up the exact prefix only when
+memory cannot provide it. It checks the stored tokens, model binding and
+checksum before reuse. An invalid entry or low memory leads to ordinary
+prompt processing. As with saved sessions the model binding samples the file
+edges. Use a fresh folder if replacing a model in place.
+See `conversation_cache.shared_prefix` in `/metrics` for saves, loads and skips.
 
 ## The strata-poly models
 

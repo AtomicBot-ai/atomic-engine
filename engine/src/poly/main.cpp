@@ -6,6 +6,7 @@
 // The protocol is the one `strata --serve` speaks (src/program/generate.cpp): GEN, GENI for a prompt with pictures,
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
+#include "shared_prefix_writer.hpp"
 #include "dflash_window.hpp"
 #include "dflash_budget.hpp"
 #include "engine.hpp"
@@ -483,6 +484,7 @@ private:
 
 // What the conversation cache is told on the command line.
 struct CacheFlags {
+    std::string shared_prefix_dir;
     CacheOptions o;
     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
     bool park_auto = false;          // --conversation-cache-mib auto: park_mib from the RAM free once loaded
@@ -494,6 +496,7 @@ struct Session {
     CacheFlags flags;
     std::shared_ptr<strata::core::HostRamPressurePolicy> ram_policy;
     Conversations<Engine> kept;   // the conversation in the engine, and the parked ones
+    std::unique_ptr<strata::poly::SharedPrefixStore<Engine>> prefix_store;
     Sampler sampler;
     std::mt19937_64 rng{std::random_device{}()};
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
@@ -620,6 +623,9 @@ struct Session {
         const int64_t n = (int64_t) ids.size();
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
+        const bool capture = flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
+                             prefix_at >= flags.o.auto_prefix_min && prefix_at < n;
+        if (capture && prefix_store && !stop.load()) prefix_store->load(kept, ids, prefix_at);
         r.resume = kept.resume(ids);
         if (trace_events && r.resume > 0) {
             std::printf("TTRACE {\"kind\":\"pin_restore\",\"ts_ms\":%lld,\"dur_ms\":%.2f,"
@@ -636,8 +642,6 @@ struct Session {
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
         kept.turn_at(turn_at);
-        const bool capture = flags.o.auto_prefix_mib > 0 && pictures.at.empty() &&
-                             prefix_at >= flags.o.auto_prefix_min && prefix_at < n;
         if (capture) kept.prefix_at(prefix_at);
         asked += n;
         reused += r.resume;
@@ -754,7 +758,11 @@ struct Session {
         if (std::strcmp(r.finish, "cancel") == 0) return r;
         // Only a completed read has valid rows and state. Capture before decode
         // can move the attention window beyond the system prompt.
-        if (capture && !stop.load()) (void) kept.pin_auto_prefix(prefix_at);
+        if (capture && !stop.load()) {
+            bool captured = false;
+            (void) kept.pin_auto_prefix(prefix_at, &captured);
+            if (captured && prefix_store) prefix_store->save(kept, prefix_at);
+        }
         if (prefill_only) {
             r.finish = "stop";
             return r;
@@ -1752,7 +1760,8 @@ int serve(Session& ss) {
         return " experts=" + std::to_string(total) + " all_cached=" + (all ? "1" : "0");
     };
     const std::string prefix_info = ss.flags.o.auto_prefix_mib > 0
-        ? " shared_prefix_mib=" + std::to_string(ss.flags.o.auto_prefix_mib) + " prefix_at=1" : "";
+        ? " shared_prefix_mib=" + std::to_string(ss.flags.o.auto_prefix_mib) + " prefix_at=1" +
+          (ss.prefix_store ? " shared_prefix_persist=1" : "") : "";
     const std::string host_info = engine.host_budget() ? " " + engine.host_status("ready", "loaded") : "";
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
@@ -2935,6 +2944,7 @@ void usage() {
                  "  --pin-dir DIR          --serve: directory for named <name>.bin prefix pins persisted by PIN_CUR\n"
                  "                         and auto-reloaded at startup\n"
                  "  --pin-cache-mib N      RAM limit in MiB for named pinned prefixes (default 0 = unlimited)\n"
+                 "  --shared-prefix-dir D  optional trusted local directory for automatic text prefixes across restarts\n"
                  "  --shared-prefix-mib N  --serve: RAM/spill budget in MiB for automatically captured shared prefixes\n"
                  "                         across concurrent --batch requests (default 0 = off)\n"
                  "  --batch N              N answers written together, each in a sequence of its own with its own\n"
@@ -3101,6 +3111,7 @@ int main(int argc, char** argv) {
         else if (a == "--pinned-session") pinned = val();
         else if (a == "--pin-dir") pin_dir = val();
         else if (a == "--pin-cache-mib") cache.o.pin_mib = std::atoll(val());
+        else if (a == "--shared-prefix-dir") cache.shared_prefix_dir = val();
         else if (a == "--shared-prefix-mib") {
             const char* raw = val();
             char* end = nullptr;
@@ -3343,6 +3354,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     o.basin_packed_sessions = want_serve && o.basinkv && o.basin_index != "qsa";
+    if (!cache.shared_prefix_dir.empty() && cache.o.auto_prefix_mib <= 0) {
+        std::fprintf(stderr, "strata-poly: --shared-prefix-dir requires --shared-prefix-mib > 0\n");
+        return 2;
+    }
     if (cache.o.auto_prefix_mib > 0 && (o.basin_packed_sessions || cache.o.checkpoints == 0 || !want_serve)) {
         std::fprintf(stderr, "strata-poly: --shared-prefix-mib needs --serve, prompt checkpoints and unpacked sessions\n");
         return 2;
@@ -3533,6 +3548,20 @@ int main(int argc, char** argv) {
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
+        if (!cache.shared_prefix_dir.empty()) {
+            strata::core::SessionIdentityBuilder key(session_binds(engine));
+            key.str("prefix", "atomic-v1");
+            key.i64("ctx", engine.max_context());
+            key.f64("cache_bias", o.cache_bias);
+            key.f64("skip_weight", o.skip_weight);
+            key.i64("tail_skip", o.tail_skip);
+            key.i64("basin_cap", o.basin_cap);
+            key.str("basin_index", o.basin_index);
+            key.str("attn_requant", o.attn_requant);
+            ss.prefix_store = std::make_unique<strata::poly::SharedPrefixStore<Engine>>(
+                session_path(cache.shared_prefix_dir) / "atomic-prefix-v1", key.digest(),
+                kSessionFreeMib << 20, cache.o.auto_prefix_slots);
+        }
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);

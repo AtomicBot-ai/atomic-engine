@@ -821,6 +821,14 @@ class ConvCacheLog:
     REASONS = (("gave no memory back", "ram_no_progress"), ("physical RAM admission", "ram_floor"),
                ("RAM floor after capture", "ram_after_capture"), ("exceeds available budget", "budget"),
                ("below the", "short"), ("stage CUDA", "estimate"))
+    SP_CAPTURED = re.compile(  # a BasinKV paged-pool capture says "(CoW, N MiB)"
+        r"shared prefix cache: captured (\d+) tokens \((?:CoW,\s*)?(\d+) MiB\); slots=(\d+) bytes=(\d+) MiB")
+    SP_INDEXED = re.compile(r"shared prefix cache: indexed (\d+) persisted prefix")
+    SP_SAVED = re.compile(r"shared prefix cache: saved (\d+) tokens to disk")
+    SP_LOADED = re.compile(r"shared prefix cache: loaded (\d+) tokens from disk")
+    SP_CLEARED = re.compile(
+        r"shared prefix cache: cleared (\d+) entries(?:, dehydrated (\d+) disk-backed entries)? \((\d+) MiB\)")
+    SP_SKIPPED = re.compile(r"shared prefix cache: skipped disk (?:save|reload)")
     READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
 
     def __init__(self):
@@ -829,8 +837,14 @@ class ConvCacheLog:
         self.reset()
 
     def reset(self):
-        self.state = {"parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
-                      "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None}
+        self.state = {
+            "parked": 0, "bytes": 0, "evictions": 0, "parks": 0, "restores": 0, "last_event": None,
+            "last_tokens": None, "last_at": None, "refused": {}, "refused_total": 0, "last_refused": None,
+            "shared_prefix": {
+                "captured": 0, "indexed": 0, "disk_saves": 0, "disk_loads": 0, "disk_skips": 0,
+                "cleared": 0, "dehydrated": 0, "slots": 0, "bytes_mib": 0, "last_event": None, "last_tokens": None,
+            },
+        }
 
     def poll(self, path, start) -> dict:
         """The state after the log's new lines; `start` is where the engine's current run began in it.  One poll at a
@@ -838,6 +852,7 @@ class ConvCacheLog:
         with self.lock:
             st = self._poll(path, start)
             st["refused"] = dict(st["refused"])         # a copy: the caller's view does not move with later polls
+            st["shared_prefix"] = dict(st["shared_prefix"])
             return st
 
     def _refused(self, reason: str) -> None:
@@ -867,6 +882,45 @@ class ConvCacheLog:
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
+            if "shared prefix cache:" in line:
+                sp = self.state["shared_prefix"]
+                m = self.SP_CAPTURED.search(line)
+                if m:
+                    sp["captured"] += 1
+                    sp["slots"], sp["bytes_mib"] = int(m.group(3)), int(m.group(4))
+                    sp["last_event"], sp["last_tokens"] = "captured", int(m.group(1))
+                    continue
+                m = self.SP_INDEXED.search(line)
+                if m:
+                    cnt = int(m.group(1))
+                    sp["indexed"] += cnt
+                    sp["slots"] = max(sp["slots"], cnt)
+                    sp["last_event"] = "indexed"
+                    continue
+                m = self.SP_SAVED.search(line)
+                if m:
+                    sp["disk_saves"] += 1
+                    sp["last_event"], sp["last_tokens"] = "saved", int(m.group(1))
+                    continue
+                m = self.SP_LOADED.search(line)
+                if m:
+                    sp["disk_loads"] += 1
+                    sp["last_event"], sp["last_tokens"] = "loaded", int(m.group(1))
+                    continue
+                m = self.SP_CLEARED.search(line)
+                if m:
+                    cleared = int(m.group(1))
+                    dehydrated = int(m.group(2) or 0)
+                    sp["cleared"] += cleared
+                    sp["dehydrated"] += dehydrated
+                    sp["bytes_mib"] = 0
+                    sp["slots"] = max(0, sp["slots"] - cleared)
+                    sp["last_event"] = "dehydrated" if dehydrated else "cleared"
+                    continue
+                if self.SP_SKIPPED.search(line):
+                    sp["disk_skips"] += 1
+                    sp["last_event"] = "skipped"
+                continue
             if "conversation cache:" not in line:
                 if self.CLEARED.fullmatch(line):
                     self.state["parked"] = self.state["bytes"] = 0
@@ -4736,22 +4790,47 @@ def nodraft_retry_args(cfg: dict, exe: str | None, extra: list[str] | None = Non
     return alt if alt != first + list(extra or []) else None
 
 
-def shared_prefix_args(cfg: dict, args: list[str]) -> list[str]:
-    """The CLI/config budget replaces a saved engine flag, including an explicit zero."""
-    flag = "--shared-prefix-mib"
+def shared_prefix_settings(cfg: dict, args: list[str] | None = None) -> tuple[int, str | None]:
+    """Resolve the same two flags at startup, at model switches and when building engine arguments."""
+    mib, folder = "--shared-prefix-mib", "--shared-prefix-dir"
+    if args is None:
+        args = user_args.merge(cfg.get("args"), user_args.capture(cfg))
     budget = cfg.get("shared_prefix_mib")
+    directory = cfg.get("shared_prefix_dir")
+    for group in user_args.groups(args):
+        if group[0] == mib and cfg.get("shared_prefix_mib") is None:
+            if len(group) != 2 or not group[1].isascii() or not group[1].isdecimal() or int(group[1]) > 1 << 24:
+                raise ValueError("--shared-prefix-mib expects a whole number in 0..16777216")
+            budget = int(group[1])
+        if group[0] == folder and "shared_prefix_dir" not in cfg:
+            if len(group) != 2 or not group[1].strip():
+                raise ValueError("--shared-prefix-dir must be a non-empty directory path")
+            directory = group[1]
     if budget is None:
-        if flag in args:
-            for group in user_args.groups(args):
-                if group[0] == flag and (len(group) != 2 or not group[1].isascii() or not group[1].isdecimal()
-                                         or int(group[1]) > 1 << 24):
-                    raise ValueError("--shared-prefix-mib expects a whole number in 0..16777216")
-        return args
+        budget = 0
     if type(budget) is not int or not 0 <= budget <= 1 << 24:
         raise ValueError("shared_prefix_mib must be a whole number in 0..16777216")
-    if flag in args:
-        args = user_args.flat([g for g in user_args.groups(args) if g[0] != flag])
-    return [*args, flag, str(budget)] if budget else args
+    if directory is None or directory == "":
+        return budget, None
+    if not isinstance(directory, str) or not directory.strip() or "\x00" in directory:
+        raise ValueError("--shared-prefix-dir must be a non-empty directory path")
+    if not budget:
+        raise ValueError("--shared-prefix-dir requires --shared-prefix-mib (shared_prefix_mib) > 0")
+    return budget, os.path.abspath(directory.strip())
+
+
+def shared_prefix_args(cfg: dict, args: list[str]) -> list[str]:
+    """Explicit config (including zero or an empty directory) replaces saved flags."""
+    budget, directory = shared_prefix_settings(cfg, args)
+    flags = ("--shared-prefix-mib", "--shared-prefix-dir")
+    if not directory and not any(f in args for f in flags) and not budget:
+        return args
+    args = user_args.flat([g for g in user_args.groups(args) if g[0] not in flags])
+    if budget:
+        args.extend([flags[0], str(budget)])
+    if directory:
+        args.extend([flags[1], directory])
+    return args
 
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
@@ -5594,6 +5673,8 @@ class Service:
         self.warm_stop = threading.Event()                # set: no warm read runs, or the one running is to stop
         self.pin_dir: str | None = None                   # opt-in named pin dir (--pin-dir / --cache-dir)
         self.cache_dir: str | None = None
+        self.shared_prefix_mib: int = 0
+        self.shared_prefix_dir: str | None = None
         self.pin_cache_mib: int = 0
         self.pin_preempt = threading.Event()              # set while interactive request is pending or running
         self._pin_lock = threading.Lock()
@@ -11929,7 +12010,10 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     except (TypeError, ValueError):
         timeout = BEFORE_LOAD_TIMEOUT_S
         print(f"[strata] \"before_load_timeout_s\" in the config is not a number; using {timeout:g} s", flush=True)
+    sp_mib, sp_dir = shared_prefix_settings({**cfg, **over})
     return {
+        "shared_prefix_mib": sp_mib,
+        "shared_prefix_dir": sp_dir,
         # on unless the command line or the config turns it off (0.2.17: a max_tokens that does not fit is shortened, not a 400)
         "fit_max_tokens": over["fit_max_tokens"] if "fit_max_tokens" in over else cfg.get("fit_max_tokens") is not False,
         "reasoning_close_retry": cfg.get("reasoning_close_retry") is True,   # #1053: opt-in, off by default
@@ -12336,6 +12420,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     ap.add_argument("--reasoning-budget-tokens", type=int, default=None, metavar="N",
                     help="default thinking budget across model switches (0 clears the configured budget). "
                          "A request can still set its own budget or turn thinking off.")
+    ap.add_argument("--shared-prefix-dir", default=None, metavar="DIR",
+                    help="trusted local folder for automatic text prefixes across restarts (requires --shared-prefix-mib)")
     ap.add_argument("--shared-prefix-mib", type=int, default=None, metavar="MIB",
                     help="strata-poly automatic system and tool prefix cache per worker in MiB (0 = off)")
     ap.add_argument("--pin-cache-mib", type=int, default=None, metavar="MIB",
@@ -12459,9 +12545,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if a.reasoning_budget_tokens < 0:
             ap.error("--reasoning-budget-tokens must be 0 or more")
         cfg_overrides["reasoning_budget_tokens"] = a.reasoning_budget_tokens
+    if a.shared_prefix_dir is not None:
+        cfg_overrides["shared_prefix_dir"] = a.shared_prefix_dir
     if a.shared_prefix_mib is not None:
         if not 0 <= a.shared_prefix_mib <= 1 << 24:
-            ap.error("--shared-prefix-mib must be in 0..16777216")
+            ap.error("--shared-prefix-mib must be 0 or more (at most 16777216)")
         cfg_overrides["shared_prefix_mib"] = a.shared_prefix_mib
     if a.pin_cache_mib is not None:
         if a.pin_cache_mib < 0:
@@ -12470,6 +12558,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     # (the file was read above, its saved tuning, --parallel, --batch-groups and --split-serve put on it: read again,
     # it lost them, and a server started with --parallel 16 answered one request at a time)
     cfg = {**cfg, **cfg_overrides} if a.config else dict(cfg_overrides)
+    try:
+        shared_prefix_settings(cfg)
+    except ValueError as exc:
+        ap.error(str(exc))
     if a.config and not cfg.get("pin_dir") and not cfg.get("cache_dir"):
         default_pins = Path(a.config).with_name(Path(a.config).stem + ".pins")
         if default_pins.is_dir() and any(default_pins.glob("*.bin")):
