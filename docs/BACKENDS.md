@@ -378,6 +378,18 @@ after the old engine ended and with the new one:
 [strata] memory: 18095 MiB of VRAM free with gemma-4-26b-a4b, 32109 MiB after it stopped, 12197 MiB with qwen3.6-35b-a3b
 ```
 
+### Pin Linux CPU workers
+
+With `strata-poly --pin-workers auto`, each background CPU expert worker stays
+on one logical CPU. The engine first uses one thread per performance core,
+leaving the first core until last. It then uses efficiency cores and sibling
+threads. The calling thread keeps its own placement.
+
+You can pass a list such as `--pin-workers 2,4,6-9`. Workers cycle through
+the list. Every CPU must be allowed by the process affinity mask. An explicit
+list bypasses automatic NUMA placement. The flag overrides
+`STRATA_POLY_PIN_WORKERS`. The default is `off`.
+
 ### Blend expert profiles
 
 For `strata-poly`, keep a copy of the original expert counts as `base.txt`.

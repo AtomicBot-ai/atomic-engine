@@ -4536,6 +4536,26 @@ void Engine::load(const Options& o) {
     gpu::metal::set_scoped_residency(o.metal_balanced);
 #endif
     opt_ = o;
+#ifdef __linux__
+    if (opt_.pin_workers.empty()) {
+        if (const char* v = std::getenv("STRATA_POLY_PIN_WORKERS")) opt_.pin_workers = v;
+    }
+    const bool pin = !opt_.pin_workers.empty() && opt_.pin_workers != "off";
+    const bool explicit_cpus = pin && opt_.pin_workers != "auto";
+    std::vector<int> pinned_cpus;
+    if (explicit_cpus) {
+        if (!parse_cpu_list(opt_.pin_workers, pinned_cpus))
+            throw std::invalid_argument("--pin-workers requires auto, off or a CPU list such as 2,4,6-9");
+        cpu_set_t allowed;
+        if (sched_getaffinity(0, sizeof allowed, &allowed) != 0)
+            throw std::runtime_error("--pin-workers could not read the allowed CPU set");
+        for (int c : pinned_cpus)
+            if (c >= CPU_SETSIZE || !CPU_ISSET(c, &allowed))
+                throw std::invalid_argument("--pin-workers includes a CPU outside the allowed set");
+    }
+#else
+    constexpr bool explicit_cpus = false;
+#endif
     if (const char* value = std::getenv("STRATA_POOL_UNCACHED"); value && *value) {
         std::string mode(value);
         for (char& c : mode) c = (char) std::tolower((unsigned char) c);
@@ -5179,12 +5199,20 @@ void Engine::load(const Options& o) {
         expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e] && k[e]; }, to(cpu));
     }
     if (!workers_) {   // a later card's engine has the first one's
-        if (opt_.stay_near) {   // before any thread that reads the experts is started
+        if (opt_.stay_near && !explicit_cpus) {   // before any thread that reads the experts is started
             std::vector<std::string> files = gg_->paths();
             if (dg_) files.insert(files.end(), dg_->paths().begin(), dg_->paths().end());
             node_ = stay_near(spans, files, threads, node_share_);
         }
         workers_ = std::make_shared<Workers>(threads);
+#ifdef __linux__
+        if (pin && workers_->threads() > 1) {
+            if (!explicit_cpus) pinned_cpus = worker_cpu_order(cpu_slots());
+            const int count = workers_->pin(pinned_cpus);
+            std::fprintf(stderr, "strata-poly: --pin-workers %s pinned %d of %d CPU expert workers\n",
+                         opt_.pin_workers.c_str(), count, workers_->threads() - 1);
+        }
+#endif
     }
     if (!aside_) aside_ = std::make_unique<Aside>();
     if (opt_.defer_rank >= 0 && !defer_aside_) defer_aside_ = std::make_unique<Aside>();

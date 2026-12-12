@@ -2850,6 +2850,9 @@ void usage() {
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
                  "  --shard FILE          additional model GGUF shard, repeat in order when names differ from the standard split\n"
                  "  --max-context N        tokens the attention caches hold (default 8192)\n"
+#ifdef __linux__
+                 "  --pin-workers MODE     Linux CPU expert workers: auto, off (default), or CPU list such as 2,4,6-9\n"
+#endif
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
                  "  --vram-reserve-mib N   VRAM left free beside the expert cache, 256 at least (default: a\n"
@@ -3144,6 +3147,9 @@ int main(int argc, char** argv) {
         }
 #endif
         else if (a == "--max-context") o.max_context = std::atoi(val());
+#ifdef __linux__
+        else if (a == "--pin-workers") o.pin_workers = val();
+#endif
         else if (a == "--threads") o.threads = std::atoi(val());
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--adaptive-vram" || a == "--no-adaptive-vram") {

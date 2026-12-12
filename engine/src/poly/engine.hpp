@@ -126,6 +126,9 @@ struct Options {
                                   ///< is none, their pages in the file locked (Linux: up to ulimit -l)
     bool cold_lut = false;        ///< repack RAM-resident cold experts to T-MAC bit-plane LUT format (--cold-lut)
     bool cold_q2_lut = false;     ///< quantize and repack RAM-resident cold experts to 2-bit T-MAC LUT (--cold-q2-lut)
+#ifdef __linux__
+    std::string pin_workers;   ///< auto, off or a CPU list, applied to the expert pool only
+#endif
     bool stay_near = true;       ///< with several NUMA nodes, keep the CPU threads on the one that holds the experts
     bool trace_events = false;    ///< measure expert transfers and emit TTRACE in serve mode
     bool graphs = true;           ///< a token's fixed launches are recorded once, a CUDA graph a layer, and replayed
