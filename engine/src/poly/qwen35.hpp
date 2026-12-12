@@ -38,15 +38,10 @@ protected:
     void alloc_caches() override;
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     // Qwen4 has its own sequence pools and overrides the archive hooks.
-#ifdef STRATA_GPU_METAL
     std::vector<std::unique_ptr<BasinKvPool>> archives_;
     BasinKvPool* archive_ = nullptr;  // Follows bound() for prompt reads and resets.
     BasinKvPool* packed_session_pool() override { return archive_; }
     void copy_sequence_cache(int from, int to, int64_t pos) override;
-#else
-    std::unique_ptr<BasinKvPool> archive_;
-    BasinKvPool* packed_session_pool() override { return archive_.get(); }
-#endif
     int archive_rows_ = 0;
     void reset_archive() override { if (archive_) archive_->reset_all(st_); }
 #endif

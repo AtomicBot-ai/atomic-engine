@@ -2969,6 +2969,9 @@ void usage() {
                  "  --basinkv-index MODE   qsa (default), quest, or sphere\n"
                  "                        qsa uses learned selection (CUDA UVA INT8, independent of Quest cap)\n"
                  "                        quest/sphere serve one sequence with --no-draft and packed SAVE/RESTORE\n"
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+                 "                        qwen35moe supports --serve --batch N --no-graphs without session files\n"
+#endif
                  "                        Qwen4 quest/sphere require --no-graphs. Inkling 2 and qwen35moe use FP16 and optional UVA graphs\n"
 #endif
                  "  --basinkv-kv-quant FORMAT int8 or wht_int4\n"

@@ -1,4 +1,4 @@
-"""Check paged Qwen35 Metal slot handoff and continuation on a small synthetic GGUF."""
+"""Check Qwen35 CUDA or paged Metal slot handoff and continuation on a small synthetic GGUF."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -10,11 +10,14 @@ def require(ok, detail):
         raise RuntimeError(detail)
 
 
-def check(engine, model, folder, pressure=False):
+def check(engine, model, folder, pressure=False, cuda=False):
     cmd = [engine, "--model", model, "--serve", "--max-context", "1024", "--prompt-batch", "32",
            "--no-graphs", "--no-draft", "--kv", "fp16", "--threads", "4", "--expert-swaps", "0",
            "--basinkv-index", "quest", "--basinkv-resident", "256", "--basinkv-cap", "4",
            "--basinkv-paged", "--batch", "2", "--conversation-cache-mib", "0", "--stage-mib", "8"]
+    if cuda:
+        cmd.remove("--basinkv-paged")
+        cmd += ["--host-budget-mib", "1024", "--vram-reserve-mib", "1536"]
     if pressure:
         cmd[cmd.index("--max-context") + 1] = "4096"
         cmd[cmd.index("--prompt-batch") + 1] = "128"
@@ -110,6 +113,9 @@ if __name__ == "__main__":
     parser.add_argument("--engine", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--pressure", action="store_true", help="test idle slot reclaim with the 1-layer fixture")
+    parser.add_argument("--cuda", action="store_true", help="use independent static archives on CUDA")
     args = parser.parse_args()
+    if args.cuda and args.pressure:
+        parser.error("--pressure requires paged Metal")
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.engine, args.model, Path(tmp), args.pressure)
+        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda)

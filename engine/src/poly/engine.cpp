@@ -3113,9 +3113,11 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
     const bool native_archive = inkling || name == "qwen35moe";
 #ifdef STRATA_GPU_METAL
-    const bool paged_batch = o.basinkv && name == "qwen35moe" && o.basin_pool_mib && !o.graphs;
+    const bool archive_batch = o.basinkv && name == "qwen35moe" && o.basin_pool_mib && !o.graphs;
+#elif defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    const bool archive_batch = o.basinkv && name == "qwen35moe" && !o.graphs;
 #else
-    constexpr bool paged_batch = false;
+    constexpr bool archive_batch = false;
 #endif
     if (o.basinkv) {
 #if !defined(STRATA_ARV_CUDA) && !defined(STRATA_GPU_METAL)
@@ -3130,8 +3132,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
             throw std::invalid_argument("Metal BasinKV requires --no-graphs --no-draft and qwen35moe or Inkling 2 (--tokens only)");
 #endif
         if (native_archive) {
-            if (o.batch && !paged_batch)
-                throw std::invalid_argument("native BasinKV --batch requires paged Metal qwen35moe with --no-graphs");
+            if (o.batch && !archive_batch)
+                throw std::invalid_argument("native BasinKV --batch requires qwen35moe with --no-graphs on CUDA or paged Metal");
             if ((o.basin_index != "quest" && o.basin_index != "sphere") || o.draft ||
                 !o.draft_model.empty() || o.batch_mtp || o.kv_resident || o.dump || o.qwen4_mtp ||
                 o.qwen4_probe || !o.qwen4_dflash.empty() || !o.layer_split.empty() ||
@@ -3144,7 +3146,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
 #endif
     }
     if (o.basin_packed_sessions && (!o.basinkv || o.basin_index == "qsa" || (o.graphs && !native_archive) || o.draft ||
-                                   (o.batch && !paged_batch) || o.batch_mtp || o.qwen4_mtp || o.qwen4_probe || o.dump ||
+                                   (o.batch && !archive_batch) || o.batch_mtp || o.qwen4_mtp || o.qwen4_probe || o.dump ||
                                    !o.layer_split.empty() || !o.qwen4_dflash.empty() || !o.draft_model.empty()))
         throw std::invalid_argument("native BasinKV sessions require one sequence with --no-draft");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)

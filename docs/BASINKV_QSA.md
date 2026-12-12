@@ -42,8 +42,15 @@ recorded graphs because the new pool has different device addresses.
 
 Use packed `SAVE` and `RESTORE` for these sessions. The worker disables
 prompt checkpoints and conversation parking in this mode. Prefix pins,
-batching, QSA, Horizon and adaptive VRAM lending are unavailable here.
+QSA, Horizon and adaptive VRAM lending are unavailable here.
 The Qwen4 settings below apply to Qwen4 only.
+
+For two simultaneous Qwen3.5 answers, use `--serve --batch 2 --no-graphs`
+with the CUDA options above. Each slot and the prompt reader need separate
+archives. Look for `static sequences=3` and the total `cold_bytes` in the
+startup log. The host budget includes all three archives. Each also needs
+device memory for the resident rows and the index. This mode disables
+session files, batch MTP and simultaneous prompt reads.
 
 ### Opt-in Metal archive for Qwen3.5 MoE and Inkling 2
 
