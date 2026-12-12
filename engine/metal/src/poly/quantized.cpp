@@ -5,6 +5,7 @@
 #include "strata/quant/types.hpp"
 #include "launch.hpp"
 #include "quantized.hpp"
+#include <Metal/Metal.hpp>
 #include "mmq.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -459,6 +460,34 @@ Mmq::Mmq() {
         gpu::metal::pipeline("poly_quantized",source.c_str(),k,error);
 }
 Mmq::~Mmq() = default;
+
+size_t metal_max_buffer_length() noexcept {
+    auto* dev = gpu::metal::device();
+    return dev ? dev->maxBufferLength() : 0;
+}
+
+void q4_ple_gather_dequant(const void* table, int type, size_t stride, uint64_t count,
+                           const int32_t* ctx, const uint64_t* mult, const uint64_t* offsets,
+                           const uint64_t* vocab, float* out, int rows, void* stream) {
+    if (rows <= 0) return;
+    if ((type != 2 && type != 3 && type != 6 && type != 7 && type != 8 && type != 20) ||
+        stride != quant::row_bytes(type, 128) || !count || count > SIZE_MAX / stride)
+        throw std::invalid_argument("invalid Qwen4 Metal PLE table");
+    struct Args {
+        const void* p[3];
+        uint64_t stride, count, mult[3], offsets[16], vocab[16];
+    } a{{table, ctx, out}, stride, count, {}, {}, {}};
+    static_assert(sizeof(Args) == 320);
+    std::copy_n(mult, 3, a.mult);
+    std::copy_n(offsets, 16, a.offsets);
+    std::copy_n(vocab, 16, a.vocab);
+    const gpu::metal::Access modes[] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[] = {count * stride, size_t(rows) * 3 * sizeof(int32_t), size_t(rows) * 2048 * sizeof(float)};
+    static const auto source = quant_source();
+    const auto name = std::string("q4_ple_gather_") + quant_name(type);
+    dispatch("poly_quantized", source, name.c_str(), a, stream, {16, uint32_t(rows), 1}, 32,
+             {a.p, 3, true, nullptr, modes, sizes});
+}
 
 void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
                        int n_in, int n_out, int rows, void* stream) {

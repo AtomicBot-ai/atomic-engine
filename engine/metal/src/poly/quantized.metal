@@ -657,3 +657,37 @@ template [[host_name("q4_gate_xs")]] kernel decltype(iq_gate<block_iq2_xs>) iq_g
 template [[host_name("q4_gate_s")]] kernel decltype(iq_gate<block_iq2_s>) iq_gate<block_iq2_s>;
 template [[host_name("q4_down_s")]] kernel decltype(iq_down<block_iq2_s>) iq_down<block_iq2_s>;
 template [[host_name("q4_down_xxs")]] kernel decltype(iq_down<block_iq3_xxs>) iq_down<block_iq3_xxs>;
+
+// Qwen4 PLE (#656). Each group decodes one of the 16 heads from the mapped GGUF.
+// An end-of-text token hides all older IDs, just as in Qwen4::ple_hashes.
+struct Q4PleArgs {
+    device const uchar* table;
+    device const int* ctx;
+    device float* out;
+    ulong stride, count, mult[3], offsets[16], vocab[16];
+};
+
+template<typename Block, void Deq(device const Block*, short, thread float4x4&)>
+kernel void q4_ple_gather_q(constant Q4PleArgs& a [[buffer(0)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]]) {
+    if (lane >= 8) return;
+    const uint h = tg.x;
+    device const int* ctx = a.ctx + 3 * tg.y;
+    ulong mixed = ulong(ctx[0]) * a.mult[0] ^ ulong(ctx[1]) * a.mult[1];
+    if (h >= 8) mixed ^= ulong(ctx[1] == 248044 ? 248044 : ctx[2]) * a.mult[2];
+    const ulong row = mixed % a.vocab[h] + a.offsets[h];
+    device float* dst = a.out + (ulong(tg.y) * 16 + h) * 128 + lane * 16;
+    float4x4 d = float4x4(0.0f);
+    if (row < a.count) {
+        device const Block* w = reinterpret_cast<device const Block*>(a.table + row * a.stride);
+        Deq(w + lane / 2, short(lane % 2), d);
+    }
+    for (int j = 0; j < 16; ++j) dst[j] = d[j >> 2][j & 3];
+}
+#define PLE_Q(name) \
+    template [[host_name("q4_ple_gather_" #name)]] kernel decltype( \
+        q4_ple_gather_q<block_##name, dequantize_##name<float4x4>>) \
+        q4_ple_gather_q<block_##name, dequantize_##name<float4x4>>;
+PLE_Q(q4_0) PLE_Q(q4_1) PLE_Q(q5_0) PLE_Q(q5_1) PLE_Q(q8_0) PLE_Q(iq4_nl)
+#undef PLE_Q

@@ -60,6 +60,11 @@ class Qwen4 final : public Qwen35 {
     void moe_shared(const Layer&, int, int) override;
     void reset_call() override { prepared_ = false; } // Discard an unused lookup after an interrupted call.
     float* metal_tail_ = nullptr;
+    void* metal_ple_base_ = nullptr;
+    void* metal_ple_table_ = nullptr;
+    int32_t* metal_ple_ctx_ = nullptr;
+    uint64_t metal_ple_rows_ = 0;
+    int metal_ple_type_ = 0;
     void metal_prepare_tokens(const int32_t*, int) override;
     bool metal_decode_experts(const Layer&, int, int, const void* const*) override;
     bool metal_decode_product(const Dev&, const float*, float*, int) override;

@@ -22782,6 +22782,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GPU_PLE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 465,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:370"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Read Qwen4 PLE rows directly from the mapped GGUF with optimized single-sequence Metal. Requires --ple-io mmap and room for the full table.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GYRO_TILES",
    "backends": [
     "metal"

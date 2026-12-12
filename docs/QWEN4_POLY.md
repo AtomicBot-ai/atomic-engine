@@ -367,6 +367,15 @@ include scratch space, recurrent state and the expert cache.
   in their identity. If you replace weights in place, start with a fresh cache
   and new sessions because the engine does not hash every row.
 * `--ple-io mmap` lets the operating system page the n-gram embedding table in as needed.
+* On Metal, `STRATA_METAL_GPU_PLE=1` lets the GPU read the mapped table directly
+  during optimized single-sequence runs. Use `--ple-io mmap --metal-optimize`
+  without DFlash. Leave it off on small Macs. The table must fit in one Metal
+  buffer and the loader checks for room for the model plus 4 GiB.
+  With Qwen4 AD-IQ2_XS on a 48 GiB M4 Max the engine reported 10,987 MiB less
+  free at exit. The first two prompt tokens took 4,100 ms on this path and
+  138 ms with CPU lookup. After warm-up, 43 prompt tokens took 219 and 220 ms
+  respectively. This was one pair, GPU lookup first. Both generated the same
+  32 tokens and reproduced a 16-token continuation after restoring 74 tokens.
 * On CUDA, `--ple-io direct` reads only requested PLE rows from the model file
   through a separate I/O thread. It caches up to 65,536 quantized rows in RAM and
   reads up to 128 tokens per chunk. The model file stays mapped. This option

@@ -115,6 +115,10 @@ void Qwen4::stage_exact_prompt(int layer, int pos, int n) {
 
 Qwen4::~Qwen4() {
     drain_model_stream();
+#ifdef STRATA_GPU_METAL
+    // Release the no-copy view before the GGUF (possibly ple_gg_) is unmapped.
+    if (metal_ple_base_) gpu::host_unregister(metal_ple_base_);
+#endif
 #ifdef STRATA_ARV_CUDA
     read_ends();
     if (ple_reader_ && ple_reader_->is_open() && !ple_pending_count_) {
@@ -457,6 +461,28 @@ void Qwen4::load_geometry() {
     if (mode != "auto" && mode != "mmap" && mode != "ram")
         throw std::runtime_error("--ple-io takes auto, mmap or ram");
     const auto available = core::available_host_bytes().value_or(0);
+#ifdef STRATA_GPU_METAL
+    const char* gpu_ple = std::getenv("STRATA_METAL_GPU_PLE");
+    if (gpu_ple && std::strcmp(gpu_ple, "1") == 0) {
+        if (mode != "mmap" || !opt_.metal_optimize || opt_.batch || !opt_.qwen4_dflash.empty())
+            throw std::runtime_error("Metal GPU PLE requires --ple-io mmap and --metal-optimize, single sequence without DFlash");
+        constexpr size_t page = 16384;
+        const size_t delta = uintptr_t(table_) % page;
+        auto* base = reinterpret_cast<void*>(uintptr_t(table_) - delta);
+        const size_t limit = metal_max_buffer_length() / page * page;
+        if (!row_bytes_ || row_bytes_ * t->shape[1] != payload || limit < delta || payload > limit - delta)
+            throw std::runtime_error("Qwen4 PLE table does not fit one Metal buffer");
+        if (available < active_model_bytes() + (4ull << 30))
+            throw std::runtime_error("insufficient memory for the mapped Metal PLE table and 4 GiB reserve");
+        ck(gpu::host_register(base, delta + payload, 0), "Metal PLE no-copy registration");
+        metal_ple_base_ = base;
+        ck(gpu::host_device_pointer_raw(&metal_ple_table_, const_cast<uint8_t*>(table_)), "Metal PLE address");
+        metal_ple_type_ = int(t->type);
+        metal_ple_rows_ = t->shape[1];
+        std::fprintf(stderr, "strata-poly: Metal GPU PLE no-copy %s, %llu rows, offset %zu\n",
+                     type.c_str(), (unsigned long long) metal_ple_rows_, delta);
+    }
+#endif
     if (mode == "ram" || (mode == "auto" && available > active_model_bytes() + (4ull << 30))) {
         auto result = platform::lock_resident(const_cast<uint8_t*>(table_), payload);
         if (result.ok)
@@ -543,6 +569,7 @@ void Qwen4::assign_scratch() {
     const size_t n = buf_rows_;
 #if defined(STRATA_GPU_METAL)
     metal_tail_ = fbuf(2 * n);
+    if (metal_ple_table_) metal_ple_ctx_ = reinterpret_cast<int32_t*>(fbuf(3 * n));
     if (opt_.metal_balanced)
         score_ = fbuf(size_t(chunk_) * 16 * opt_.max_context);
 #endif
@@ -901,13 +928,25 @@ void Qwen4::metal_prepare_tokens(const int32_t* tokens, int n) {
     const auto* ids = static_cast<const float*>(gpu::host_view(state_ + Qwen35::recurrent_floats() + 9 * H));
     auto* emb = static_cast<float*>(gpu::host_view(emb_));
     auto* tail = static_cast<float*>(gpu::host_view(metal_tail_));
+    auto* ctx = metal_ple_table_ ? static_cast<int32_t*>(gpu::host_view(metal_ple_ctx_)) : nullptr;
+    if (metal_ple_table_ && (!ids || !ctx || !tail || size_t(n) > buf_rows_))
+        throw std::runtime_error("invalid Qwen4 Metal PLE staging");
     if (!ids || !emb || !tail) return;
     float prev[2] = {pos_ ? ids[0] : 248044.f, pos_ ? ids[1] : 248044.f};
     for (int i = 0; i < n; ++i) {
-        gather_row(tokens[i], prev, emb + size_t(i) * E);
+        if (ctx) {
+            ctx[3 * i] = tokens[i];
+            ctx[3 * i + 1] = int32_t(prev[1]);
+            ctx[3 * i + 2] = int32_t(prev[0]);
+        } else {
+            gather_row(tokens[i], prev, emb + size_t(i) * E);
+        }
         tail[2 * i] = prev[0] = prev[1];
         tail[2 * i + 1] = prev[1] = float(tokens[i]);
     }
+    if (ctx)
+        q4_ple_gather_dequant(metal_ple_table_, metal_ple_type_, row_bytes_, metal_ple_rows_,
+                              metal_ple_ctx_, mult_, offset_, vocab_, emb_, n, st_);
     prepared_ = true;
 }
 #endif
