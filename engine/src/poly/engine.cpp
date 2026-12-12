@@ -3113,15 +3113,19 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
     const bool native_archive = inkling || name == "qwen35moe";
     if (o.basinkv) {
-#ifndef STRATA_ARV_CUDA
-        throw std::runtime_error("--basinkv requires the CUDA research executable");
+#if !defined(STRATA_ARV_CUDA) && !defined(STRATA_GPU_METAL)
+        throw std::runtime_error("--basinkv requires a CUDA or Metal build");
 #else
+#ifdef STRATA_GPU_METAL
+        if (name != "qwen35moe" || o.graphs || o.basin_packed_sessions)
+            throw std::invalid_argument("Metal BasinKV requires qwen35moe --tokens --no-graphs --no-draft");
+#endif
         if (native_archive) {
             if ((o.basin_index != "quest" && o.basin_index != "sphere") || o.draft ||
                 !o.draft_model.empty() || o.batch || o.batch_mtp || o.kv_resident || o.dump || o.qwen4_mtp ||
                 o.qwen4_probe || !o.qwen4_dflash.empty() || !o.layer_split.empty() ||
                 (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
-                throw std::invalid_argument(name + " BasinKV requires one CUDA sequence, quest or sphere, "
+                throw std::invalid_argument(name + " BasinKV requires one sequence, quest or sphere, "
                                             "--kv fp16 --no-draft");
         } else if (name != "qwen4exp" || (o.graphs && o.basin_index != "qsa") || (o.draft && o.basin_index != "qsa") ||
             o.kv_resident || (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))

@@ -2916,6 +2916,10 @@ void usage() {
                  "                         as a CUDA graph and replayed)\n"
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
+#ifdef STRATA_GPU_METAL
+                 "  --basinkv-index quest|sphere  qwen35moe --tokens only, --no-graphs --no-draft --kv fp16\n"
+                 "  --basinkv-resident N   hot rows (2048), --basinkv-cap N cold blocks per head (8)\n"
+#else
                  "  --basinkv / --no-basinkv  INT8 QSA by default for compatible CUDA Qwen4 text requests\n"
                  "  --horizon / --no-horizon  selective prefill (default on for compatible BasinKV QSA)\n"
                  "  --basinkv-resident N   hot rows (2048), --basinkv-cap N cold blocks per head (8)\n"
@@ -2923,6 +2927,7 @@ void usage() {
                  "                        qsa uses learned selection (CUDA UVA INT8, independent of Quest cap)\n"
                  "                        quest/sphere serve one sequence with --no-draft and packed SAVE/RESTORE\n"
                  "                        Qwen4 quest/sphere require --no-graphs. Inkling 2 and qwen35moe use FP16 and optional UVA graphs\n"
+#endif
                  "  --basinkv-kv-quant FORMAT int8 or wht_int4\n"
                  "  --kv-resident N        attention-cache cells kept resident in VRAM, streaming the rest from host\n"
                  "                         RAM (default: 0 = all of them in VRAM; with --kv-whole, fully resident)\n"

@@ -285,10 +285,10 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_Q4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal" STRATA_VERSION="0.1.63-metal-poly")
   set_source_files_properties(${S}/poly/norm_q8_test.cu PROPERTIES LANGUAGE CXX)
   # Native Metal pool only. The worker's packed session and QSA paths remain CUDA-specific.
-  add_executable(poly_basinkv_parity EXCLUDE_FROM_ALL poly_tests/basinkv_parity.cpp
-    src/poly/basinkv.cpp ${S}/poly/basinkv.cpp)
+  target_sources(strata_poly_metal_kernels PRIVATE src/poly/basinkv.cpp ${S}/poly/basinkv.cpp)
+  add_executable(poly_basinkv_parity EXCLUDE_FROM_ALL poly_tests/basinkv_parity.cpp)
   target_include_directories(poly_basinkv_parity PRIVATE ${S}/poly)
-  target_compile_definitions(poly_basinkv_parity PRIVATE
+  target_compile_definitions(strata_poly_metal_kernels PRIVATE
     STRATA_POLY_BASINKV_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basinkv.metal")
   target_link_libraries(poly_basinkv_parity PRIVATE strata_poly_metal_kernels)
   add_executable(poly_norm_q8_metal_test ${S}/poly/norm_q8_test.cu)

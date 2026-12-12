@@ -45,6 +45,19 @@ prompt checkpoints and conversation parking in this mode. Prefix pins,
 batching, QSA, Horizon and adaptive VRAM lending are unavailable here.
 The Qwen4 settings below apply to Qwen4 only.
 
+### Opt-in Metal archive for Qwen3.5 MoE
+
+For a single text prompt, use a `qwen35moe` model with `--tokens` and add
+
+```text
+--basinkv-index quest --basinkv-kv-quant int8 --kv fp16 --no-graphs --no-draft
+```
+
+You can also use `sphere` or `wht_int4`. Look for `Qwen35 BasinKV` in the
+startup log. Prompts that exceed the resident window use the archive in
+chunks. The worker combines the attention weights across chunks. This mode
+does not support `--serve`, packed sessions, QSA or batching.
+
 ### Server memory guard
 
 For a single discrete GPU, set `"memory_guard": true` in the Qwen4 Poly run

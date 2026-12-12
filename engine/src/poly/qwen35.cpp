@@ -56,7 +56,7 @@ void Qwen35::begin_pass() {
 }
 
 Qwen35::~Qwen35() {
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) drain_model_stream();
 #endif
     if (kv_stream_) cudaStreamSynchronize(cs(kv_stream_));
@@ -300,7 +300,7 @@ void Qwen35::alloc_caches() {
     const size_t fewest = mask_ >= 0 ? std::min(opt_.window, rows_) : 1;
     chunk_ = (int) std::clamp<size_t>(kScoreFloats / ((size_t) n_head_ * opt_.max_context), fewest, (size_t) rows_);
     if (axes_) return;   // bind(): a call's scratch is every sequence's
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (opt_.basinkv && !hyper_connections()) {
         BasinKvConfig cfg;
         for (int il = 0; il < n_layer_; ++il) {
@@ -456,11 +456,11 @@ void Qwen35::assign_scratch() {
             work_halves_ = kQ8WorkRows * (size_t) n_kv_ * head_dim_;
             q8w_ = fbuf((2 * work_halves_ + 1) / 2);
         }
-        if (kv_ring() > 0 || opt_.basinkv) {
-            // a streamed layer's attention pieces: each piece's output and its (max, sum) pairs (attn_stream())
-            part_out_ = fbuf(heads);
-            part_ml_ = fbuf(4 * n * n_head_);
-        }
+    }
+    // Balanced Metal skips the score matrix but still merges streamed attention pieces.
+    if (kv_ring() > 0 || opt_.basinkv) {
+        part_out_ = fbuf(heads);
+        part_ml_ = fbuf(4 * n * n_head_);
     }
     if (gdn_mma_.initialize([&] {
 #ifdef STRATA_POLY_GDN_MMA
@@ -530,7 +530,7 @@ void Qwen35::save_layer(int il, int64_t, uint8_t* dst) {
 }
 
 size_t Qwen35::card_row_bytes() const {
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) return 0;
 #endif
     if (opt_.kv_format == KvFmt::kQ4_0) return (size_t) n_attn_ * 2 * (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
@@ -541,7 +541,7 @@ size_t Qwen35::card_row_bytes() const {
 }
 
 void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) throw std::logic_error("Qwen35 BasinKV requires packed sessions");
 #endif
     if (first < 0 || n < 0 || first + n > opt_.max_context)
@@ -685,7 +685,7 @@ void Qwen35::sync_hot_ring(int64_t pos) {
 
 // The engine's state for a position is brought back: the ring follows it.
 void Qwen35::load_extra(const uint8_t*, int64_t pos) {
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_ && opt_.graphs) archive_->sync_host_state(st_);
     if (archive_ && pos < archive_->seq_len(0)) archive_->truncate_all((int32_t) pos, st_);
 #endif
@@ -693,7 +693,7 @@ void Qwen35::load_extra(const uint8_t*, int64_t pos) {
 }
 
 void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) throw std::logic_error("Qwen35 BasinKV requires packed sessions");
 #endif
     if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
@@ -898,7 +898,7 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
     lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) {
         if (at && !direct_) archive_->append_decode_token_graph_f32(B.archive_layer, k_, v_, at, st_);
         else if (n == 1) archive_->append_decode_token_f32(B.archive_layer, k_, v_, (int32_t) pos, st_);
@@ -1173,7 +1173,7 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
         }
     };
 
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) {
         const int layer = B.archive_layer;
         if (recording_ && !direct_) {
@@ -1338,7 +1338,7 @@ int64_t Qwen35::turn(int64_t row) const {
 }
 
 void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) {
         if (rows_of_ || (recording_ && n != 1)) throw std::logic_error("Qwen35 BasinKV records one token at a time");
         return attn_run(B, il, pos, n, false);
