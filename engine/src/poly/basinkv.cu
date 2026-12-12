@@ -3102,13 +3102,16 @@ __global__ void materialize_range_int8_q8_kernel(
     const half* __restrict__ hot_k_scale, const half* __restrict__ hot_v_scale,
     half* __restrict__ dst_k, half* __restrict__ dst_v,
     int32_t H_kv, int32_t M, int32_t B, int32_t D,
-    int32_t row0, int32_t count, int32_t flushed_rows, int32_t tail_slot
+    int32_t row0, int32_t count, int32_t flushed_rows, int32_t tail_slot,
+    const int32_t* selected = nullptr, int32_t limit = 0
 ) {
     const int32_t r = static_cast<int32_t>(blockIdx.x);
     const int32_t h = static_cast<int32_t>(blockIdx.y);
     if (r >= count || h >= H_kv) return;
-    const int32_t log_row = row0 + r;
-    const int64_t dst_off = (static_cast<int64_t>(r) * H_kv + h) * D;
+    const int32_t log_row = selected ? selected[r] : row0 + r;
+    if (selected && (log_row < 0 || log_row >= limit)) return;
+    const int32_t dst_row = selected ? log_row : r;
+    const int64_t dst_off = (static_cast<int64_t>(dst_row) * H_kv + h) * D;
 
     if (log_row < flushed_rows) {
         const int32_t blk = log_row / B;
@@ -5343,7 +5346,6 @@ size_t BasinKvPool::enable_prefill_prefix(int32_t rows, bool optional) {
 
 void BasinKvPool::stage_prefill_map_f16(int32_t layer, const int32_t* map, int32_t count,
                                        uint16_t* keys, uint16_t* values, void* stream) {
-    if (impl_->cfg.hot_is_q8()) throw std::invalid_argument("BasinKV: QSA requires FP16 hot rows");
     if (!impl_->prefix) return stage_selected_f16(layer, map, count, keys, values, stream);
     impl_->validate_layer(layer);
     if (!map || !keys || !values || count <= 0) throw std::invalid_argument("invalid prefill map");
@@ -5389,7 +5391,6 @@ void BasinKvPool::stage_prefill_map_f16(int32_t layer, const int32_t* map, int32
 
 void BasinKvPool::stage_selected_f16(int32_t layer, const int32_t* rows, int32_t count,
                                      uint16_t* keys, uint16_t* values, void* stream) {
-    if (impl_->cfg.hot_is_q8()) throw std::invalid_argument("BasinKV: QSA requires FP16 hot rows");
     impl_->validate_layer(layer);
     const auto& cfg = impl_->cfg;
     if (!impl_->use_uva || cfg.host_quant != BasinHostQuant::kInt8)
@@ -5402,10 +5403,19 @@ void BasinKvPool::stage_selected_f16(int32_t layer, const int32_t* rows, int32_t
     auto& st = impl_->layers[layer];
     impl_->ensure_completed_tail_flushed(st, ms);
     const int tail = st.seq_len <= cfg.resident_tokens() ? st.flushed_blks : cfg.tail_slot();
-    materialize_range_int8_kernel<<<dim3(count, cfg.n_head_kv), 128, 0, ms>>>(
-        st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv, st.hot_k, st.hot_v,
-        reinterpret_cast<half*>(keys), reinterpret_cast<half*>(values), cfg.n_head_kv, cfg.max_blocks(),
-        cfg.block_size, cfg.head_dim, 0, count, st.flushed_blks * cfg.block_size, tail, rows, st.seq_len);
+    const dim3 grid(count, cfg.n_head_kv);
+    if (cfg.hot_is_q8()) {
+        materialize_range_int8_q8_kernel<<<grid, 128, 0, ms>>>(
+            st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+            st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+            reinterpret_cast<half*>(keys), reinterpret_cast<half*>(values), cfg.n_head_kv, cfg.max_blocks(),
+            cfg.block_size, cfg.head_dim, 0, count, st.flushed_blks * cfg.block_size, tail, rows, st.seq_len);
+    } else {
+        materialize_range_int8_kernel<<<grid, 128, 0, ms>>>(
+            st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv, st.hot_k, st.hot_v,
+            reinterpret_cast<half*>(keys), reinterpret_cast<half*>(values), cfg.n_head_kv, cfg.max_blocks(),
+            cfg.block_size, cfg.head_dim, 0, count, st.flushed_blks * cfg.block_size, tail, rows, st.seq_len);
+    }
     bck(cudaGetLastError(), "BasinKV selected staging");
 }
 

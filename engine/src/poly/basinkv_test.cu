@@ -1000,6 +1000,64 @@ void test_qsa_window() {
     std::puts("QSA union matches serial K/V before, at and after sealing");
 }
 
+// Both the compact selection and the Horizon mask write to logical offsets.
+// Check an archived block and an open Q8_0 tail on either side of the hot window.
+void test_q8_selected() {
+    BasinKvConfig cfg;
+    cfg.n_layers = 1;
+    cfg.n_head_q = 16;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 256;
+    cfg.max_seq_len = 4096;
+    cfg.hot_quant = BasinHotQuant::kQ8_0;
+    BasinKvPool pool;
+    pool.init(cfg);
+    expect_true(pool.is_using_uva(), "Q8 selection needs UVA");
+    constexpr int width = 512;
+    const int limit = cfg.resident_tokens() + 19;
+    const size_t elems = size_t(limit) * width, bytes = elems * sizeof(uint16_t);
+    std::vector<float> host(elems + width);
+    std::mt19937 rng(653);
+    for (float& x : host) x = std::uniform_real_distribution<float>(-2.f, 2.f)(rng);
+    float* src = nullptr;
+    int32_t* ids = nullptr;
+    uint16_t* out[4]{};
+    check_cuda(cudaMalloc(&src, host.size() * sizeof(float)), "source");
+    check_cuda(cudaMalloc(&ids, limit * sizeof(int32_t)), "map");
+    for (auto& p : out) check_cuda(cudaMalloc(&p, bytes), "output");
+    check_cuda(cudaMemcpy(src, host.data(), host.size() * sizeof(float), cudaMemcpyHostToDevice), "upload");
+    int pos = 0;
+    for (int n : {35, limit}) {
+        pool.append_prefill_chunk_f32(0, src + pos * width, src + (pos + 1) * width, pos, n - pos, nullptr);
+        pos = n;
+        pool.materialize_range_f16(0, 0, n, out[0], out[1], nullptr);
+        std::vector<int32_t> list{n - 1, 0, 17, n - 3, 15, -1, n};
+        std::vector<int32_t> map(n, -1);
+        for (auto r : list) if (r >= 0 && r < n) map[r] = r;
+        for (bool mask : {false, true}) {
+            const auto& input = mask ? map : list;
+            check_cuda(cudaMemcpy(ids, input.data(), input.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "ids");
+            for (int j : {2, 3}) check_cuda(cudaMemset(out[j], 0xff, bytes), "canary");
+            if (mask) pool.stage_prefill_map_f16(0, ids, n, out[2], out[3], nullptr);
+            else pool.stage_selected_f16(0, ids, int(list.size()), out[2], out[3], nullptr);
+            std::vector<uint16_t> ref(elems), got(elems);
+            for (int j : {0, 1}) {
+                check_cuda(cudaMemcpy(ref.data(), out[j], size_t(n) * width * 2, cudaMemcpyDeviceToHost), "ref");
+                check_cuda(cudaMemcpy(got.data(), out[j + 2], bytes, cudaMemcpyDeviceToHost), "selected");
+                for (size_t i = 0; i < elems; ++i) {
+                    const size_t r = i / width;
+                    const uint16_t expected = r < map.size() && map[r] >= 0 ? ref[i] : 0xffff;
+                    if (got[i] != expected) throw std::runtime_error("Q8 selected row mismatch at " + std::to_string(r));
+                }
+            }
+        }
+    }
+    for (auto p : out) check_cuda(cudaFree(p), "free output");
+    check_cuda(cudaFree(ids), "free map");
+    check_cuda(cudaFree(src), "free input");
+    std::puts("Q8 selected rows: compact IDs and masks matched dense K/V, unselected rows untouched");
+}
+
 // Replay the same graph with a changing position. Reject the row that seals
 // a block, then the first row of the next block. Neither may leak into K/V.
 void test_qsa_retry(bool mirror = false) {
@@ -2373,6 +2431,10 @@ int main(int argc, char** argv) {
     std::printf("poly_basinkv_test: running on GPU 0 (%s, CC %d.%d)\n", prop.name, prop.major, prop.minor);
 
     if (argc == 2 && std::string(argv[1]) == "--replay-sync") return test_replay_sync();
+    if (argc == 2 && std::string(argv[1]) == "--hot-q8-selected") {
+        test_q8_selected();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--hot-q8-short") {
         test_q8_hot_short_context_parity();
         return g_failures ? 1 : 0;
