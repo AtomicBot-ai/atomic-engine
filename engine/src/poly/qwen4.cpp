@@ -125,7 +125,7 @@ Qwen4::~Qwen4() {
     // Release the no-copy view before the GGUF (possibly ple_gg_) is unmapped.
     if (metal_ple_base_) gpu::host_unregister(metal_ple_base_);
 #endif
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     read_ends();
     if (ple_reader_ && ple_reader_->is_open() && !ple_pending_count_) {
         if (ple_draft_rows_)
@@ -137,6 +137,8 @@ Qwen4::~Qwen4() {
                      (unsigned long long) s.requests, (unsigned long long) s.cache_hits, (unsigned long long) s.reads,
                      (unsigned long long) s.bytes, s.wait_us / 1000.0);
     }
+#endif
+#ifdef STRATA_ARV_CUDA
     if (basin_ && basin_calls_) {
         try {
             uint64_t admitted = 0;
@@ -444,7 +446,12 @@ void Qwen4::load_geometry() {
     // Decide before Poly budgets its expert cache. In auto mode leave room
     // for all remaining weights and 4 GiB of scratch, KV and system memory.
     const auto& mode = opt_.ple_io;
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+#ifdef STRATA_GPU_METAL
+    const char* gpu_ple = std::getenv("STRATA_METAL_GPU_PLE");
+    if (mode == "direct" && gpu_ple && std::strcmp(gpu_ple, "1") == 0)
+        throw std::invalid_argument("Metal GPU PLE requires --ple-io mmap");
+#endif
     if (mode == "direct") {
         const auto [file, start] = ple_gg_ ? std::pair<int, uint64_t>{0, ple_gg_->data_start() + t->offset}
                                            : gg_->place(table_);
@@ -478,7 +485,6 @@ void Qwen4::load_geometry() {
         throw std::runtime_error("--ple-io takes auto, mmap or ram");
     const auto available = core::available_host_bytes().value_or(0);
 #ifdef STRATA_GPU_METAL
-    const char* gpu_ple = std::getenv("STRATA_METAL_GPU_PLE");
     if (gpu_ple && std::strcmp(gpu_ple, "1") == 0) {
         if (mode != "mmap" || !opt_.metal_optimize || opt_.batch || !opt_.qwen4_dflash.empty())
             throw std::runtime_error("Metal GPU PLE requires --ple-io mmap and --metal-optimize, single sequence without DFlash");
@@ -826,7 +832,7 @@ void Qwen4::ple_hashes(int32_t token, const float* prev, uint64_t* hashes) const
     }
 }
 
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
 // Warm only the row cache. Actual gathering still uses the authoritative
 // device history, even if a checkpoint split or cancellation changes the call.
 void Qwen4::read_begins(const int32_t* tokens, int n) {
@@ -949,6 +955,15 @@ void Qwen4::metal_prepare_tokens(const int32_t* tokens, int n) {
         throw std::runtime_error("invalid Qwen4 Metal PLE staging");
     if (!ids || !emb || !tail) return;
     float prev[2] = {pos_ ? ids[0] : 248044.f, pos_ ? ids[1] : 248044.f};
+    if (ple_reader_) {
+        // Engine::run has set tok_ to tokens. Preserve the same history cuts
+        // as the mapped gather and write directly into the shared buffers.
+        if (tok_ != tokens || size_t(n) > buf_rows_)
+            throw std::runtime_error("invalid direct Metal PLE staging");
+        gather_direct(n, prev, emb, tail);
+        prepared_ = true;
+        return;
+    }
     for (int i = 0; i < n; ++i) {
         if (ctx) {
             ctx[3 * i] = tokens[i];
@@ -1002,7 +1017,7 @@ float* Qwen4::prepare_ple(int n, float* ids, float* staging) {
     if (!staging) host_.resize(size_t(n) * (E + 2));
     float* rows = staging ? staging : host_.data();
     float* tail = rows + size_t(n) * E;
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (ple_reader_) {
         gather_direct(n, prev, rows, tail);
     } else

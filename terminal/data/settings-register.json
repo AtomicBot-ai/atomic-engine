@@ -43675,13 +43675,20 @@
   {
    "name": "STRATA_QWEN4_PLE_AHEAD",
    "backends": [
-    "cuda"
+    "cuda",
+    "metal"
    ],
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 421,
+     "line": 466,
      "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 466,
+     "backend": "metal",
      "fn": "getenv"
     }
    ],
@@ -43694,7 +43701,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:318"
+    "docs/QWEN4_POLY.md:388"
    ],
    "status": "opt-in",
    "owner": "poly",

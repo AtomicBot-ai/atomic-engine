@@ -24,6 +24,14 @@ def _register():
     return json.loads(sr.REGISTER.read_text(encoding="utf-8"))["settings"]
 
 
+class DirectPleSettings(unittest.TestCase):
+    def test_prefetch_on_cuda_and_metal(self):
+        sites = sr.scan_engine()[0]["STRATA_QWEN4_PLE_AHEAD"]
+        self.assertEqual({site["backend"] for site in sites}, {"cuda", "metal"})
+        entry = next(e for e in _register() if e["name"] == "STRATA_QWEN4_PLE_AHEAD")
+        self.assertEqual(entry["backends"], ["cuda", "metal"])
+
+
 class SettingsRegister(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

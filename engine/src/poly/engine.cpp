@@ -3176,11 +3176,11 @@ std::unique_ptr<Engine> Engine::open(const Options& o, bool auto_basin) {
     if (!o.ple_gguf.empty() && name != "qwen4exp")
         throw std::invalid_argument("--ple-gguf requires Qwen4");
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (o.ple_io == "direct" && name != "qwen4exp")
         throw std::invalid_argument("--ple-io direct requires Qwen4");
 #else
-    if (o.ple_io == "direct") throw std::invalid_argument("--ple-io direct requires CUDA Qwen4");
+    if (o.ple_io == "direct") throw std::invalid_argument("--ple-io direct requires CUDA or Metal Qwen4");
 #endif
 #ifdef STRATA_GPU_METAL
     const bool qwen4_q8 = name == "qwen4exp";

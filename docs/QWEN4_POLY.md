@@ -377,12 +377,14 @@ include scratch space, recurrent state and the expert cache.
   lookup. Warm-up and file caching can affect these times. After warm-up,
   43 tokens took 221 ms on the revised path and 220 ms on CPU. Both generated the same
   32 tokens and reproduced a 16-token continuation after restoring 74 tokens.
-* On CUDA, `--ple-io direct` reads only requested PLE rows from the model file
+* On CUDA and Metal, `--ple-io direct` reads only requested PLE rows from the model file
   through a separate I/O thread. It caches up to 65,536 quantized rows in RAM and
   reads up to 128 tokens per chunk. The model file stays mapped. This option
   bypasses the parallel mapped gather and does not lock the table. An unsupported
   direct read fails explicitly. Use `mmap` on filesystems without direct I/O.
   The exit log lists requests, cache hits, reads, bytes and time spent waiting.
+  On Mac this uses `F_NOCACHE` on a separate file descriptor. Keep
+  `STRATA_METAL_GPU_PLE` off. It requires the mapped table.
   With `STRATA_QWEN4_PLE_AHEAD=1`, a single-sequence prompt starts one
   read for up to 1,024 tokens before the first layer. Continuations skip
   the first two tokens during read-ahead because their history is on the GPU.

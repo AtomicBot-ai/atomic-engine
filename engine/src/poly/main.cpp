@@ -2937,7 +2937,7 @@ void usage() {
                  "                         or Qwen4 MTP, otherwise 3). DFlash2 accepts 0 or 3..64.\n"
                  "  --ple-gguf PATH        use a matching external Qwen4 PLE table instead of the embedded one\n"
                  "  --ple-io MODE         Qwen4 token table residency: auto, mmap or ram (require a full lock)\n"
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
                  "                         direct: read requested rows from SSD through a bounded host cache\n"
 #endif
                  "  --qwen4-dflash2 FILE   experimental Gufo Q4_K_M draft, single greedy text request\n"

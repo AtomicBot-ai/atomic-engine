@@ -3,6 +3,8 @@
 #include "qwen4_taps.hpp"
 #ifdef STRATA_ARV_CUDA
 #include "basinkv.hpp"
+#endif
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
 #include "strata/ngram/ple_reader.hpp"
 #endif
 
@@ -167,7 +169,7 @@ class Qwen4 final : public Qwen35 {
     Dev key_, value_, kn_, qn_, cn_, conv_;
     const uint8_t* table_ = nullptr;
     void ple_hashes(int32_t token, const float* prev, uint64_t* hashes) const;
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     static constexpr int kPleChunk = 128;
     std::vector<uint32_t> ple_indices_;
     std::vector<uint8_t> ple_raw_;

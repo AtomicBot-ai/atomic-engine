@@ -204,6 +204,8 @@ def _backend_of(path: str, flavours: set[str]) -> list[str]:
     fl = flavours
     if fl >= {"cuda", "hip"}:
         res = ["cuda-hip"]
+    elif fl == {"cuda", "metal"}:
+        return ["cuda", "metal"]
     elif fl == {"cuda"}:
         res = ["cuda"]
     elif fl == {"hip"}:
@@ -329,12 +331,13 @@ def scan_engine():
                     sets[name].append({"file": rel, "line": i + 1})
                     continue
                 kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
-                reads[name].append({
-                    "file": rel, "line": i + 1,
-                    "backend": _backend_of(rel, states[i])[0],
-                    "fn": fn.strip().rstrip("(").strip().split("::")[-1],
-                    "parse": kind, "default_state": dstate, "code_default": dflt,
-                })
+                for backend in _backend_of(rel, states[i]):
+                    reads[name].append({
+                        "file": rel, "line": i + 1,
+                        "backend": backend,
+                        "fn": fn.strip().rstrip("(").strip().split("::")[-1],
+                        "parse": kind, "default_state": dstate, "code_default": dflt,
+                    })
     return reads, sets
 
 

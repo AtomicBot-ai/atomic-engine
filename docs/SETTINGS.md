@@ -335,7 +335,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_TILED` | on / off | NVIDIA | [BASINKV_QSA.md](BASINKV_QSA.md) |
 | `STRATA_QWEN4_DRAFT_HEAD2` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_QWEN4_KERNEL_TABLES` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
-| `STRATA_QWEN4_PLE_AHEAD` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_QWEN4_PLE_AHEAD` | on / off | NVIDIA, Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
 | `STRATA_RDNA2_SGEMM` | number | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-04-rdna2-fp16-prompt/README.md) |
