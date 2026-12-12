@@ -38,6 +38,16 @@ void expect_true(bool cond, const char* msg) {
     }
 }
 
+template <class Fn>
+void expect_throws(Fn&& fn, const char* msg) {
+    try {
+        fn();
+        std::fprintf(stderr, "FAIL (did not throw): %s\n", msg);
+        ++g_failures;
+    } catch (const std::exception&) {
+    }
+}
+
 inline float f16_bits_to_f32(uint16_t h) noexcept {
     _Float16 f16;
     std::memcpy(&f16, &h, sizeof(uint16_t));
@@ -633,6 +643,232 @@ void test_chunked_attention_ml_out() {
     }
 }
 
+// Native archive fork cases from #657 (e90b5f94c325). QSA uses a separate Atomic interface.
+void test_pad_zeros_and_copy_from() {
+    std::printf("[T12] pad_zeros_to() & copy_from() (Quest INT8 + SphereIndex INT4)...\n");
+    gpu::Stream st = nullptr;
+    check_gpu(gpu::stream_create(&st), "t12 stream_create");
+
+    for (int mode_i = 0; mode_i < 2; ++mode_i) {
+        BasinKvConfig cfg;
+        cfg.n_layers = 2;
+        cfg.n_head_q = 8;
+        cfg.n_head_kv = 2;
+        cfg.head_dim = 128;
+        cfg.block_size = 16;
+        cfg.sink_blocks = 2;
+        cfg.sparse_blocks = 10;
+        cfg.local_blocks = 4;    // W = 16 -> 256 resident tokens
+        cfg.max_seq_len = 1024;
+        cfg.transfer_cap = 4;
+        cfg.index_mode = (mode_i == 0) ? BasinIndexMode::kQuestInt8 : BasinIndexMode::kSphereInt4;
+        cfg.host_quant = (mode_i == 0) ? BasinHostQuant::kInt8 : BasinHostQuant::kWhtInt4;
+
+        BasinKvPool src_pool, dst_pool;
+        src_pool.init(cfg);
+        dst_pool.init(cfg);
+
+        const int32_t Hq = cfg.n_head_q, Hk = cfg.n_head_kv, D = cfg.head_dim;
+        const int32_t kv_stride = Hk * D, q_stride = Hq * D;
+        const int32_t prefill_n = 300;   // > 256 (sparse steady state, open tail = 12)
+        const int32_t pre_fork_dec = 6;  // crosses block 19 boundary at 304 -> 306
+        const int32_t post_fork_dec = 20;
+        const int32_t fork_len = prefill_n + pre_fork_dec;
+        const int32_t total_n = fork_len + post_fork_dec;
+
+        std::mt19937 rng(90901u + static_cast<unsigned>(mode_i * 2));
+        std::uniform_real_distribution<float> ud(-1.5f, 1.5f);
+        std::vector<float> h_k(static_cast<size_t>(total_n) * kv_stride);
+        std::vector<float> h_v(static_cast<size_t>(total_n) * kv_stride);
+        std::vector<float> h_q(static_cast<size_t>(pre_fork_dec + post_fork_dec) * q_stride);
+        for (float& x : h_k) x = ud(rng);
+        for (float& x : h_v) x = ud(rng);
+        for (float& x : h_q) x = ud(rng);
+
+        float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_out_s = nullptr, *d_out_d = nullptr;
+        uint16_t *d_mk_s = nullptr, *d_mv_s = nullptr, *d_mk_d = nullptr, *d_mv_d = nullptr;
+        check_gpu(gpu::malloc_device(&d_k, h_k.size() * sizeof(float)), "t12 dk");
+        check_gpu(gpu::malloc_device(&d_v, h_v.size() * sizeof(float)), "t12 dv");
+        check_gpu(gpu::malloc_device(&d_q, h_q.size() * sizeof(float)), "t12 dq");
+        check_gpu(gpu::malloc_device(&d_out_s, static_cast<size_t>(q_stride) * sizeof(float)), "t12 douts");
+        check_gpu(gpu::malloc_device(&d_out_d, static_cast<size_t>(q_stride) * sizeof(float)), "t12 doutd");
+        check_gpu(gpu::malloc_device(&d_mk_s, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t12 mks");
+        check_gpu(gpu::malloc_device(&d_mv_s, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t12 mvs");
+        check_gpu(gpu::malloc_device(&d_mk_d, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t12 mkd");
+        check_gpu(gpu::malloc_device(&d_mv_d, static_cast<size_t>(total_n) * kv_stride * sizeof(uint16_t)), "t12 mvd");
+        check_gpu(gpu::memcpy_sync(d_k, h_k.data(), h_k.size() * sizeof(float), gpu::kHostToDevice), "t12 h2d k");
+        check_gpu(gpu::memcpy_sync(d_v, h_v.data(), h_v.size() * sizeof(float), gpu::kHostToDevice), "t12 h2d v");
+        check_gpu(gpu::memcpy_sync(d_q, h_q.data(), h_q.size() * sizeof(float), gpu::kHostToDevice), "t12 h2d q");
+
+        // (a) pad_zeros_to(): partial block -> full/open short context -> long sparse steady state
+        const int32_t seed_n = 20;
+        src_pool.append_prefill_chunk_f32(1, d_k, d_v, 0, seed_n, st);
+        src_pool.pad_zeros_to(1, 50, st);
+        expect_true(src_pool.seq_len(1) == 50, "t12 pad_zeros_to advances seq_len to 50");
+        verify_page_table_invariants(src_pool, 1, "t12_pad_short");
+        src_pool.pad_zeros_to(1, prefill_n, st);
+        expect_true(src_pool.seq_len(1) == prefill_n, "t12 pad_zeros_to advances seq_len to 300 (sparse)");
+        verify_page_table_invariants(src_pool, 1, "t12_pad_long");
+        // No-op when already >= target
+        src_pool.pad_zeros_to(1, 100, st);
+        expect_true(src_pool.seq_len(1) == prefill_n, "t12 pad_zeros_to <= seq_len is a no-op");
+        // Out-of-range throws
+        expect_throws([&] { src_pool.pad_zeros_to(1, -1, st); }, "t12 pad_zeros_to negative throws");
+        expect_throws([&] { src_pool.pad_zeros_to(1, cfg.max_seq_len + 1, st); },
+                      "t12 pad_zeros_to > max_seq_len throws");
+
+        // Verify padded rows [seed_n .. prefill_n) materialize as exact FP16 zero
+        src_pool.materialize_range_f16(1, 0, prefill_n, d_mk_s, d_mv_s, st);
+        check_gpu(gpu::stream_synchronize(st), "t12 pad mat sync");
+        std::vector<uint16_t> h_pad_k(static_cast<size_t>(prefill_n) * kv_stride);
+        std::vector<uint16_t> h_pad_v(h_pad_k.size());
+        check_gpu(gpu::memcpy_sync(h_pad_k.data(), d_mk_s, h_pad_k.size() * sizeof(uint16_t), gpu::kDeviceToHost),
+                  "t12 pad mat k");
+        check_gpu(gpu::memcpy_sync(h_pad_v.data(), d_mv_s, h_pad_v.size() * sizeof(uint16_t), gpu::kDeviceToHost),
+                  "t12 pad mat v");
+        bool pad_all_zero = true;
+        for (size_t idx = static_cast<size_t>(seed_n) * kv_stride; idx < h_pad_k.size(); ++idx) {
+            if (f16_bits_to_f32(h_pad_k[idx]) != 0.0f || f16_bits_to_f32(h_pad_v[idx]) != 0.0f) {
+                pad_all_zero = false;
+                break;
+            }
+        }
+        expect_true(pad_all_zero, "t12 pad_zeros_to rows materialize as exact zero");
+
+        // Also exercise pad_zeros_to on layer 0, then reset & prefill
+        src_pool.pad_zeros_to(0, 35, st);
+        expect_true(src_pool.seq_len(0) == 35, "t12 pad_zeros_to works on layer 0");
+        // copy_from with empty layer check: reset layer 0 before copying into populated dst_pool
+        dst_pool.append_prefill_chunk_f32(0, d_k, d_v, 0, 24, st);
+        src_pool.reset_layer(0, st);
+        dst_pool.copy_from(src_pool, st);
+        expect_true(dst_pool.seq_len(0) == 0 && dst_pool.seq_len(1) == prefill_n,
+                    "t12 copy_from resets empty layers and clones non-empty layers");
+
+        // (b) Full multi-sequence fork & decode parity
+        src_pool.append_prefill_chunk_f32(0, d_k, d_v, 0, prefill_n, st);
+        for (int32_t s = 0; s < pre_fork_dec; ++s) {
+            const int32_t pos = prefill_n + s;
+            const float* k_row = d_k + static_cast<size_t>(pos) * kv_stride;
+            const float* v_row = d_v + static_cast<size_t>(pos) * kv_stride;
+            const float* q_row = d_q + static_cast<size_t>(s) * q_stride;
+            for (int32_t l = 0; l < cfg.n_layers; ++l) {
+                src_pool.append_decode_token_f32(l, k_row, v_row, pos, st);
+                src_pool.submit_lookahead_f32(l, q_row, st);
+            }
+        }
+        check_gpu(gpu::stream_synchronize(st), "t12 pre-fork sync");
+
+        // Self-copy must be a no-op
+        src_pool.copy_from(src_pool, st);
+        expect_true(src_pool.seq_len(0) == fork_len && src_pool.seq_len(1) == fork_len,
+                    "t12 self copy_from preserves seq_len");
+
+        // Clone src_pool -> dst_pool mid-stream
+        dst_pool.copy_from(src_pool, st);
+        expect_true(dst_pool.seq_len(0) == fork_len && dst_pool.seq_len(1) == fork_len,
+                    "t12 copy_from preserves exact seq_len across layers");
+        verify_page_table_invariants(dst_pool, 0, "t12_dst_after_copy_l0");
+        verify_page_table_invariants(dst_pool, 1, "t12_dst_after_copy_l1");
+
+        // Bit-exact materialized FP16 KV across both layers
+        for (int32_t l = 0; l < cfg.n_layers; ++l) {
+            src_pool.materialize_range_f16(l, 0, fork_len, d_mk_s, d_mv_s, st);
+            dst_pool.materialize_range_f16(l, 0, fork_len, d_mk_d, d_mv_d, st);
+            check_gpu(gpu::stream_synchronize(st), "t12 mat sync");
+            std::vector<uint16_t> h_mks(static_cast<size_t>(fork_len) * kv_stride), h_mkd(h_mks.size());
+            std::vector<uint16_t> h_mvs(h_mks.size()), h_mvd(h_mks.size());
+            check_gpu(gpu::memcpy_sync(h_mks.data(), d_mk_s, h_mks.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t12 mks");
+            check_gpu(gpu::memcpy_sync(h_mkd.data(), d_mk_d, h_mkd.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t12 mkd");
+            check_gpu(gpu::memcpy_sync(h_mvs.data(), d_mv_s, h_mvs.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t12 mvs");
+            check_gpu(gpu::memcpy_sync(h_mvd.data(), d_mv_d, h_mvd.size() * sizeof(uint16_t), gpu::kDeviceToHost), "t12 mvd");
+            expect_true(h_mks == h_mkd && h_mvs == h_mvd,
+                        "t12 copy_from reproduces bit-exact materialized FP16 KV across flushed + open tail");
+        }
+
+        // Verify summary index exact parity on summary-bearing layer 1
+        if (cfg.index_mode == BasinIndexMode::kQuestInt8) {
+            std::vector<int8_t> smn, smx, dmn, dmx;
+            std::vector<float> ssmn, ssmx, dsmn, dsmx;
+            src_pool.read_quest_index(1, smn, smx, ssmn, ssmx, st);
+            dst_pool.read_quest_index(1, dmn, dmx, dsmn, dsmx, st);
+            expect_true(smn == dmn && smx == dmx && ssmn == dsmn && ssmx == dsmx,
+                        "t12 copy_from preserves exact Quest INT8 index");
+        } else {
+            std::vector<uint8_t> spk, dpk;
+            std::vector<float> ssc, dsc;
+            std::vector<uint16_t> srad, drad;
+            src_pool.read_sphere_index(1, spk, ssc, srad, st);
+            dst_pool.read_sphere_index(1, dpk, dsc, drad, st);
+            expect_true(spk == dpk && ssc == dsc && srad == drad,
+                        "t12 copy_from preserves exact SphereIndex INT4 index");
+        }
+
+        // Advance both pools with identical decode tokens across another block boundary -> bit-exact attention
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> os(q_stride), od(q_stride);
+        for (int32_t s = 0; s < post_fork_dec; ++s) {
+            const int32_t pos = fork_len + s;
+            const float* k_row = d_k + static_cast<size_t>(pos) * kv_stride;
+            const float* v_row = d_v + static_cast<size_t>(pos) * kv_stride;
+            const float* q_row = d_q + static_cast<size_t>(pre_fork_dec + s) * q_stride;
+
+            src_pool.append_decode_token_f32(1, k_row, v_row, pos, st);
+            attend(q_row, src_pool.hot_k(1), src_pool.hot_v(1), src_pool.effective_pos(pos), 1,
+                   nullptr, 1, d_out_s, D, Hq, Hk, scale, st);
+            src_pool.submit_lookahead_f32(1, q_row, st);
+
+            dst_pool.append_decode_token_f32(1, k_row, v_row, pos, st);
+            attend(q_row, dst_pool.hot_k(1), dst_pool.hot_v(1), dst_pool.effective_pos(pos), 1,
+                   nullptr, 1, d_out_d, D, Hq, Hk, scale, st);
+            dst_pool.submit_lookahead_f32(1, q_row, st);
+
+            check_gpu(gpu::stream_synchronize(st), "t12 step sync");
+            check_gpu(gpu::memcpy_sync(os.data(), d_out_s, os.size() * sizeof(float), gpu::kDeviceToHost), "t12 os");
+            check_gpu(gpu::memcpy_sync(od.data(), d_out_d, od.size() * sizeof(float), gpu::kDeviceToHost), "t12 od");
+            expect_true(std::equal(os.begin(), os.end(), od.begin(), [](float a, float b) {
+                return std::isfinite(a) && std::isfinite(b) && a == b;
+            }), "t12 finite matching attention outputs");
+            expect_true(std::memcmp(os.data(), od.data(), os.size() * sizeof(float)) == 0,
+                        "t12 cloned pool produces bit-exact decode outputs across block boundaries");
+        }
+
+        // Equal slab sizes can still have incompatible logical slots or transforms.
+        BasinKvConfig bad = cfg;
+        --bad.sparse_blocks;
+        ++bad.local_blocks;
+        BasinKvPool incompatible;
+        incompatible.init(bad);
+        expect_throws([&] { incompatible.copy_from(src_pool, st); }, "t12 mismatched local window");
+        if (mode_i == 1) {
+            bad = cfg;
+            ++bad.wht_seed;
+            incompatible.init(bad);
+            expect_throws([&] { incompatible.copy_from(src_pool, st); }, "t12 mismatched WHT seed");
+        }
+        BasinKvPool uninit_pool;
+        expect_throws([&] { uninit_pool.copy_from(src_pool, st); },
+                      "t12 copy_from rejects uninitialized destination pool");
+
+        // Mutating dst_pool (reset) must not affect src_pool
+        dst_pool.reset_all(st);
+        check_gpu(gpu::stream_synchronize(st), "t12 dst reset sync");
+        expect_true(dst_pool.seq_len(1) == 0 && src_pool.seq_len(1) == total_n,
+                    "t12 resetting dst_pool leaves src_pool intact");
+
+        gpu::free_device(d_mv_d);
+        gpu::free_device(d_mk_d);
+        gpu::free_device(d_mv_s);
+        gpu::free_device(d_mk_s);
+        gpu::free_device(d_out_d);
+        gpu::free_device(d_out_s);
+        gpu::free_device(d_q);
+        gpu::free_device(d_v);
+        gpu::free_device(d_k);
+    }
+    check_gpu(gpu::stream_destroy(st), "t12 stream_destroy");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -651,8 +887,9 @@ int main(int argc, char** argv) {
     if (argc == 2 && !std::strcmp(argv[1], "inkling")) test_inkling2_basinkv_metal();
     else if (argc == 2 && !std::strcmp(argv[1], "archive")) test_truncate_materialize_export_import();
     else if (argc == 2 && !std::strcmp(argv[1], "pieces")) test_chunked_attention_ml_out();
+    else if (argc == 2 && !std::strcmp(argv[1], "fork")) test_pad_zeros_and_copy_from();
     else {
-        std::fprintf(stderr, "usage: poly_basinkv_parity inkling|archive|pieces\n");
+        std::fprintf(stderr, "usage: poly_basinkv_parity inkling|archive|pieces|fork\n");
         return 2;
     }
     return g_failures ? 1 : 0;

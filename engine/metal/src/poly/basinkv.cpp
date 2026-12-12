@@ -1935,8 +1935,10 @@ void BasinKvPool::copy_from(BasinKvPool& src, void* main_stream) {
     const BasinKvConfig& c = impl_->cfg;
     const BasinKvConfig& sc = src.impl_->cfg;
     if (c.n_layers != sc.n_layers || c.n_head_q != sc.n_head_q || c.n_head_kv != sc.n_head_kv ||
-        c.head_dim != sc.head_dim || c.block_size != sc.block_size ||
-        c.resident_blocks() != sc.resident_blocks() || c.max_blocks() != sc.max_blocks() ||
+        c.head_dim != sc.head_dim || c.effective_rope_dim() != sc.effective_rope_dim() ||
+        c.block_size != sc.block_size || c.sink_blocks != sc.sink_blocks ||
+        c.sparse_blocks != sc.sparse_blocks || c.local_blocks != sc.local_blocks ||
+        c.max_seq_len != sc.max_seq_len || c.wht_seed != sc.wht_seed ||
         c.index_mode != sc.index_mode || c.host_quant != sc.host_quant || c.device_id != sc.device_id ||
         c.summary_first_layer != sc.summary_first_layer) {
         throw std::invalid_argument("BasinKV: copy_from geometry/mode mismatch");
@@ -1944,9 +1946,9 @@ void BasinKvPool::copy_from(BasinKvPool& src, void* main_stream) {
 
     ScopedDevice dev(c.device_id);
     gpu::Stream ms = to_stream(main_stream);
-    const_cast<BasinKvPool&>(src).join_all_pending(main_stream);
+    src.join_all_pending(main_stream);
     join_all_pending(main_stream);
-    const_cast<BasinKvPool&>(src).sync_host_state(main_stream);
+    src.sync_host_state(main_stream);
     sync_host_state(main_stream);
     bck(gpu::stream_synchronize(ms), "copy_from pre-sync main");
 
