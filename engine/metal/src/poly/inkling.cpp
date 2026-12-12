@@ -12,6 +12,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
+#include <cstdint>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 
@@ -459,6 +462,28 @@ void ink_control3_gate_rows(const float* const* cur, const float* const* msg, co
     if (__builtin_expect(gpu::metal::prof_level() > 0, 0)) {
         const uint64_t b = uint64_t(count) * ((bf16 ? 4ULL : 8ULL) * uint64_t(n) * rank + 12ULL * uint64_t(n) * rows);
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem, b, 4ULL * uint64_t(count) * rows * n * rank});
+    }
+    static const bool fast_ctrl = [] {
+        const char* v = std::getenv("STRATA_METAL_FAST_CTRL");
+        return v && std::string_view(v) == "1";
+    }();
+    bool use_v4 = fast_ctrl && (rank % 4) == 0 && rank > 0;
+    if (use_v4) {
+        const uintptr_t mask = bf16 ? 7u : 15u;
+        for (int j = 0; j < count; ++j)
+            if ((reinterpret_cast<uintptr_t>(gain_w[j]) & mask) != 0 ||
+                (reinterpret_cast<uintptr_t>(forget_w[j]) & mask) != 0)
+                use_v4 = false;
+    }
+    if (use_v4) {
+        static const bool announced = [] {
+            std::fprintf(stderr, "strata-poly: Metal vector Inkling controller active\n");
+            return true;
+        }();
+        (void) announced;
+        run(bf16 ? "ink_control3_gate_bf16_v4" : "ink_control3_gate_f32_v4", a, stream,
+            {blocks((size_t) n, 32), uint32_t(rows), 1}, 256, 0, {refs, size_t(6 * count), true, nullptr, modes, sizes});
+        return;
     }
     run(bf16 ? "ink_control3_gate_bf16" : "ink_control3_gate_f32", a, stream, {blocks((size_t) n, 8), uint32_t(rows), 1},
         256, 0, {refs, size_t(6 * count), true, nullptr, modes, sizes});

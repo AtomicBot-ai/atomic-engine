@@ -487,6 +487,7 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_IGNORE_REPACK=1` | Start although a model repack or setup's preparation is running (the engine refuses by default) |
 | `STRATA_METAL_KEEP_HOST_WEIGHTS=1` | Streaming: keep the host code's own copies of the weights (2 to 3 GB) |
 | `STRATA_NEON_DOT_ROWS=1` | ARM64 CPU experts: reuse a row of IQ2 or IQ3 weights across several tokens. Set `STRATA_EXPERIMENT_DOWN_MULTIROW=1` to also use it for the down projection. |
+| `STRATA_METAL_FAST_CTRL=1` | Read four weights at a time for aligned Inkling 2 controller gates. Requires a gate rank below 128 divisible by four. Off by default. |
 | `STRATA_METAL_FAST_GEMV=1` | Read four values at once for aligned FP32 and BF16 matrix-vector products with widths divisible by four from 256 up. This changes the summation order. Off by default. |
 | `STRATA_METAL_MOE_SUM_V4=1` | Sum routed expert outputs four values at a time when the Metal buffers are aligned and the output width is a multiple of four. Off by default. |
 | `STRATA_POOL_UNCACHED=1` | With `--ram-experts-mib N`, try to read cold experts into the bounded pool without adding them to the OS file cache. For mixed expert sizes the pool divides its minimum slots across sizes that have experts outside GPU memory. The RAM cap still applies. Reads use the regular file cache when needed. |

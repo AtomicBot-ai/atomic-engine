@@ -512,6 +512,99 @@ int qkv() {
 }
 
 // ---- SiTU and the gates ----
+int vector_controllers() {
+    int bad = 0;
+    // Vectorized ink_control3_gate_v4 & fallback: BF16 + F32, count = 1 & 3, rows = 1 & 3, aligned (2304) & odd (2307) n
+    auto to_bf16 = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return uint16_t(u >> 16);
+    };
+    auto from_bf16 = [](uint16_t b) {
+        uint32_t u = uint32_t(b) << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    for (int test_n : {2304, 2307}) {
+        for (int test_rank : {64, 30}) {
+            for (int test_rows : {1, 3}) {
+                for (int test_count : {1, 3}) {
+                    for (bool bf16 : {false, true}) {
+                        auto c_in = values((size_t) test_rows * test_n, 1.0f);
+                        std::vector<std::vector<float>> m_in(3), ch_in(3), gw_f(3), fw_f(3), exp_out(3);
+                        std::vector<std::vector<uint16_t>> gw_b(3), fw_b(3);
+                        for (int j = 0; j < test_count; ++j) {
+                            m_in[j] = values((size_t) test_rows * test_n, 0.8f + 0.1f * j);
+                            ch_in[j] = values((size_t) test_rows * test_rank, 0.3f + 0.1f * j);
+                            gw_f[j] = values((size_t) test_n * test_rank, 0.05f * (j + 1));
+                            fw_f[j] = values((size_t) test_n * test_rank, 0.04f * (j + 1));
+                            gw_b[j].resize(gw_f[j].size());
+                            fw_b[j].resize(fw_f[j].size());
+                            for (size_t idx = 0; idx < gw_f[j].size(); ++idx) {
+                                gw_b[j][idx] = to_bf16(gw_f[j][idx]);
+                                fw_b[j][idx] = to_bf16(fw_f[j][idx]);
+                            }
+                            exp_out[j].resize((size_t) test_rows * test_n);
+                            for (int r = 0; r < test_rows; ++r)
+                                for (int i = 0; i < test_n; ++i) {
+                                    double g = 0, f = 0;
+                                    for (int k = 0; k < test_rank; ++k) {
+                                        const float gv = bf16 ? from_bf16(gw_b[j][(size_t) i * test_rank + k])
+                                                              : gw_f[j][(size_t) i * test_rank + k];
+                                        const float fv = bf16 ? from_bf16(fw_b[j][(size_t) i * test_rank + k])
+                                                              : fw_f[j][(size_t) i * test_rank + k];
+                                        const float cv = ch_in[j][(size_t) r * test_rank + k];
+                                        g += double(gv) * cv;
+                                        f += double(fv) * cv;
+                                    }
+                                    const size_t pos = (size_t) r * test_n + i;
+                                    exp_out[j][pos] = c_in[pos] - std::tanh(float(f)) * c_in[pos] +
+                                                      std::tanh(float(g)) * m_in[j][pos];
+                                }
+                        }
+                        Buffer dC(c_in), dM0(m_in[0]), dM1(test_count > 1 ? m_in[1] : m_in[0]),
+                            dM2(test_count > 2 ? m_in[2] : m_in[0]);
+                        Buffer dCh0(ch_in[0]), dCh1(test_count > 1 ? ch_in[1] : ch_in[0]),
+                            dCh2(test_count > 2 ? ch_in[2] : ch_in[0]);
+                        const size_t wb = (bf16 ? 2u : 4u) * (size_t) test_n * test_rank;
+                        Buffer dG0(wb), dG1(wb), dG2(wb), dF0(wb), dF1(wb), dF2(wb);
+                        Buffer* dGs[3] = {&dG0, &dG1, &dG2};
+                        Buffer* dFs[3] = {&dF0, &dF1, &dF2};
+                        for (int j = 0; j < test_count; ++j) {
+                            if (bf16) {
+                                dGs[j]->put(gw_b[j].data(), wb);
+                                dFs[j]->put(fw_b[j].data(), wb);
+                            } else {
+                                dGs[j]->put(gw_f[j].data(), wb);
+                                dFs[j]->put(fw_f[j].data(), wb);
+                            }
+                        }
+                        Buffer dO1((size_t) test_rows * test_n * 4), dO2((size_t) test_rows * test_n * 4);
+                        const float* p_cur[3] = {dC.as(), dC.as(), dC.as()};
+                        const float* p_msg[3] = {dM0.as(), dM1.as(), dM2.as()};
+                        const float* p_ch[3] = {dCh0.as(), dCh1.as(), dCh2.as()};
+                        const void* p_gw[3] = {dG0.ptr, dG1.ptr, dG2.ptr};
+                        const void* p_fw[3] = {dF0.ptr, dF1.ptr, dF2.ptr};
+                        float* p_out[3] = {dC.as(), dO1.as(), dO2.as()};
+                        ink_control3_gate_rows(p_cur, p_msg, p_ch, p_gw, p_fw, p_out, test_n, test_rank, test_rows,
+                                               nullptr, test_count, bf16);
+                        Buffer* p_bufs[3] = {&dC, &dO1, &dO2};
+                        for (int j = 0; j < test_count; ++j) {
+                            char lbl[96];
+                            std::snprintf(lbl, sizeof lbl, "ink_control3_gate %s n=%d r=%d rows=%d c=%d j=%d",
+                                          bf16 ? "bf16" : "f32", test_n, test_rank, test_rows, test_count, j);
+                            bad += compare(p_bufs[j]->read((size_t) test_rows * test_n), exp_out[j], lbl, 1e-4f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return bad;
+}
+
 int situ_gates() {
     const int n = 1152, rows = 3, experts = 5, rank = 64, ne = 2304;
     const float beta = 4, lb = 25;
@@ -961,6 +1054,7 @@ int attention_scoped_gate() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "controllers") == 0) return vector_controllers() != 0;
     if (argc == 2 && std::strcmp(argv[1], "hot") == 0) {
         int bad = attention({"Inkling hot 64", 1, 518, 0, 0, 512, false, false, 6, 0, 64, 64});
         bad += attention({"Inkling hot split 128", 1, 1030, 0, 0, 1024, true, false, 8, 0, 256, 128});
@@ -968,7 +1062,7 @@ int main(int argc, char** argv) {
         return bad != 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "scoped-gate") == 0) return attention_scoped_gate() != 0;
-    int bad = mixes();
+    int bad = mixes() + vector_controllers();
     // a token over the whole context, which ink_attend() splits into runs; a window's ring; a prompt batch; a recorded
     // call (positions on the card) over a ring; a short context
     bad += attention({"ink_attend: a token, 3,000 keys", 1, 2999, 0, 0, 1024, false});
