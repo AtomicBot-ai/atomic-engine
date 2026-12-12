@@ -1000,6 +1000,66 @@ void test_qsa_window() {
     std::puts("QSA union matches serial K/V before, at and after sealing");
 }
 
+// Save one token before a seal. Overwrite the saved tail on the live pool,
+// restore it, then finish the block and compare against an uninterrupted run.
+void test_qsa_q8_resume() {
+    BasinKvConfig cfg;
+    cfg.n_layers = 1;
+    cfg.n_head_q = 16;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 256;
+    cfg.max_seq_len = 4096;
+    cfg.fit_int8_scale = true;
+    cfg.hot_quant = BasinHotQuant::kQ8_0;
+    BasinKvPool ref, live;
+    ref.init(cfg);
+    live.init(cfg);
+    constexpr int width = 512;
+    const int limit = cfg.resident_tokens() + 32;
+    const size_t elements = size_t(limit + 1) * width;
+    std::vector<float> data(elements);
+    std::mt19937 rng(653);
+    for (float& x : data) x = std::uniform_real_distribution<float>(-3.f, 3.f)(rng);
+    float* src = nullptr;
+    check_cuda(cudaMalloc(&src, elements * sizeof(float)), "QSA source");
+    check_cuda(cudaMemcpy(src, data.data(), elements * sizeof(float), cudaMemcpyHostToDevice), "upload QSA source");
+    expect_true(live.qsa_state_bytes() == size_t(cfg.resident_tokens()) * width * 2 * 17 / 16, "QSA Q8 state size");
+    auto save = [&](BasinKvPool& pool, int pos) {
+        std::vector<uint8_t> state(pool.qsa_state_bytes());
+        pool.save_qsa_state(0, pos, state.data(), nullptr);
+        check_cuda(cudaDeviceSynchronize(), "QSA state ready");
+        return state;
+    };
+    auto archive = [&](BasinKvPool& pool, int pos) {
+        std::vector<uint8_t> rows(size_t(pos) * 2 * cfg.n_head_kv * (cfg.head_dim + sizeof(float)));
+        pool.qsa_session_rows(0, 0, pos, 0, pos, rows.data(), nullptr);
+        return rows;
+    };
+    for (int pos : {31, limit - 17}) {
+        for (auto* pool : {&ref, &live}) {
+            pool->reset_all();
+            pool->append_prefill_chunk_f32(0, src, src + width, 0, pos, nullptr);
+        }
+        const auto checkpoint = save(live, pos);
+        const auto prefix = archive(live, pos);
+        live.append_qsa_token(0, src, src, pos, nullptr);
+        live.reset_all();
+        check_cuda(cudaDeviceSynchronize(), "QSA abandoned seal");
+        live.qsa_session_rows(0, 0, pos, 0, pos, nullptr, prefix.data());
+        live.load_qsa_state(0, checkpoint.data(), nullptr);
+        live.resume_qsa(pos, nullptr);
+        expect_true(save(live, pos) == checkpoint, "QSA Q8 codes and scales round trip");
+        for (int i = pos; i < pos + 3; ++i) {
+            for (auto* pool : {&ref, &live})
+                pool->append_qsa_token(0, src + i * width, src + (i + 1) * width, i, nullptr);
+            expect_true(save(ref, i + 1) == save(live, i + 1), "QSA Q8 active tail after seal");
+            expect_true(archive(ref, i + 1) == archive(live, i + 1), "QSA Q8 fitted archive after seal");
+        }
+    }
+    check_cuda(cudaFree(src), "free QSA source");
+    std::puts("QSA Q8_0: saved codes, scales and INT8 archive matched after resuming at 31 and 2063");
+}
+
 // Both the compact selection and the Horizon mask write to logical offsets.
 // Check an archived block and an open Q8_0 tail on either side of the hot window.
 void test_q8_selected() {
@@ -2431,6 +2491,10 @@ int main(int argc, char** argv) {
     std::printf("poly_basinkv_test: running on GPU 0 (%s, CC %d.%d)\n", prop.name, prop.major, prop.minor);
 
     if (argc == 2 && std::string(argv[1]) == "--replay-sync") return test_replay_sync();
+    if (argc == 2 && std::string(argv[1]) == "--qsa-q8-resume") {
+        test_qsa_q8_resume();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--hot-q8-selected") {
         test_q8_selected();
         return 0;

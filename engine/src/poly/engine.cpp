@@ -3156,10 +3156,10 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
 #else
         if (basinkv_parse_hot_quant(o.basin_hot_quant) == BasinHotQuant::kQ8_0 && name != "qwen35moe") {
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
-            if (name != "qwen4exp" || (o.basin_index != "quest" && o.basin_index != "sphere") ||
+            if (name != "qwen4exp" || (o.basin_index != "quest" && o.basin_index != "sphere" && o.basin_index != "qsa") ||
                 o.graphs || o.batch || o.draft || o.qwen4_mtp || !o.qwen4_dflash.empty())
                 throw std::invalid_argument("--basinkv-hot-quant q8_0 requires qwen35moe or single-sequence "
-                                            "Qwen4 quest/sphere with --no-graphs --no-draft");
+                                            "Qwen4 quest/sphere or host QSA with --no-graphs --no-draft");
 #else
             throw std::invalid_argument("--basinkv-hot-quant q8_0 requires qwen35moe");
 #endif

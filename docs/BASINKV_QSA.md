@@ -72,8 +72,13 @@ For a single Qwen4 conversation on CUDA, use these options together.
 --basinkv-index quest --basinkv-kv-quant int8 --basinkv-resident 512 --basinkv-hot-quant q8_0 --kv fp16 --no-graphs --no-draft
 ```
 
-Sphere with `wht_int4` also supports Q8_0. Keep FP16 for QSA, Horizon,
-MTP and DFlash2. Check `hot=q8_0` and `hot_bytes` in the startup log.
+Sphere with `wht_int4` also supports Q8_0. For host-managed QSA, change
+`quest` to `qsa` and keep INT8. This requires CUDA access to host memory
+(UVA). Leave `STRATA_BASINKV_DEVICE` and `STRATA_BASINKV_PREFILL_PREFIX_ROWS`
+unset or set both to zero. Selective prefill can read the archive directly.
+Keep FP16 for device QSA, deferred compression, MTP and DFlash2.
+
+Check `hot=q8_0` and `hot_bytes` in the startup log.
 On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS and 512 resident rows,
 the keys and values took 5.3125 MiB in Q8_0 and 10 MiB in FP16. The
 rest of the model, the index and temporary buffers still need memory.

@@ -341,7 +341,7 @@ public:
     void reset_all(void* main_stream = nullptr);
 
     // QSA sessions keep immutable codes in the row store and the mutable
-    // dense window or open FP16 block in each recurrent checkpoint.
+    // dense window or open block (FP16 or Q8_0 with scales) in each checkpoint.
     void resume_qsa(int32_t pos, void* stream);
     void append_qsa_token(int layer, const float* k, const float* v, int pos, void* stream);
     size_t qsa_state_bytes() const;

@@ -372,6 +372,10 @@ public:
     static std::unique_ptr<Engine> open(const Options& o);
     static std::unique_ptr<Engine> open(const Options& o, bool auto_basin);
     bool basinkv_enabled() const { return opt_.basinkv; }
+    bool qsa_hot_q8() const {
+        return opt_.basinkv && opt_.basin_index == "qsa" &&
+               (opt_.basin_hot_quant == "q8_0" || opt_.basin_hot_quant == "q8");
+    }
 #ifdef STRATA_GPU_METAL
     bool paged_prompt_pressure(size_t tokens, bool extends);
 #endif

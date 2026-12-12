@@ -213,7 +213,7 @@ __device__ __forceinline__ void unpack_u32_to_8f(uint32_t w, float* dst) {
 // sum((x - scale*q)^2) is dot(x,q)/dot(q,q). Only lane zero consumes
 // the warp reductions. A zero vector keeps its original positive scale.
 template <typename T>
-__device__ __forceinline__ void store_fitted_int8(const T* x, int8_t* codes, float* out_scale,
+__device__ __forceinline__ void store_fitted_int8(T x, int8_t* codes, float* out_scale,
                                                   int n, int lane, float scale, float inv_scale) {
     float xq = 0.0f, qq = 0.0f;
     for (int d = lane; d < n; d += 32) {
@@ -2304,6 +2304,15 @@ __device__ __forceinline__ float2 load_q8_pair_f32(const int8_t* codes, const ha
     return make_float2(static_cast<float>(codes[d0]) * sc, static_cast<float>(codes[d0 + 1]) * sc);
 }
 
+// The QSA host archive has one fitted scale per token and head. The
+// active window instead has one FP16 scale per 32 values.
+struct Q8Values {
+    const int8_t* codes;
+    const half* scales;
+    __device__ float operator[](int i) const { return float(codes[i]) * __half2float(scales[i >> 5]); }
+};
+
+template<bool Fit = false>
 __device__ __forceinline__ void quantize_token_int8_from_q8_warp(
     const int8_t* __restrict__ tk_c, const half* __restrict__ tk_s,
     const int8_t* __restrict__ tv_c, const half* __restrict__ tv_s,
@@ -2324,6 +2333,11 @@ __device__ __forceinline__ void quantize_token_int8_from_q8_warp(
     float sv = fmaxf(__fdiv_rn(mv, 127.0f), 1e-7f);
     float inv_sk = __fdiv_rn(1.0f, sk);
     float inv_sv = __fdiv_rn(1.0f, sv);
+    if constexpr (Fit) {
+        store_fitted_int8(Q8Values{tk_c, tk_s}, dtk, out_sk, D, lane, sk, inv_sk);
+        store_fitted_int8(Q8Values{tv_c, tv_s}, dtv, out_sv, D, lane, sv, inv_sv);
+        return;
+    }
     if (lane == 0) {
         *out_sk = sk;
         *out_sv = sv;
@@ -2333,6 +2347,18 @@ __device__ __forceinline__ void quantize_token_int8_from_q8_warp(
         float fv = static_cast<float>(tv_c[d]) * __half2float(tv_s[d >> 5]);
         dtk[d] = static_cast<int8_t>(fminf(fmaxf(rintf(fk * inv_sk), -127.0f), 127.0f));
         dtv[d] = static_cast<int8_t>(fminf(fmaxf(rintf(fv * inv_sv), -127.0f), 127.0f));
+    }
+}
+
+__global__ void qsa_seal_q8(const int8_t* keys, const int8_t* values, const half* ks, const half* vs,
+                            int8_t* k, int8_t* v, float* sk, float* sv,
+                            int slot, int block, int valid, int H, int M, int B, int D) {
+    const int h = blockIdx.x;
+    for (int t = threadIdx.x / 32; t < valid; t += blockDim.x / 32) {
+        const int64_t src = ((int64_t(slot) * B + t) * H + h) * D;
+        const int64_t dst = (int64_t(h) * M + block) * B + t;
+        quantize_token_int8_from_q8_warp<true>(keys + src, ks + src / 32, values + src, vs + src / 32,
+                                              k + dst * D, v + dst * D, sk + dst, sv + dst, D, threadIdx.x % 32);
     }
 }
 
@@ -3875,7 +3901,17 @@ struct BasinKvPool::Impl {
         }
     }
 
+    void seal_q8_archive(LayerState& a, int slot, int block, int valid, cudaStream_t stream) {
+        qsa_seal_q8<<<cfg.n_head_kv, 256, 0, stream>>>(
+            a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale,
+            a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv,
+            slot, block, valid, cfg.n_head_kv, cfg.max_blocks(), cfg.block_size, cfg.head_dim);
+        bck(cudaGetLastError(), "seal Q8 QSA rows");
+    }
+
     void launch_seal_hot_slot(LayerState& st, int32_t src_slot, int32_t blk, cudaStream_t stream) {
+        if (cfg.hot_is_q8() && cfg.fit_int8_scale)
+            return seal_q8_archive(st, src_slot, blk, cfg.block_size, stream);
         const bool is_sphere = cfg.index_mode == BasinIndexMode::kSphereInt4;
         const bool is_wht4   = cfg.host_quant == BasinHostQuant::kWhtInt4;
         const bool is_q8_hot = cfg.hot_is_q8();
@@ -4455,6 +4491,8 @@ void BasinKvPool::init(const BasinKvConfig& cfg) {
     cudaDeviceProp prop{};
     bck(cudaGetDeviceProperties(&prop, cfg.device_id), "cudaGetDeviceProperties");
     impl_->use_uva = (!cfg.disable_uva) && (prop.canMapHostMemory != 0);
+    if (cfg.fit_int8_scale && cfg.hot_is_q8() && !impl_->use_uva)
+        throw std::invalid_argument("BasinKV: Q8_0 QSA requires UVA");
     const char* batch = std::getenv("STRATA_BASINKV_BATCH_SYNC");
     impl_->batch_sync = batch && std::strcmp(batch, "1") == 0 && !cfg.fit_int8_scale;
     const char* differential = std::getenv("STRATA_BASINKV_DIFFERENTIAL_RESEED");
@@ -5132,6 +5170,7 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
 
 void BasinKvPool::qsa_tree(int layer, const long long* at, const int* rows, const int* steps, const int* owner,
                            int n, uint16_t* keys, uint16_t* values, void* stream) {
+    if (impl_->cfg.hot_is_q8()) throw std::logic_error("BasinKV device QSA requires FP16 hot rows");
     const auto& c = impl_->cfg;
     auto& a = impl_->layers.at(layer);
     materialize_range_int8_kernel<true, true><<<dim3(513, c.n_head_kv, n), 128, 0, to_stream(stream)>>>(
@@ -5145,6 +5184,7 @@ void BasinKvPool::qsa_tree(int layer, const long long* at, const int* rows, cons
 void BasinKvPool::qsa_window(int layer, const long long* at, const int* ids, const int* steps,
                              int* owner, int pools, int n, const float* k, const float* v,
                              uint16_t* keys, uint16_t* vals, void* stream) {
+    if (impl_->cfg.hot_is_q8()) throw std::logic_error("BasinKV device QSA requires FP16 hot rows");
     const auto& c = impl_->cfg;
     auto& a = impl_->layers.at(layer);
     auto st = to_stream(stream);
@@ -5157,6 +5197,7 @@ void BasinKvPool::qsa_window(int layer, const long long* at, const int* ids, con
 
 void BasinKvPool::qsa_finish_window(int layer, const long long* at, int n, const int* last_ids,
                                     uint16_t* keys, uint16_t* vals, void* stream) {
+    if (impl_->cfg.hot_is_q8()) throw std::logic_error("BasinKV device QSA requires FP16 hot rows");
     const auto& c = impl_->cfg;
     auto& a = impl_->layers.at(layer);
     a.archive_prefix_valid = false;
@@ -5175,6 +5216,7 @@ void BasinKvPool::qsa_finish_window(int layer, const long long* at, int n, const
 }
 
 void BasinKvPool::qsa_open_row(int layer, const float* k, const float* v, int pos, void* stream) {
+    if (impl_->cfg.hot_is_q8()) throw std::logic_error("BasinKV device QSA requires FP16 hot rows");
     const auto& c = impl_->cfg;
     if ((pos + 1) % c.block_size == 0) throw std::logic_error("tree cannot seal QSA block");
     auto& a = impl_->layers.at(layer);
@@ -5186,6 +5228,7 @@ void BasinKvPool::qsa_open_row(int layer, const float* k, const float* v, int po
 
 void BasinKvPool::qsa_row(int layer, const float* k, const float* v, int pos, const long long* live,
                           const int* rows, uint16_t* keys, uint16_t* values, void* stream) {
+    if (impl_->cfg.hot_is_q8()) throw std::logic_error("BasinKV device QSA requires FP16 hot rows");
     const auto& c = impl_->cfg;
     if (!impl_->use_uva || c.host_quant != BasinHostQuant::kInt8 || (live && !rows))
         throw std::logic_error("QSA device decode requires UVA INT8 and live sparse IDs during replay");
@@ -5221,10 +5264,17 @@ void BasinKvPool::append_qsa_token(int layer, const float* k, const float* v, in
     a.archive_prefix_valid = false;
     const int H = c.n_head_kv, D = c.head_dim, B = c.block_size, W = c.resident_blocks();
     auto ms = to_stream(stream);
-    qsa_write<<<1, 256, 0, ms>>>(a.hot_k, a.hot_v, k, v, pos, nullptr, H * D, B, W);
-    if ((pos + 1) % B == 0)
-        qsa_seal<<<H, 256, 0, ms>>>(a.hot_k, a.hot_v, a.dev_host_k_i8, a.dev_host_v_i8,
-            a.dev_host_sk, a.dev_host_sv, pos, nullptr, H, c.max_blocks(), B, W, D, true, B);
+    if (c.hot_is_q8()) {
+        const int slot = std::min(pos / B, W - 1);
+        copy_to_q8_rows_kernel<float><<<(H * D + 255) / 256, 256, 0, ms>>>(
+            k, v, a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale, 0, slot * B + pos % B, 1, H * D);
+        if ((pos + 1) % B == 0) impl_->seal_q8_archive(a, slot, pos / B, B, ms);
+    } else {
+        qsa_write<<<1, 256, 0, ms>>>(a.hot_k, a.hot_v, k, v, pos, nullptr, H * D, B, W);
+        if ((pos + 1) % B == 0)
+            qsa_seal<<<H, 256, 0, ms>>>(a.hot_k, a.hot_v, a.dev_host_k_i8, a.dev_host_v_i8,
+                a.dev_host_sk, a.dev_host_sv, pos, nullptr, H, c.max_blocks(), B, W, D, true, B);
+    }
     bck(cudaGetLastError(), "append QSA prompt row");
     a.seq_len = pos + 1;
     a.flushed_blks = a.seq_len / B;
@@ -5249,7 +5299,8 @@ void BasinKvPool::resume_qsa(int pos, void* stream) {
 
 size_t BasinKvPool::qsa_state_bytes() const {
     const auto& c = impl_->cfg;
-    return size_t(c.resident_tokens()) * c.n_head_kv * c.head_dim * 2 * sizeof(half);
+    const size_t elements = size_t(c.resident_tokens()) * c.n_head_kv * c.head_dim;
+    return 2 * (c.hot_is_q8() ? elements + elements / 32 * sizeof(half) : elements * sizeof(half));
 }
 
 void BasinKvPool::save_qsa_state(int layer, int pos, uint8_t* dst, void* stream) {
@@ -5263,6 +5314,22 @@ void BasinKvPool::save_qsa_state(int layer, int pos, uint8_t* dst, void* stream)
     auto ms = to_stream(stream);
     // Never persist stale selections from a different conversation.
     std::memset(dst, 0, qsa_state_bytes());
+    if (c.hot_is_q8()) {
+        // K codes, K scales, V codes, V scales. Preserve the active tail
+        // exactly even when the checkpoint falls inside a 16-row block.
+        const size_t plane = size_t(c.resident_tokens()) * H * D;
+        const size_t first = offset / sizeof(half), count = bytes / sizeof(half);
+        auto save = [&](const int8_t* codes, const half* scales, uint8_t* out) {
+            if (!count) return;
+            bck(cudaMemcpyAsync(out + first, codes + first, count, cudaMemcpyDeviceToHost, ms), "save QSA codes");
+            bck(cudaMemcpyAsync(out + plane + first / 32 * sizeof(half), scales + first / 32,
+                                count / 32 * sizeof(half), cudaMemcpyDeviceToHost, ms), "save QSA scales");
+        };
+        save(a.hot_k_q8, a.hot_k_scale, dst);
+        save(a.hot_v_q8, a.hot_v_scale, dst + qsa_state_bytes() / 2);
+        if (pos % B) impl_->seal_q8_archive(a, std::min(pos / B, W - 1), pos / B, pos % B, ms);
+        return;
+    }
     if (bytes) {
         bck(cudaMemcpyAsync(dst + offset, (uint8_t*)a.hot_k + offset, bytes, cudaMemcpyDeviceToHost, ms), "save QSA keys");
         bck(cudaMemcpyAsync(dst + qsa_state_bytes() / 2 + offset, (uint8_t*)a.hot_v + offset, bytes,
@@ -5283,6 +5350,18 @@ void BasinKvPool::load_qsa_state(int layer, const uint8_t* src, void* stream) {
     a.archive_prefix_valid = false;
     a.publish_mirror(0, to_stream(stream));
     const size_t bytes = qsa_state_bytes() / 2;
+    const auto& c = impl_->cfg;
+    if (c.hot_is_q8()) {
+        const size_t plane = size_t(c.resident_tokens()) * c.n_head_kv * c.head_dim;
+        auto load = [&](int8_t* codes, half* scales, const uint8_t* in) {
+            bck(cudaMemcpyAsync(codes, in, plane, cudaMemcpyHostToDevice, to_stream(stream)), "restore QSA codes");
+            bck(cudaMemcpyAsync(scales, in + plane, bytes - plane, cudaMemcpyHostToDevice, to_stream(stream)),
+                "restore QSA scales");
+        };
+        load(a.hot_k_q8, a.hot_k_scale, src);
+        load(a.hot_v_q8, a.hot_v_scale, src + bytes);
+        return;
+    }
     bck(cudaMemcpyAsync(a.hot_k, src, bytes, cudaMemcpyHostToDevice, to_stream(stream)), "restore QSA keys");
     bck(cudaMemcpyAsync(a.hot_v, src + bytes, bytes, cudaMemcpyHostToDevice, to_stream(stream)), "restore QSA values");
 }
@@ -5318,7 +5397,7 @@ void BasinKvPool::qsa_session_rows(int layer, int from, int count, int first, in
 }
 
 size_t BasinKvPool::enable_prefill_prefix(int32_t rows, bool optional) {
-    if (impl_->cfg.hot_is_q8()) throw std::invalid_argument("BasinKV: QSA requires FP16 hot rows");
+    if (impl_->cfg.hot_is_q8() && rows) throw std::invalid_argument("BasinKV: QSA prefix mirror requires FP16 hot rows");
     impl_->validate_layer(0);
     const auto& c = impl_->cfg;
     if (impl_->prefix || !impl_->use_uva || c.host_quant != BasinHostQuant::kInt8)

@@ -200,8 +200,12 @@ void Qwen4::load_geometry() {
         opt_.prompt_batch = horizon_capacity;
     }
     const char* device = std::getenv("STRATA_BASINKV_DEVICE");
+    const bool q8_qsa = qsa_hot_q8();
+    if (q8_qsa && (opt_.draft || opt_.graphs || opt_.batch || opt_.qwen4_mtp || !opt_.qwen4_dflash.empty() ||
+                   opt_.qwen4_probe || (device && !std::strcmp(device, "1"))))
+        throw std::invalid_argument("Q8_0 QSA requires single-sequence host decode, --no-graphs and --no-draft");
     const bool use_device = opt_.qwen4_mtp || (!opt_.qwen4_dflash.empty() && opt_.basin_index == "qsa") ||
-                            (opt_.cli_kernel_defaults && device_qsa_default(opt_));
+                            (!q8_qsa && opt_.cli_kernel_defaults && device_qsa_default(opt_));
     if (opt_.batch && device && !std::strcmp(device, "1"))
         throw std::invalid_argument("Qwen4 --batch requires eager host QSA");
     basin_device_ = !opt_.batch && opt_.basinkv && (device ? !std::strcmp(device, "1") : use_device);
@@ -1686,11 +1690,10 @@ void Qwen4::alloc_caches() {
             if (opt_.graphs || basin_device_) throw std::invalid_argument("Deferred compression requires eager host decode");
             basin_->defer_prompt();
         }
-        if (!qsa) {
+        if (!qsa || cfg.hot_is_q8())
             std::fprintf(stderr, "Qwen4 BasinKV: hot=%s hot_bytes=%zu\n",
                          basinkv_hot_quant_name(cfg.hot_quant), basin_->footprint().gpu_hot_kv_bytes);
-            return;
-        }
+        if (!qsa) return;
         if (opt_.max_context > 2051 && !sparse_batch_)
             throw std::runtime_error("BasinKV QSA requires CUDA sparse attention");
         if (!basin_->is_using_uva() || cfg.host_quant != BasinHostQuant::kInt8)
@@ -1746,7 +1749,8 @@ void Qwen4::alloc_caches() {
 
 #ifdef STRATA_ARV_CUDA
 void Qwen4::finish_placement() {
-    if (opt_.batch || !prefill_rows_ || std::getenv("STRATA_BASINKV_PREFILL_PREFIX_ROWS")) return;
+    if (opt_.batch || !prefill_rows_ || basin_->config().hot_is_q8() ||
+        std::getenv("STRATA_BASINKV_PREFILL_PREFIX_ROWS")) return;
     const auto& c = basin_->config();
     const size_t per = size_t(c.n_layers) * c.n_head_kv * 2 * (c.head_dim + sizeof(float));
     const size_t free = size_t(std::max<int64_t>(0, vram_free_mib() - reserve_mib_)) << 20;

@@ -306,8 +306,15 @@ void basinkv_validate_config(const BasinKvConfig& cfg) {
         !basinkv_wht_dim_supported(cfg.head_dim)) {
         throw std::invalid_argument("BasinKV: SphereIndex / WHT-INT4 require head_dim in {64, 128, 192, 256, 320, 512}");
     }
-    if (cfg.hot_is_q8() && cfg.fit_int8_scale)
+    if (cfg.hot_is_q8() && cfg.fit_int8_scale) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
         throw std::invalid_argument("BasinKV: QSA requires FP16 hot rows");
+#else
+        if (cfg.host_quant != BasinHostQuant::kInt8 || cfg.disable_uva ||
+            cfg.index_mode != BasinIndexMode::kQuestInt8 || cfg.head_dim != 256)
+            throw std::invalid_argument("BasinKV: Q8_0 QSA requires UVA INT8 and head dimension 256");
+#endif
+    }
     if (cfg.hot_quant == BasinHotQuant::kQ8_0 && (cfg.head_dim % 32) != 0) {
         throw std::invalid_argument("BasinKV: Q8_0 hot slab requires head_dim to be a multiple of 32");
     }
