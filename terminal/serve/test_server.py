@@ -3459,6 +3459,51 @@ class OrphanTagLoopStop(unittest.TestCase):
                          [("write", {"text": self.TAGS})])
 
 
+class MalformedToolLoopStop(unittest.TestCase):
+    HEADER = "<tool_call>bash>"
+    TOOLS = [{"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}]
+
+    def run_script(self, script, *, enabled="1", master="1"):
+        tok = ByteTokenizer()
+        with mock.patch.dict(os.environ, {"STRATA_MALFORMED_TOOL_LOOP_GUARD": enabled,
+                                         "STRATA_DEGENERATE_LOOP_GUARD": master}):
+            svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            with contextlib.redirect_stdout(io.StringIO()):
+                events = list(svc.run(tok.encode("hi"), False, self.TOOLS, 3000, {}, threading.Event()))
+        reason = svc.history[-1].get("degenerate_loop_guard")
+        self.assertEqual(svc.totals["degenerate_loop_aborts"], int(reason is not None))
+        return events[-1][1], reason, [ev for kind, ev in events if kind == "event"]
+
+    def test_bad_opener_with_closers_or_repeating_command(self):
+        for suffix, bound in (("</reasoning>\n</think>\n" * 20, 128),
+                              ("echo hello && " * 40, len(self.HEADER) + 1 + 128),
+                              (("echo " + "x" * 78 + " ") * 6, len(self.HEADER) + 1 + 3 * 84)):
+            with self.subTest(suffix=suffix[:10]):
+                done, reason, _ = self.run_script(self.HEADER + "\n" + suffix)
+                self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+                self.assertLessEqual(done["completion_tokens"], bound)
+
+    def test_off_literals_and_short_runs(self):
+        text = self.HEADER + "echo hello && " * 25
+        for script, args in ((text, {"enabled": "0"}), (text, {"master": "0"}),
+                             ("example " + text, {}), ("<tool_call>unknown>" + "echo " * 40, {}),
+                             (self.HEADER + "echo " * 24, {}), (self.HEADER + "-=" * 100, {}),
+                             (self.HEADER + "```xml\n" + "</invoke>" * 25 + "\n```", {}),
+                             (json.dumps({"literal": text}), {})):
+            with self.subTest(script=script[:30], args=args):
+                done, reason, _ = self.run_script(script, **args)
+                self.assertIsNone(reason)
+                self.assertEqual(done["finish"], "stop")
+
+    def test_repeated_text_in_declared_call_remains_intact(self):
+        value = self.HEADER + "echo hello && " * 25 + "ok"
+        script = ("<tool_call>\n<function=bash>\n<parameter=command>\n" + value
+                  + "\n</parameter>\n</function>\n</tool_call>")
+        _, reason, events = self.run_script(script)
+        self.assertIsNone(reason)
+        self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"], [{"command": value}])
+
+
 class NonFiniteEngine(MockEngine):
     """#879: each pass ends on the engine's `DONE ... nonfinite` after plan[i] tokens (None, or no plan left: the
     script runs whole), as StrataEngine.generate raises it.  A pass that ends on it had reused all but the last

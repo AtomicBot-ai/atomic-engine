@@ -101,6 +101,7 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     LOOP_TAIL_PERIOD,
     LOW_EFFORT,
     OrphanTagLoopGuard,
+    MalformedToolLoopGuard,
     degenerate_loop_guard_enabled,
     PAR_COUNTERS,
     PICTURE_FORMATS,
@@ -5585,6 +5586,7 @@ class Service:
         # on; STRATA_TOOL_MARKUP_RETRY=0 is the way back to sending it as text)
         self.tool_markup_retry = os.environ.get("STRATA_TOOL_MARKUP_RETRY", "1").strip().lower() not in ("0", "off", "false", "no")
         self.degenerate_loop_guard = degenerate_loop_guard_enabled({})
+        self.malformed_tool_guard = os.environ.get("STRATA_MALFORMED_TOOL_LOOP_GUARD") == "1"
         # opt-in "warm_start": the first turn of the last long prompt with tools (an agent's system prompt), kept
         # next to the config and read when the server starts; a request stops that read and goes first
         self.warm_start = False
@@ -7390,7 +7392,9 @@ class Service:
             ("strata:requests_total", "counter", "Requests finished", t["requests"]),
             ("strata:drafts_offered_total", "counter", "Speculative draft tokens offered", t["drafts_offered"]),
             ("strata:drafts_accepted_total", "counter", "Speculative draft tokens accepted", t["drafts_accepted"]),
-            ("strata:degenerate_loop_aborts_total", "counter", "Replies stopped after leading orphan closing tags",
+            ("strata:degenerate_loop_aborts_total", "counter",
+             "Replies stopped by the structural or malformed tool loop guard" if self.malformed_tool_guard
+             else "Replies stopped after leading orphan closing tags",
              t.get("degenerate_loop_aborts", 0)),
             ("strata:tool_calls_unread_total", "counter", "<tool_call> blocks returned as text (an undeclared name or a form the template does not use)",
              t.get("tool_calls_unread", 0)),
@@ -8477,6 +8481,11 @@ class Service:
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         orphan_guard = OrphanTagLoopGuard() if self.degenerate_loop_guard and not opening else None
         orphan_loop = False
+        guard_reason = "orphan_structural_tags"
+        malformed_guard = None
+        if (self.malformed_tool_guard and self.degenerate_loop_guard and declared and not forced_text
+                and self.family in (None, "qwen4") and self.parser_cls is OutputParser):
+            malformed_guard = MalformedToolLoopGuard(declared, self.tok)
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -8678,7 +8687,7 @@ class Service:
                                             field is not None
                                             and parser.fast_path_ok(field)
                                             and (field != "reasoning_content" or not budget)
-                                            and (field != "content" or orphan_guard is None)
+                                            and (field != "content" or (orphan_guard is None and malformed_guard is None))
                                         ):
                                             cand = []
                                             sim_run_tok, sim_run_len = run_tok, run_len
@@ -8786,7 +8795,14 @@ class Service:
                                         break
                                     piece = detok.push(t)
                                     tail = (tail + piece)[-2:]
-                                    evs = cut(parser.feed(piece))
+                                    parsed = parser.feed(piece)
+                                    # Inspect parsed content before the markup retry can hold it until EOS.
+                                    malformed_loop = False
+                                    if malformed_guard is not None:
+                                        malformed_loop = malformed_guard.observe(parser.state, parsed, raw_ids)
+                                        if not malformed_guard.active:
+                                            malformed_guard = None
+                                    evs = cut(parsed)
                                     if evs:
                                         pending_note_evs.extend(evs)
                                     now_pc = time.perf_counter()
@@ -8820,6 +8836,9 @@ class Service:
                                         finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                         stop_gen = True
                                         break
+                                    if malformed_loop:
+                                        orphan_loop = True
+                                        guard_reason = "malformed_tool_loop"
                                     if orphan_loop:
                                         finish = "length"
                                         stop_gen = True
@@ -8987,6 +9006,7 @@ class Service:
                                 if max_new - n - len(extra) >= TOOL_RETRY_MIN_ROOM:
                                     dropped = hold.drop()
                                     hold.armed = False          # one retry: its own reply goes out as it is written
+                                    malformed_guard = None
                                     markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
                                     with self.status_lock:
                                         t = self.totals
@@ -9056,7 +9076,8 @@ class Service:
                     if cancel.is_set():
                         finish = "cancel"
                     elif orphan_loop:
-                        print(f"[strata] orphan structural-tag loop at {n} tokens; ended as \"length\" "
+                        label = "malformed tool loop" if guard_reason == "malformed_tool_loop" else "orphan structural-tag loop"
+                        print(f"[strata] {label} at {n} tokens; ended as \"length\" "
                               "(STRATA_DEGENERATE_LOOP_GUARD=0 turns this off)", flush=True)
                     elif looped:
                         print(f"[strata] the thinking repeated the same passages (coverage={repeat_coverage:.3f}) at "
@@ -9105,7 +9126,7 @@ class Service:
                                 "first_engine_token_s": first_engine_token_s,
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
-                                **({"degenerate_loop_guard": "orphan_structural_tags"} if guard_stop else {}),
+                                **({"degenerate_loop_guard": guard_reason} if guard_stop else {}),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
                                 "engine_generated": last.get("generated"),

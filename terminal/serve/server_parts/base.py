@@ -187,6 +187,67 @@ class OrphanTagLoopGuard:
         return self.count >= 8
 
 
+class MalformedToolLoopGuard:
+    """#634, limited to a leading <tool_call>NAME> the Qwen parser returned as text.
+
+    The raw token list supplies exact periods only after that header. Never
+    search through an actual call, a quoted example or an ordinary reply.
+    """
+
+    _header = re.compile(r"<tool_call>[ \t]{0,16}([\w.:-]{1,40})>")
+    _partial = re.compile(r"<tool_call>[ \t]{0,16}[\w.:-]{0,40}")
+
+    def __init__(self, names, tok):
+        self.names = names
+        self.tok = tok
+        self.pending = ""
+        self.start = None
+        self.closers = OrphanTagLoopGuard()
+        self.active = True
+
+    def observe(self, state, events, ids) -> bool:
+        if state == "reasoning" and self.start is None:
+            return False
+        if state != "content" or any(e.kind in ("tool_start", "tool_call") for e in events):
+            self.active = False
+            return False
+        return self.feed("".join(e.text or "" for e in events if e.kind == "content"), ids) if events else False
+
+    def feed(self, text: str, ids) -> bool:
+        if self.start is None:
+            head = (self.pending + text).lstrip()
+            m = self._header.match(head)
+            if not m:
+                self.active = "<tool_call>".startswith(head) or bool(self._partial.fullmatch(head))
+                self.pending = head if self.active else ""
+                return False
+            if m[1] not in self.names:
+                self.active = False
+                return False
+            self.start = len(ids)
+            text = head[m.end():]
+
+        possible_tag = self.closers.pending or "<" in text
+        if self.closers.active and self.closers.feed(text):
+            return True
+        if (possible_tag and not self.closers.active) or any(c in text for c in ('`', '"', "'", "{", "[")):
+            self.active = False
+            return False
+
+        # Upstream window: at least 128 tokens and three identical cycles,
+        # up to 128 tokens per period. Punctuation alone is not a command.
+        n = len(ids) - self.start
+        if n < 128:
+            return False
+        for period in range(1, min(128, n // 3) + 1):
+            if ids[-1 - period] != ids[-1] or ids[-1 - 2 * period] != ids[-1]:
+                continue
+            span = max(128, 3 * period)
+            if ids[-span + period:] == ids[-span:-period]:
+                return any(c.isalnum() for c in self.tok.decode(ids[-period:]))
+        return False
+
+
 def degenerate_loop_guard_enabled(cfg: dict) -> bool:
     guard = cfg.get("degenerate_loop_guard", True)
     if not isinstance(guard, bool):
