@@ -24581,6 +24581,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_STAGE_RING",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5025,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:492"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Stage mapped experts directly in alternating Metal buffer halves for eager prompt batches.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_STEPPROF",
    "backends": [
     "metal"

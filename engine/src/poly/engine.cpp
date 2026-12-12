@@ -1220,6 +1220,9 @@ Engine::~Engine() {
     workers_.reset();
     mmq_.reset();
 #if defined(STRATA_GPU_METAL)
+    if (metal_stage_rounds_)
+        std::fprintf(stderr, "strata-poly: Metal stage rounds=%llu half reuses=%llu\n",
+                     (unsigned long long) metal_stage_rounds_, (unsigned long long) metal_stage_reuses_);
     // Metal recordings retain their resources. Retire them before releasing the allocation owners.
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
     graphs_.clear();
@@ -5018,6 +5021,13 @@ void Engine::load(const Options& o) {
 
     // STRATA_POLY_STAGE_RING=1: --stage-ring 1
     if (const char* v = std::getenv("STRATA_POLY_STAGE_RING"); v && *v) opt_.stage_ring = v[0] != '0';
+#if defined(STRATA_GPU_METAL)
+    if (const char* v = std::getenv("STRATA_METAL_STAGE_RING"); v && std::strcmp(v, "1") == 0) {
+        // An existing benchmark preset also sets this for graphs and automatic RAM budgets.
+        // Leave those configurations on their existing staging path.
+        metal_stage_ring_ = !opt_.stage_ring && !opt_.graphs && opt_.ram_experts_mib == -1;
+    }
+#endif
     if (opt_.stage_next && (!opt_.stage_ring || !kernel_tables_ || opt_.stage_ahead <= 0))
         throw std::runtime_error("--stage-next needs --stage-ring 1, positive --stage-ahead and STRATA_QWEN4_KERNEL_TABLES=1");
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
@@ -9139,6 +9149,28 @@ bool Engine::bell_job(uint32_t seq) {
     return false;
 }
 
+#if defined(STRATA_GPU_METAL)
+// #655: on unified memory the staging half itself is the copy destination.
+// The previous GPU round has already been submitted. Workers finish here,
+// so neither the routing table nor a mapping can outlive this call on the CPU.
+void Engine::metal_stage_copy(const Layer& l, const int32_t* experts, int m, unsigned slot, bool alone) {
+    const size_t down = pad(size_t(m) * l.gu_step);
+    const size_t end = down + size_t(m) * l.d_bytes;
+    if (m < 1 || m > ring_half_ || slot > 1 || end + kTail > ring_stride_)
+        throw std::logic_error("invalid Metal staging half");
+    auto* dst = static_cast<uint8_t*>(gpu::host_view(stage_ + size_t(slot) * ring_stride_));
+    if (!dst) throw std::runtime_error("unmapped Metal staging half");
+    (alone ? *stagers_ : *workers_).run(3 * m, [&](int i) {
+        const size_t j = size_t(i) / 3, e = size_t(experts[j]);
+        if (i % 3 == 0) std::memcpy(dst + j * l.gu_step, l.exp_gate + e * l.gu_stride, l.gu_bytes);
+        else if (i % 3 == 1) std::memcpy(dst + j * l.gu_step + l.gu_bytes, l.exp_up + e * l.u_stride, l.u_bytes);
+        else std::memcpy(dst + down + j * l.d_bytes, l.exp_down + e * l.d_bytes, l.d_bytes);
+    });
+    std::memset(dst + end, 0, kTail);
+    ++metal_stage_rounds_;
+}
+#endif
+
 // m experts from the mapped file into the staging buffer: gate and up of each back to back from the start, the
 // downs after them.  The two pinned buffers take turns, so the workers fill one while the other uploads.  `alone`:
 // stagers_ fill them, while the workers compute experts.
@@ -10021,6 +10053,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // multiplication of the one before it, the next layer's first rounds' under this layer's last.
     int ring_n = 0;
     const bool ring = opt_.stage_ring && (ahead || short_ok) && ring_plan(&ring_n);
+#if defined(STRATA_GPU_METAL)
+    const bool metal_ring = metal_stage_ring_ && opt_.ram_experts_mib == -1 && stage_ && !pool_ && !bounded_pinned_ &&
+                            !prefetch_k_ && !split_ && !recording_ && !ahead_slots_ &&
+                            ring_plan(&ring_n) && ev_slot_free_[1];
+#else
+    constexpr bool metal_ring = false;
+#endif
     const bool short_ring = ring && !ahead;
     unsigned ring_base = ring_seq_;   // (a call that finds its experts in the halves keeps their places: below)
     const auto ring_copy = [&](Layer& LL, const int32_t* ex, int m, unsigned slot, bool alone = false) {
@@ -10074,8 +10113,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // A small call on its own copies only the experts it routes to.  With another launch's experts the batched
     // kernels would split its sums another way, so it cannot take what a call before it left.  In a read of
     // several calls it copies ahead as the others do, and the copy is theirs too.
-    if (ahead) plan_ahead(L, il);
-    const int n_ahead = ahead ? (int) L.ahead.size() : 0;
+    // A direct Metal copy starts after routing, with exactly the experts used.
+    if (ahead && !metal_ring) plan_ahead(L, il);
+    const int n_ahead = ahead && !metal_ring ? (int) L.ahead.size() : 0;
     // Under a freeze the staging decisions are the measured times', and those are the machine's, not the
     // request's: a frozen answer takes the staging as it finds it, which is what the first token saw.
     // A layer's next call, in a read of several, finds its experts where the call before left them, as `mine` does for the
@@ -10091,7 +10131,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (ring_mine || first_ready) ring_base = ring_held_base_;
     if (first_ready && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
         std::fprintf(stderr, "stage-next reuse: layer=%d experts=%d\n", il, ring_n);
-    const bool mine = !ring && ahead && staged_il_ == il &&
+    const bool mine = !ring && !metal_ring && ahead && staged_il_ == il &&
                       (staged_ == L.ahead || (freeze_experts_ ? true : 2 * route_ms_ < ahead_ms_));
     const bool early = n_ahead > 0 && !mine;
     int n_early = 0;   // the ring's rounds copied already
@@ -10193,7 +10233,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 
     const size_t gu2 = L.gu2(), step = L.gu_step;   // a slot's down is gu2 in; staged experts are step apart
     // a round is what the staging buffer holds at a time; round_ has the first group of each, and the end
-    const int per_round = ring ? ring_n : (int) (stage_bytes_ / (step + L.d_bytes));
+    const int per_round = (ring || metal_ring) ? ring_n : (int) (stage_bytes_ / (step + L.d_bytes));
     round_.assign(1, n_cached);
     if (n_ahead > 0 && ring) {   // a half each: the rounds copied ahead are the first
         for (int a = 0; a < n_ahead; a += ring_n) round_.push_back(n_cached + std::min(a + ring_n, n_ahead));
@@ -10498,6 +10538,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 ring_sent[(size_t) nx] = 1;
             }
         };
+#if defined(STRATA_GPU_METAL)
+        if (metal_ring && n_round) {
+            // The router fence on st_ retired all readers from previous calls.
+            // No cross-call tags: resize and cancellation can discard either half.
+            staged_il_ = ring_il_ = -1;
+            ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "Metal cached experts");
+        }
+#endif
         if (ring && !short_ring) prime_ring();
         for (int turn = 0; turn < n_round; ++turn) {
             // At the last round, its opposite half is either unused or
@@ -10519,7 +10567,20 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             const size_t down_at = pad((size_t) m * step);
             const int r0 = round_row_[(size_t) r], rows = round_row_[(size_t) r + 1] - r0;
             const unsigned slot = (ring_base + (unsigned) r) & 1u;
-            const uint8_t* const sb = stage_ + (ring ? (size_t) slot * ring_stride_ : 0);   // this round's staged experts
+            const uint8_t* const sb = stage_ + ((ring || metal_ring) ? (size_t) slot * ring_stride_ : 0);
+#if defined(STRATA_GPU_METAL)
+            if (metal_ring) {
+                // There are no speculative or empty rounds here. Wait for this
+                // half's last down product, never for the other half's current one.
+                if (turn >= 2) {
+                    const auto t = Clock::now();
+                    ck(cudaEventSynchronize((cudaEvent_t) ev_slot_free_[slot]), "Metal expert staging");
+                    stats_.stage_wait_ms += ms_since(t);
+                    ++metal_stage_reuses_;
+                }
+                metal_stage_copy(L, group_.data() + g0, m, slot, n_cpu > 0);
+            } else
+#endif
             if (ring) {
                 if (rows > 0) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[slot], 0), "expert staging");
             } else if (r == kept) {
@@ -10582,6 +10643,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                           st_);
             });
             if (guard) scale_rows(dx_, n_embd_, n_embd_, rows, d_place + r0, hf_ + r0, false, st_);
+#if defined(STRATA_GPU_METAL)
+            if (metal_ring) {
+                ck(cudaEventRecord((cudaEvent_t) ev_slot_free_[slot], cs(st_)), "Metal expert staging");
+                ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "Metal staged expert round");
+            }
+#endif
             if (ring) ring_after(r);
         }
         ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");

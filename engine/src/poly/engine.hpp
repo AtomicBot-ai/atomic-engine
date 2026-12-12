@@ -970,6 +970,9 @@ protected:
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
 #if defined(STRATA_GPU_METAL)
     bool metal_poll_decode_ = false;
+    bool metal_stage_ring_ = false;
+    uint64_t metal_stage_rounds_ = 0, metal_stage_reuses_ = 0;
+    void metal_stage_copy(const Layer&, const int32_t*, int, unsigned, bool);
     bool metal_bell_requested_ = false;
     MetalBellSlot* metal_bell_slot_ = nullptr;
     int32_t* metal_bell_ids_ = nullptr;
