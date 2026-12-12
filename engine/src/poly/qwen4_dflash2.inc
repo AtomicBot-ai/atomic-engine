@@ -22,6 +22,22 @@ struct Qwen4::DFlash {
         *logits, *parts, *top, *codes, *chosen;
     void* quantized;
     int32_t* row_ids = nullptr;  // fixed address through graph capture and replay
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    void *packed_head = nullptr, *head_scratch = nullptr;
+    void pack_head() {
+        const Dev& head = e.output_;
+        if (!head.p || head.n_in != width || head.n_out != vocab || !q4_draft_head_type_supported(head.type))
+            throw std::invalid_argument("--draft-head-q4 needs compatible Qwen4 output weights");
+        const int rows = e.Engine::draft_rows();
+        const size_t size = q4_draft_head_bytes(width, rows);
+        packed_head = allocate(size);
+        head_scratch = allocate(q4_draft_head_act_bytes(width, proposals));
+        q4_draft_head_pack(head.p, head.type, width, vocab, row_ids, rows, packed_head, e.st_);
+        ck(cudaStreamSynchronize(cs(e.st_)), "DFlash2 Q4_0 pack");
+        std::fprintf(stderr, "Qwen4 DFlash2 Q4_0 rows=%d bytes=%zu verifier=%d source=%u\n",
+                     rows, size, vocab, head.type);
+    }
+#endif
     int rank_flags = 0, ranked = 0, changed = 0;
     int commit_rows = batch;
     bool short_graph = false;
@@ -239,8 +255,9 @@ struct Qwen4::DFlash {
         for (int i = 1; i < batch; ++i)
             e.embed(248077, embeddings.data() + i * width);
         std::fprintf(stderr, "DFlash2 proposal vocabulary=%d verifier=%d\n", e.Engine::draft_rows(), vocab);
-        std::fprintf(stderr, "Qwen4 native DFlash2: %s selector, GPU ring=%d, allocated=%zu bytes, shared target head\n",
-                     predecessor.type == bf16 ? "BF16" : "Q4_K", ring, bytes);
+        std::fprintf(stderr, "Qwen4 native DFlash2: %s selector, GPU ring=%d, allocated=%zu bytes, %s\n",
+                     predecessor.type == bf16 ? "BF16" : "Q4_K", ring, bytes,
+                     e.opt_.draft_head_q4 ? "Q4_0 proposal head requested" : "shared target head");
     }
 
     const int joint = [] {
@@ -427,6 +444,10 @@ struct Qwen4::DFlash {
                     throw std::invalid_argument("DFlash2 vocabulary needs unscaled native Metal weights");
                 const void* xq = quantize(normalized, width, count);
                 mmvq_rows_indexed(e.output_.type, e.output_.p, row_ids, xq, logits, width, rows, count, e.st_);
+            } else
+#elif defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+            if (packed_head) {
+                q4_draft_head_columns(packed_head, normalized, head_scratch, logits, rows, count, e.output_.scale, e.st_);
             } else
 #endif
             {

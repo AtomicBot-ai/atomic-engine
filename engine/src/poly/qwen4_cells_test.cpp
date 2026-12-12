@@ -437,13 +437,14 @@ static void check_routes() {
 
 // Q6_K rows with unit scale and integral weights in [-8,7] are exactly representable in Q4_0.
 // Exercise a partial final warp, a non-contiguous vocabulary and the original source head.
-static void check_draft_head_q4() {
+static void check_draft_head_q4(bool dflash = false) {
     using namespace strata::poly;
     constexpr int width = 2048, full = 53, rows = 35;
+    const int columns = dflash ? 7 : 1;
     std::vector<uint8_t> src(full * 8 * 210);
     std::vector<int32_t> ids(rows);
-    std::vector<float> x(width), reference(full), got(rows);
-    for (int i = 0; i < width; ++i) x[i] = i % 32 ? (i * 13 % 243) - 121 : 127;
+    std::vector<float> x(columns * width), reference(columns * full), got(columns * rows);
+    for (int i = 0; i < columns * width; ++i) x[i] = i % 32 ? (i * 13 % 243) - 121 : 127;
     for (int r = 0; r < full; ++r) {
         for (int i = 0; i < width; ++i) {
             uint8_t* b = src.data() + (8 * r + i / 256) * 210;
@@ -453,7 +454,8 @@ static void check_draft_head_q4() {
             b[128 + 32 * h + i % 32] |= uint8_t((q >> 4) << (2 * t));
             b[192 + (i % 256) / 16] = 1;
             b[209] = 0x3c;
-            reference[r] += w * x[i] * 0.5f;
+            for (int c = 0; c < columns; ++c)
+                reference[c * full + r] += w * x[c * width + i] * 0.5f;
         }
     }
     for (int r = 0; r < rows; ++r) ids[r] = (52 - r * 7 % full);
@@ -463,25 +465,38 @@ static void check_draft_head_q4() {
     check(cudaMalloc(&head, src.size()));
     check(cudaMalloc(&map, rows * sizeof(int32_t)));
     check(cudaMalloc(&packed, q4_draft_head_bytes(width, rows)));
-    check(cudaMalloc(&scratch, q4_draft_head_act_bytes(width, 1)));
-    check(cudaMalloc(&input, width * sizeof(float)));
-    check(cudaMalloc(&out, rows * sizeof(float)));
+    check(cudaMalloc(&scratch, q4_draft_head_act_bytes(width, columns)));
+    check(cudaMalloc(&input, x.size() * sizeof(float)));
+    check(cudaMalloc(&out, got.size() * sizeof(float)));
     check(cudaMemcpy(head, src.data(), src.size(), cudaMemcpyHostToDevice));
     check(cudaMemcpy(map, ids.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice));
-    check(cudaMemcpy(input, x.data(), width * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(input, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
     for (bool sparse : {false, true}) {
         q4_draft_head_pack(head, 14, width, full, sparse ? map : nullptr, rows, packed, nullptr);
-        q4_draft_head_step(packed, input, scratch, out, rows, 0.5f, nullptr);
-        check(cudaMemcpy(got.data(), out, rows * sizeof(float), cudaMemcpyDeviceToHost));
-        for (int i = 0; i < rows; ++i)
-            if (got[i] != reference[sparse ? ids[i] : i])
-                throw std::runtime_error("MTP Q4_0 score mismatch at row " + std::to_string(i));
+        for (int n = 1; n <= columns; ++n) {
+            if (dflash) {
+                check(cudaMemset(out, 0xff, got.size() * sizeof(float)));
+                q4_draft_head_columns(packed, input, scratch, out, rows, n, 0.5f, nullptr);
+            } else {
+                q4_draft_head_step(packed, input, scratch, out, rows, 0.5f, nullptr);
+            }
+            check(cudaMemcpy(got.data(), out, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < n * rows; ++i) {
+                const int r = i % rows;
+                if (got[i] != reference[i / rows * full + (sparse ? ids[r] : r)])
+                    throw std::runtime_error("Q4_0 score mismatch, columns=" + std::to_string(n) +
+                                             " index=" + std::to_string(i));
+            }
+            for (int i = n * rows; i < columns * rows; ++i)
+                if (!std::isnan(got[i])) throw std::runtime_error("Q4_0 overwrote an unused column");
+        }
     }
     std::vector<uint8_t> after(src.size());
     check(cudaMemcpy(after.data(), head, src.size(), cudaMemcpyDeviceToHost));
-    if (after != src) throw std::runtime_error("MTP packing modified the verifier");
+    if (after != src) throw std::runtime_error("Q4_0 packing modified the verifier");
     for (void* p : {head, packed, scratch, (void*) input, (void*) out, (void*) map}) check(cudaFree(p));
-    std::puts("MTP Q4_0: 70 exact scores, verifier unchanged");
+    std::puts(dflash ? "DFlash2 Q4_0: 1960 exact scores, verifier unchanged" :
+                       "MTP Q4_0: 70 exact scores, verifier unchanged");
 }
 
 // q4_head2_pack + q4_head2_pick against the exact Q6_K product on the host: the pick is the best row of the exact
@@ -609,6 +624,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--head2") {
         test_head2_pick(nullptr);
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--df-q4") {
+        check_draft_head_q4(true);
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--draft-head-q4") {

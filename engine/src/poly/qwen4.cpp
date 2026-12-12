@@ -323,9 +323,9 @@ void Qwen4::load_geometry() {
     parallel_ple_ = parallel ? std::strcmp(parallel, "1") == 0 : qwen4_auto_cuda_;
     Qwen35::load_geometry();
 #if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
-    if ((opt_.draft_head_q4 || (!opt_.draft_vocab_file.empty() && opt_.qwen4_dflash.empty())) &&
-        (!draft_ || !opt_.qwen4_mtp || !opt_.qwen4_dflash.empty()))
-        throw std::invalid_argument("the draft head options need an embedded Qwen4 MTP block");
+    if ((opt_.draft_head_q4 || !opt_.draft_vocab_file.empty()) && opt_.qwen4_dflash.empty() &&
+        (!draft_ || !opt_.qwen4_mtp))
+        throw std::invalid_argument("the draft head options need embedded Qwen4 MTP or native DFlash2");
     if (!opt_.draft_vocab_file.empty()) {
         std::string error;
         if (!load_draft_vocab_file(opt_.draft_vocab_file, n_vocab_, draft_vocab_ids_, error))
@@ -1568,6 +1568,11 @@ void Qwen4::copy_sequence_cache(int from, int to, int64_t pos) {
 #endif
 
 void Qwen4::alloc_caches() {
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    // The DFlash2 constructor runs before output_ is uploaded. Pack only once,
+    // after conversion and before sizing the expert cache or capturing graphs.
+    if (df_ && opt_.draft_head_q4 && !df_->packed_head) df_->pack_head();
+#endif
     if (draft_ && basin_device_)
         std::fprintf(stderr, "Qwen4 MTP proposal vocabulary=%d verifier=%d\n", Engine::draft_rows(), n_vocab_);
     Qwen35::alloc_caches();

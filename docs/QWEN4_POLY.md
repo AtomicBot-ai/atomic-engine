@@ -214,7 +214,7 @@ rows took 170.3 MiB in their original Q6_K format and 116.8 MiB packed.
 Both runs produced the same 24 tokens and 12 continuation tokens with
 graphs off. Fewer proposals may be accepted on other inputs. Look for
 `MTP Q4_0 rows=` or `MTP curated draft vocab rows=` in the startup log.
-Both options exclude batch mode. Q4_0 packing currently requires embedded MTP.
+Both options exclude batch mode.
 
 The worker also reads `STRATA_QWEN4_DRAFT_VOCAB_FILE` on CUDA and
 Metal. A file passed on the command line takes precedence. On CUDA,
@@ -427,6 +427,14 @@ back to model IDs before scoring them against the previous token. The
 verifier keeps all 248,320 tokens. CUDA gathers a separate copy of the
 selected rows. Metal indexes the original unscaled native weights directly.
 Changing the set of candidates can change how many guesses are accepted.
+
+On CUDA, add `--draft-head-q4` to pack the selected DFlash2 rows directly
+into Q4_0. This works with a prefix or a file. Packing a prefix costs
+extra memory because the ordinary prefix shares the original weights.
+For a file of 32,769 IDs on a Legion RTX 4070 Laptop with AD-IQ2_XS and
+Gufo Q4_K_M, the additional matrix took 36.0 MiB packed versus 52.5 MiB
+in Q6_K. These sizes exclude scratch buffers and the token ID map.
+The verifier always uses the original weights.
 
 Poly keeps four residual streams, the recurrent layers, the two previous token IDs and nine
 convolution rows. The attention index groups four positions at a time. A query sees up to 512

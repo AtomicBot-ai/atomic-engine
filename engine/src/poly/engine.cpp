@@ -3132,8 +3132,8 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
 #ifdef STRATA_GPU_METAL
         if (o.draft_head_q4) throw std::invalid_argument("--draft-head-q4 requires CUDA");
 #endif
-        if (name != "qwen4exp" || o.batch || (o.qwen4_dflash.empty() ? !o.draft : o.draft_head_q4))
-            throw std::invalid_argument("the proposal head requires single-sequence Qwen4 MTP or a vocabulary file with native DFlash2");
+        if (name != "qwen4exp" || o.batch || (o.qwen4_dflash.empty() && !o.draft))
+            throw std::invalid_argument("the proposal head requires single-sequence Qwen4 MTP or native DFlash2");
 #else
         throw std::invalid_argument("the Qwen4 MTP head options require CUDA");
 #endif

@@ -43886,7 +43886,7 @@
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Enable Q4_0 weights for the Qwen4 MTP proposal head. Metal rejects this switch.",
+   "note": "Enable Q4_0 weights for the Qwen4 MTP or native DFlash2 proposal head. Metal rejects this switch.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -1,4 +1,4 @@
-// Single-column CUDA subset of PolyStrata draft_head_q4.cuh at 0903bdb96a62.
+// Qwen4 CUDA subset of PolyStrata draft_head_q4.cuh at 0903bdb96a62.
 // Atomic orders packing, activation quantization and projection on one stream.
 // No programmatic dependent launch or fused selection.
 // Layout of planar Q4_0 draft head (`dst_q4`, `nb = n_in / 32`):
@@ -17,6 +17,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::poly {
 namespace {
@@ -340,6 +341,48 @@ __global__ void __launch_bounds__(256) dhq4_gemv_k2048_c1_kernel(const uint4* __
     }
 }
 
+// Specialize the upstream multi-column kernel to one 2048-element tile.
+// A warp loads two blocks per lane and reuses them across the entire window.
+// Keep the two-block FMA order identical to the single-column MTP projection.
+template<int NC>
+__global__ void __launch_bounds__(256) dhq4_gemv_columns(const uint4* codes, const uint16_t* scales,
+                                                        const int32_t* xq, const float* xd, const int32_t* xs,
+                                                        int rows, float scale, float* y) {
+    constexpr int nb = 64;
+    __shared__ int32_t words[NC][8][nb];
+    __shared__ float delta[NC][nb];
+    __shared__ int32_t bias[NC][nb];
+    const int tid = threadIdx.x, lane = tid & 31;
+    for (int i = tid; i < NC * nb * 8; i += 256)
+        words[i / (nb * 8)][i % 8][i / 8 % nb] = xq[i];
+    for (int i = tid; i < NC * nb; i += 256) {
+        delta[i / nb][i % nb] = xd[i];
+        bias[i / nb][i % nb] = xs[i];
+    }
+    __syncthreads();
+    const int first = blockIdx.x * 32 + (tid >> 5) * 4;
+    for (int row = first; row < first + 4 && row < rows; ++row) {
+        const int offset = row * nb + lane;
+        const uint4 w0 = dhq4_ldg(codes + offset), w1 = dhq4_ldg(codes + offset + 32);
+        const float d0 = __half2float(__ushort_as_half(dhq4_ldg(scales + offset)));
+        const float d1 = __half2float(__ushort_as_half(dhq4_ldg(scales + offset + 32)));
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            int32_t a[8], b[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                a[k] = words[c][k][lane];
+                b[k] = words[c][k][lane + 32];
+            }
+            const int s0 = dhq4_dp4a_block(w0, a, bias[c][lane]);
+            const int s1 = dhq4_dp4a_block(w1, b, bias[c][lane + 32]);
+            const float dot = fmaf(d0 * delta[c][lane], float(s0), d1 * delta[c][lane + 32] * float(s1));
+            const float sum = dhq4_warp_sum_f32(dot);
+            if (lane == 0) y[c * rows + row] = sum * scale;
+        }
+    }
+}
+
 }  // namespace
 
 size_t q4_draft_head_bytes(int n_in, int64_t n_rows) {
@@ -397,6 +440,36 @@ void q4_draft_head_step(const void* weights, const float* x, void* scratch, floa
     dhq4_gemv_k2048_c1_kernel<<<(rows + 31) / 32, 256, 0, dhq4_cs(stream)>>>(
         codes, scales, reinterpret_cast<const int32_t*>(xq), xd, xs, rows, scale, logits);
     dhq4_launched("q4_draft_head_step");
+}
+
+void q4_draft_head_columns(const void* weights, const float* x, void* scratch, float* logits,
+                           int rows, int columns, float scale, void* stream) {
+    if (columns < 1 || columns > 7 || rows < 1 || rows > 248320)
+        throw std::invalid_argument("invalid Qwen4 DFlash2 head dimensions");
+    if (columns == 1) return q4_draft_head_step(weights, x, scratch, logits, rows, scale, stream);
+    constexpr int width = 2048, blocks = width / 32;
+    const auto* codes = static_cast<const uint4*>(weights);
+    const auto* scales = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(weights) +
+                                                          dhq4_align256(size_t(rows) * (width / 2)));
+    auto* xq = static_cast<int8_t*>(scratch);
+    auto* xd = reinterpret_cast<float*>(xq + columns * width);
+    auto* xs = reinterpret_cast<int32_t*>(xd + columns * blocks);
+    const auto st = dhq4_cs(stream);
+    dhq4_quant_act_kernel<<<dim3(blocks / 8, columns), 256, 0, st>>>(x, width, xq, xd, xs);
+    dhq4_launched("q4_draft_head_quant_act");
+    const auto launch = [&](auto nc) {
+        dhq4_gemv_columns<decltype(nc)::value><<<(rows + 31) / 32, 256, 0, st>>>(
+            codes, scales, reinterpret_cast<const int32_t*>(xq), xd, xs, rows, scale, logits);
+    };
+    switch (columns) {
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        case 6: launch(std::integral_constant<int, 6>{}); break;
+        case 7: launch(std::integral_constant<int, 7>{}); break;
+    }
+    dhq4_launched("q4_draft_head_columns");
 }
 
 }  // namespace strata::poly

@@ -2950,7 +2950,7 @@ void usage() {
                  "  --draft-model FILE     a file of the same model to take that block from, when --model has none;\n"
                  "                         for Gemma 4, its draft model (a gemma4-assistant file)\n"
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
-                 "  --draft-head-q4        pack a separate Q4_0 output matrix for CUDA Qwen4 MTP proposals\n"
+                 "  --draft-head-q4        pack a separate Q4_0 output matrix for CUDA Qwen4 MTP or DFlash2 proposals\n"
 #endif
 #if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
                  "  --draft-vocab-file FILE  Qwen4 MTP or DFlash2 proposal IDs (little-endian int32, replaces --draft-vocab)\n"
