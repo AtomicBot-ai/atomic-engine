@@ -10040,6 +10040,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // A read of several calls copies each layer's experts outside the cache ahead (up_), and a copy of the tables
     // would wait behind them: there a kernel reads them from pinned memory.  A call alone keeps the copy.
     if (kernel_tables_ && opt_.stage_ahead > 0 && shared_ahead_) {
+        if (il == first_moe_layer() && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+            std::fprintf(stderr, "stage-ring tables: kernel rows=%d words=%zu\n", n, n_tab);
         copy2(h_tab_, tab_, (int) n_tab, h_ex_, d_ex_, n_ex, st_);
     } else {
         ck(cudaMemcpyAsync(tab_, h_tab_, n_tab * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "expert rows");

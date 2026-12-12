@@ -171,6 +171,13 @@ the 16 GiB Legion. This enables ranked trimming in its bounded process.
 Check stderr for `trim mapped experts` and actual pressure events. Choose
 the floor for the machine. A machine with ample free RAM may never trim.
 
+On CUDA, `STRATA_QWEN4_KERNEL_TABLES=1` lets a kernel read routing tables
+from pinned memory during a prompt split into several calls. This keeps
+the upload engine available for experts. It applies when experts are staged
+ahead of routing. A single call keeps the regular copy. The default is off.
+With `STRATA_POLY_TRACE_STAGE_RING=1`, the first expert layer logs
+`stage-ring tables: kernel` when it uses this path.
+
 ### CUDA auto measurements
 
 [Per-request results](qwen4-cuda-auto.csv) compare the previous worker

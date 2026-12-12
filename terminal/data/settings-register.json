@@ -43463,6 +43463,36 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_QWEN4_KERNEL_TABLES",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 152,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:174"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Set to 1 to read routing tables from pinned memory with a CUDA kernel during multi-call Qwen4 prompt staging.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QWEN4_PLE_AHEAD",
    "backends": [
     "cuda"
