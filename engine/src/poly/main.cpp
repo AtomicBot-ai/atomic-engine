@@ -3554,7 +3554,7 @@ int main(int argc, char** argv) {
         // Pages on another node than the threads are read at about two thirds of the speed.  The file cache puts a
         // page on the node of whatever read it first, so a file read back by something else lands on any.
         const bool far = engine.numa_share() > 0.0 && engine.numa_share() < 0.95;
-        if (engine.numa_node() >= 0)
+        if (engine.numa_node() >= 0 && engine.numa_share() > 0.0)
             std::fprintf(stderr, "strata-poly: the CPU threads stay on NUMA node %d, which has %.0f%% of the experts' "
                                  "pages%s\n", engine.numa_node(), 100.0 * engine.numa_share(),
                          far ? "; the rest is read from another node, more slowly" : "");

@@ -67,6 +67,7 @@
 #include <unordered_map>
 
 #ifdef __linux__
+#include <dirent.h>
 #include <sched.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -158,19 +159,274 @@ int usable_cpus(bool* quota_set = nullptr) {
     return (int) std::max(n, 1LL);
 }
 
+#ifdef __linux__
+size_t page_bytes();
+void drop_pages(const uint8_t* p, size_t n);
+
+std::string read_small_text_file(const char* path, size_t max_bytes = 65536) {
+    std::string text;
+    FILE* f = std::fopen(path, "r");
+    if (!f) return text;
+    char buf[1024];
+    while (text.size() < max_bytes) {
+        const size_t want = std::min(sizeof(buf), max_bytes - text.size());
+        const size_t got = std::fread(buf, 1, want, f);
+        if (got == 0) break;
+        text.append(buf, got);
+    }
+    std::fclose(f);
+    return text;
+}
+
+// Per-NUMA-node allowed CPUs (intersected with this process's affinity mask), indexed by node ID.
+// Returns empty on single-node hosts (fewer than 2 node<N> directories under /sys/devices/system/node).
+std::vector<std::vector<int>> read_linux_numa_allowed_cpus() {
+    DIR* dir = opendir("/sys/devices/system/node");
+    if (!dir) return {};
+    std::vector<int> node_ids;
+    while (const dirent* ent = readdir(dir)) {
+        if (std::strncmp(ent->d_name, "node", 4) != 0) continue;
+        const char* s = ent->d_name + 4;
+        if (*s == '\0') continue;
+        int id = 0;
+        bool ok = true;
+        for (const char* p = s; *p != '\0'; ++p) {
+            if (!std::isdigit(static_cast<unsigned char>(*p))) {
+                ok = false;
+                break;
+            }
+            id = id * 10 + (*p - '0');
+            if (id >= 4096) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) node_ids.push_back(id);
+    }
+    closedir(dir);
+    if (node_ids.size() < 2) return {};
+
+    cpu_set_t may;
+    if (sched_getaffinity(0, sizeof(may), &may) != 0) return {};
+
+    const int max_id = *std::max_element(node_ids.begin(), node_ids.end());
+    std::vector<std::vector<int>> out(static_cast<size_t>(max_id) + 1);
+    for (int id : node_ids) {
+        const std::string path = "/sys/devices/system/node/node" + std::to_string(id) + "/cpulist";
+        const std::string text = read_small_text_file(path.c_str());
+        if (text.empty()) continue;
+
+        cpu_set_t node_set;
+        CPU_ZERO(&node_set);
+        for (int cpu : parse_linux_cpulist(text.c_str())) {
+            if (cpu >= 0 && cpu < CPU_SETSIZE) CPU_SET(cpu, &node_set);
+        }
+        CPU_AND(&node_set, &node_set, &may);
+        std::vector<int>& allowed = out[static_cast<size_t>(id)];
+        allowed.clear();
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &node_set)) allowed.push_back(cpu);
+        }
+    }
+    return out;
+}
+
+// Largest number of CPUs the process may run on within a single NUMA node, or 0 on a single-node host
+// (or when the process's affinity mask is already restricted to at most one node).
+int single_numa_node_cpus() {
+    const std::vector<std::vector<int>> nodes = read_linux_numa_allowed_cpus();
+    int active_nodes = 0;
+    int max_node = 0;
+    for (const auto& cpus : nodes) {
+        if (cpus.empty()) continue;
+        ++active_nodes;
+        max_node = std::max(max_node, static_cast<int>(cpus.size()));
+    }
+    return active_nodes >= 2 ? max_node : 0;
+}
+
+std::vector<int> query_linux_gpu_numa_nodes(const std::vector<int>& devices) {
+    std::vector<int> nodes;
+#if defined(STRATA_USE_HIP) || (!defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL))
+    nodes.reserve(devices.size());
+    for (int d : devices) {
+        int node = -1;
+        char bus[64] = {};
+#if defined(STRATA_USE_HIP)
+        const bool ok = hipDeviceGetPCIBusId(bus, static_cast<int>(sizeof(bus)), d) == hipSuccess;
+        if (!ok) (void) hipGetLastError();
+#else
+        const bool ok = cudaDeviceGetPCIBusId(bus, static_cast<int>(sizeof(bus)), d) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+#endif
+        if (ok) {
+            const std::string bdf = normalize_pci_sysfs_bdf(bus);
+            if (!bdf.empty()) {
+                const std::string path = "/sys/bus/pci/devices/" + bdf + "/numa_node";
+                const std::string text = read_small_text_file(path.c_str(), 128);
+                node = parse_linux_numa_node(text.c_str());
+            }
+        }
+        nodes.push_back(node);
+    }
+#else
+    (void) devices;
+#endif
+    return nodes;
+}
+
+std::vector<long long> sample_linux_numa_pages(const std::vector<std::pair<const uint8_t*, size_t>>& spans,
+                                               const std::vector<std::string>& files) {
+    // A page shows in numa_maps once it is mapped in this process's page tables.  Check residency with mincore()
+    // first and only touch pages ALREADY in the OS page cache so a cold start does not fault pages onto an arbitrary
+    // node and mis-report 100% locality there.
+    size_t total = 0;
+    for (const auto& s : spans) total += s.second;
+    if (total == 0) return {};
+    const size_t page = std::max<size_t>(page_bytes(), 4096);
+    const size_t window = std::max<size_t>(0x10000, page);
+    const size_t step = std::max<size_t>(total / 4096, page);
+
+    struct Touched {
+        uintptr_t lo;
+        size_t len;
+    };
+    std::vector<Touched> touched;
+    size_t total_samples = 0;
+    size_t resident_samples = 0;
+    volatile uint8_t seen = 0;
+    for (const auto& s : spans) {
+        const uintptr_t b = (uintptr_t) s.first;
+        const uintptr_t e = b + s.second;
+        for (size_t at = 0; at < s.second; at += step) {
+            ++total_samples;
+            const uintptr_t addr = b + at;
+            const uintptr_t pg = addr & ~(uintptr_t) (page - 1);
+            unsigned char vec = 0;
+            if (mincore((void*) pg, page, &vec) != 0 || (vec & 1u) == 0) continue;
+            ++resident_samples;
+            seen = (uint8_t) (seen + s.first[at]);
+            const uintptr_t lo = std::max(b, pg & ~(uintptr_t) (window - 1));
+            const uintptr_t hi = std::min(e, lo + window);
+            if (hi > lo) touched.push_back({lo, (size_t) (hi - lo)});
+        }
+    }
+    (void) seen;
+
+    const auto drop_touched = [&]() {
+        for (const Touched& t : touched) {
+            drop_pages((const uint8_t*) t.lo, t.len);
+        }
+    };
+
+    // Cold start (< 16 or < 25% of sampled cold-expert pages resident): avoid letting a handful of GGUF header or
+    // incidental pages dominate /proc/self/numa_maps; let decide_linux_numa_node() fall back to the GPU node.
+    if (total_samples == 0 || resident_samples < 16 || resident_samples * 4 < total_samples) {
+        drop_touched();
+        return {};
+    }
+
+    std::vector<std::string> real;
+    for (const std::string& f : files)
+        if (char* r = realpath(f.c_str(), nullptr)) {
+            real.emplace_back(r);
+            std::free(r);
+        }
+    std::vector<long long> pages;   // per node, of the model's files
+    if (FILE* f = std::fopen("/proc/self/numa_maps", "r")) {
+        char* line = nullptr;
+        size_t cap = 0;
+        while (getline(&line, &cap, f) > 0) {
+            const char* file = std::strstr(line, " file=");
+            if (!file) continue;
+            file += 6;
+            const size_t len = std::strcspn(file, " \n");
+            bool ours = false;
+            for (const std::string& r : real) ours = ours || (r.size() == len && r.compare(0, len, file, len) == 0);
+            for (const char* p = file + len; ours && (p = std::strstr(p, " N")) != nullptr; ++p) {
+                int node = 0;
+                long long n = 0;
+                if (std::sscanf(p, " N%d=%lld", &node, &n) != 2 || node < 0 || node >= 4096) continue;
+                if ((size_t) node >= pages.size()) pages.resize((size_t) node + 1, 0);
+                pages[(size_t) node] += n;
+            }
+        }
+        std::free(line);
+        std::fclose(f);
+    }
+    // The touches mapped up to 64 KiB around each (the fault-around), which would stay resident with every expert
+    // in VRAM.  Drop them again; the CPU's experts come back by map_pages().
+    drop_touched();
+    return pages;
+}
+
+LinuxNumaDecision stay_near_card(const std::vector<std::pair<const uint8_t*, size_t>>& spans,
+                            const std::vector<std::string>& files,
+                            const std::vector<int>& gpu_devices,
+                            int threads,
+                            bool prefer_gpu_node,
+                            bool skip_page_sample) {
+    LinuxNumaInput in{};
+    in.stay_near = true;
+    in.numa_card_off = is_numa_card_switch_off(std::getenv("STRATA_NUMA_CARD"));
+    in.threads = threads;
+    in.prefer_gpu_node = prefer_gpu_node;
+    in.node_allowed_cpus = read_linux_numa_allowed_cpus();
+
+    size_t active_nodes = 0;
+    for (const auto& cpus : in.node_allowed_cpus) {
+        if (!cpus.empty()) ++active_nodes;
+    }
+    if (in.node_allowed_cpus.size() < 2 || active_nodes < 2) return {};
+
+    in.gpu_nodes = query_linux_gpu_numa_nodes(gpu_devices);
+    {
+        const std::string status = read_small_text_file("/proc/self/status", 65536);
+        in.mems_known = parse_proc_status_mems_allowed(status.c_str(), in.mems_allowed);
+    }
+
+    bool need_page_sample = !skip_page_sample && !spans.empty();
+    if (need_page_sample && in.prefer_gpu_node) {
+        const LinuxNumaDecision pre = decide_linux_numa_node(in);
+        if (pre.node >= 0 && pre.reason == LinuxNumaReason::kGpuNode) {
+            need_page_sample = false;
+        }
+    }
+    if (need_page_sample) {
+        in.page_node_pages = sample_linux_numa_pages(spans, files);
+    }
+
+    const LinuxNumaDecision dec = decide_linux_numa_node(in);
+    if (dec.node < 0) return dec;
+
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int cpu : in.node_allowed_cpus[static_cast<size_t>(dec.node)]) {
+        if (cpu >= 0 && cpu < CPU_SETSIZE) CPU_SET(cpu, &set);
+    }
+    if (CPU_COUNT(&set) < std::max(1, threads) || sched_setaffinity(0, sizeof(set), &set) != 0) {
+        return {-1, LinuxNumaReason::kNone, dec.page_share};
+    }
+    return dec;
+}
+#endif
+
 // The CPU threads when --threads names none: 70% of the usable CPUs, so that the PC's other programs keep the
 // rest.  With a thread for every CPU the CPU was 90 to 94% busy while an answer was written, on 16 cores of a
 // Xeon beside a card held to 8 GB; 22 threads of 32 left it 66% busy, wrote as fast, and 19 to 23% faster
 // beside another program's load on 8 CPUs, since a layer waits for its slowest thread and a thread that has to
 // share its CPU is the slowest.  A container with a CPU quota keeps them all: that is a server with no desktop
 // to leave CPU to, and GLM 5.3 Flash's CPU experts there take 15 ms a token with 18 threads where 12.8 with 24.
-int default_threads() {
+int default_threads([[maybe_unused]] bool numa_card) {
     bool quota = false;
 #ifdef _WIN32
     const CpuTopologySummary topo = detect_win32_cpu_topology();
     if (topo.total_logical > 0) return recommend_poly_threads(topo, false, 0);
 #endif
     const int n = usable_cpus(&quota);
+#ifdef __linux__
+    if (numa_card) return recommend_linux_default_threads(n, quota, single_numa_node_cpus(), true);
+#endif
     return quota ? n : std::max(1, (n * 7 + 5) / 10);
 }
 
@@ -4893,7 +5149,15 @@ void Engine::load(const Options& o) {
                      (unsigned long long) (cfg.reserve_bytes >> 20),
                      (unsigned long long) (cfg.grow_reserve_bytes >> 20), rows_);
     }
-    const int threads = opt_.threads > 0 ? opt_.threads : default_threads();
+    // Keep the existing page-only policy unless explicitly enabled on one Linux GPU.
+#ifdef __linux__
+    const char* numa_env = std::getenv("STRATA_NUMA_CARD");
+    const bool numa_card = opt_.stay_near && !explicit_cpus && !split_ && opt_.expert_gpu < 0 &&
+                           numa_env && std::strcmp(numa_env, "1") == 0;
+#else
+    constexpr bool numa_card = false;
+#endif
+    const int threads = opt_.threads > 0 ? opt_.threads : default_threads(numa_card);
     mind_memory();
     // the routed experts in the mapped files, and of them the ones the CPU reads through the mapping: those the
     // card does not have, as many as Options::ram_experts_mib keeps
@@ -4999,6 +5263,26 @@ void Engine::load(const Options& o) {
     // GiB, 64 of them wrote 3-5% faster.
     if (opt_.expert_swaps < 0) opt_.expert_swaps = default_swaps();
     bounded_pinned_ = opt_.lock_experts && opt_.ram_experts_mib >= 0;
+#ifdef __linux__
+    // Bind before the I/O pool and expert workers inherit the calling thread's affinity.
+    if (numa_card && !workers_) {
+        std::vector<std::pair<const uint8_t*, size_t>> cold;
+        for (const Layer& l : layers_)
+            if (l.moe)
+                expert_runs(l, n_expert_, [&](int e) { return !l.slot[(size_t) e]; }, to(cold));
+        std::vector<std::string> files = gg_->paths();
+        if (dg_) files.insert(files.end(), dg_->paths().begin(), dg_->paths().end());
+        const bool prefer_gpu = all_cached() || bounded_pinned_ || opt_.cold_lut || opt_.cold_q2_lut;
+        const auto decision = stay_near_card(cold, files, {device_}, threads, prefer_gpu, all_cached());
+        node_ = decision.node;
+        if (decision.reason == LinuxNumaReason::kGpuNode) {
+            node_share_ = 0.0;
+            std::fprintf(stderr, "strata-poly: CPU threads on GPU-local NUMA node %d (STRATA_NUMA_CARD=1)\n", node_);
+        } else {
+            node_share_ = decision.page_share;
+        }
+    }
+#endif
 #ifdef _WIN32
     constexpr bool kIsWindows = true;
 #else
@@ -5199,7 +5483,7 @@ void Engine::load(const Options& o) {
         expert_runs(L, n_expert_, [&](int e) { return !L.slot[(size_t) e] && k[e]; }, to(cpu));
     }
     if (!workers_) {   // a later card's engine has the first one's
-        if (opt_.stay_near && !explicit_cpus) {   // before any thread that reads the experts is started
+        if (opt_.stay_near && !explicit_cpus && !numa_card) {   // before any thread that reads the experts is started
             std::vector<std::string> files = gg_->paths();
             if (dg_) files.insert(files.end(), dg_->paths().begin(), dg_->paths().end());
             node_ = stay_near(spans, files, threads, node_share_);

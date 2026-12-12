@@ -390,6 +390,15 @@ the list. Every CPU must be allowed by the process affinity mask. An explicit
 list bypasses automatic NUMA placement. The flag overrides
 `STRATA_POLY_PIN_WORKERS`. The default is `off`.
 
+On a multi-node Linux host with one GPU, `STRATA_NUMA_CARD=1` limits the
+automatic CPU thread count to a single NUMA node. The engine considers
+where the model pages already reside and which node is closest to the GPU.
+It prefers the GPU node when the experts fit on the card. The node must have
+enough allowed CPUs and satisfy the process memory policy when known.
+An explicit `--threads` count takes precedence over automatic sizing.
+`--any-node` or an explicit worker CPU list disables this policy. It is off
+by default.
+
 ### Blend expert profiles
 
 For `strata-poly`, keep a copy of the original expert counts as `base.txt`.
