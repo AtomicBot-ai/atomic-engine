@@ -931,6 +931,46 @@ static void check_live_topk() {
     std::puts("QSA live top-k: stable CPU order and metadata exact");
 }
 
+// Exercise dense-to-sparse and 1-, 2-, 8- and 17-part transitions.
+// Two rows of scratch force multiple tiles and reuse after the final merge.
+static void check_prompt_topk() {
+    using namespace strata::poly;
+    constexpr int n = 19, cap = 2052, max_stride = 65544;
+    float* scores;
+    int *ids, *steps;
+    uint64_t* scratch;
+    check(cudaMallocManaged(&scores, n * max_stride * sizeof(float)));
+    check(cudaMallocManaged(&ids, n * cap * sizeof(int)));
+    check(cudaMallocManaged(&steps, n * 4 * sizeof(int)));
+    check(cudaMallocManaged(&scratch, 2 * 17 * 512 * sizeof(uint64_t)));
+    for (int pos : {2044, 16376, 114680, 262136}) {
+        const int stride = (pos + n + 3) / 4;
+        const size_t row = size_t((stride + 4095) / 4096) * 512 * sizeof(uint64_t);
+        if (stride > 4096 && q4_qsa_prompt_topk(scores, stride, pos, n, ids, steps, scratch, row - 1, nullptr))
+            throw std::runtime_error("accepted undersized QSA selection scratch");
+        for (int j = 0; j < n * stride; ++j) {
+            const int bins = (j / stride) % 3;
+            scores[j] = float((unsigned(j) * 2654435761u) % (bins == 0 ? 1 : bins == 1 ? 13 : 65521));
+        }
+        std::fill_n(ids, n * cap, -1);
+        if (!q4_qsa_prompt_topk(scores, stride, pos, n, ids, steps, scratch, 2 * row, nullptr))
+            throw std::runtime_error("partitioned selection inactive");
+        check(cudaDeviceSynchronize());
+        for (int r = 0; r < n; ++r) {
+            const int last = pos + r;
+            const int k = check_selected_ids(scores + r * stride, ids + r * cap, last, true);
+            if (steps[4*r] != last || steps[4*r + 1] != last + 1 || steps[4*r + 2] != (last + 1) / 4 ||
+                steps[4*r + 3] != k || ids[r * cap + k] != -1)
+                throw std::runtime_error("partitioned QSA metadata or tail mismatch");
+        }
+        std::printf("QSA prompt top-k: %d+%d exact\n", pos, n);
+    }
+    check(cudaFree(scratch));
+    check(cudaFree(steps));
+    check(cudaFree(ids));
+    check(cudaFree(scores));
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--horizon-g8-bits") {
         try {
@@ -962,6 +1002,10 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--qsa-prompt-tc") {
         check_prefill_g8(false, false, 0);
         check_prefill_g8(false, false, 1535);
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-topk-prompt") {
+        check_prompt_topk();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-topk-live") {

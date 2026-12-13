@@ -45195,6 +45195,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_SELECT_V2_PROMPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_select.cuh",
+     "line": 386,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:568"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA QSA prompt selection reuses attention scratch and keeps the oldest blocks on ties.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_SELECT_V2_RG",
    "backends": [
     "cuda"
@@ -45202,7 +45232,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_cells_test.cpp",
-     "line": 974,
+     "line": 1018,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -45238,7 +45268,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_cells_test.cpp",
-     "line": 968,
+     "line": 1012,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -45446,7 +45476,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_qsa_verify.cu",
-     "line": 533,
+     "line": 534,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45460,7 +45490,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:568"
+    "docs/QWEN4_POLY.md:569"
    ],
    "status": "research",
    "owner": "poly",
@@ -45490,7 +45520,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:570"
+    "docs/QWEN4_POLY.md:571"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -45506,7 +45536,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_qsa_verify.cu",
-     "line": 946,
+     "line": 947,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45520,7 +45550,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:571"
+    "docs/QWEN4_POLY.md:572"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -45596,7 +45626,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_qsa_verify.cu",
-     "line": 505,
+     "line": 506,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45610,7 +45640,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:569"
+    "docs/QWEN4_POLY.md:570"
    ],
    "status": "research",
    "owner": "poly",

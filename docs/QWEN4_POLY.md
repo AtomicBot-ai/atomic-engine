@@ -565,6 +565,7 @@ a matching first reply does not guarantee a matching continuation.
 | `STRATA_BASINKV_Q8_WARP` | Unpack a 256-element key or value head with one warp in device QSA decode. |
 | `STRATA_QSA_SELECT_V2_RG` | Keep queries in registers while scoring QSA blocks during CUDA graph replay for one to eight rows. The block selector and prompt scorer stay unchanged. |
 | `STRATA_QSA_SELECT_V2_TOPK` | Select up to 512 complete blocks per row during CUDA device QSA replay. Use register selection up to 33,792 allocated blocks and stream larger tables. Ties keep the oldest blocks. |
+| `STRATA_QSA_SELECT_V2_PROMPT` | On SM80 or later, select up to 512 blocks for each selective QSA prompt row in partitions of 4,096. Requires more than 16 rows. The tiled path takes priority. |
 | `STRATA_QSA_V3` | After the dense prefix, use tensor cores on SM80 or later to verify one staged FP16 row at a time. The next proposal can change which keys are quantized. |
 | `STRATA_QSA_V3_VERIFY_Q8` | On SM80 or later, read Q8_0 and sealed INT8 rows directly during CUDA graph replay with device QSA. This takes priority over staged FP16 verification. Use 16-row blocks. Tensor-core rounding can change the reply. |
 | `STRATA_QSA_V3_HOT_Q8` | Use tensor cores on SM80 or later to read Q8_0 codes and scales directly for dense QSA prompts of 32 or more rows. The entire prefix must fit in the hot cache. Takes priority over hot Q8 flash attention. Rounding can change the reply. |

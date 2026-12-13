@@ -8,6 +8,7 @@
 #include "strata/kernels/pdl.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -1004,3 +1005,5 @@ bool q4_qsa_hot_q8_tc(const float* q, const int8_t* keys, const uint16_t* ks, co
 }
 
 }  // namespace strata::poly
+
+#include "qwen4_qsa_select.cuh"

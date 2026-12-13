@@ -2737,7 +2737,9 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                     // Append first: a newly sealed block must use the same INT8 snapshot as full staging.
                     // Each query keeps its own causal list. Only the set of rows to restore is shared.
                     if (tiled) q4_cells_tiled(st_, selection_, pools, pos, n, prefill_ids_, prefill_steps_);
-                    else q4_cells(st_, selection_, pools, nullptr, pos, n, prefill_ids_, prefill_steps_, complete);
+                    else if (!q4_qsa_prompt_topk(selection_, pools, pos, n, prefill_ids_, prefill_steps_,
+                                                score_, size_t(chunk_) * n_head_ * opt_.max_context * sizeof(float), st_))
+                        q4_cells(st_, selection_, pools, nullptr, pos, n, prefill_ids_, prefill_steps_, complete);
                     // Absolute IDs are physical Q8 rows only until the first eviction.
                     // Keep the archive update above, including the last partial block.
                     if (use_g8 && selected_q8 && !reference_order && basin_->config().hot_is_q8() &&

@@ -5,6 +5,10 @@
 
 namespace strata::poly {
 
+// Select complete four-token blocks for selective prefill. The caller owns scratch.
+bool q4_qsa_prompt_topk(const float* scores, int pools, int pos, int rows, int* ids, int* steps,
+                        void* workspace, size_t bytes, void* stream);
+
 // Contiguous prefix [0, pos + rows), 16 query heads, 2 KV heads, HD256.
 // The i-th query sees keys through pos + i, inclusive.
 bool q4_qsa_prompt_tc(const float* q, const uint16_t* keys, const uint16_t* values,
