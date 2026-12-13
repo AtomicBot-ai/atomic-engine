@@ -187,7 +187,7 @@ changes, the engine loads the group again.
 
 Use a single Qwen4 request on CUDA with a positive `--stage-ahead`.
 With `--no-draft --no-graphs`, this applies to reads with two packs
-that stay on the GPU. With `--qwen4-mtp`, it also works for a single
+that stay on the GPU. With single-GPU `--qwen4-mtp`, it also works for a single
 prompt call at or above the threshold, including when decode graphs
 are on. In that case the next layer waits for the upload at its first
 use. Reads with intermediate rows in RAM keep regular staging.

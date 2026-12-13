@@ -3298,10 +3298,11 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
                                    o.expert_gpu >= 0 || !o.layer_split.empty()))
         throw std::runtime_error("--consensus-bias needs positive --cache-bias-from-rank, --batch 2..7, "
                                  "--no-draft --no-graphs and one GPU without expert deferral");
-    const bool stage_mtp = name == "qwen4exp" && o.qwen4_mtp && !o.batch_mtp && !o.qwen4_probe &&
-                           o.qwen4_dflash.empty() && o.draft_model.empty() && !o.qwen4_tree && o.expert_gpu < 0;
+    const bool stage_mtp = name == "qwen4exp" && o.qwen4_mtp && o.draft && o.layer_split.empty() &&
+                           !o.batch_mtp && !o.qwen4_probe && o.qwen4_dflash.empty() && o.draft_model.empty() &&
+                           !o.qwen4_tree && o.expert_gpu < 0;
     if (o.stage_next && (o.batch || (!stage_mtp && (!qwen4_bias || o.graphs))))
-        throw std::runtime_error("--stage-next needs single-sequence CUDA Qwen4 with --qwen4-mtp or --no-draft --no-graphs");
+        throw std::runtime_error("--stage-next needs single-sequence CUDA Qwen4 with single-GPU --qwen4-mtp or --no-draft --no-graphs");
     if (o.tail_renorm && ((!qwen35 && !qwen4_bias) || o.draft || o.batch || o.batch_mtp || !o.draft_model.empty() ||
                           o.expert_gpu >= 0 || !o.layer_split.empty() || o.tail_skip <= 0 ||
                           o.skip_weight != 0.f || o.route_top != 0))
@@ -11842,7 +11843,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // inside moe_shared(), so only move the shared expert for layer replay.
     bool early_shared = false;
 #ifdef STRATA_ARV_CUDA
-    if (card && bell_ && replay && !bell_defer_ && !opt_.batch && opt_.qwen4_mtp &&
+    if (card && bell_ && replay && !bell_defer_ && !opt_.batch && !split_ && draft_ && opt_.qwen4_mtp &&
         opt_.qwen4_dflash.empty() && !opt_.qwen4_tree && opt_.expert_gpu < 0 && !like_alone) {
         static const bool enabled = [] {
             const char* v = std::getenv("STRATA_POLY_QWEN4_EARLY_BELL");
