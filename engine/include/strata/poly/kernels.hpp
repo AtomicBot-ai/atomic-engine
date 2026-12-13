@@ -256,7 +256,7 @@ inline bool geglu_half_rows(const float*, void*, int, int, void*, const ExpertSc
 #endif
 /// Inkling 2's activation (SiTU) for the same rows: out = beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up /
 /// lb), each row's gate and up values times its expert's scales first.  Declared here because the experts' shared
-/// code calls it (Engine::situ_beta_); the kernel is inkling2.cu's, and Metal has none.
+/// code calls it (Engine::situ_beta_); on Metal, out may be null when q8 receives the packed rows.
 void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, float lb, void* stream, void* q8,
                const ExpertScales* scales = nullptr);
 /// swiglu_clamp_rows, its rows written straight into xq as gemm_iq_i8_quantize writes them (n a multiple of 32),

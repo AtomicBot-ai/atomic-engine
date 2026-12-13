@@ -25128,6 +25128,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_SITU_Q8_ONLY",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 9421,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:496"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Omit the unused FP32 output of SiTU before the quantized expert down projection.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_SKIP",
    "backends": [
     "metal"
@@ -25609,7 +25639,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13375,
+     "line": 13389,
      "backend": "metal",
      "fn": "getenv"
     }

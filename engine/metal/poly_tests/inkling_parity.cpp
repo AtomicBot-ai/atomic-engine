@@ -636,7 +636,7 @@ int vector_controllers() {
     return bad;
 }
 
-int situ_gates() {
+int situ_gates(bool q8_only = false) {
     const int n = 1152, rows = 3, experts = 5, rank = 64, ne = 2304;
     const float beta = 4, lb = 25;
     auto gu = values((size_t) rows * 2 * n, 9.f), gs = values(experts, .5f), us = values(experts, .7f);
@@ -662,6 +662,19 @@ int situ_gates() {
     const bool same = Q8.read<uint8_t>(nb) == Q8b.read<uint8_t>(nb);
     std::printf("situ_rows q8: %s\n", same ? "the same bytes" : "DIFFERS from native_quantize_q8_1");
     bad += !same;
+
+    if (q8_only) {
+        Buffer packed(nb);
+        situ_rows(GU.as(), nullptr, n, rows, beta, lb, nullptr, packed.as(), &es);
+        if (packed.read<uint8_t>(nb) != Q8b.read<uint8_t>(nb)) ++bad;
+        try {
+            situ_rows(GU.as(), nullptr, n, rows, beta, lb, nullptr, nullptr, &es);
+            ++bad;
+        } catch (const std::invalid_argument&) {
+        }
+        std::printf("SiTU Q8-only: %s\n", bad ? "failed" : "exact");
+        return bad;
+    }
 
     // three controllers' gain and forget products and gates (ink_control3_gate()), one cur shared as out[0]
     auto cur = values(ne, 1.f), m0 = values(ne, .8f), m1 = values(ne, .9f), m2 = values(ne, 1.1f);
@@ -1085,6 +1098,7 @@ int attention_scoped_gate() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "situ-q8") == 0) return situ_gates(true) != 0;
     if (argc == 2 && std::strcmp(argv[1], "output-head") == 0)
         return (output_head(256) + output_head(2304) + output_head(4096)) != 0;
     if (argc == 2 && std::strcmp(argv[1], "controllers") == 0) return vector_controllers() != 0;
@@ -1100,6 +1114,10 @@ int main(int argc, char** argv) {
         return bad != 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "scoped-gate") == 0) return attention_scoped_gate() != 0;
+    if (argc != 1) {
+        std::fprintf(stderr, "usage: poly_inkling_parity [situ-q8|output-head|controllers|chunk|hot|scoped-gate]\n");
+        return 2;
+    }
     int bad = mixes() + vector_controllers();
     // a token over the whole context, which ink_attend() splits into runs; a window's ring; a prompt batch; a recorded
     // call (positions on the card) over a ring; a short context

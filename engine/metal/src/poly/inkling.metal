@@ -1234,7 +1234,7 @@ kernel void ink_situ(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_positi
     float u = row[a.n + i] * su;
     if (a.lb > 0.0f) u = a.lb * precise::tanh(u / a.lb);
     const float h = a.beta * precise::tanh(gv / a.beta) * sigm(gv) * u;
-    static_cast<device float*>(a.p[1])[ulong(r) * a.n + i] = h;
+    if (a.p[1]) static_cast<device float*>(a.p[1])[ulong(r) * a.n + i] = h;
     if (a.p[5]) q8_put(static_cast<device uchar*>(a.p[5]), r * a.n + i, h);
 }
 kernel void ink_situ_half(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {

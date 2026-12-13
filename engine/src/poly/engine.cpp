@@ -9413,8 +9413,22 @@ void Engine::card_products(const Layer& L, int il, int n, const void* const* tab
         packed = pack_qwen4_experts(opt_, g_, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_, es);
 #endif
     // SiTU's rows come out quantized too (situ_rows()), the bytes native_quantize_q8_1() gives them
-    if (situ_beta_ > 0) situ_rows(g_, h_, n_ff_exp_, rr, situ_beta_, situ_lb_, st_, q8_, &es);
-    else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, rr, st_, &es);
+    if (situ_beta_ > 0) {
+        float* values = h_;
+#if defined(STRATA_GPU_METAL)
+        // PolyStrata 8f5251751854. Only the quantized down product consumes these rows.
+        static const bool q8_only = [] {
+            const char* v = std::getenv("STRATA_METAL_SITU_Q8_ONLY");
+            return v && !std::strcmp(v, "1");
+        }();
+        if (q8_only) {
+            values = nullptr;
+            static const int logged = std::fprintf(stderr, "Metal: SiTU Q8-only expert rows active\n");
+            (void) logged;
+        }
+#endif
+        situ_rows(g_, values, n_ff_exp_, rr, situ_beta_, situ_lb_, st_, q8_, &es);
+    } else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, rr, st_, &es);
     else if (!packed) swiglu_clamp_rows(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_, &es);
     // the down product's scales on the weights; a family that sums the experts later multiplies them there
     moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;

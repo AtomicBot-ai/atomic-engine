@@ -128,6 +128,7 @@ void gemv_set(const float* const* w, const float* const* x, float* const* y, con
 void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, float lb, void* stream, void* q8,
                const ExpertScales* scales) {
     if (rows <= 0) return;
+    if (!out && !q8) throw std::invalid_argument("situ_rows: need out or q8");
     if (q8 && n % 32 != 0) throw std::invalid_argument("situ_rows: quantized rows of a multiple of 32");
     struct SituArgs {
         const void* p[6]{};
@@ -153,7 +154,8 @@ void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, fl
     a.lb = lb;
     const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R,
                                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-    const size_t sizes[6] = {8ULL * size_t(n) * size_t(rows), 4ULL * size_t(n) * size_t(rows), 0ULL, 0ULL,
+    const size_t sizes[6] = {8ULL * size_t(n) * size_t(rows), out ? 4ULL * size_t(n) * size_t(rows) : 0ULL,
+                             0ULL, 0ULL,
                              (scales && scales->ids) ? 4ULL * size_t(rows) : 0ULL,
                              q8 ? kernels::native_q8_1_bytes(n, rows) : 0ULL};
     run("ink_situ", a, stream, {blocks(n, 64), uint32_t(rows), 1}, 64, 0, {a.p, 6, true, nullptr, modes, sizes});
