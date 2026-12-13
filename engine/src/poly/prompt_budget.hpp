@@ -28,9 +28,11 @@ bool refresh_prefill_bias(float* row, size_t count, const Slots& slots, float bo
 
 // PolyStrata #587. A draft can expand a short read to four rows per token.
 // Keep an already bound layout stable for every sub-call of the same read.
-inline int mtp_prompt_capacity(int limit, int needed, int bound) {
+// Atomic Qwen4::project_draft splits the four streams into calls of at
+// most n rows. A single-token fast path uses four, within the 256 floor.
+inline int mtp_prompt_capacity(int limit, int needed, int bound, bool split_projection = false) {
     if (needed <= 0 || needed >= limit) return limit;
-    const auto rounded = ((int64_t(needed) * 4 + 255) / 256) * 256;
+    const auto rounded = ((int64_t(needed) * (split_projection ? 1 : 4) + 255) / 256) * 256;
     return int(std::min<int64_t>(limit, std::max<int64_t>(bound, rounded)));
 }
 

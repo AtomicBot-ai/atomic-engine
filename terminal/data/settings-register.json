@@ -38044,7 +38044,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1649"
+    "docs/QWEN4_POLY.md:1655",
+    "docs/QWEN4_POLY.md:1657"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -38060,7 +38061,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6480,
+     "line": 6502,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -38074,12 +38075,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1446",
-    "docs/QWEN4_POLY.md:1454"
+    "docs/QWEN4_POLY.md:1451",
+    "docs/QWEN4_POLY.md:1459",
+    "docs/QWEN4_POLY.md:1466"
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Use 1 for smaller Qwen4 MTP prompt remaps or 2 to also defer initial mapping and refill only reclaimed pages. Requires a movable expert cache and QSA.",
+   "note": "Qwen4 MTP with a movable expert cache and QSA. 1 shrinks prompt remaps. 2 also defers mapping and refills only reclaimed pages. 3 uses split projection sizing for shorter inputs.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -1218,7 +1218,7 @@ protected:
     void bind_prompt_layout(const PromptLayout& layout, uint8_t* base);
     int prompt_q_max_ = 0, prompt_cap_rows_ = 0;
     bool prompt_mixed_tiles_ = false, size_prompt_ = false;
-    bool lazy_prompt_ = false;
+    bool lazy_prompt_ = false, split_prompt_projection_ = false;
     size_t prompt_cut_ = 0;  ///< expert pages reclaimed for the current prompt, including VMM rounding
     void settle_prompt_placement();
     void take_prompt(int needed);

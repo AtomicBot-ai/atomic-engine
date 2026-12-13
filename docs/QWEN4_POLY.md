@@ -1463,8 +1463,14 @@ The worker keeps checking for memory pressure during the read. It waits
 until the read ends to refill the cache and limits that refill to the pages
 the prompt took from it, subject to the current VRAM budget.
 
-Both modes require CUDA virtual memory, a movable GPU expert cache and a prompt
-batch above 256. Leave the VRAM pool, locked experts, tree drafting and
+With `STRATA_POLY_QWEN4_PROMPT_VMM=3` the worker also maps pages on demand.
+It sizes the buffers for one row per input token because Atomic projects
+the four streams in separate calls. The same 256-row rounding, batch limit
+and minimum capacity during a read apply. This can leave more experts on
+the GPU for short prompts. A full batch takes the same space as in mode 2.
+
+All three modes require CUDA virtual memory, a movable GPU expert cache and
+a prompt batch above 256. Leave the VRAM pool, locked experts, tree drafting and
 multi-sequence mode off. The worker checks device and desktop headroom
 before returning pages to the expert cache. Changes in expert placement
 can change the generated tokens. Set `STRATA_POLY_QWEN4_TRACE=1` and look

@@ -4338,7 +4338,8 @@ void Engine::settle_prompt_placement() {
 // the start, so the first prompt takes it here.
 void Engine::take_prompt(int needed) {
     if (loan_) publish_return(true);
-    const int cap = size_prompt_ ? mtp_prompt_capacity(rows_, needed, prompt_lent_ ? 0 : prompt_cap_rows_) : rows_;
+    const int cap = size_prompt_ ? mtp_prompt_capacity(rows_, needed, prompt_lent_ ? 0 : prompt_cap_rows_,
+                                                        split_prompt_projection_) : rows_;
     const bool rebind = size_prompt_ && cap != prompt_cap_rows_;
     if (!prompt_lent_ && !work_lent_ && !rebind) {
         if (two_scratch_ && !prompt_scratch_) use_scratch(true);
@@ -6499,12 +6500,14 @@ void Engine::alloc() {
         const size_t total = layout.total;
 #ifdef STRATA_ARV_CUDA
         const char* sized = std::getenv("STRATA_POLY_QWEN4_PROMPT_VMM");
-        const bool lazy = sized && !std::strcmp(sized, "2");
+        const bool split_projection = sized && !std::strcmp(sized, "3");
+        const bool lazy = split_projection || (sized && !std::strcmp(sized, "2"));
         size_prompt_ = sized && (lazy || !std::strcmp(sized, "1")) && two_scratch_ && rows_ > 256 &&
                        opt_.qwen4_mtp && draft_ && opt_.basinkv && opt_.basin_index == "qsa" &&
                        !opt_.batch && !pool_on_ && !freeze_experts_ && opt_.gpu_experts &&
                        !opt_.lock_experts && opt_.qwen4_dflash.empty() && !opt_.qwen4_tree;
         lazy_prompt_ = size_prompt_ && lazy;
+        split_prompt_projection_ = lazy_prompt_ && split_projection;
         const char* async_return = std::getenv("STRATA_POLY_ASYNC_RETURN");
         async_return_ = size_prompt_ && async_return && !std::strcmp(async_return, "1");
 #endif
