@@ -14,6 +14,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::poly {
 namespace {
@@ -216,9 +217,38 @@ struct VCombine {
     float m[RP][8];
     float l[RP][8];
 };
-template <int RP, int NW, int STG>
+// PolyStrata 71ceb110f973 Q8 verification adapted to Atomic's two layouts.
+// Resolve the live bounds inside the kernel: graph replay can follow a rewind.
+struct DirectArgs : DecV3Args { QsaQ8View view; };
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint4 load_q8(const QsaQ8View& v, int r, int h, int lane, bool key) {
+    const int end = int(*v.live) + v.offset + 1;
+    if (r < 0 || r >= end) return make_uint4(0, 0, 0, 0);
+    const int flushed = end / 16 * 16;
+    const int8_t* src;
+    float scale;
+    if (r < flushed) {
+        const auto& plane = v.sealed && r < *v.sealed ? v.mirror : v.archive;
+        const size_t row = size_t(h) * plane.pitch + r;
+        src = (key ? plane.k : plane.v) + row * HD;
+        scale = (key ? plane.ks : plane.vs)[row];
+    } else {
+        const int physical = min(end / 16, v.slots - 1) * 16 + (r - flushed);
+        const size_t row = size_t(physical) * 2 + h;
+        src = (key ? v.k : v.v) + row * HD;
+        scale = __half2float(__ushort_as_half((key ? v.ks : v.vs)[row * 8 + lane / 4]));
+    }
+    const int2 codes = reinterpret_cast<const int2*>(src)[lane];
+    const auto* x = reinterpret_cast<const int8_t*>(&codes);
+    return make_uint4(pack_h2(x[0] * scale, x[1] * scale), pack_h2(x[2] * scale, x[3] * scale),
+                      pack_h2(x[4] * scale, x[5] * scale), pack_h2(x[6] * scale, x[7] * scale));
+}
+#endif
+
+template <int RP, int NW, int STG, class Args = DecV3Args>
 __global__ void __launch_bounds__(32 * NW)
-verify_attn_kernel(DecV3Args a) {
+verify_attn_kernel(Args a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(NW >= 2 * RP && sizeof(VCombine<RP>) <= sizeof(VSmem<STG>) && STG <= 4,
                   "verify_attn: shape");
@@ -273,7 +303,9 @@ verify_attn_kernel(DecV3Args a) {
         for (int j = t; j < VT * (HD / 8); j += NT) {
             const int c = j / (HD / 8), o = j % (HD / 8);
             const long long r = rr[c];
-            if (r >= 0) {
+            if constexpr (std::is_same_v<Args, DirectArgs>) {
+                reinterpret_cast<uint4*>(dst[c])[o] = load_q8(a.view, int(r), kvh, o, key);
+            } else if (r >= 0) {
                 const size_t off = ((size_t) r * n_kv + kvh) * HD + o * 8;
                 cp_async16(&dst[c][o * 8], src + off);
             } else {
@@ -468,6 +500,32 @@ bool opt_in_smem_once(int dev, std::atomic<bool> (&done)[64], Fn kernel, size_t 
 
 }  // namespace
 
+bool q4_qsa_verify_q8_ready(const float* q, const float* scratch, size_t scratch_floats) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_QSA_V3_VERIFY_Q8");
+        return v && !std::strcmp(v, "1");
+    }();
+    constexpr int spans = (2052 + VSPAN - 1) / VSPAN;
+    int dev = 0;
+    if (!enabled || !q || !scratch || !a16(q) || scratch_floats < spans * 16 * (HD + 2) ||
+        !device_is_sm80(dev)) return false;
+    static std::atomic<bool> done[64];
+    return opt_in_smem_once(dev, done, verify_attn_kernel<1, 8, 2, DirectArgs>, sizeof(VSmem<2>));
+}
+
+void q4_qsa_verify_q8_tc(const float* q, const QsaQ8View& view, const int* ids,
+                         const int* steps, float* out, float* scratch, void* stream) {
+    constexpr int cap = 2052, spans = (cap + VSPAN - 1) / VSPAN;
+    DecV3Args base{q, nullptr, nullptr, ids, steps + 3, cap, 16, 2, 8, spans,
+                   spans * 16 * (HD + 2), 1.f / 16, scratch, out};
+    DirectArgs args{base, view};
+    launch_pdl(verify_attn_kernel<1, 8, 2, DirectArgs>, dim3(spans, 2), dim3(256), sizeof(VSmem<2>), cs(stream), args);
+    launch_pdl(qsa_merge_v2_kernel, dim3(16), dim3(DEC_THREADS), 2 * spans * sizeof(float), cs(stream), base, VSPAN);
+    checked_launch("QSA v3 direct Q8 verify");
+    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 direct Q8 verify active\n");
+    (void) logged;
+}
+
 bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* values,
                       const int* ids, const int* steps, float* out, float* scratch,
                       size_t scratch_floats, void* stream) {
@@ -484,9 +542,9 @@ bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* valu
         return false;
     static std::atomic<bool> done[64];
     constexpr size_t bytes = sizeof(VSmem<stages>);
-    if (!opt_in_smem_once(dev, done, verify_attn_kernel<1, warps, stages>, bytes)) return false;
+    if (!opt_in_smem_once(dev, done, verify_attn_kernel<1, warps, stages, DecV3Args>, bytes)) return false;
     DecV3Args a{q, keys, values, ids, steps + 3, cap, heads, kv_heads, 8, spans, stride, 1.f / 16, scratch, out};
-    launch_pdl(verify_attn_kernel<1, warps, stages>, dim3(spans, kv_heads), dim3(32 * warps), bytes, cs(stream), a);
+    launch_pdl(verify_attn_kernel<1, warps, stages, DecV3Args>, dim3(spans, kv_heads), dim3(32 * warps), bytes, cs(stream), a);
     launch_pdl(qsa_merge_v2_kernel, dim3(heads), dim3(DEC_THREADS), 2 * spans * sizeof(float), cs(stream), a, VSPAN);
     checked_launch("QSA v3 verify");
     static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 verify FP16 active\n");

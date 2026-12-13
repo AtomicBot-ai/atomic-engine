@@ -2858,11 +2858,20 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                 }
                 // A verification pair may complete a block. Finish attention for
                 // row zero before row one can seal or replace its FP16 tail.
+                const bool direct = position && basin_->config().hot_is_q8() && head_dim_ == 256 &&
+                    n_head_ == 16 && n_kv_ == 2 && basin_->config().block_size == 16 &&
+                    q4_qsa_verify_q8_ready(q_, score_, size_t(chunk_) * n_head_ * opt_.max_context);
                 for (int i = 0; i < m; ++i) {
                     const int r = at + i, width = n_kv_ * head_dim_;
+                    QsaQ8View view;
                     basin_->qsa_row(basin_layers_[il], k_ + r * width, v_ + r * width,
                                     (position ? 0 : pos) + r, position, cells_ + i * 2052,
-                                    basin_stage_k_, basin_stage_v_, st_);
+                                    basin_stage_k_, basin_stage_v_, st_, direct ? &view : nullptr);
+                    if (direct) {
+                        q4_qsa_verify_q8_tc(q_ + r * 4096, view, cells_ + i * 2052, steps_ + i * 4,
+                                           att_ + r * 4096, score_, st_);
+                        continue;
+                    }
                     // A DFlash verification of three or more rows stays in one KV block.
                     // Only its last row can seal a 16-row block and change the
                     // earlier keys from FP16 to INT8. Finish the prefix first.

@@ -5,6 +5,7 @@
 // Attribution: clean-room strata-poly implementation inspired by BasinKV (Zellige AI, Apache-2.0)
 // and OasisKV (Xiao, Cho, et al., arXiv:2608.08097, 2026).
 #include "basinkv.hpp"
+#include "qwen4_qsa_verify.hpp"
 #include "strata/core/conversation_file.hpp"
 
 #include <cuda_fp16.h>
@@ -5299,7 +5300,7 @@ void BasinKvPool::qsa_open_row(int layer, const float* k, const float* v, int po
 }
 
 void BasinKvPool::qsa_row(int layer, const float* k, const float* v, int pos, const long long* live,
-                          const int* rows, uint16_t* keys, uint16_t* values, void* stream) {
+                          const int* rows, uint16_t* keys, uint16_t* values, void* stream, QsaQ8View* direct) {
     const auto& c = impl_->cfg;
     if (!impl_->use_uva || c.host_quant != BasinHostQuant::kInt8 || (live && !rows))
         throw std::logic_error("QSA device decode requires UVA INT8 and live sparse IDs during replay");
@@ -5307,6 +5308,8 @@ void BasinKvPool::qsa_row(int layer, const float* k, const float* v, int pos, co
     a.archive_prefix_valid = false;
     auto ms = to_stream(stream);
     const int H = c.n_head_kv, M = c.max_blocks(), B = c.block_size, W = c.resident_blocks(), D = c.head_dim;
+    if (direct && (!c.hot_is_q8() || H != 2 || D != 256 || B != 16 || !live || !rows))
+        throw std::logic_error("incompatible QSA direct verification view");
     if (c.hot_is_q8()) {
         // A captured graph reads its position at launch. Never reuse the
         // FP16 group cache here: the active slab contains codes and scales.
@@ -5315,6 +5318,15 @@ void BasinKvPool::qsa_row(int layer, const float* k, const float* v, int pos, co
             k, v, a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale, 0, pos, 1, H * D, live, B, W);
         qsa_seal_q8<<<H, 256, 0, ms>>>(a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale,
             a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv, 0, 0, B, H, M, B, D, pos, live, W);
+        if (direct) {
+            bck(cudaGetLastError(), "BasinKV direct Q8_0 QSA row");
+            const auto mirror = impl_->mirror(layer);
+            *direct = {{a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv, M * B},
+                       {mirror.k, mirror.v, mirror.sk, mirror.sv, mirror.capacity}, mirror.sealed,
+                       a.hot_k_q8, a.hot_v_q8, reinterpret_cast<const uint16_t*>(a.hot_k_scale),
+                       reinterpret_cast<const uint16_t*>(a.hot_v_scale), live, pos, W};
+            return;
+        }
         if (rows || pos >= W * B) {
             static const bool warp_q8 = [] {
                 const char* v = std::getenv("STRATA_BASINKV_Q8_WARP");

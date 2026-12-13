@@ -496,7 +496,7 @@ void BasinKvPool::qsa_session_rows(int, int, int, int, int, uint8_t*, const uint
     throw std::runtime_error("BasinKV unavailable");
 }
 void BasinKvPool::qsa_row(int, const float*, const float*, int, const long long*, const int*,
-                         uint16_t*, uint16_t*, void*) {
+                         uint16_t*, uint16_t*, void*, QsaQ8View*) {
     throw std::runtime_error("BasinKV is not supported on this backend");
 }
 size_t BasinKvPool::enable_prefill_prefix(int32_t, bool) {

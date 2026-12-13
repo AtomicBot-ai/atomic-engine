@@ -45427,6 +45427,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_V3_VERIFY_Q8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_verify.cu",
+     "line": 505,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:567"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA SM80+ direct Q8_0 and INT8 reads for Qwen4 device QSA graph replay. Tensor-core rounding can change continuations.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_WARP",
    "backends": [
     "cuda-hip",

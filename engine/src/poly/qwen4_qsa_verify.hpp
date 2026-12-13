@@ -25,6 +25,27 @@ bool q4_qsa_selected_q8_tc(const float* q, const int8_t* keys, const uint16_t* k
 bool q4_qsa_selected_tc(const float* q, const uint16_t* keys, const uint16_t* values,
                         const int* ids, const int* steps, int rows, float* out, void* stream);
 
+// Atomic stores sealed blocks head-major as INT8, and the open tail
+// row-major as Q8_0. The optional prefix mirror is valid only up to *sealed.
+// These are borrowed device addresses. Consume before appending the next row.
+struct QsaQ8Archive {
+    const int8_t *k, *v;
+    const float *ks, *vs;
+    int pitch;
+};
+struct QsaQ8View {
+    QsaQ8Archive archive, mirror;
+    const int* sealed;
+    const int8_t *k, *v;
+    const uint16_t *ks, *vs;
+    const long long* live;
+    int offset, slots;
+};
+
+bool q4_qsa_verify_q8_ready(const float* q, const float* scratch, size_t scratch_floats);
+void q4_qsa_verify_q8_tc(const float* q, const QsaQ8View& view, const int* ids,
+                         const int* steps, float* out, float* scratch, void* stream);
+
 // One Qwen4 row, 16 query heads, 2 KV heads, HD256. steps[3] holds
 // the live selection count on device. Scratch is measured in floats.
 bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* values,

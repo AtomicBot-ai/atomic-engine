@@ -249,6 +249,81 @@ static void check_hot_q8(int pos, int n, bool selected = false) {
     check(cudaFree(ks)); check(cudaFree(vs));
 }
 
+// Compare direct Q8 verification with the same tensor-core reduction on
+// individually expanded rows. Distinct layouts, signed codes and scales
+// expose accidental reads from an unsealed mirror or an evicted hot row.
+static void check_direct_q8() {
+    using namespace strata::poly;
+    constexpr int pitch = 2080, hot = 32, mirror = 32, count = 2052, hd = 256;
+    constexpr size_t floats = 17 * 16 * 258;
+    auto alloc = [](auto** ptr, size_t n) { check(cudaMallocManaged(ptr, n * sizeof(**ptr))); };
+    int8_t *codes;
+    uint16_t *sc, *kv;
+    float *scales, *q, *out, *tmp;
+    int *ids, *meta;
+    long long* live;
+    alloc(&codes, 2 * (pitch + mirror + hot) * 512);
+    alloc(&sc, 2 * hot * 16);
+    alloc(&kv, 2 * pitch * 512);
+    alloc(&scales, 4 * (pitch + mirror));
+    alloc(&q, 4096);
+    alloc(&out, 8192);
+    alloc(&tmp, floats);
+    alloc(&ids, count);
+    alloc(&meta, 5);
+    alloc(&live, 1);
+    auto half_bits = [](float x) {
+        const __half h = __float2half(x);
+        uint16_t bits;
+        std::memcpy(&bits, &h, sizeof(bits));
+        return bits;
+    };
+    for (int i = 0; i < 2 * (pitch + mirror + hot) * 512; ++i) codes[i] = int((i * 13 + i / 31) % 253) - 126;
+    for (int i = 0; i < 4 * (pitch + mirror); ++i) scales[i] = float(i % 7 + 1) / 512;
+    for (int i = 0; i < 2 * hot * 16; ++i) sc[i] = half_bits(float(i % 5 + 1) / 256);
+    for (int i = 0; i < 4096; ++i) q[i] = float(i % 17 - 8) / 8;
+    auto* cached = codes + 2 * pitch * 512;
+    auto* open = cached + 2 * mirror * 512;
+    auto* ms = scales + 4 * pitch;
+    QsaQ8View view{{codes, codes + pitch * 512, scales, scales + pitch * 2, pitch},
+                   {cached, cached + mirror * 512, ms, ms + mirror * 2, mirror}, meta + 4,
+                   open, open + hot * 512, sc, sc + hot * 16, live, 1, 2};
+    if (q4_qsa_verify_q8_ready(q, tmp, floats - 1) || !q4_qsa_verify_q8_ready(q, tmp, floats))
+        throw std::runtime_error("direct QSA Q8 dispatch");
+    for (int end : {15, 16, 33, 129, 2051, 31}) {
+        *live = end - 2;
+        meta[3] = end;
+        meta[4] = end == 31 ? 0 : 16;
+        for (int r = 0; r < end; ++r) {
+            ids[r] = end - 1 - r;
+            for (int plane = 0; plane < 2; ++plane)
+                for (int h = 0; h < 2; ++h)
+                    for (int d = 0; d < hd; ++d) {
+                        float x;
+                        if (r / 16 == end / 16) {
+                            const int i = (plane * hot + std::min(r, 16 + r % 16)) * 512 + h * hd + d;
+                            x = open[i] * float((i / 32) % 5 + 1) / 256;
+                        } else {
+                            const bool use_mirror = r < meta[4];
+                            const int j = (plane * 2 + h) * (use_mirror ? mirror : pitch) + r;
+                            x = (use_mirror ? cached : codes)[j * hd + d] * (use_mirror ? ms : scales)[j];
+                        }
+                        kv[(plane * pitch + r) * 512 + h * hd + d] = half_bits(x);
+                    }
+        }
+        check(cudaMemset(out, 0xff, 8192 * sizeof(float)));
+        if (!q4_qsa_verify_tc(q, kv, kv + pitch * 512, ids, meta, out, tmp, floats, nullptr))
+            throw std::runtime_error("QSA FP16 control unavailable");
+        q4_qsa_verify_q8_tc(q, view, ids, meta, out + 4096, tmp, nullptr);
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < 4096; ++i)
+            if (!std::isfinite(out[i]) || out[i] != out[4096 + i])
+                throw std::runtime_error("direct Q8 differs at length " + std::to_string(end));
+        std::printf("direct Q8: %d rows exact\n", end);
+    }
+    for (void* p : std::vector<void*>{codes, sc, kv, scales, q, out, tmp, ids, meta, live}) check(cudaFree(p));
+}
+
 // Compare every head against scalar FP64 attention or the general batch kernel. Odd KV rows are NaNs,
 // unused IDs point to them, and each query has a different causal list.
 static void check_prefill_g8(bool bits = false, bool verify_tc = false, int prompt_pos = -1,
@@ -800,6 +875,10 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--qsa-prompt-tc") {
         check_prefill_g8(false, false, 0);
         check_prefill_g8(false, false, 1535);
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-verify-q8") {
+        check_direct_q8();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-verify-tc") {

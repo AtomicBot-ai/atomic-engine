@@ -41,6 +41,8 @@
 
 namespace strata::poly {
 
+struct QsaQ8View;
+
 #ifdef STRATA_GPU_METAL
 /// Thrown when the paged shared cold-block pool (BasinKvBlockStore) cannot supply a block, even after
 /// evicting least-recently-used CoW prefix snapshots. Callers treat it like a full KV cache.
@@ -430,8 +432,10 @@ public:
     void qsa_tree(int layer, const long long* at, const int* rows, const int* steps, const int* owner,
                   int n, uint16_t* keys, uint16_t* values, void* stream);
     void qsa_open_row(int layer, const float* k, const float* v, int pos, void* stream);
+    // Supplying direct skips FP16 materialization. The consumer must read
+    // this row on the same stream before the next speculative append.
     void qsa_row(int layer, const float* k, const float* v, int pos, const long long* live,
-                 const int* rows, uint16_t* keys, uint16_t* values, void* stream);
+                 const int* rows, uint16_t* keys, uint16_t* values, void* stream, QsaQ8View* direct = nullptr);
 
     /// Optional GPU mirror of sealed INT8 blocks shared by prompt chunks and QSA decode.
     /// Configure before graph capture. Returns bytes including the per-layer replay bounds.
