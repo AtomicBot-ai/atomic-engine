@@ -22,9 +22,8 @@
 
 namespace strata::poly {
 
-template<class E>
+template<class E, class Cache = Conversations<E>>
 class SharedPrefixStore {
-    using Cache = Conversations<E>;
     using Snapshot = typename Cache::PrefixSnapshot;
     using Path = std::filesystem::path;
     // One complete block per file. Keep this format separate from SAVE and

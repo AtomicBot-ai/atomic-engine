@@ -186,8 +186,17 @@ Look for `captured` and `mounted` with `CoW` in the worker log. A later
 request can reuse a matching prefix in either slot. When the pool needs
 those blocks, the worker can discard a prefix and read the text again.
 A successful single-conversation `RESTORE` replaces the pool and clears
-its prefixes. A rejected file leaves them available. This mode does
-not support `--shared-prefix-dir` or manual pins.
+its prefixes. A rejected file leaves them available. Manual pins are unavailable.
+
+For a single conversation worker, add `--shared-prefix-dir PATH` to save
+captured text prefixes across restarts. Choose a trusted private directory.
+The files contain token IDs and model state. The worker takes a copy at
+the prefix boundary if the prefix budget and free RAM allow it, then writes
+the copy in the background under `atomic-paged-v1`. Existing plain cache
+files stay separate. Reading a file requires the exact prefix and matching
+model and cache settings. A damaged file causes the worker to read the
+prompt again. A valid file replaces the pool, so it also drops other
+in-memory prefixes. With `--batch`, use in-memory prefixes only.
 
 ### Server memory guard
 

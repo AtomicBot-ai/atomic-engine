@@ -527,6 +527,8 @@ struct Session {
 #if defined(STRATA_GPU_METAL)
     strata::poly::WideCap wide;
     strata::poly::PagedPrefixes paged_prefixes;
+    using PagedStore = strata::poly::SharedPrefixStore<Engine, strata::poly::PagedPrefixDisk>;
+    std::unique_ptr<PagedStore> paged_store;
 #endif
     int piece_calls = kPiece;             // generate()'s pieces when it is given `between`
     bool trace_events = false;
@@ -645,7 +647,14 @@ struct Session {
 #ifdef STRATA_GPU_METAL
         const bool capture_paged = capture && engine.packed_sessions_enabled();
         if (capture_paged) capture = false;
+        bool from_disk = false;
         if (!stop.load()) paged_prefixes.mount(engine, kept, ids);
+        if (capture_paged && paged_store && !stop.load() && kept.max_reach(ids) < prefix_at) {
+            const auto o = with_floor(flags, ram_policy);
+            strata::poly::PagedPrefixDisk disk{engine, kept, paged_prefixes, o};
+            paged_store->load(disk, ids, prefix_at);
+            from_disk = kept.max_reach(ids) >= prefix_at;
+        }
 #endif
         if (capture && prefix_store && !stop.load()) prefix_store->load(kept, ids, prefix_at);
         r.resume = kept.resume(ids);
@@ -693,8 +702,13 @@ struct Session {
 #ifdef STRATA_GPU_METAL
             if (capture_paged) {
                 if (i < prefix_at) most = std::min(most, prefix_at - i);
-                if (i == prefix_at)
-                    paged_prefixes.capture(engine, with_floor(flags, ram_policy), ids, size_t(i));
+                if (i == prefix_at) {
+                    const auto o = with_floor(flags, ram_policy);
+                    if (paged_prefixes.capture(engine, o, ids, size_t(i)) && paged_store && !from_disk) {
+                        strata::poly::PagedPrefixDisk disk{engine, kept, paged_prefixes, o};
+                        paged_store->save(disk, i);
+                    }
+                }
             }
 #endif
             // How far the text from i runs: to the next picture's first row, or to the last token, which goes in
@@ -1825,7 +1839,7 @@ int serve(Session& ss) {
     };
     const std::string prefix_info = ss.flags.o.auto_prefix_mib > 0
         ? " shared_prefix_mib=" + std::to_string(ss.flags.o.auto_prefix_mib) + " prefix_at=1" +
-          (ss.prefix_store ? " shared_prefix_persist=1" : "") : "";
+          (!ss.flags.shared_prefix_dir.empty() ? " shared_prefix_persist=1" : "") : "";
     const std::string host_info = engine.host_budget() ? " " + engine.host_status("ready", "loaded") : "";
     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_elastic=1 "
@@ -2998,7 +3012,7 @@ void usage() {
 #ifdef STRATA_GPU_METAL
                  "  --basinkv-pool-mib N    paged cold storage for qwen35moe or Inkling 2 (MiB, auto, or off)\n"
                  "  --basinkv-paged         same as --basinkv-pool-mib auto, enables optional --batch with no session files\n"
-                 "                         --shared-prefix-mib enables in-memory CoW prefixes without --shared-prefix-dir\n"
+                 "                         --shared-prefix-mib keeps CoW prefixes. Add --shared-prefix-dir only without --batch.\n"
                  "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe only) for resident rows\n"
                  "  --basinkv-index quest|sphere  qwen35moe or Inkling 2 (--tokens or --serve)\n"
                  "                         --no-graphs --no-draft --kv fp16.\n"
@@ -3602,10 +3616,16 @@ int main(int argc, char** argv) {
     }
     bool prefix_ok = !o.basin_packed_sessions && cache.o.checkpoints > 0;
 #ifdef STRATA_GPU_METAL
-    if (o.basin_packed_sessions) prefix_ok = o.basin_pool_mib && cache.shared_prefix_dir.empty();
+    if (o.basin_packed_sessions) {
+        prefix_ok = o.basin_pool_mib != 0;
+        if (o.batch > 0 && !cache.shared_prefix_dir.empty()) {
+            std::fprintf(stderr, "strata-poly: paged BasinKV disk prefixes cannot replace a pool shared by --batch\n");
+            return 2;
+        }
+    }
 #endif
     if (cache.o.auto_prefix_mib > 0 && (!prefix_ok || !want_serve)) {
-        std::fprintf(stderr, "strata-poly: --shared-prefix-mib needs --serve and prompt checkpoints or paged Metal BasinKV without --shared-prefix-dir\n");
+        std::fprintf(stderr, "strata-poly: --shared-prefix-mib needs --serve and prompt checkpoints or paged Metal BasinKV\n");
         return 2;
     }
     if (o.basin_packed_sessions && (!pinned.empty() || !pin_dir.empty())) {
@@ -3820,9 +3840,22 @@ int main(int argc, char** argv) {
             key.i64("basin_cap", o.basin_cap);
             key.str("basin_index", o.basin_index);
             key.str("attn_requant", o.attn_requant);
-            ss.prefix_store = std::make_unique<strata::poly::SharedPrefixStore<Engine>>(
-                session_path(cache.shared_prefix_dir) / "atomic-prefix-v1", key.digest(),
-                kSessionFreeMib << 20, cache.o.auto_prefix_slots);
+#ifdef STRATA_GPU_METAL
+            if (engine.packed_sessions_enabled()) {
+                key.str("packed", "basinkv-paged-v1");
+                key.str("basin_hot", o.basin_hot_quant);
+                key.str("basin_quant", o.basin_quant);
+                key.i64("basin_resident", o.basin_resident);
+                ss.paged_store = std::make_unique<Session::PagedStore>(
+                    session_path(cache.shared_prefix_dir) / "atomic-paged-v1", key.digest(),
+                    kSessionFreeMib << 20, cache.o.auto_prefix_slots);
+            } else
+#endif
+            {
+                ss.prefix_store = std::make_unique<strata::poly::SharedPrefixStore<Engine>>(
+                    session_path(cache.shared_prefix_dir) / "atomic-prefix-v1", key.digest(),
+                    kSessionFreeMib << 20, cache.o.auto_prefix_slots);
+            }
         }
         int rc = 0;
         if (want_serve) {
