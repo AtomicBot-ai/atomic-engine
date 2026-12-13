@@ -36304,7 +36304,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6325,
+     "line": 6356,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -36972,6 +36972,36 @@
    "status": "rollback",
    "owner": "",
    "note": "0: NVFP4 rows of 128 values (Inkling 2's downs) go to a dequantized copy and cuBLAS again instead of the grouped prompt tiles",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PCIE_SWAPS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5680,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1455"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use measured PCIe H2D bandwidth for automatic swap limits on a single CUDA card with a partial expert cache.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37685,7 +37715,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6230,
+     "line": 6349,
      "backend": "cuda",
      "fn": "getenv"
     }

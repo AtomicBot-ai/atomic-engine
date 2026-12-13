@@ -5130,6 +5130,26 @@ void Engine::follow(int written, int prompt_layer) {
     }
 }
 
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+// PolyStrata 69f80359c2ce. Use the idle, already budgeted staging buffers
+// after the load stream has finished and before any expert is staged.
+static constexpr size_t kSwapProbeBytes = size_t(16) << 20;
+static int pcie_swaps(int base, void* stage, void* host, cudaStream_t stream) {
+    std::memset(host, 0, kSwapProbeBytes);
+    double peak = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        const auto start = Clock::now();
+        ck(cudaMemcpyAsync(stage, host, kSwapProbeBytes, cudaMemcpyHostToDevice, stream), "PCIe swap probe");
+        ck(cudaStreamSynchronize(stream), "PCIe swap probe");
+        const double sec = std::chrono::duration<double>(Clock::now() - start).count();
+        if (i && sec > 0) peak = std::max(peak, kSwapProbeBytes / (sec * 1e9));
+    }
+    const int slots = peak > 0 && peak < 50 ? std::max(8, int(std::lround(base * peak / 50))) : base;
+    std::fprintf(stderr, "strata-poly: PCIe H2D probe %.3f GB/s -> expert swaps %d (base %d)\n", peak, slots, base);
+    return slots;
+}
+#endif
+
 void Engine::load(const Options& o) {
 #if defined(STRATA_GPU_METAL)
     partial_window_on_ = false;
@@ -5654,7 +5674,16 @@ void Engine::load(const Options& o) {
     // and 5,120 MiB 87 and 98, UD-Q4_K_M there 31 and 38, Gemma 4 UD-Q6_K_XL with 5,120 MiB under 11 GiB at 6.9 GB
     // 100 and 137, at 2.9 GB 42 and 78.  In unified memory a swap is a copy within RAM: on the M5 Ultra held to 6-7
     // GiB, 64 of them wrote 3-5% faster.
-    if (opt_.expert_swaps < 0) opt_.expert_swaps = default_swaps();
+    if (opt_.expert_swaps < 0) {
+        opt_.expert_swaps = default_swaps();
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        const char* probe = std::getenv("STRATA_POLY_PCIE_SWAPS");
+        if (probe && !std::strcmp(probe, "1") && !split_ && !card_far_ && opt_.expert_gpu < 0 &&
+            cached_ && !all_cached() && !freeze_experts_ && stage_ && h_stage_[0] &&
+            stage_narrow_ >= kSwapProbeBytes && chunk_bytes_ >= kSwapProbeBytes)
+            opt_.expert_swaps = pcie_swaps(opt_.expert_swaps, stage_, h_stage_[0], cs(st_));
+#endif
+    }
     bounded_pinned_ = opt_.lock_experts && opt_.ram_experts_mib >= 0;
 #ifdef __linux__
     // Bind before the I/O pool and expert workers inherit the calling thread's affinity.

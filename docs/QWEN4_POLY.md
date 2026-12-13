@@ -1449,3 +1449,14 @@ A new read or a cache resize waits for any bulk transfer to finish.
 With `STRATA_POLY_QWEN4_TRACE=1`,
 look for `Qwen4 async return published` to see how many slots became usable.
 The option can change generated tokens through expert placement.
+
+### Choosing an expert upload limit on CUDA
+
+Set `STRATA_POLY_PCIE_SWAPS=1` and leave `--expert-swaps` at automatic
+(`-1`). On a single GPU with a partial, movable expert cache, the engine
+uses the existing staging buffers to time three 16 MiB uploads after one
+warmup. Below 50 GB/s it scales the usual limit by the peak rate divided
+by 50, rounded to the nearest integer with a minimum of eight. Look for
+`PCIe H2D probe` in the startup log. If either buffer is too small or
+unavailable, the usual limit stays in effect. An explicit limit, including
+zero, skips the probe. A different limit can change the generated tokens.
