@@ -740,38 +740,54 @@ void Qwen4::shift_rows(ptrdiff_t by) {
     inject_ += 4 * by;
 }
 
-bool Qwen4::share_prompt_scratch() const {
+static int prompt_share_mode() {
 #ifdef STRATA_ARV_CUDA
-    static const bool enabled = [] {
+    static const int mode = [] {
         const char* v = std::getenv("STRATA_POLY_QWEN4_PROMPT_SHARE");
-        return v && !std::strcmp(v, "1");
+        if (v && !std::strcmp(v, "2")) return 2;
+        return v && !std::strcmp(v, "1") ? 1 : 0;
     }();
-    return enabled && buf_rows_ >= kStageRows && opt_.qwen4_mtp && draft_ && opt_.basinkv &&
+    return mode;
+#else
+    return 0;
+#endif
+}
+
+bool Qwen4::share_prompt_scratch() const {
+    return prompt_share_mode() && buf_rows_ >= kStageRows && opt_.qwen4_mtp && draft_ && opt_.basinkv &&
            opt_.basin_index == "qsa" && !opt_.batch && !opt_.qwen4_tree && !opt_.qwen4_probe &&
            opt_.qwen4_dflash.empty() && !split_;
-#else
-    return false;
-#endif
 }
 
 void Qwen4::assign_scratch() {
     const size_t base = scratch_at_;
     Qwen35::assign_scratch();
     const size_t n = buf_rows_;
-    // PolyStrata eb5ff835a. On st_ the PLE convolution finishes before
-    // this layer starts GDN or attention. project_draft consumes joined_
-    // before starting draft attention. Neither may overwrite the prefetched
-    // embedding, stream mixing buffers, or persistent recurrent state.
+    // PolyStrata eb5ff835a. PLE, the draft projection and the layer
+    // temporaries execute in sequence on st_. In mode 2, the attention
+    // mixer finishes before GDN/QSA, and sparse scoring consumes norm_
+    // and gate_ before writing qg_. The FFN mixer starts after projection
+    // to ao_. Keep emb_, inject_, selection_ and persistent state separate.
     const bool shared = share_prompt_scratch();
+    const bool mix_shared = shared && prompt_share_mode() == 2;
     if (shared) {
-        const auto layout = poly_scratch::qwen4_phases(scratch_at_ - base, n * H, n * E);
         float* arena = scratch_ ? scratch_ + base : nullptr;
-        joined_ = arena;
-        value_buf_ = arena;
-        gated_ = arena ? arena + layout.b[1] : nullptr;
-        scratch_at_ = poly_scratch::plus(base, layout.total);
+        auto at = [&](size_t offset) { return arena ? arena + offset : nullptr; };
+        joined_ = value_buf_ = arena;
+        if (mix_shared) {
+            const auto layout = poly_scratch::qwen4_mix_phases(scratch_at_ - base, n * H, n * E);
+            gated_ = at(layout.b[1]);
+            gate_ = at(layout.b[2]);
+            norm_ = at(layout.b[3]);
+            scratch_at_ = poly_scratch::plus(base, layout.total);
+        } else {
+            const auto layout = poly_scratch::qwen4_phases(scratch_at_ - base, n * H, n * E);
+            gated_ = at(layout.b[1]);
+            scratch_at_ = poly_scratch::plus(base, layout.total);
+        }
         if (arena && opt_.trace_events)
-            std::fprintf(stderr, "Qwen4 shared scratch rows=%zu phase_bytes=%zu\n", n, layout.total * sizeof(float));
+            std::fprintf(stderr, "Qwen4 shared scratch rows=%zu phase_bytes=%zu mix=%d\n",
+                         n, (scratch_at_ - base) * sizeof(float), int(mix_shared));
     }
 #if defined(STRATA_GPU_METAL)
     metal_tail_ = fbuf(2 * n);
@@ -782,8 +798,10 @@ void Qwen4::assign_scratch() {
     selection_ = opt_.basinkv && opt_.basin_index != "qsa" ? nullptr : fbuf(n * ((opt_.max_context + 3) / 4));
     if (draft_ && !shared)
         joined_ = fbuf(n * 2 * H);
-    norm_ = fbuf(n * H);
-    gate_ = fbuf(n * H);
+    if (!mix_shared) {
+        norm_ = fbuf(n * H);
+        gate_ = fbuf(n * H);
+    }
     low_ = fbuf(n * 256);
     inject_ = fbuf(n * 4);
     emb_ = fbuf(n * E);

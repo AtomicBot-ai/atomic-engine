@@ -38035,7 +38035,7 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -38044,11 +38044,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1648"
+    "docs/QWEN4_POLY.md:1649"
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Reuse CUDA Qwen4 prompt scratch for PLE and the embedded MTP projection with BasinKV QSA.",
+   "note": "CUDA Qwen4 MTP with BasinKV QSA. 1 shares PLE and draft projection scratch. 2 also shares normalization and gate buffers.",
    "retire_after": "",
    "retired_in": ""
   },

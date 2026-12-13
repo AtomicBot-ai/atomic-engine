@@ -310,7 +310,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_QWEN4_LATE_RETURN` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_METAL_PIECES` | on / off | Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_PROMPT_MMA` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
-| `STRATA_POLY_QWEN4_PROMPT_SHARE` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_PROMPT_SHARE` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_PROMPT_VMM` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_READY_RETURN` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_SPIN` | on / off | Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |

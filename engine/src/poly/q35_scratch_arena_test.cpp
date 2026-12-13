@@ -101,6 +101,22 @@ void check_unused_combined_size() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && !std::strcmp(argv[1], "--qwen4-mix-phases")) {
+            for (size_t n : {1, 32, 65, 256, 1024, 1536}) {
+                const size_t h = n * 8192, v = n * 2048;
+                for (size_t layer : {n * 24640, n * 28672}) {
+                    auto layout = poly_scratch::qwen4_mix_phases(layer, h, v);
+                    check_family(std::array<size_t, 4>{v, h, h, h}, layout.b, layout.total);
+                    require(layout.b[3] >= 2 * h && !layout.a[0], "draft overwrites norm");
+                    require(layout.total == std::max(layer, 3 * h + v), "Qwen4 mix phase size");
+                }
+            }
+            auto odd = poly_scratch::qwen4_mix_phases(1, 65, 1);
+            require(odd.b[3] >= 2 * 65 && odd.total == 448, "unaligned Qwen4 mix layout");
+            expect_overflow([] { (void) poly_scratch::qwen4_mix_phases(0, std::numeric_limits<size_t>::max() / 3, 1); });
+            std::puts("PASS Qwen4 mix phase bounds");
+            return 0;
+        }
         if (argc == 2 && !std::strcmp(argv[1], "--qwen4-phases")) {
             for (size_t n : {32, 65, 256, 1024, 1536}) {
                 const size_t hidden = n * 8192, value = n * 2048, layer = n * 24640;
