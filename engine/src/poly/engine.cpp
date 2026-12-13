@@ -4463,7 +4463,7 @@ void Engine::lend_prompt(bool allow_background) {
     } else if (!pool_on_) budget_ += budget;
     if (async_return_ && !allow_background && std::getenv("STRATA_POLY_QWEN4_TRACE"))
         std::fprintf(stderr, "Qwen4 async return skipped without further decode\n");
-    grow_cache(bytes, true, allow_background);
+    grow_cache(bytes, allow_background ? RefillMode::Prompt : RefillMode::ShortPrompt);
 }
 
 // A read of several calls copies each layer's experts that are not cached through the staging buffer, a round
@@ -4519,7 +4519,7 @@ void Engine::narrow_stage() {
         invalidate_stage();
         stage_lent_ = false;
     }
-    if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_, true);
+    if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_, RefillMode::Ordinary);
     stage_cut_ = 0;
 }
 
@@ -4631,7 +4631,7 @@ size_t Engine::other_rows() const {
 // keeps what was mapped.  Returns the experts it took.  `later`: the follower uploads them while the answer is
 // written (follow()), in place of a wait here: 57 ms for the 148 experts Gemma 4 lent a read's staging buffer.
 // Options::lock_experts: an expert that comes back this way keeps its slot in the mirror (refills_mirror()).
-int Engine::grow_cache(size_t bytes, bool later, bool prompt_return) {
+int Engine::grow_cache(size_t bytes, RefillMode mode) {
     if (!vmm_ || !exp_) return 0;
     // As shrink_cache(): a frozen answer's cache does not change under it.
     if (freeze_experts_) return 0;
@@ -4647,9 +4647,19 @@ int Engine::grow_cache(size_t bytes, bool later, bool prompt_return) {
             std::fprintf(stderr, "Adaptive VRAM: requested=%zu next_kv=%zu loan=%zu bytes\n", requested, growth, bytes);
         if (!bytes) return 0;
     }
-    later = later && n_swap_ > 0;
-    const bool background = prompt_return && later && async_return_ && refill_.empty() &&
-                            mirror_of_.empty() && !cold_lut_active() && !card_far_ && opt_.expert_gpu < 0;
+    const bool later = mode != RefillMode::Immediate && n_swap_ > 0;
+    const bool can_rank = later && async_return_ && refill_.empty() && mirror_of_.empty() &&
+                          !cold_lut_active() && !card_far_ && opt_.expert_gpu < 0;
+    const bool background = mode == RefillMode::Prompt && can_rank;
+    bool hot_refill = false;
+#ifdef STRATA_ARV_CUDA
+    // Keep the bounded swap queue after a short answer. Rank its slots
+    // just like the async batches in PolyStrata 69f80359c.
+    if (mode == RefillMode::ShortPrompt && can_rank) {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_HOT_REFILL");
+        hot_refill = v && !std::strcmp(v, "1");
+    }
+#endif
     settle_swaps();
     sync_st("the expert cache");
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
@@ -4665,7 +4675,7 @@ int Engine::grow_cache(size_t bytes, bool later, bool prompt_return) {
             const size_t i = (size_t) il * n_expert_ + e;
             if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
             double used = cache_priority(il, i);
-            if (background) {
+            if (background || hot_refill) {
                 if (i < prompt_use_.size()) used += 10.0 * prompt_use_[i];
                 if (i < recent_.size()) used += recent_[i];
             }
@@ -4711,8 +4721,17 @@ int Engine::grow_cache(size_t bytes, bool later, bool prompt_return) {
         swap_cv_.notify_one();
         return int(taken.size());
     }
-    std::sort(taken.begin(), taken.end(),
-              [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+    if (hot_refill) {
+        // follow() consumes from the back. Do not disturb live swaps or
+        // change how many slots may become visible in any one call.
+        std::reverse(taken.begin(), taken.end());
+        if (!taken.empty() && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "Qwen4 hot refill slots=%zu first=%.6g last=%.6g\n",
+                         taken.size(), taken.back().value, taken.front().value);
+    } else {
+        std::sort(taken.begin(), taken.end(),
+                  [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
+    }
     std::vector<std::pair<int, int>> to_give;
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
@@ -13603,7 +13622,7 @@ void Engine::carry_give() {
         vmm_unmap(carry_map_, 0);
         carry_lent_ = false;
     }
-    if (exp_ && carry_cut_ > 0) grow_cache(carry_cut_, true);
+    if (exp_ && carry_cut_ > 0) grow_cache(carry_cut_, RefillMode::Ordinary);
     carry_cut_ = 0;
 }
 

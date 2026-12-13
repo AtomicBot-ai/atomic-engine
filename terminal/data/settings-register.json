@@ -37586,6 +37586,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_HOT_REFILL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4659,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1505"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use prompt and recent usage to prioritize bounded Qwen4 CUDA refills after a short request with asynchronous return.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_LATE_RETURN",
    "backends": [
     "cuda"

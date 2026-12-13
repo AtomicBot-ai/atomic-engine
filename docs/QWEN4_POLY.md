@@ -1498,3 +1498,12 @@ cache with swaps and a text prompt that borrowed expert memory. Requests
 for one token, prefix capture and batch calls keep the usual order.
 Check the pause before token two and total response time too. With
 `STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 post-token return`.
+
+### Prioritizing expert uploads after a short request
+
+With CUDA Qwen4 MTP prompt VMM and asynchronous return enabled,
+`STRATA_POLY_QWEN4_HOT_REFILL=1` uses prompt and recent expert counts
+to fill returned slots after a one-token answer, a prefill-only call
+or a cancelled read. The usual swap limit still applies. A different
+CPU/GPU split can change the next answer. With
+`STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 hot refill`.

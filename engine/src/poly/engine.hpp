@@ -1179,7 +1179,8 @@ protected:
     bool reclaim_for_prompt(size_t bytes, size_t* returned = nullptr);
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
     void shrink_cache(size_t bytes);
-    int grow_cache(size_t bytes, bool later = false, bool prompt_return = false);
+    enum class RefillMode { Immediate, Ordinary, Prompt, ShortPrompt };
+    int grow_cache(size_t bytes, RefillMode mode = RefillMode::Immediate);
     /// The buffers only a prompt's calls use (alloc()): mapped apart, and the expert cache's between prompts.
     Mapped prompt_map_;
     size_t prompt_bytes_ = 0;
