@@ -3171,10 +3171,15 @@ bool BasinKvPool::restore_packed(size_t bytes, const PackedRead& get, void* main
     const auto ms = to_stream(main_stream);
     bck(gpu::stream_synchronize(ms), "packed snapshot before staging");
     BasinKvPool staged;
-    if (impl_->S) {
-        // The worker holds only weak references to its own prefix snapshots. A successful
-        // swap invalidates those references. Do not detach other sequences or external owners.
-        if (impl_->S->pools.size() != 1 || (!impl_->S->snaps.empty() && store().use_count() != 1)) return false;
+    const bool shared = impl_->S && impl_->S->pools.size() > 1;
+    if (shared) {
+        // Stage in unused blocks of the same store. Each layer checks free_blocks
+        // before leasing, so a failed import cannot evict a live prefix or slot.
+        // The temporary pool releases its references on every early return.
+        staged.init(c, store());
+        staged.set_seq_tag(seq_tag());
+    } else if (impl_->S) {
+        if (!impl_->S->snaps.empty() && store().use_count() != 1) return false;
         staged.init(c, BasinKvBlockStore::create(c, 1, 0, store()->capacity_blocks()));
         staged.set_seq_tag(seq_tag());
     } else {
@@ -3241,7 +3246,14 @@ bool BasinKvPool::restore_packed(size_t bytes, const PackedRead& get, void* main
     join_all_pending(main_stream);
     bck(gpu::stream_synchronize(ms), "packed snapshot commit");
     impl_.swap(staged.impl_);
-    if (impl_->S) {
+    if (shared) {
+        // Each registration's flag and sequence tag follow its Impl. Only
+        // the owner pointer changes. Neighbours may precede us in pools.
+        for (auto& ref : impl_->S->pools) {
+            if (ref.pool == this) ref.pool = &staged;
+            else if (ref.pool == &staged) ref.pool = this;
+        }
+    } else if (impl_->S) {
         impl_->S->pools.front().pool = this;
         staged.impl_->S->pools.front().pool = &staged;
     }

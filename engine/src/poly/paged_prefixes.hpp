@@ -36,6 +36,8 @@ class PagedPrefixes {
         }), entries_.end());
     }
 
+    void prune(Engine& e) { prune(e.packed_session_pool()->store()); }
+
     size_t bytes() const {
         size_t n = 0;
         for (const auto& entry : entries_) n += entry->bytes;
@@ -201,7 +203,9 @@ struct PagedPrefixDisk {
         try {
             engine.load_state(state.data(), at);
             kept.adopt(std::move(seq));
-            prefixes.clear(engine);
+            // Single-worker restores replace the store. A batch import
+            // keeps neighbouring snapshots and their block references.
+            prefixes.prune(engine);
         } catch (...) {
             // A post-swap error cannot be treated as an ordinary cache miss.
             throw std::runtime_error("cannot commit the restored BasinKV prefix");

@@ -212,15 +212,19 @@ those blocks, the worker can discard a prefix and read the text again.
 A successful single-conversation `RESTORE` replaces the pool and clears
 its prefixes. A rejected file leaves them available. Manual pins are unavailable.
 
-For a single conversation worker, add `--shared-prefix-dir PATH` to save
+Add `--shared-prefix-dir PATH` to save
 captured text prefixes across restarts. Choose a trusted private directory.
 The files contain token IDs and model state. The worker takes a copy at
 the prefix boundary if the prefix budget and free RAM allow it, then writes
 the copy in the background under `atomic-paged-v1`. Existing plain cache
 files stay separate. Reading a file requires the exact prefix and matching
 model and cache settings. A damaged file causes the worker to read the
-prompt again. A valid file replaces the pool, so it also drops other
-in-memory prefixes. With `--batch`, use in-memory prefixes only.
+prompt again. A single conversation worker replaces its pool on a successful
+load. With `--batch`, the worker reads into free blocks of the existing
+pool and checks both checksums before switching the requesting sequence.
+Other slots and cached prefixes keep their blocks. If there are too few
+free blocks for a second copy, the worker reads the prompt again. Explicit
+session files with `SAVE` and `RESTORE` remain unavailable in batch mode.
 
 ### Server memory guard
 

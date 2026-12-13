@@ -3075,7 +3075,7 @@ void usage() {
 #ifdef STRATA_GPU_METAL
                  "  --basinkv-pool-mib N    paged cold storage for qwen35moe or Inkling 2 (MiB, auto, or off)\n"
                  "  --basinkv-paged         same as --basinkv-pool-mib auto, enables optional --batch with no session files\n"
-                 "                         --shared-prefix-mib keeps CoW prefixes. Add --shared-prefix-dir only without --batch.\n"
+                 "                         --shared-prefix-mib keeps CoW prefixes. Add --shared-prefix-dir for restart reuse.\n"
                  "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe only) for resident rows\n"
                  "  --basinkv-index quest|sphere  qwen35moe or Inkling 2 (--tokens or --serve)\n"
                  "                         --no-graphs --no-draft --kv fp16.\n"
@@ -3782,10 +3782,6 @@ int main(int argc, char** argv) {
 #ifdef STRATA_GPU_METAL
     if (o.basin_packed_sessions) {
         prefix_ok = o.basin_pool_mib != 0;
-        if (o.batch > 0 && !cache.shared_prefix_dir.empty()) {
-            std::fprintf(stderr, "strata-poly: paged BasinKV disk prefixes cannot replace a pool shared by --batch\n");
-            return 2;
-        }
     }
 #endif
     if (cache.o.auto_prefix_mib > 0 && (!prefix_ok || !want_serve)) {
