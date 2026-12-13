@@ -97,6 +97,15 @@ With Q8_0 the GPU prefix mirror is off by default.
   KV heads of width 256. Dense and selective prompts populate the mirror.
   Decode reads later sealed rows from host RAM and the open block from Q8_0.
 
+With that mirror enabled, set `STRATA_BASINKV_Q8_PREFIX_READ=1` to read
+sealed rows from the GPU when building a dense FP16 prompt from Q8_0.
+Rows past the mirror still come from the archive and the open block
+still comes from the hot cache. The switch allocates no extra memory.
+It is off by default. With `STRATA_POLY_QWEN4_TRACE=1`, look for
+`QSA dense Q8 mirror` and the number of rows read on the GPU.
+To compare both keys and values with the archive on CUDA, leave the
+switch on and run `poly_basinkv_test --qsa-q8-prefix-read`.
+
 Keep `--no-draft` for host-managed QSA. On device-managed QSA, you can
 use the embedded Qwen4 draft for one sequence. Replace `--no-draft`
 with `--qwen4-mtp --window 2 --lookup 0`. For two proposals, try

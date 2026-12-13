@@ -2393,6 +2393,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BASINKV_Q8_PREFIX_READ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/basinkv.cu",
+     "line": 5617,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/basinkv_test.cu",
+     "line": 1073,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:100"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use the existing Q8_0 prefix mirror for sealed rows when reconstructing dense prompts. Requires STRATA_BASINKV_PREFILL_PREFIX_ROWS.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BASINKV_Q8_WARP",
    "backends": [
     "cuda-hip"

@@ -148,6 +148,13 @@ class Qwen4KernelSettings(unittest.TestCase):
         self.assertEqual(entry["backends"], ["cuda"])
         self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
 
+    def test_q8_prefix_read_opt_in(self):
+        name = "STRATA_BASINKV_Q8_PREFIX_READ"
+        entry = next(r for r in _register() if r["name"] == name)
+        self.assertEqual({s["backend"] for s in sr.scan_engine()[0][name]}, {"cuda-hip"})
+        self.assertEqual(entry["backends"], ["cuda-hip"])
+        self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
+
     def test_qsa_v3_hot_q8_is_cuda_opt_in(self):
         name = "STRATA_QSA_V3_HOT_Q8"
         entry = next(r for r in _register() if r["name"] == name)

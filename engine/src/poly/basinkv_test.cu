@@ -1067,6 +1067,72 @@ void test_qsa_q8_resume() {
     if (!g_failures) std::puts("QSA Q8_0: saved codes, scales and INT8 archive matched after resuming at 31 and 2063");
 }
 
+// Compare compact output at nonzero offsets against the authoritative
+// archive. The reference uses an identity selection and absolute offsets.
+void test_q8_prefix_read() {
+    const char* mode = std::getenv("STRATA_BASINKV_Q8_PREFIX_READ");
+    if (!mode || std::strcmp(mode, "1")) throw std::runtime_error("enable Q8 prefix reads for this test");
+    BasinKvConfig cfg;
+    cfg.n_layers = 1;
+    cfg.n_head_q = 16;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 256;
+    cfg.max_seq_len = 4096;
+    cfg.hot_quant = BasinHotQuant::kQ8_0;
+    cfg.fit_int8_scale = true;
+    BasinKvPool pool;
+    pool.init(cfg);
+    pool.enable_prefill_prefix(1024);
+    constexpr int width = 512, limit = 2067;
+    const size_t size = size_t(limit + 1) * width;
+    float* src = nullptr;
+    int32_t* ids = nullptr;
+    uint16_t* out[4]{};
+    check_cuda(cudaMalloc(&src, size * sizeof(float)), "prefix source");
+    check_cuda(cudaMalloc(&ids, limit * sizeof(int32_t)), "prefix list");
+    for (auto& p : out) check_cuda(cudaMalloc(&p, size * sizeof(uint16_t)), "prefix output");
+    std::vector<int32_t> list(limit);
+    for (int i = 0; i < limit; ++i) list[i] = i;
+    check_cuda(cudaMemcpy(ids, list.data(), limit * sizeof(int32_t), cudaMemcpyHostToDevice), "identity");
+    std::vector<float> data(size);
+    std::vector<uint16_t> ref(size), got(size);
+    std::mt19937 rng(653);
+    auto compare = [&](int start, int count) {
+        const size_t elems = size_t(count) * width;
+        for (int j : {0, 1}) check_cuda(cudaMemset(out[j], 0xff, (elems + width) * 2), "canary");
+        pool.materialize_range_f16(0, start, count, out[0], out[1], nullptr);
+        for (int j : {0, 1}) {
+            check_cuda(cudaMemcpy(got.data(), out[j], (elems + width) * 2, cudaMemcpyDeviceToHost), "actual");
+            check_cuda(cudaMemcpy(ref.data(), out[j + 2] + size_t(start) * width, elems * 2,
+                                  cudaMemcpyDeviceToHost), "reference");
+            expect_true(std::equal(got.begin(), got.begin() + elems, ref.begin()), "dense Q8 prefix mismatch");
+            expect_true(std::all_of(got.begin() + elems, got.begin() + elems + width,
+                                    [](uint16_t x) { return x == 0xffff; }), "dense Q8 prefix overrun");
+        }
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) pool.reset_all();
+        for (auto& x : data) x = std::uniform_real_distribution<float>(-3.f, 3.f)(rng);
+        check_cuda(cudaMemcpy(src, data.data(), size * sizeof(float), cudaMemcpyHostToDevice), "upload");
+        int pos = 0;
+        for (int n : {35, limit}) {
+            pool.append_prefill_chunk_f32(0, src + pos * width, src + (pos + 1) * width, pos, n - pos, nullptr);
+            pool.stage_selected_f16(0, ids, n, out[2], out[3], nullptr);
+            compare(0, n);
+            compare(7, 16);
+            if (n == limit) {
+                compare(999, 44);
+                compare(1024, n - 1024);
+            }
+            pos = n;
+        }
+    }
+    for (auto p : out) check_cuda(cudaFree(p), "free output");
+    check_cuda(cudaFree(ids), "free IDs");
+    check_cuda(cudaFree(src), "free source");
+    if (!g_failures) std::puts("Dense Q8 mirror matches archive, tail and reset, 12 ranges");
+}
+
 // Both the compact selection and the Horizon mask write to logical offsets.
 // Check an archived block and an open Q8_0 tail on either side of the hot window.
 void test_q8_selected() {
@@ -2546,6 +2612,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-mirror") {
         test_qsa_retry(true);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-q8-prefix-read") {
+        test_q8_prefix_read();
         return g_failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-q8-pair-mirror") {

@@ -5608,12 +5608,34 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
     const bool is_q8_hot = impl_->cfg.hot_is_q8();
     if (impl_->use_uva) {
         if (is_q8_hot) {
-            // Dense prompts below the QSA cutoff never build a selective map.
-            if (impl_->prefix) impl_->refresh_prefix(layer, ms);
-            impl_->launch_materialize_raw_q8(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
-                                             st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
-                                             reinterpret_cast<half*>(dst_k_f16), reinterpret_cast<half*>(dst_v_f16),
-                                             M, row0, count, flushed_rows, tail_slot, ms);
+            // PolyStrata #653. The archive and the device prefix have
+            // different head pitches. Only sealed rows can use the copy
+            // published on this stream. Keep the open Q8 block on its
+            // normal path and advance the output by local rows only.
+            const int sealed = impl_->prefix ? impl_->refresh_prefix(layer, ms) : 0;
+            static const bool read_prefix = [] {
+                const char* v = std::getenv("STRATA_BASINKV_Q8_PREFIX_READ");
+                return v && !std::strcmp(v, "1");
+            }();
+            const int cached = read_prefix ? std::clamp(sealed - row0, 0, count) : 0;
+            if (cached) {
+                const auto prefix = impl_->mirror(layer);
+                impl_->launch_materialize_raw_q8(prefix.k, prefix.v, prefix.sk, prefix.sv,
+                                                 st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                                 reinterpret_cast<half*>(dst_k_f16), reinterpret_cast<half*>(dst_v_f16),
+                                                 prefix.capacity / B, row0, cached, sealed, tail_slot, ms);
+                if (layer == 0 && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+                    std::fprintf(stderr, "QSA dense Q8 mirror start=%d rows=%d remaining=%d\n",
+                                 row0, cached, count - cached);
+            }
+            if (cached < count) {
+                const size_t offset = size_t(cached) * H * D;
+                impl_->launch_materialize_raw_q8(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                                 st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                                 reinterpret_cast<half*>(dst_k_f16) + offset,
+                                                 reinterpret_cast<half*>(dst_v_f16) + offset,
+                                                 M, row0 + cached, count - cached, flushed_rows, tail_slot, ms);
+            }
         } else {
             impl_->launch_materialize_raw(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
                                           st.hot_k, st.hot_v, reinterpret_cast<half*>(dst_k_f16),
