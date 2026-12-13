@@ -3735,6 +3735,25 @@ void Engine::fill_expert_cache() {
         for (const Cand& c : cands) all += c.bytes;
     }
 
+#if defined(_WIN32) && defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    // PolyStrata becd21d0f4ec: account for WDDM mappings before sizing the
+    // expert cache. When even the entire card cannot fit the experts, load()
+    // will need both pinned staging buffers. Allocate them once via the host
+    // budget and sample actual free memory instead of extrapolating a probe.
+    if (!split_ && !pool_claimed_ && expert_cap_ < 0 && mmq_ && chunk_bytes_ &&
+        !h_stage_[0] && !h_stage_[1] && all > total_b && free_b > reserve) {
+        const char* pins = std::getenv("STRATA_POLY_WDDM_STAGE_PINS");
+        if (pins && !std::strcmp(pins, "1")) {
+            stage_pins();
+            size_t after = 0, total = 0;
+            ck(cudaMemGetInfo(&after, &total), "cudaMemGetInfo after stage pins");
+            std::fprintf(stderr, "strata-poly: WDDM stage pins bytes=%zu free_before=%zu free_after=%zu reserve=%zu\n",
+                         2 * chunk_bytes_, free_b, after, reserve);
+            free_b = std::min(free_b, after);
+            if (free_b <= reserve) return short_of(0, 0);
+        }
+    }
+#endif
     n_trade_ = (int) sizes.size();
     if (claim_later) {
         // What the engine can use is every expert's slot, the attention caches' whole address range and 512 MiB for the

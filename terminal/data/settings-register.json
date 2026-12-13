@@ -23004,7 +23004,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9407,
+     "line": 9426,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24369,7 +24369,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5025,
+     "line": 5408,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25255,7 +25255,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9435,
+     "line": 9454,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25357,7 +25357,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5027,
+     "line": 5407,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25387,7 +25387,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5025,
+     "line": 5410,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25417,7 +25417,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5026,
+     "line": 5406,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25759,7 +25759,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13404,
+     "line": 13423,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -39113,7 +39113,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 3661,
+     "line": 4193,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -39167,6 +39167,36 @@
    "status": "rollback",
    "owner": "poly",
    "note": "[reviewed] HIP builds: at load, one small product of halves into floats and one of floats, so hipBLASLt loads those kernels before the first prompt (4 s on Windows, RX 9070 XT); on unless =0 (engine/src/poly/kernels.cu:3432, docs/AMD_HIP.md:524)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_WDDM_STAGE_PINS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3745,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Windows CUDA only. Pin the two required host upload buffers before sizing an automatic partial expert cache.",
    "retire_after": "",
    "retired_in": ""
   },

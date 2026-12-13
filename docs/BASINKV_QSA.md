@@ -288,6 +288,13 @@ generation the worker can still evict experts under pressure. The 120 ms polling
 interval, checks before mapping memory and prompt buffer loans stay in effect.
 The option is off by default.
 
+On a single NVIDIA GPU under Windows, set `STRATA_POLY_WDDM_STAGE_PINS=1`
+to allocate the two host upload buffers before automatic expert placement
+when the experts alone exceed the entire card. The worker checks free VRAM
+again with those buffers in place. It keeps the smaller reading and the
+same reserve. This option is off by default. It skips fixed expert counts,
+an already claimed pool and split models.
+
 With `--vram-reserve-mib 2048`, ordinary cache growth still targets
 2048 MiB free. The engine can keep experts down to 1024 MiB free and
 reuse released prompt buffers within that limit. The eviction threshold

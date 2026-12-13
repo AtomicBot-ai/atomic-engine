@@ -327,6 +327,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_STAGE_RING` | on / off | NVIDIA and AMD | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_STREAM_STAGE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_VRAM_BOUNDARY_GROW` | on / off | NVIDIA | [BASINKV_QSA.md](BASINKV_QSA.md) |
+| `STRATA_POLY_WDDM_STAGE_PINS` | on / off | NVIDIA | [BASINKV_QSA.md](BASINKV_QSA.md) |
 | `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_POOL_STATIC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_POOL_UNCACHED` | on / off | NVIDIA and AMD, Mac | [MAC.md](MAC.md) |
