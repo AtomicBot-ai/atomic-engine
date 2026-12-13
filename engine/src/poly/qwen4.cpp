@@ -2152,7 +2152,11 @@ void Qwen4::basin_prefill(int layer, int64_t pos, int n, const float* q, float* 
         const bool first_piece = (r0 == 0);
         basin_->materialize_range_f16(layer, (int32_t) r0, m, basin_stage_k_, basin_stage_v_, st_);
 
-        if (first_piece && m == total && n >= kStageRows && fattn_ && opt_.basin_index == "qsa" &&
+        const bool single_qsa = first_piece && m == total && n >= kStageRows && fattn_ && opt_.basin_index == "qsa";
+        if (single_qsa && n_head_ == 16 && n_kv_ == 2 && head_dim_ == 256 &&
+            q4_qsa_prompt_tc(q, basin_stage_k_, basin_stage_v_, pos, n, out, st_)) return;
+
+        if (single_qsa &&
             qsa_prompt_flash() &&
             fattn_f16(q, basin_stage_k_, basin_stage_v_, pos, n, out, head_dim_, n_head_, n_kv_,
                       1.f / std::sqrt(float(head_dim_)), score_, size_t(chunk_) * n_head_ * opt_.max_context, st_)) {

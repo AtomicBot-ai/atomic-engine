@@ -543,6 +543,7 @@ a matching first reply does not guarantee a matching continuation.
 | `STRATA_BASINKV_QSA_FLASH` | Use flash attention for dense QSA prompts in resident Q8_0 or a single staged FP16 slice. Requires `STRATA_FATTN` support. |
 | `STRATA_BASINKV_Q8_WARP` | Unpack a 256-element key or value head with one warp in device QSA decode. |
 | `STRATA_QSA_V3` | After the dense prefix, use tensor cores on SM80 or later to verify one staged FP16 row at a time. The next proposal can change which keys are quantized. |
+| `STRATA_QSA_V3_PROMPT` | Use tensor cores on SM80 or later for a dense QSA prompt in one staged FP16 slice. Requires flash attention support. Takes priority over the staged flash switch. Rounding can change the reply. |
 | `STRATA_POLY_QWEN4_SHARED_FUSE` | Pack quantized shared expert inputs during verification. Apply the FP32 gate directly when routing and residuals leave it independent. |
 | `STRATA_POLY_QWEN4_GR_PACK` | Pack the 256 SiLU outputs directly for a quantized up projection in the Q5_K mixer during device QSA verification. |
 | `STRATA_POLY_QWEN4_PLE_WARM` | On Windows with one GPU, `--ple-io mmap` and `--host-budget-mib`, read PLE pages in the background. The budget must cover the table, CPU experts and at least 4 GiB of free RAM. |

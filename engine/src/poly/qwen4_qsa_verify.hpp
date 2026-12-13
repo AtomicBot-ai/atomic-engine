@@ -5,6 +5,11 @@
 
 namespace strata::poly {
 
+// Contiguous prefix [0, pos + rows), 16 query heads, 2 KV heads, HD256.
+// The i-th query sees keys through pos + i, inclusive.
+bool q4_qsa_prompt_tc(const float* q, const uint16_t* keys, const uint16_t* values,
+                      int64_t pos, int rows, float* out, void* stream);
+
 // One Qwen4 row, 16 query heads, 2 KV heads, HD256. steps[3] holds
 // the live selection count on device. Scratch is measured in floats.
 bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* values,

@@ -45078,6 +45078,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_V3_PROMPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_verify.cu",
+     "line": 740,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:546"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "CUDA SM80+ Qwen4 tensor-core attention for one staged FP16 prompt slice. Rounding can change replies.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_WARP",
    "backends": [
     "cuda-hip",

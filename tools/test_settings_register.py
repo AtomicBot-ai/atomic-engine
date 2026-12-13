@@ -127,10 +127,14 @@ class Qwen4KernelSettings(unittest.TestCase):
     def test_sm80_sources_are_cuda_only(self):
         sites = sr.scan_engine()[0]
         register = {entry["name"]: entry for entry in _register()}
-        for name in ("STRATA_POLY_GDN_PROMPT", "STRATA_QSA_V3"):
+        for name in ("STRATA_POLY_GDN_PROMPT", "STRATA_QSA_V3", "STRATA_QSA_V3_PROMPT"):
             with self.subTest(name=name):
                 self.assertEqual({site["backend"] for site in sites[name]}, {"cuda"})
                 self.assertEqual(register[name]["backends"], ["cuda"])
+
+    def test_qsa_prompt_is_opt_in(self):
+        entry = next(r for r in _register() if r["name"] == "STRATA_QSA_V3_PROMPT")
+        self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
 
 
 class BatchMtpSettings(unittest.TestCase):

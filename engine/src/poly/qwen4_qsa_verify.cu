@@ -494,4 +494,263 @@ bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* valu
     return true;
 }
 
+namespace {
+
+// PolyStrata 71ceb110f973 through 0903bdb96a62. Specialize the dense
+// causal path to one contiguous FP16 prefix, HD256 and G8. The upper
+// eight rows of the MMA tile are zero padding. No selected IDs or ring.
+constexpr int TILE = 16, THREADS = 128, NWARP = THREADS / 32;
+constexpr int QROW = HD * 2, F16_ROW = QROW, VOFF = TILE * F16_ROW;
+constexpr int G = 8, OSTRIDE = HD + 16;
+
+struct PromptSmem {
+    alignas(16) unsigned char q[16 * QROW];
+    alignas(16) unsigned char stage[NWARP][2][VOFF];
+    float qmax[NWARP];
+    float mw[NWARP][8];
+    float lw[NWARP][8];
+};
+static_assert(G * OSTRIDE * sizeof(float) <= 2 * VOFF, "merge uses K/V storage");
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ int swz16(int row, int row_bytes, int chunk) {
+    return row * row_bytes + ((chunk ^ (row & 7)) << 4);
+}
+__device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, bool valid) {
+    const unsigned sa = smem_addr(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+}
+#endif
+
+__global__ void __launch_bounds__(THREADS, 1)
+prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* values, int pos, float* out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    PromptSmem& S = *reinterpret_cast<PromptSmem*>(smem_raw);
+    const int qi = blockIdx.x, kvh = blockIdx.y;
+    constexpr int n_kv = 2;
+    const size_t offset = ((size_t) qi * n_kv + kvh) * G * HD;
+    const float* q = queries + offset;
+    float* attn = out + offset;
+    const int n = pos + qi + 1;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int gid = lane >> 2, lid = lane & 3;
+
+    // Power-of-two prescale over all G query heads so FP16 MMA stays out of overflow and subnormals.
+    float qm = 0.0f;
+    const float4* const qv = reinterpret_cast<const float4*>(q);
+    for (int i = t; i < G * (HD / 4); i += THREADS) {
+        const float4 v = qv[i];
+        qm = fmaxf(qm, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    qm = warp_max(qm);
+    if (lane == 0) S.qmax[warp] = qm;
+    __syncthreads();
+    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe);
+    const float qdown = ldexpf(1.4426950408889634f / 16.f, qe - 14);
+
+    for (int r = warp; r < 16; r += NWARP) {
+#pragma unroll
+        for (int k = 0; k < HD / 32; ++k) {
+            const int d = lane + 32 * k;
+            const float v = r < G ? q[(size_t) r * HD + d] * qup : 0.0f;
+            *reinterpret_cast<__half*>(S.q + swz16(r, QROW, d >> 3) + 2 * (d & 7)) = __float2half_rn(v);
+        }
+    }
+    __syncthreads();
+
+    const int n_tiles = (n > 0) ? ((n + TILE - 1) / TILE) : 0;
+    unsigned char* stg = &S.stage[warp][0][0];
+
+    auto issue_f16 = [&](int tile, const uint16_t* pool, unsigned char* dst) {
+#pragma unroll
+        for (int row = 0; row < TILE; ++row) {
+            const int r = tile * TILE + row;
+            const size_t off = r < n ? (((size_t) r * n_kv + kvh) * HD + lane * 8) : 0;
+            cp_async_zfill(dst + swz16(row, F16_ROW, lane), pool + off, r < n);
+        }
+    };
+
+    float o[16][2][4];
+#pragma unroll
+    for (int b = 0; b < 16; ++b)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) o[b][h][0] = o[b][h][1] = o[b][h][2] = o[b][h][3] = 0.0f;
+    float m0 = neg_inf(), l0 = 0.0f;
+
+    const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
+    if (my_tiles > 0) issue_f16(warp, keys, stg);
+    cp_async_commit();
+    if (my_tiles > 0) issue_f16(warp, values, stg + VOFF);
+    cp_async_commit();
+
+    const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
+    for (int j = 0; j < my_tiles; ++j) {
+        const int tile = warp + j * NWARP;
+        const unsigned char* k_s = stg;
+        const unsigned char* v_s = stg + VOFF;
+        cp_async_wait<1>();
+        __syncwarp();
+
+        float score[2][4];
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
+
+        const int k_row = (lane & 7) + ((lane >> 4) << 3), k_half = (lane >> 3) & 1;
+#pragma unroll
+        for (int kb = 0; kb < HD / 16; ++kb) {
+            uint32_t qa[4], kb_reg[4];
+            ldsm_x4(qa, smem_addr(S.q + swz16(a_row, QROW, 2 * kb + (a_mat >> 1))));
+            ldsm_x4(kb_reg, smem_addr(k_s + swz16(k_row, F16_ROW, 2 * kb + k_half)));
+            mma16816(score[0], qa, kb_reg);
+            mma16816(score[1], qa, kb_reg + 2);
+        }
+
+        // K consumed: kick off next tile's K while softmax and P*V run.
+        __syncwarp();
+        if (j + 1 < my_tiles) issue_f16(tile + NWARP, keys, stg);
+        cp_async_commit();
+
+        // NaN-safe online softmax (log2 domain).
+        const float NEG = neg_inf();
+        float bm0 = NEG;
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int c = tile * TILE + nt * 8 + 2 * lid;
+            score[nt][0] = c < n ? score[nt][0] * qdown : NEG;
+            score[nt][1] = c + 1 < n ? score[nt][1] * qdown : NEG;
+            bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
+        }
+#pragma unroll
+        for (int x = 1; x < 4; x <<= 1) {
+            bm0 = fmaxf(bm0, __shfl_xor_sync(0xffffffffu, bm0, x));
+        }
+        const float nm0 = fmaxf(m0, bm0);
+        const float base0 = nm0 == NEG ? 0.0f : nm0;
+        const float al0 = (m0 == NEG || nm0 == NEG) ? 0.0f : ex2_ftz(m0 - nm0);
+        m0 = nm0;
+
+        float pr[2][2], bl0 = 0.0f;
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            pr[nt][0] = score[nt][0] == NEG ? 0.0f : ex2_ftz(score[nt][0] - base0);
+            pr[nt][1] = score[nt][1] == NEG ? 0.0f : ex2_ftz(score[nt][1] - base0);
+            bl0 += pr[nt][0] + pr[nt][1];
+        }
+        l0 = fmaf(l0, al0, bl0);
+        if (!__all_sync(0xffffffffu, al0 == 1.0f)) {
+#pragma unroll
+            for (int b = 0; b < 16; ++b)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    o[b][h][0] *= al0;
+                    o[b][h][1] *= al0;
+                }
+        }
+
+        uint32_t pa[4];
+        pa[0] = pack_h2(pr[0][0], pr[0][1]);
+        pa[1] = 0;
+        pa[2] = pack_h2(pr[1][0], pr[1][1]);
+        pa[3] = 0;
+        cp_async_wait<1>();
+        __syncwarp();
+        const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_half = lane >> 4;
+#pragma unroll
+        for (int c = 0; c < HD / 8; c += 2) {
+            uint32_t r[4];
+            ldsm_x4_t(r, smem_addr(v_s + swz16(v_row, F16_ROW, c + v_half)));
+            mma16816(o[c / 2][0], pa, r);
+            mma16816(o[c / 2][1], pa, r + 2);
+        }
+
+        __syncwarp();
+        if (j + 1 < my_tiles) issue_f16(tile + NWARP, values, stg + VOFF);
+        cp_async_commit();
+    }
+    cp_async_wait<0>();
+
+    // Merge the four warps' partial softmaxes through SMEM.
+    if (lid == 0) {
+        S.mw[warp][gid] = m0;
+    }
+#pragma unroll
+    for (int x = 1; x < 4; x <<= 1) {
+        l0 += __shfl_xor_sync(0xffffffffu, l0, x);
+    }
+    if (lid == 0) {
+        S.lw[warp][gid] = l0;
+    }
+    __syncthreads();
+
+    const float NEG_M = neg_inf();
+    float M0 = NEG_M;
+#pragma unroll
+    for (int w = 0; w < NWARP; ++w) {
+        M0 = fmaxf(M0, S.mw[w][gid]);
+    }
+    const float f0 = (m0 == NEG_M || M0 == NEG_M) ? 0.0f : ex2_ftz(m0 - M0);
+    float* mrg = reinterpret_cast<float*>(&S.stage[0][0][0]);
+#pragma unroll
+    for (int b = 0; b < 16; ++b) {
+        float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE;
+        const int dl = 16 * b + 2 * lid;
+        *reinterpret_cast<float2*>(r0 + dl) = make_float2(o[b][0][0] * f0, o[b][0][1] * f0);
+        *reinterpret_cast<float2*>(r0 + dl + 8) = make_float2(o[b][1][0] * f0, o[b][1][1] * f0);
+    }
+    __syncthreads();
+    for (int i = t; i < G * (HD / 4); i += THREADS) {
+        const int r = i / (HD / 4);
+        const int dl = (i % (HD / 4)) * 4;
+        float Mr = NEG_M;
+#pragma unroll
+        for (int w = 0; w < NWARP; ++w) Mr = fmaxf(Mr, S.mw[w][r]);
+        float L = 0.0f;
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int w = 0; w < NWARP; ++w) {
+            const float mw = S.mw[w][r];
+            L += (mw == NEG_M || Mr == NEG_M) ? 0.0f : S.lw[w][r] * ex2_ftz(mw - Mr);
+            const float4 v = *reinterpret_cast<const float4*>(mrg + ((size_t) w * G + r) * OSTRIDE + dl);
+            acc.x += v.x;
+            acc.y += v.y;
+            acc.z += v.z;
+            acc.w += v.w;
+        }
+        const float inv = L > 0.0f ? 1.0f / L : 0.0f;
+        reinterpret_cast<float4*>(attn)[i] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+    }
+#endif
+}
+
+}  // namespace
+
+bool q4_qsa_prompt_tc(const float* q, const uint16_t* keys, const uint16_t* values,
+                      int64_t pos, int rows, float* out, void* stream) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_QSA_V3_PROMPT");
+        return v && !std::strcmp(v, "1");
+    }();
+    int dev = 0;
+    if (!enabled || rows <= 0 || pos < 0 || pos > INT32_MAX - rows - TILE ||
+        !q || !keys || !values || !out || !a16(q) || !a16(keys) || !a16(values) || !a16(out) ||
+        !device_is_sm80(dev)) return false;
+    static std::atomic<bool> done[64];
+    if (!opt_in_smem_once(dev, done, prompt_fp16_kernel, sizeof(PromptSmem))) return false;
+    prompt_fp16_kernel<<<dim3(rows, 2), THREADS, sizeof(PromptSmem), cs(stream)>>>(q, keys, values, (int) pos, out);
+    checked_launch("QSA v3 prompt");
+    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 staged FP16 prompt active rows=%d\n", rows);
+    (void) logged;
+    return true;
+}
+
 }  // namespace strata::poly
