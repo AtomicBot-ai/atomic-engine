@@ -51,6 +51,34 @@ int main(int argc, char** argv) {
         if (!prefill_bias_eligible(INT64_MAX, 0) || prefill_bias_eligible(INT64_MAX, 1048576)) return 17;
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--expert-overlap") {
+        using strata::poly::prompt_offsets;
+        // A 1536-row Qwen4 batch, and smaller remaps on either side of
+        // the point where layer scratch exceeds the expert product size.
+        for (size_t n : {256, 512, 1536}) {
+            const size_t prefix = 128 * n, product = (1024 + 512 + 2048) * 8 * n * sizeof(float);
+            for (size_t layer : {product / 2, product, product + 256}) {
+                std::array<size_t, 10> sizes = {1024 * 32 * n, 512 * 32 * n, 2048 * 32 * n,
+                    4, 321, 256, 0, 511, prefix + layer, 3};
+                std::array<size_t, 10> separate{}, shared{};
+                size_t full = prompt_offsets(sizes, separate, 0);
+                size_t used = prompt_offsets(sizes, shared, layer);
+                if (full - used != std::min(layer, product) || shared[8] || shared[0] != prefix) return 32;
+                for (size_t i = 0; i < sizes.size(); ++i) {
+                    if (shared[i] % 256 || shared[i] + sizes[i] > used) return 33;
+                    if (i != 8 && i >= 3 && shared[i] < sizes[8]) return 34;
+                    if (i && separate[i] < separate[i-1] + sizes[i-1]) return 35;
+                    if (i && i != 8 && shared[i] < shared[i-1] + sizes[i-1]) return 36;
+                }
+                if (shared[9] < shared[7] + sizes[7]) return 37;
+                for (size_t bad : {layer + 1, sizes[8] + 256}) {
+                    try { prompt_offsets(sizes, shared, bad); return 38; }
+                    catch (const std::logic_error&) {}
+                }
+            }
+        }
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mtp-split-projection") {
         using strata::poly::mtp_prompt_capacity;
         for (int n : {1, 64, 65, 255, 256}) {

@@ -38045,11 +38045,12 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN4_POLY.md:1655",
-    "docs/QWEN4_POLY.md:1657"
+    "docs/QWEN4_POLY.md:1657",
+    "docs/QWEN4_POLY.md:1658"
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "CUDA Qwen4 MTP with BasinKV QSA. 1 shares PLE and draft projection scratch. 2 also shares normalization and gate buffers.",
+   "note": "CUDA Qwen4 MTP with BasinKV QSA. 1 shares PLE and draft projection scratch. 2 also shares normalization and gate buffers. 3 also reuses layer scratch for expert products with a separate prompt workspace.",
    "retire_after": "",
    "retired_in": ""
   },

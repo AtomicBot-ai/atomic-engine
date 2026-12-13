@@ -4294,22 +4294,22 @@ bool Engine::reclaim_for_prompt(size_t bytes, size_t* returned) {
 struct Engine::PromptLayout {
     std::array<size_t, 10> sizes, at;
     size_t total = 0;
-    PromptLayout(const Engine& e, int width, size_t batch_floats, size_t work) {
+    PromptLayout(const Engine& e, int width, size_t batch_floats, size_t work, size_t layer_floats = 0) {
         const size_t rr = size_t(width) * e.n_used_;
         sizes = {rr * 2 * e.n_ff_exp_ * sizeof(float), rr * e.n_ff_exp_ * sizeof(float),
                  rr * e.n_embd_ * sizeof(float), rr * sizeof(float),
                  Mmq::q8_bytes((int64_t) rr, e.n_embd_), Mmq::q8_bytes((int64_t) rr, e.n_ff_exp_),
                  e.prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, e.n_embd_) : 0,
                  Mmq::q8_bytes(width, e.prompt_q_max_), batch_floats * sizeof(float), work};
-        for (size_t i = 0; i < sizes.size(); ++i) {
-            at[i] = total;
-            total += (sizes[i] + 255) / 256 * 256;
-        }
+        total = prompt_offsets(sizes, at, layer_floats * sizeof(float));
     }
 };
 
 void Engine::bind_prompt_layout(const PromptLayout& layout, uint8_t* base) {
     const auto& at = layout.at;
+    if (layout.sizes[8] && !at[8] && opt_.trace_events)
+        std::fprintf(stderr, "Qwen4 MoE scratch overlap=%zu bytes\n",
+                     std::min(layout.sizes[8], at[2] + layout.sizes[2]) - at[0]);
     gu_ = (float*) (base + at[0]);
     hx_ = (float*) (base + at[1]);
     dx_ = (float*) (base + at[2]);
@@ -4357,7 +4357,7 @@ void Engine::take_prompt(int needed) {
         scratch_at_ = 0;
         shared_scratch();
         assign_scratch();
-        layout.emplace(*this, cap, scratch_at_, 0);
+        layout.emplace(*this, cap, scratch_at_, 0, prompt_layer_floats_);
         use_scratch(prompt_scratch_);
     }
     const size_t bytes = layout ? layout->total : prompt_bytes_;
@@ -6180,6 +6180,7 @@ void Engine::load_drafter() {
 
 // Per-token buffers hold buf_rows_ tokens, row after row.
 void Engine::shared_scratch() {
+    prompt_layer_floats_ = 0;
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
     // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
@@ -6432,7 +6433,7 @@ void Engine::alloc() {
     buf_rows_ = rows_;
     shared_scratch();   // the first pass only counts
     assign_scratch();
-    const size_t batch_floats = scratch_at_;
+    const size_t batch_floats = scratch_at_, layer_floats = prompt_layer_floats_;
     // The scratch in two layouts where the prompt's buffers are lent (below) and the architecture can: the one for
     // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
     // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
@@ -6496,7 +6497,8 @@ void Engine::alloc() {
         // of 16 runs of Inkling 2 Mini IQ4_NL on an RX 9070 XT with 2,443 of its 3,072 experts in VRAM, ROCm 7.2.4
         // under WSL2 (librocdxg), and issue 305's access violation in amdhip64_7.dll on Windows fits the same path.
         prompt_lends_ = lends;
-        const PromptLayout layout(*this, rows_, two_scratch_ ? batch_floats : 0, prompt_lends_ ? 0 : work);
+        const PromptLayout layout(*this, rows_, two_scratch_ ? batch_floats : 0, prompt_lends_ ? 0 : work,
+                                  two_scratch_ ? layer_floats : 0);
         const size_t total = layout.total;
 #ifdef STRATA_ARV_CUDA
         const char* sized = std::getenv("STRATA_POLY_QWEN4_PROMPT_VMM");

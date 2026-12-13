@@ -744,6 +744,7 @@ static int prompt_share_mode() {
 #ifdef STRATA_ARV_CUDA
     static const int mode = [] {
         const char* v = std::getenv("STRATA_POLY_QWEN4_PROMPT_SHARE");
+        if (v && !std::strcmp(v, "3")) return 3;
         if (v && !std::strcmp(v, "2")) return 2;
         return v && !std::strcmp(v, "1") ? 1 : 0;
     }();
@@ -760,16 +761,32 @@ bool Qwen4::share_prompt_scratch() const {
 }
 
 void Qwen4::assign_scratch() {
+    const size_t n = buf_rows_;
+    const bool shared = share_prompt_scratch();
+    const bool mix_shared = shared && prompt_share_mode() >= 2;
+    const bool share_products = mix_shared && prompt_share_mode() == 3;
+    auto persistent = [&] {
+        selection_ = opt_.basinkv && opt_.basin_index != "qsa" ? nullptr : fbuf(n * ((opt_.max_context + 3) / 4));
+        if (draft_ && !shared)
+            joined_ = fbuf(n * 2 * H);
+        if (!mix_shared) {
+            norm_ = fbuf(n * H);
+            gate_ = fbuf(n * H);
+        }
+        low_ = fbuf(n * 256);
+        inject_ = fbuf(n * 4);
+        emb_ = fbuf(n * E);
+    };
+    // Mode 3 leaves the transient layer storage last. The FFN injection,
+    // prefetched embedding and selection must survive the expert products.
+    if (share_products) persistent();
     const size_t base = scratch_at_;
     Qwen35::assign_scratch();
-    const size_t n = buf_rows_;
     // PolyStrata eb5ff835a. PLE, the draft projection and the layer
-    // temporaries execute in sequence on st_. In mode 2, the attention
+    // temporaries execute in sequence on st_. In modes 2 and 3, the attention
     // mixer finishes before GDN/QSA, and sparse scoring consumes norm_
     // and gate_ before writing qg_. The FFN mixer starts after projection
     // to ao_. Keep emb_, inject_, selection_ and persistent state separate.
-    const bool shared = share_prompt_scratch();
-    const bool mix_shared = shared && prompt_share_mode() == 2;
     if (shared) {
         float* arena = scratch_ ? scratch_ + base : nullptr;
         auto at = [&](size_t offset) { return arena ? arena + offset : nullptr; };
@@ -795,16 +812,8 @@ void Qwen4::assign_scratch() {
     if (opt_.metal_balanced)
         score_ = fbuf(size_t(chunk_) * 16 * opt_.max_context);
 #endif
-    selection_ = opt_.basinkv && opt_.basin_index != "qsa" ? nullptr : fbuf(n * ((opt_.max_context + 3) / 4));
-    if (draft_ && !shared)
-        joined_ = fbuf(n * 2 * H);
-    if (!mix_shared) {
-        norm_ = fbuf(n * H);
-        gate_ = fbuf(n * H);
-    }
-    low_ = fbuf(n * 256);
-    inject_ = fbuf(n * 4);
-    emb_ = fbuf(n * E);
+    if (share_products) prompt_layer_floats_ = scratch_at_ - base;
+    else persistent();
     if (!shared) {
         value_buf_ = fbuf(n * E);
         gated_ = fbuf(n * H);

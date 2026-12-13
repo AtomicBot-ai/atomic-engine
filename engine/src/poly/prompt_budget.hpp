@@ -1,5 +1,7 @@
 #pragma once
 #include <algorithm>
+#include <array>
+#include <stdexcept>
 #include <cstddef>
 #include <cstdint>
 
@@ -34,6 +36,29 @@ inline int mtp_prompt_capacity(int limit, int needed, int bound, bool split_proj
     if (needed <= 0 || needed >= limit) return limit;
     const auto rounded = ((int64_t(needed) * (split_projection ? 1 : 4) + 255) / 256) * 256;
     return int(std::min<int64_t>(limit, std::max<int64_t>(bound, rounded)));
+}
+
+// Qwen4 can end its prompt scratch with a layer-only arena. The router
+// runs after the attention and mixer kernels and before the next layer.
+// Only gu, hx and dx may reuse this suffix. In particular lin() needs
+// the half-sum guard and the quantized input while attention is live.
+inline size_t prompt_offsets(const std::array<size_t, 10>& sizes, std::array<size_t, 10>& at,
+                             size_t layer_bytes) {
+    constexpr size_t scratch = 8;
+    if (layer_bytes > sizes[scratch] || (layer_bytes && ((sizes[scratch] | layer_bytes) % 256)))
+        throw std::logic_error("invalid prompt layer suffix");
+    size_t total = 0;
+    if (layer_bytes) {
+        at[scratch] = 0;
+        total = sizes[scratch] - layer_bytes;
+    }
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (layer_bytes && i == scratch) continue;
+        if (layer_bytes && i == 3) total = std::max(total, sizes[scratch]);
+        at[i] = total;
+        total += (sizes[i] + 255) / 256 * 256;
+    }
+    return total;
 }
 
 // The caller has already deducted staging, future KV growth and the VRAM reserve.
