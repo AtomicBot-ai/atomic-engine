@@ -374,11 +374,19 @@ void add_scaled(const ScaledRows& rows,int count,int n,void* s) {
     }
     launch("poly_scaled",a,s,{uint32_t((n+255)/256),1,1},256,{refs.data(),refs.size(),true,nullptr,modes.data(),sizes.data()});
 }
+static const char* likeliest_kernel() {
+    static const bool vectorized = [] {
+        const char* v = std::getenv("STRATA_METAL_LIKELIEST_V4");
+        return v && std::string_view(v) == "1";
+    }();
+    return vectorized && gpu::metal::optimize() ? "poly_likeliest_v4" : "poly_likeliest";
+}
+
 void likeliest(const float* logits,int n,Likeliest* out,void* s) {
     BasicArgs a{{logits,out}}; a.n=n;
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {4ULL*size_t(n), 8ULL};
-    launch("poly_likeliest",a,s,{1,1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),{a.p,2,true,nullptr,modes,sizes});
+    launch(likeliest_kernel(),a,s,{1,1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),{a.p,2,true,nullptr,modes,sizes});
 }
 // a batch step's or window's few rows in one launch (one TG per row)
 void likeliest_rows(const float* logits,int n,int rows,Likeliest* out,void* s) {
@@ -386,7 +394,7 @@ void likeliest_rows(const float* logits,int n,int rows,Likeliest* out,void* s) {
     BasicArgs a{{logits,out}}; a.n=n;
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {4ULL*size_t(n)*size_t(rows), 8ULL*size_t(rows)};
-    launch("poly_likeliest",a,s,{uint32_t(rows),1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),
+    launch(likeliest_kernel(),a,s,{uint32_t(rows),1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),
            {a.p,2,true,nullptr,modes,sizes});
 }
 } // namespace strata::poly

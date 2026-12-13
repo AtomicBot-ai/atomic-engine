@@ -503,6 +503,7 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_ROUTED_K1=1` | With `--metal-optimize`, compute 16 output rows per group for Q4_K or 64 for IQ2_XS, IQ2_S and IQ3_XXS routed experts. Requires a multiple of four outputs per expert and at least 8,192 outputs per call. Rounding can differ. Off by default. |
 | `STRATA_METAL_DEDUP_256=1` | With `--metal-optimize`, group up to 256 GPU expert assignments across three or more rows. Reuse decoded weights for IQ2_XS, IQ3_XXS, IQ3_S, Q5_K, Q6_K and Q8_0. Requires at least 8,192 outputs. Explicit IQ3_S and Q568 integer K1 switches take priority. Off by default. |
 | `STRATA_METAL_LIN_MIXED=1` | On Qwen4 with `--metal-optimize`, run two compatible projections in one launch for 3 to 8 rows. They must use the same weight format, input width and Q8_1 input. Look for `Qwen4 Metal paired projections` in the log. Off by default. |
+| `STRATA_METAL_LIKELIEST_V4=1` | With `--metal-optimize`, read four scores at a time when picking the most likely token. Ties still use the lowest token ID. The probability may round differently and change a draft decision. Off by default. |
 
 ### Temperature and power in the Monitor
 

@@ -191,6 +191,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_KEEP_HOST_WEIGHTS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_KPROF` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_LEAVE_SHARE` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_LIKELIEST_V4` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_LIN_MIXED` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MM_INDEXED` | on / off | Mac | - |
 | `STRATA_METAL_MOE_SUM_V4` | on / off | Mac | [MAC.md](MAC.md) |

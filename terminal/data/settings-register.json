@@ -23444,6 +23444,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_LIKELIEST_V4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/basic.cpp",
+     "line": 379,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:506"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Read four logits at a time for the greedy token and probability on Metal. Probability rounding can differ.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_LIN_MIXED",
    "backends": [
     "metal"

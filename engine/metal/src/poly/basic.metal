@@ -303,6 +303,62 @@ kernel void poly_likeliest(constant BasicArgs& a [[buffer(0)]], uint row [[threa
     out[1] = 1.0f / sum;
 }
 
+// #652. Packed vectors keep rows with a non-multiple-of-four vocabulary aligned.
+kernel void poly_likeliest_v4(constant BasicArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tm[32], ts[32];
+    threadgroup int ta[32];
+    device const float* x = a.p[0] + ulong(row) * a.n;
+    device float* out = a.p[1] + ulong(row) * 2;
+    const uint groups = (nt + 31) / 32;
+    const int n4 = a.n >> 2;
+    const int tail = n4 << 2;
+    device const packed_float4* x4 = reinterpret_cast<device const packed_float4*>(x);
+    float m = -INFINITY;
+    for (int i4 = int(tid); i4 < n4; i4 += int(nt)) {
+        const float4 v = float4(x4[i4]);
+        m = max(m, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    for (int i = tail + int(tid); i < a.n; i += int(nt)) m = max(m, x[i]);
+    m = simd_max(m);
+    if (!lane) tm[sg] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = tm[0];
+    for (uint g = 1; g < groups; ++g) m = max(m, tm[g]);
+    float sum = 0.0f;
+    int at = a.n;
+    const float m_lo = m - 20.0f;
+    for (int i4 = int(tid); i4 < n4; i4 += int(nt)) {
+        const float4 v = float4(x4[i4]);
+        const int base = i4 << 2;
+        if (v.x == m) at = min(at, base);
+        if (v.y == m) at = min(at, base + 1);
+        if (v.z == m) at = min(at, base + 2);
+        if (v.w == m) at = min(at, base + 3);
+        if (v.x > m_lo) sum += exp(v.x - m);
+        if (v.y > m_lo) sum += exp(v.y - m);
+        if (v.z > m_lo) sum += exp(v.z - m);
+        if (v.w > m_lo) sum += exp(v.w - m);
+    }
+    for (int i = tail + int(tid); i < a.n; i += int(nt)) {
+        const float v = x[i];
+        if (v == m) at = min(at, i);
+        if (v > m_lo) sum += exp(v - m);
+    }
+    sum = simd_sum(sum);
+    at = simd_min(at);
+    if (!lane) { ts[sg] = sum; ta[sg] = at; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid) return;
+    sum = 0.0f;
+    at = a.n;
+    for (uint g = 0; g < groups; ++g) { sum += ts[g]; at = min(at, ta[g]); }
+    reinterpret_cast<device int*>(out)[0] = at < a.n ? at : 0;
+    out[1] = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
+}
+
 // The global scales of NVFP4 experts (ExpertScales; mirrors ExpertArgs in basic.cpp), as CUDA's activations put them
 // on: rows of n gate values and then n up values (gu), row r's expert ids[r], or e[r] without ids; a missing scale is
 // 1.  kind 0: out = the rows scaled (out may be gu); 5 and 6: poly_elementwise's kinds 5 and 6 (SwiGLU clamped at

@@ -1,5 +1,8 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/gpu/runtime.hpp"
+#include "strata/gpu/metal.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -59,9 +62,53 @@ static int vector_gemv(g::Stream stream) {
     }
     return fails;
 }
+static int vector_likeliest(g::Stream stream) {
+    constexpr int rows = 4;
+    int bad = 0;
+    double worst = 0;
+    for (int n : {1, 3, 37, 1025, 106299, 248320}) {
+        std::vector<float> x(n*rows);
+        for (int i=0; i<n*rows; ++i) x[i]=float(9*std::sin(.017*i));
+        x[n-1]=12;                          // scalar tail
+        x[n]=x[2*n-1]=12;                   // tie spanning the row
+        std::fill(x.begin()+2*n,x.begin()+3*n,-20.f);
+        x[2*n+n/2]=0;                       // excluded terms at the threshold
+        std::fill(x.begin()+3*n,x.end(),1); // all equal
+        Dev logits(x.size()*4), result(rows*sizeof(p::Likeliest));
+        logits.put(x.data(),x.size()*4);
+        for (int count : {1,rows}) {
+            auto* dst=static_cast<p::Likeliest*>(result.ptr);
+            if (count==1) p::likeliest(logits.f(),n,dst,stream);
+            else p::likeliest_rows(logits.f(),n,count,dst,stream);
+            ck(g::stream_synchronize(stream));
+            p::Likeliest got[rows];
+            ck(g::memcpy_sync(got,dst,count*sizeof(*dst),g::kDeviceToHost));
+            for (int r=0;r<count;++r) {
+                const auto* start=x.data()+r*n;
+                const auto* best=std::max_element(start,start+n);
+                double sum=0;
+                for (int i=0;i<n;++i)
+                    if (start[i]>*best-20.f) sum+=std::exp(double(start[i])-double(*best));
+                const double err=std::abs(got[r].prob*sum-1.);
+                worst=std::max(worst,err);
+                bad+=got[r].token!=best-start || !std::isfinite(err) || err>1.e-5;
+            }
+        }
+    }
+    std::printf("Metal likeliest: %d mismatches, max relative probability error %.9g\n",bad,worst);
+    return bad;
+}
+
 int main(int argc, char** argv) {
     int fails = 0;
     g::Stream stream; ck(g::stream_create(&stream));
+    if (argc == 2 && !std::strcmp(argv[1], "--likeliest")) {
+        if (setenv("STRATA_METAL_LIKELIEST_V4","1",1)) return 1;
+        g::metal::set_optimize(true);
+        fails=vector_likeliest(stream);
+        ck(g::stream_destroy(stream));
+        return fails ? 1 : 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--gemv")) {
         fails = vector_gemv(stream);
         ck(g::stream_destroy(stream));
