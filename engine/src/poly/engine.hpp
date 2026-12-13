@@ -344,6 +344,9 @@ static inline void check_options_abi(const Options& o, const char* tu_name) {
 }
 
 class Mmq;
+#ifdef STRATA_ARV_CUDA
+class DenseTc;
+#endif
 class ExpertCard;
 
 /// A piece of Engine's pinned mirror of the experts outside VRAM: the process's own memory pinned by
@@ -482,6 +485,9 @@ public:
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
     void end_read() {
+#ifdef STRATA_ARV_CUDA
+        if (dense_tc_) release_dense_tc();
+#endif
         if (stage_lent_ || stage_cut_ > 0) narrow_stage();
         if (carry_lent_ || carry_cut_ > 0) carry_give();
         if (prompt_lends_) lend_prompt();
@@ -1587,6 +1593,10 @@ protected:
     bool eval_wants_logits_ = false;   ///< eval(want_logits) context for gating decode-only deferral on n == 1
 
     // A prompt batch's MoE (moe_rows).  A row is a token and one of the experts it routes to.
+#ifdef STRATA_ARV_CUDA
+    std::unique_ptr<DenseTc> dense_tc_;
+    void release_dense_tc();
+#endif
     std::unique_ptr<Mmq> mmq_;   ///< null when the card has no MMQ tile for the experts' types
     float *gu_ = nullptr, *hx_ = nullptr, *dx_ = nullptr;   ///< the rows' gate|up, hidden and down values
     float* hf_ = nullptr;   ///< the power of two a row was divided by for its half sums (guard_half_sums())

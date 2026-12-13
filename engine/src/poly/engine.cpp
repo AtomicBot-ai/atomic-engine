@@ -23,6 +23,9 @@
 #include "expert_card.hpp"
 #endif
 #include "mmq.hpp"
+#ifdef STRATA_ARV_CUDA
+#include "dense_tc.hpp"
+#endif
 #include "qwen35.hpp"
 #ifdef STRATA_POLY_QWEN4
 #include "qwen4.hpp"
@@ -1220,6 +1223,9 @@ Engine::~Engine() {
     aside_.reset();
     workers_.reset();
     mmq_.reset();
+#ifdef STRATA_ARV_CUDA
+    dense_tc_.reset();
+#endif
 #if defined(STRATA_GPU_METAL)
     if (metal_stage_rounds_)
         std::fprintf(stderr, "strata-poly: Metal stage rounds=%llu half reuses=%llu\n",
@@ -5298,6 +5304,11 @@ void Engine::load(const Options& o) {
         Qwen4::seed_profile(prior_, layers_.size());
 #endif
     fill_expert_cache();
+#ifdef STRATA_ARV_CUDA
+    // Wait until Atomic has priced the expert cache and its VRAM reserve.
+    if (!split_ && !opt_.batch && DenseTc::enabled())
+        dense_tc_ = std::make_unique<DenseTc>(size_t(std::max(reserve_mib_, opt_.vram_reserve_mib)) << 20);
+#endif
 #if !defined(STRATA_GPU_METAL)
     fill_expert_card();
 #endif
@@ -7151,12 +7162,33 @@ const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool req
 #endif
 }
 
+#ifdef STRATA_ARV_CUDA
+void Engine::release_dense_tc() {
+    if (!dense_tc_->has_scratch()) return;
+    sync_st("dense_tc release");
+    dense_tc_->release();
+    static const int logged = std::fprintf(stderr, "strata-poly: DenseTc prompt scratch released\n");
+    (void) logged;
+}
+#endif
+
 // Two Q8_0 matrices on one input, a few tokens' worth (Unsloth's files keep attention, the recurrent layers'
 // projections and the shared expert in Q8_0): one launch, each output the bits of its own launch, the second
 // matrix's rows after the first's (a recurrent layer's 8,192 rows of queries, keys and values and 4,096 of its
 // output gate).  A small matrix alone leaves most of the card idle for its launch.
 void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq) {
 #if !defined(STRATA_GPU_METAL)
+#ifdef STRATA_ARV_CUDA
+    if (dense_tc_ && n >= kStageRows && !recording_ && !whole_rec_ && !prompt_lent_ && !work_lent_ &&
+        w1.n_in == w2.n_in && dense_tc_->mul_pair(blas_, int(w1.type), w1.p, w1.scale, w1.n_out,
+                                                int(w2.type), w2.p, w2.scale, w2.n_out,
+                                                w1.n_in, x, y1, y2, n, st_)) {
+        static const int logged = std::fprintf(stderr, "strata-poly: DenseTc pair active types=%u/%u n=%d\n",
+                                               w1.type, w2.type, n);
+        (void) logged;
+        return;
+    }
+#endif
     // F32 or BF16, the few tokens' products of gemv_f32() or gemv_bf16(): a recurrent layer's alpha and beta, a
     // router and the next layer's (moe_router())
     if (w1.type == w2.type && (w1.type == kTypeF32 || w1.type == kTypeBF16) && w1.n_in == w2.n_in && n < kStageRows &&
@@ -7207,6 +7239,15 @@ ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
 }
 
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
+#ifdef STRATA_ARV_CUDA
+    if (dense_tc_ && n >= kStageRows && !recording_ && !whole_rec_ && !prompt_lent_ && !work_lent_ &&
+        (!rows_per_x || rows_per_x == w.n_out) &&
+        dense_tc_->mul(blas_, int(w.type), w.p, w.n_in, w.n_out, x, y, n, st_)) {
+        static const int logged = std::fprintf(stderr, "strata-poly: DenseTc single active type=%u n=%d\n", w.type, n);
+        (void) logged;
+        return;
+    }
+#endif
     if (w.type == kTypeF32 || w.type == kTypeBF16) {
         const int per = rows_per_x ? rows_per_x : w.n_out;
         const size_t count = (size_t) w.n_in * w.n_out;

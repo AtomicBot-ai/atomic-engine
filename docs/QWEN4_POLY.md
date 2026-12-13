@@ -524,6 +524,17 @@ over other unused experts. With a fixed slot count, each extra draft
 expert displaces a main model expert. Check both draft and verification
 speed. Changing which experts run on the CPU can change the output.
 
+#### Dense prompt projections on CUDA
+
+`STRATA_POLY_DENSE_TC=1` tries BF16 Tensor Core products on SM80 or newer
+for a single GPU and a single sequence. `STRATA_POLY_DENSE_TC_MIN_N` sets
+the minimum number of rows (default 128, values below 16 use the default).
+The engine also requires a prompt batch of at least 32 rows.
+Native INT8 Tensor Core products stay on their original path.
+The temporary buffers respect the GPU reserve and are released after the
+prompt. A BF16 product can change the generated tokens. Look for
+`DenseTc single active` or `DenseTc pair active` in the engine log.
+
 #### Single requests with AD-IQ3_S and embedded MTP
 
 Both machines chose 2048 and loaded all 10496 experts. Each read the same

@@ -25,6 +25,15 @@ def _register():
 
 
 class Qwen4KernelSettings(unittest.TestCase):
+    def test_dense_tc_cuda_threshold(self):
+        sites = sr.scan_engine()[0]
+        register = {entry["name"]: entry for entry in _register()}
+        for name in ("STRATA_POLY_DENSE_TC", "STRATA_POLY_DENSE_TC_MIN_N"):
+            self.assertEqual({site["backend"] for site in sites[name]}, {"cuda"})
+            self.assertEqual(register[name]["backends"], ["cuda"])
+        self.assertEqual(register["STRATA_POLY_DENSE_TC"]["default_state"], "off")
+        self.assertEqual(register["STRATA_POLY_DENSE_TC_MIN_N"]["code_default"], "128")
+
     def test_sm80_sources_are_cuda_only(self):
         sites = sr.scan_engine()[0]
         register = {entry["name"]: entry for entry in _register()}
