@@ -11507,7 +11507,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 staged_il_ = il + 1;
                 if (std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
                     std::fprintf(stderr, "stage-next: layer=%d experts=%d packs=%d\n", il + 1, count,
-                                 shared_ahead_ ? 2 : 1);
+                                 shared_ahead_ ? (int) packs_.size() : 1);
             }
         }
     }
@@ -13682,10 +13682,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     std::vector<int64_t> before;
     if (promote && pinned) before = use_;
     shared_ahead_ = all >= opt_.stage_ahead;   // (co-reads of fewer tokens: one pack, its own experts)
-    // Each pack must use moe_rows() for the same layer. A short scalar
-    // tail or host spill can otherwise reuse the buffer outside its fence.
-    const bool pair_next = opt_.stage_next && !opt_.stage_ring && opt_.qwen4_mtp && shared_ahead_ &&
-                           !n_co && n_packs == 2 && packs_[0].m >= kStageRows && packs_[1].m >= kStageRows;
+    // PolyStrata #538. The residual stream moves only r_ and h_res_.
+    // Even when three or more packs spill, the last reader of stage_
+    // records ev_free_ on st_ and the next layer waits on ev_ahead_.
+    // Never hand the upload to a scalar tail or a different sequence.
+    const bool pack_next = opt_.stage_next && !opt_.stage_ring && opt_.qwen4_mtp && shared_ahead_ &&
+                           !n_co && n_packs >= 2 && std::all_of(packs_.begin(), packs_.end(),
+                               [](const Pack& pk) { return pk.m >= kStageRows; });
     try {
         for (int k = 0; k < turns; ++k) {
             const int il = lo_ + k;
@@ -13695,7 +13698,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
                 sync_read_streams();
                 if (opt_.stage_next) ring_il_ = -1;
-                if (pair_next) staged_il_ = -1;
+                if (pack_next) staged_il_ = -1;
                 shared_ahead_ = false;
                 rebind.now(false);
                 r_ = r0;
@@ -13712,8 +13715,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     bool& last;
                     ~EndPack() { first = last = false; }
                 } end_pack{stage_first_pack_, stage_last_call_};
-                stage_first_pack_ = pair_next && p == 0;
-                stage_last_call_ = p + 1 == n_packs && (pair_next ||
+                stage_first_pack_ = pack_next && p == 0;
+                stage_last_call_ = p + 1 == n_packs && (pack_next ||
                     (opt_.stage_ring && opt_.stage_next && !host && !n_co && shared_ahead_));
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
                 if (il < n_layer_ && pk.n > 1) {
@@ -13796,7 +13799,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (host) cudaStreamSynchronize(cs(rs_));
         if (opt_.stage_next) {
             ring_il_ = -1;
-            if (pair_next) staged_il_ = -1;
+            if (pack_next) staged_il_ = -1;
             if (up_) cudaStreamSynchronize(cs(up_));
         }
         shared_ahead_ = false;

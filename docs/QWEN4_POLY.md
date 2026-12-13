@@ -205,10 +205,12 @@ With embedded MTP, you can also use
 The upload waits for the last reader of the whole staging buffer. It uses
 the existing host buffers and can overlap the next layer's attention.
 Only an exact match of layer and expert IDs can reuse that upload.
-This works for one call or two packs kept on the GPU. In the latter
-case both packs need at least 32 rows. The last pack starts the upload
-and the first pack of the next layer waits for it. Reads below the
-threshold and calls using prefill cache bias skip it.
+This works for a single call or a single sequence split into packs of
+at least 32 rows each. With three or more packs, the engine also moves
+intermediate rows through host RAM on a separate stream. The last pack
+starts the expert upload and the first pack of the next layer waits
+for it. Reads below the threshold and calls using prefill cache bias
+skip it.
 Use `STRATA_POLY_TRACE_STAGE_RING=1` to compare `stage-next` uploads with
 `stage-next reuse` records.
 
