@@ -227,7 +227,9 @@ class Qwen4 final : public Qwen35 {
     // DFlash uses the same QSA verifier and checkpoint layout as MTP.
     // Keep host attention off this path since it can synchronize inside a layer.
     bool df_replay() const { return pass_replay_ && basin_device_ && !opt_.qwen4_dflash.empty(); }
-    bool paired_bells() const override { return pass_replay_ && (draft_ || df_replay()) && opt_.defer_rank < 0; }
+    bool paired_bells() const override {
+        return pass_replay_ && (draft_ || df_replay()) && (opt_.defer_rank < 0 || pool_bells_);
+    }
     float* staged_ids_ = nullptr;
     bool pass_replay_ = false, fuse_quant_ = false;
     unsigned* mix_counts_ = nullptr;

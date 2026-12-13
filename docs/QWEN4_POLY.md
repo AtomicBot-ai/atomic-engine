@@ -592,8 +592,19 @@ prompt. A BF16 product can change the generated tokens. Look for
 for three verification rows to the CPU together. This requires Qwen4 MTP
 with `--window 3`, one sequence, eight experts per token and bounded
 expert pool replay (`STRATA_POLY_QWEN4_POOL_REPLAY=1`).
-It leaves the ordinary path in place for deferred or filtered routing.
-Look for `MTP doorbell rows=3` when a CPU worker receives a job.
+Filtered routing keeps its ordinary path. Look for `MTP doorbell rows=3`
+when a CPU worker receives a job.
+
+For explicit `--defer-rank N`, set `STRATA_POLY_QWEN4_DEFER_POOL=1`
+as well as `STRATA_POLY_QWEN4_POOL_REPLAY=1` to let the GPU send immediate
+and deferred jobs to a bounded RAM pool. This requires CUDA, one GPU,
+one sequence and embedded MTP with a window of 2 or 3. Use
+`STRATA_POLY_BELL_MULTI=1` for three-row verification. Each group waits
+for missing weights before reading them. With `--trace-events`, look for
+`Qwen4 deferred pool wait` on a miss and `Qwen4 deferred pool rows` on a
+full window with deferred jobs. The switch is off by default. Delaying
+experts to the next layer can change the answer. A rank of 8 keeps all
+eight picks immediate.
 
 Keep this switch off when comparing saved sessions across modes.
 On a Legion RTX 4070 Laptop with AD-IQ2_XS and 2500 fixed experts, both

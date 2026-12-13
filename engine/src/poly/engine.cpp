@@ -5999,9 +5999,20 @@ void Engine::load(const Options& o) {
             // speculative next-layer host router cannot run inside a CUDA graph.
 #if defined(STRATA_POLY_QWEN4) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
             const char* replay = std::getenv("STRATA_POLY_QWEN4_POOL_REPLAY");
-            pool_bells_ = (replay ? std::strcmp(replay, "1") == 0 : qwen4_auto_cuda_) &&
-                          (opt_.qwen4_mtp || !opt_.qwen4_dflash.empty()) && paired_bells() &&
-                          h_bell_ && !split_ && !ecard_ && !opt_.lock_experts && opt_.defer_rank < 0;
+            // PolyStrata 762a86dc. The two defer slots have independent
+            // inputs and acknowledgements. Only opt in for unfiltered
+            // single-sequence MTP with an explicit bounded-pool request.
+            const char* def = std::getenv("STRATA_POLY_QWEN4_DEFER_POOL");
+            const bool pool_defer = opt_.defer_rank >= 0 && def && !std::strcmp(def, "1") &&
+                                    replay && !std::strcmp(replay, "1") && opt_.qwen4_mtp && draft_ &&
+                                    bells() && !opt_.batch && !opt_.batch_mtp && !opt_.qwen4_tree &&
+                                    !opt_.qwen4_probe && opt_.qwen4_dflash.empty() && opt_.draft_model.empty() &&
+                                    opt_.window >= 2 && opt_.window <= 3 && !opt_.tail_skip && !opt_.route_top &&
+                                    opt_.skip_weight == 0.f && opt_.cache_bias == 0.f && mirror_of_.empty();
+            const bool ordinary = (replay ? std::strcmp(replay, "1") == 0 : qwen4_auto_cuda_) &&
+                                  (opt_.qwen4_mtp || !opt_.qwen4_dflash.empty()) && paired_bells() &&
+                                  opt_.defer_rank < 0;
+            pool_bells_ = (ordinary || pool_defer) && h_bell_ && !split_ && !ecard_ && !opt_.lock_experts;
 #if defined(_WIN32)
             const char* trim = std::getenv("STRATA_POLY_QWEN4_TRIM");
             trim_ranked_ = pool_bells_ && (trim ? std::strcmp(trim, "1") == 0 : qwen4_auto_cuda_);
@@ -9635,6 +9646,26 @@ void Engine::bell_unwind() {
 #endif
 }
 
+// A pool_take() miss reserves a slot without reading its contents.
+// Queue those reads and let the workers run ready jobs first. Finish
+// each list before acknowledging it or changing the pool for the next.
+void Engine::run_bell_experts(const Layer& L, int il, CpuExpert* jobs, int count, int rows,
+                              const float* input, float* out) {
+    if (pool_) pool_take(L, il, jobs, count);
+    uint8_t late[kBellJobs];
+    const bool any_late = pool_ && pool_queue_misses(L, il, jobs, count, late);
+    std::function<void(int)> wait;
+    if (any_late) wait = [&](int j) { pool_wait(L, il, jobs[j]); };
+    cpu_experts(*workers_, jobs, count, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
+                input, clamp_exp_[(size_t) il], gelu_, out, nullptr,
+                any_late ? late : nullptr, any_late ? &wait : nullptr, situ_beta_, situ_lb_);
+    if (pool_) pool_reads_.clear();
+    if (any_late && bell_defer_ && opt_.trace_events) {
+        static const int logged = std::fprintf(stderr, "Qwen4 deferred pool wait layer=%d jobs=%d\n", il, count);
+        (void) logged;
+    }
+}
+
 void Engine::bell_job_defer(uint32_t seq) {
 #if !defined(STRATA_GPU_METAL)
     const BellDeferSlot& ds = h_bell_->dslot[seq & 1u];
@@ -9678,10 +9709,7 @@ void Engine::bell_job_defer(uint32_t seq) {
         }
         if (n_imm_ok > 0) {
             const Clock::time_point t0 = Clock::now();
-            if (pool_) pool_take(L, il, imm, n_imm_ok);
-            cpu_experts(*workers_, imm, n_imm_ok, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
-                        n_ff_exp_, hx, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr, nullptr, nullptr, situ_beta_,
-                        situ_lb_);
+            run_bell_experts(L, il, imm, n_imm_ok, rows, hx, h_cpu_);
             stats_.cpu_ms += ms_since(t0);
             stats_.cpu_experts += n_imm_ok;
             stats_.gpu_experts -= n_imm_ok;
@@ -9702,13 +9730,15 @@ void Engine::bell_job_defer(uint32_t seq) {
         }
         if (n_def_ok > 0) {
             const Clock::time_point t1 = Clock::now();
-            if (pool_) pool_take(L, il, def, n_def_ok);
-            cpu_experts(*workers_, def, n_def_ok, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_,
-                        n_ff_exp_, hx, clamp_exp_[(size_t) il], gelu_, h_cpu_def_[seq & 1u], nullptr, nullptr, nullptr,
-                        situ_beta_, situ_lb_);
+            run_bell_experts(L, il, def, n_def_ok, rows, hx, h_cpu_def_[seq & 1u]);
             stats_.cpu_ms += ms_since(t1);
             stats_.cpu_experts += n_def_ok;
             stats_.gpu_experts -= n_def_ok;
+            if (pool_bells_ && rows == opt_.window && opt_.trace_events) {
+                static const int logged = std::fprintf(stderr,
+                    "Qwen4 deferred pool rows=%d immediate=%d deferred=%d\n", rows, n_imm, n_def_ok);
+                (void) logged;
+            }
             stats_.deferred_experts += n_def_ok;
         } else {
             std::memset(h_cpu_def_[seq & 1u], 0, (size_t) rows * n_embd_ * sizeof(float));
@@ -9775,15 +9805,7 @@ bool Engine::bell_job(uint32_t seq) {
             (void) logged;
         }
 #endif
-        if (pool_) pool_take(L, il, host, n_host);
-        uint8_t late[kBellJobs];
-        const bool any_late = pool_ && pool_queue_misses(L, il, host, n_host, late);
-        std::function<void(int)> wait;
-        if (any_late) wait = [&](int j) { pool_wait(L, il, host[j]); };
-        cpu_experts(*workers_, host, n_host, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
-                    h_x_, clamp_exp_[(size_t) il], gelu_, h_cpu_, nullptr,
-                    any_late ? late : nullptr, any_late ? &wait : nullptr, situ_beta_, situ_lb_);
-        if (pool_) pool_reads_.clear();
+        run_bell_experts(L, il, host, n_host, rows, h_x_, h_cpu_);
         stats_.cpu_ms += ms_since(t0);
         stats_.cpu_experts += n_host;
         stats_.gpu_experts -= n_host;   // run() counted every pick of the token as the card's

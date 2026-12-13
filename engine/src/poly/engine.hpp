@@ -1716,6 +1716,7 @@ protected:
     void sync_st(const char* what);
     void bell_serve();
     bool bell_job(uint32_t seq);
+    void run_bell_experts(const Layer& L, int il, CpuExpert* jobs, int count, int rows, const float* input, float* out);
     void bell_job_defer(uint32_t seq);
     void bell_unwind();
     void drain_model_stream() noexcept;

@@ -46,6 +46,14 @@ class Qwen4KernelSettings(unittest.TestCase):
         self.assertEqual(entry["backends"], ["cuda"])
         self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
 
+    def test_defer_pool_cuda_opt_in(self):
+        name = "STRATA_POLY_QWEN4_DEFER_POOL"
+        entry = next(e for e in _register() if e["name"] == name)
+        self.assertEqual({s["backend"] for s in sr.scan_engine()[0][name]}, {"cuda"})
+        self.assertEqual(entry["parse"], "flag")
+        self.assertEqual(entry["backends"], ["cuda"])
+        self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
+
     def test_early_bell_cuda_opt_in(self):
         name = "STRATA_POLY_QWEN4_EARLY_BELL"
         entry = next(e for e in _register() if e["name"] == name)

@@ -37548,6 +37548,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_DEFER_POOL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6005,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:598"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Allow explicit Qwen4 MTP expert deferral with bounded pool replay and wait for each CPU group to load its weights.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_DENSE_GATE",
    "backends": [
     "cuda"
@@ -37585,7 +37615,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 12154,
+     "line": 12176,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37599,8 +37629,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1545",
-    "docs/QWEN4_POLY.md:1548"
+    "docs/QWEN4_POLY.md:1556",
+    "docs/QWEN4_POLY.md:1559"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -38006,7 +38036,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4749,
+     "line": 6001,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -38020,8 +38050,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:95",
-    "docs/QWEN4_POLY.md:134"
+    "docs/QWEN4_POLY.md:101",
+    "docs/QWEN4_POLY.md:140",
+    "docs/QWEN4_POLY.md:594",
+    "docs/QWEN4_POLY.md:599"
    ],
    "status": "default",
    "owner": "",
