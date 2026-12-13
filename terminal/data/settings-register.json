@@ -36333,6 +36333,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BELL_MULTI",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 9007,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:540"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Allow three-row Qwen4 MTP verification to send CPU misses through the CUDA doorbell with bounded pool replay and window 3.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_CARDS",
    "backends": [
     "cuda-hip"

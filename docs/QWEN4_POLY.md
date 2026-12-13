@@ -535,6 +535,21 @@ The temporary buffers respect the GPU reserve and are released after the
 prompt. A BF16 product can change the generated tokens. Look for
 `DenseTc single active` or `DenseTc pair active` in the engine log.
 
+#### Three-row MTP on CUDA
+
+`STRATA_POLY_BELL_MULTI=1` lets one GPU send missing expert assignments
+for three verification rows to the CPU together. This requires Qwen4 MTP
+with `--window 3`, one sequence, eight experts per token and bounded
+expert pool replay (`STRATA_POLY_QWEN4_POOL_REPLAY=1`).
+It leaves the ordinary path in place for deferred or filtered routing.
+Look for `MTP doorbell rows=3` when a CPU worker receives a job.
+
+Keep this switch off when comparing saved sessions across modes.
+On a Legion RTX 4070 Laptop with AD-IQ2_XS and 2500 fixed experts, both
+modes reproduced 16 tokens after restoring each of two prefixes (1119
+and 2063 tokens). Switching modes changed the fourth generated token
+after the shorter prefix and a 65-token append.
+
 #### Single requests with AD-IQ3_S and embedded MTP
 
 Both machines chose 2048 and loaded all 10496 experts. Each read the same

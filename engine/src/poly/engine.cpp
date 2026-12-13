@@ -7872,6 +7872,7 @@ bool Engine::pool_queue_misses(const Layer& L, int il, const CpuExpert* host, in
 // Retry a failed read once, then fall back to the mapping.
 void Engine::pool_wait(const Layer& L, int il, const CpuExpert& expert) {
     const size_t v = pool_slot_of(il, expert.gate);
+    if (v == SIZE_MAX) return;  // A mapped expert has no outstanding pool read.
     uint8_t st;
     while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
         if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
@@ -8636,27 +8637,8 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         }
     };
 
-    const auto make_pool_wait = [&](const Layer& WL, int wil, const CpuExpert* jobs) {
-        return [this, &WL, wil, jobs](int j) {
-            const size_t v = pool_slot_of(wil, jobs[j].gate);
-            uint8_t st;
-            while ((st = pool_state_[v].load(std::memory_order_acquire)) != 0) {
-                if (st == 2 && pool_state_[v].compare_exchange_strong(st, 3)) {
-                    const size_t x = (size_t) pool_who_[v], e = x % (size_t) n_expert_;
-                    PoolRead r{e, (int32_t) v, false};
-                    pool_read(WL, r);
-                    if (!r.ok) {
-                        uint8_t* p = pool_at(v);
-                        std::memcpy(p, WL.exp_gate + e * WL.gu_stride, WL.gu_bytes);
-                        std::memcpy(p + WL.gu_bytes, WL.exp_up + e * WL.u_stride, WL.u_bytes);
-                        std::memcpy(p + WL.gu2(), WL.exp_down + e * WL.d_bytes, WL.d_bytes);
-                    }
-                    pool_state_[v].store(0, std::memory_order_release);
-                    break;
-                }
-                if (!pool_help()) std::this_thread::yield();
-            }
-        };
+    const auto make_pool_wait = [&](const Layer& layer, int index, const CpuExpert* jobs) {
+        return [this, &layer, index, jobs](int j) { pool_wait(layer, index, jobs[j]); };
     };
 
     // Launch GPU cached experts first when a previous deferred batch is still finishing on workers_, overlapping both.
@@ -9014,9 +8996,23 @@ bool Engine::bell_on(int n) const {
     return metal_bell_slot_ && n == 1 && !in_step_ && !block_pass_ && !recording_ && !opt_.graphs &&
            !trunk_cached() && freeze_experts_ && !pool_ && !n_swap_ && !prefetch_k_ && !cold_lut_active();
 #else
+    // PolyStrata 762a86dc: share the existing multi-row doorbell with
+    // three-token MTP. Only the bounded-pool path drains misses here.
+    bool mtp3 = false;
+#ifdef STRATA_ARV_CUDA
+    if (n == 3 && pool_bells_ && windowed_ && opt_.qwen4_mtp && opt_.window == 3 &&
+        !in_step_ && !opt_.batch && !ecard_ && n_used_ == 8 && n * n_used_ <= card_rows() &&
+        !opt_.route_top && !opt_.tail_skip && opt_.skip_weight == 0.f && opt_.cache_bias == 0.f) {
+        static const bool multi = [] {
+            const char* v = std::getenv("STRATA_POLY_BELL_MULTI");
+            return v && !std::strcmp(v, "1");
+        }();
+        mtp3 = multi;
+    }
+#endif
     // A DFlash window fits the existing 32 routed slots (four rows of eight).
     const bool wide = n > 2 && n <= 4 && !opt_.qwen4_dflash.empty() && n * n_used_ <= card_rows();
-    const bool verify = windowed_ && (n == 2 || wide) && paired_bells();
+    const bool verify = windowed_ && (n == 2 || wide || mtp3) && paired_bells();
     return (n == 1 || verify || (ecard_ && n >= 1 && n <= kCpuRows)) &&
            n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
            !card_far_ && (!pool_ || ecard_ || pool_bells_) && !split_ && !block_pass_ && !opt_.dump;
@@ -9284,6 +9280,13 @@ bool Engine::bell_job(uint32_t seq) {
 #endif
     const Clock::time_point t0 = Clock::now();
     if (n_host > 0) {
+#ifdef STRATA_ARV_CUDA
+        if (rows == 3 && pool_bells_ && opt_.qwen4_mtp) {
+            static const int logged = std::fprintf(stderr,
+                "Qwen4 CUDA: MTP doorbell rows=3 host=%d layer=%d\n", n_host, il);
+            (void) logged;
+        }
+#endif
         if (pool_) pool_take(L, il, host, n_host);
         uint8_t late[kBellJobs];
         const bool any_late = pool_ && pool_queue_misses(L, il, host, n_host, late);
@@ -11366,7 +11369,9 @@ void Engine::run(const int32_t* tokens, int n) {
     // cannot share h_ids_, so only a whole window can reuse the card picks.
     const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !block_pass_ && !opt_.dump && !split_ &&
                             (windowed_ || (n == 1 && eval_wants_logits_));
-    const bool paired = (n == 2 || (n > 2 && !opt_.qwen4_dflash.empty())) && paired_bells() && bell_on(n);
+    // A single multi-row host job must see the whole verification window.
+    const bool paired = (n == 2 || (n > 2 && !opt_.qwen4_dflash.empty()) ||
+                         (n == 3 && pool_bells_ && opt_.qwen4_mtp)) && paired_bells() && bell_on(n);
     const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_ && !paired;
     const bool like_alone = n > 1 && windowed_ && !halves && !paired && picks_like_alone();
     bool card_picks = false;   // the layer up() took last is routed on the card for moe()
