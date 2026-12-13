@@ -81,7 +81,9 @@ int main(int argc, char** argv) {
         std::puts("All eight GDN tree nodes match linear paths bytewise");
         return 0;
     }
+    const bool linear = argc == 2 && !std::strcmp(argv[1], "--linear-mtp");
     for (int rows : {3, 4, 5, 6, 7, 8, 1, 2}) {
+        if (linear && rows != 2 && rows != 3) continue;
         *actual = *expected = *original;
         reference(*expected, rows);
         auto& b = *actual;
@@ -96,6 +98,10 @@ int main(int argc, char** argv) {
     if (std::memcmp(original->past, actual->saved_conv, sizeof(original->past)) ||
         std::memcmp(original->state, actual->saved_state, sizeof(original->state)))
         throw std::runtime_error("rejected draft would restore the wrong state");
+    if (linear) {
+        for (auto p : {original, expected, actual}) check(cudaFree(p));
+        return 0;
+    }
     // Compare the bytes consumed by the next projection, including the
     // half-precision scale and sum, against the separate native quantizer.
     using namespace strata::poly;

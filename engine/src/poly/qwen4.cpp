@@ -2040,8 +2040,26 @@ void Qwen4::basin_attention(int il, int pos, int n) {
                        hot ? basin_->hot_v(layer) : basin_stage_v_, kq, vq, p, 1, false,
                        att_ + i * h, nullptr, fdec_ && p >= fdec_from_);
         }
-        mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
-        lin(b.wo, att_, ao_, n);
+        // A quantized output projection consumes Q8_1 immediately. Pack
+        // the gated value directly, using the same operation as sparse QSA.
+        static const bool pack_gate = [] {
+            const char* v = std::getenv("STRATA_POLY_QWEN4_DENSE_GATE");
+            return v && !std::strcmp(v, "1");
+        }();
+        if (pack_gate && fuse_quant_ && verify_rows(n) && n < kStageRows &&
+            head_dim_ == 256 && b.wo.n_in == n_head_ * head_dim_ &&
+            kernels::native_mmvq_supported(b.wo.type)) {
+            qwen4_gate_q8(att_, qg_ + head_dim_, q8_, n * b.wo.n_in, st_);
+            lin(b.wo, att_, ao_, n, q8_);
+            static thread_local bool reported = false;
+            if (!reported) {
+                std::fprintf(stderr, "Qwen4 CUDA: dense QSA gate Q8_1 active type=%u rows=%d\n", b.wo.type, n);
+                reported = true;
+            }
+        } else {
+            mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
+            lin(b.wo, att_, ao_, n);
+        }
         return;
     }
     const bool exact = basin_->collecting();

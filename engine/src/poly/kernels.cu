@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -3256,7 +3257,7 @@ __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __r
 // token's inputs are read while the token before is computed: a walk that waited for each token's reads took
 // about a microsecond a token, the latency of those reads.  A block is 32 warps, so the bound: without it PER 8
 // took 79 registers a thread on sm_70 and 71 on sm_75, more than a 1024-thread launch can have.
-template <int PER>
+template <int PER, bool StreamSnap = false>
 __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                    const float* __restrict__ share, float* __restrict__ s,
                                                    float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
@@ -3311,7 +3312,13 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
             const int i = lane + k * WARP;
             const float n = __fmaf_rn(da, c[k], __fmul_rn(ka[k], d));
             c[k] = n;
-            if (m) m[i] = n;
+            if (m) {
+#if defined(__CUDA_ARCH__) && !defined(STRATA_USE_HIP)
+                if constexpr (StreamSnap) __stcs(m + i, n);
+                else
+#endif
+                    m[i] = n;
+            }
             o = __fmaf_rn(n, qa[k], o);
         }
         o = warp_sum(o);
@@ -5741,12 +5748,11 @@ __global__ void q4_gdn_inputs_two_seqs(const float* proj, Qwen4GdnPair slots, co
                           alpha + row * 32, beta + row * 32, dt, a, eps, nullptr, 0, 0, nullptr);
 }
 
-// Eight warps per block instead of 32 distribute the 4096 columns across
-// more SMs. Keep the same per-column reduction and rollback arithmetic.
-template<int Rows>
+// Four or eight warps per block. Every warp still owns one column.
+template<int Rows, bool StreamSnap = false>
 __global__ void q4_gdn_state(const float* qkv, const float* alpha, const float* beta, float* state,
                              float* out, float* snap, size_t stride, unsigned parents, const long long* live_parents) {
-    gdn_state_reg_body<4>(qkv, alpha, beta, state, out, 128, 32, 16, Rows, snap, stride,
+    gdn_state_reg_body<4, StreamSnap>(qkv, alpha, beta, state, out, 128, 32, 16, Rows, snap, stride,
                       snap ? ((1u << (Rows > 1 ? Rows - 1 : 1)) - 1) : 0u,
                       live_parents ? unsigned(*live_parents) : parents);
 }
@@ -5785,6 +5791,24 @@ void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* 
     auto launch = [&]<int Rows>() {
         q4_gdn_inputs<Rows><<<65, 128, 0, st>>>(proj, past, conv, qkv, alpha, beta, dt, a, eps,
                                                  conv_snap, stride, parents, live_parents);
+        // A tree can read a saved parent in the very next row. Use
+        // streaming stores only for independent linear rollback snapshots.
+        if constexpr (Rows == 2 || Rows == 3) {
+            static const bool enabled = [] {
+                const char* v = std::getenv("STRATA_POLY_QWEN4_GDN128");
+                return v && v[0] == '1' && !v[1];
+            }();
+            if (enabled && state_snap && !parents && !live_parents) {
+                q4_gdn_state<Rows, true><<<1024, 128, 0, st>>>(qkv, alpha, beta, state, out, state_snap,
+                                                             stride, 0, nullptr);
+                static thread_local bool reported = false;
+                if (!reported) {
+                    std::fprintf(stderr, "Qwen4 CUDA: GDN128 streaming snapshot rows=%d\n", Rows);
+                    reported = true;
+                }
+                return;
+            }
+        }
         q4_gdn_state<Rows><<<512, 256, 0, st>>>(qkv, alpha, beta, state, out, state_snap,
                                                  stride, parents, live_parents);
     };

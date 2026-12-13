@@ -299,6 +299,13 @@ and dense attention share a kernel launch across compatible projections.
 The log shows `mixed projections` and the input row count. Large two-row
 products keep their dedicated B6 path.
 
+With Qwen4 CUDA device QSA, `STRATA_POLY_QWEN4_DENSE_GATE=1`
+packs the gated dense attention output as Q8_1 for a compatible
+quantized projection. It requires the CUDA QFUSE path.
+`STRATA_POLY_QWEN4_GDN128=1` uses four warps per block and streaming
+stores for linear GDN rollback snapshots of two or three rows.
+Trees keep their existing writes. Both switches are off by default.
+
 For dense CUDA attention with 256 values per head on Ampere or newer,
 `STRATA_POLY_FDEC_XOR=1` selects the two-tile FP16 and Q8_0 decode kernel
 when the scratch buffer and shared memory fit. Set `STRATA_FDEC=1` too
