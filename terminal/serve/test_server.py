@@ -3564,6 +3564,35 @@ class MalformedToolLoopStop(unittest.TestCase):
             self.assertEqual(done["completion_tokens"], len(prefix + tags))
             self.assertFalse(any(ev.kind in ("tool_call", "tool_start") for ev in events))
 
+    def test_json_loop_after_preamble_or_previous_call(self):
+        valid = '<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>'
+        broken = '<tool_call>{"name":"bash","arguments":{"command":' + "</invoke>" * 8
+        for prefix in ("Checking the files.\n", valid + "\n"):
+            with self.subTest(prefix=prefix):
+                done, reason, events = self.run_script(prefix + broken + "never reached")
+                self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+                self.assertEqual(done["completion_tokens"], len(prefix + broken))
+                self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"],
+                                 [{"command": "ls"}] if prefix.startswith(valid) else [])
+
+    def test_preamble_does_not_expose_markup_or_argument_data(self):
+        tags = "</invoke>" * 12
+        head = 'Checking.\n<tool_call>{"name":"bash","arguments":{"command":'
+        value = 'echo "quoted" ' + tags
+        for script, flags in (("XML example\n" + "<invoke>" * 12 + tags, {}),
+                              (json.dumps({"literal": tags}), {}),
+                              ("Example\n```json\n" + head + tags + "\n```", {}),
+                              (head + tags, {"enabled": "0"}), (head + tags, {"master": "0"})):
+            with self.subTest(script=script[:25], flags=flags):
+                _, reason, _ = self.run_script(script, **flags)
+                self.assertIsNone(reason)
+        for script in (head + json.dumps(value) + "}}</tool_call>",
+                       "Checking.\n<tool_call>\n<function=bash>\n<parameter=command>\n" + value
+                       + "\n</parameter>\n</function>\n</tool_call>"):
+            _, reason, events = self.run_script(script)
+            self.assertIsNone(reason)
+            self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"], [{"command": value}])
+
     def test_json_tag_data_split_after_escape(self):
         from serve.server_parts.base import MalformedToolLoopGuard
         value = 'a\\"' + "</invoke>" * 10 + '\\'

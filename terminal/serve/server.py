@@ -8567,6 +8567,7 @@ class Service:
         if (self.malformed_tool_guard and self.degenerate_loop_guard and declared and not forced_text
                 and self.family in (None, "qwen4") and self.parser_cls is OutputParser):
             malformed_guard = MalformedToolLoopGuard(declared, self.tok)
+        guard_json_calls = malformed_guard is not None
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
@@ -8876,13 +8877,21 @@ class Service:
                                         break
                                     piece = detok.push(t)
                                     tail = (tail + piece)[-2:]
+                                    was_json = guard_json_calls and parser.state == "json"
                                     parsed = parser.feed(piece)
                                     # Inspect parsed content before the markup retry can hold it until EOS.
                                     malformed_loop = False
-                                    if malformed_guard is not None:
+                                    if guard_json_calls and parser.state == "json" and (not was_json or parsed):
+                                        # A preamble or a completed call ends the leading-text guard. Each
+                                        # subsequent JSON wrapper has its own buffer and quotation state.
+                                        # Events returned at the transition belong to the preceding text.
+                                        malformed_guard = None if parser._in_code() else MalformedToolLoopGuard(declared, self.tok)
+                                        if malformed_guard is not None:
+                                            malformed_loop = malformed_guard.broken_json_loop(parser.buf)
+                                    elif malformed_guard is not None:
                                         malformed_loop = malformed_guard.observe(parser.state, parsed, raw_ids, parser.buf)
-                                        if not malformed_guard.active:
-                                            malformed_guard = None
+                                    if malformed_guard is not None and not malformed_guard.active:
+                                        malformed_guard = None
                                     evs = cut(parsed)
                                     if evs:
                                         pending_note_evs.extend(evs)
@@ -9088,6 +9097,7 @@ class Service:
                                     dropped = hold.drop()
                                     hold.armed = False          # one retry: its own reply goes out as it is written
                                     malformed_guard = None
+                                    guard_json_calls = False
                                     markup_retried = {"reason": kind, "chars": len(dropped), "names": names[:3]}
                                     with self.status_lock:
                                         t = self.totals
