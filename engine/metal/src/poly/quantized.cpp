@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <vector>
 namespace strata::poly::metal_detail {
 namespace {
@@ -129,14 +130,51 @@ constexpr int64_t kDqRows=128;
 }
 namespace {
 bool mm_allowed=!(std::getenv("STRATA_METAL_MM") && std::string(std::getenv("STRATA_METAL_MM"))=="0");
-MmTile mm_tile;
+// PolyStrata 8f5251751854. Accept only complete names instantiated by mm.metal.
+// Never interpret an arbitrary dimension or a partially parsed benchmark argument.
+MmTile parse_tile(const char* value, bool bench = false) {
+    const std::string_view v = value ? value : "";
+    if (v == "64,64,64,4") return {};
+    if (v == "32,64,64,4") return {32,64,64,4};
+    if (v == "64,64,32,4") return {64,64,32,4};
+    if (v == "32,64,32,2") return {32,64,32,2};
+    if (v == "16,64,64,2") return {16,64,64,2};
+    if (v == "16,64,32,2") return {16,64,32,2};
+    if (bench && v == "128,64,64,4") return {128,64,64,4};
+    return {0,0,0,0};
+}
+MmTile forced_tile{0,0,0,0};
+MmTile projection_tile(int64_t rows, int type, bool indexed) {
+    const MmTile fallback{rows <= 32 ? 32 : 64,64,64,4};
+    if (indexed) {
+        if ((forced_tile.tm == 32 || forced_tile.tm == 64) && forced_tile.tk == 64) return forced_tile;
+        return fallback;
+    }
+    if (forced_tile.tm) {
+        if (forced_tile.tm == 128 && type != 17 && type != 18 && type != 23)
+            throw std::invalid_argument("128-row Metal benchmark tile unavailable for this format");
+        return forced_tile;
+    }
+    static const MmTile all = parse_tile(std::getenv("STRATA_METAL_MM_TILE"));
+    static const MmTile small = parse_tile(std::getenv("STRATA_METAL_MM_TILE_16"));
+    static const MmTile medium = parse_tile(std::getenv("STRATA_METAL_MM_TILE_32"));
+    const MmTile t = rows <= 16 && small.tm ? small : rows > 16 && rows <= 32 && medium.tm ? medium : all;
+    if (!t.tm) return fallback;
+    static const int logged = std::fprintf(stderr, "Metal: MM tile override active %d,%d,%d,%d\n",
+                                            t.tm, t.tn, t.tk, t.sg);
+    (void) logged;
+    return t;
+}
 }
 void allow_mm_rows(bool on) { mm_allowed=on; }
 void set_mm_tile(const char* tile) {
-    mm_tile=MmTile{};
-    if(tile) std::sscanf(tile,"%d,%d,%d,%d",&mm_tile.tm,&mm_tile.tn,&mm_tile.tk,&mm_tile.sg);
+    const MmTile t = parse_tile(tile, true);
+    if (tile && !t.tm) throw std::invalid_argument("unsupported Metal MM benchmark tile");
+    forced_tile = t;
 }
-bool mm_rows(int64_t cols) { return mm_allowed && cols>0 && cols%mm_tile.tk==0 && gpu::metal::optimize() && mm_ready(); }
+// Decide the activation format before routing. Indexed kernels require TK=64
+// even when a smaller TK is requested for the direct products in this batch.
+bool mm_rows(int64_t cols) { return mm_allowed && cols>0 && cols%64==0 && gpu::metal::optimize() && mm_ready(); }
 bool mm_gemm_ready() { return mm_allowed && gpu::metal::optimize() && mm_ready(); }
 bool mm_gemm_ex(const void* a,const void* b,float* y,int m,int n,int k,GemmPrec prec,void* s) {
     if(!mm_allowed || m<=0 || n<=0 || k<=0 || !gpu::metal::optimize() || !mm_ready()) return false;
@@ -687,10 +725,7 @@ static void mmq_mul_impl(const void* w,int type,int64_t nr,int64_t nc,size_t str
         MArgs m;m.p[0]=w;m.p[1]=x;m.p[2]=y;m.p[3]=ids;m.p[4]=bounds;m.p[5]=from;m.p[6]=at;
         m.stride=stride;m.row_bytes=quant::row_bytes(type,nc);m.ld=uint64_t(ld);m.ni=int(nc);m.no=int(nr);m.total=int(total);
         const int64_t rows=bounds?max_rows:total;
-        // matrices of 32 rows or fewer (most of Qwen3.6's 256 experts in a batch of 1,024 tokens) leave half of a
-        // 64-row tile empty: the 32-row one.  The products are the same to the bit whatever the tile.
-        MmTile t=mm_tile;
-        if(rows<=32 && t.tm==64 && t.tn==64 && t.tk==64 && t.sg==4) t.tm=32;
+        const MmTile t = projection_tile(rows, type, from != nullptr);
         const std::string name=std::string(from?"poly_mm_idx_":"poly_mm_")+quant_name(type)+"_"+std::to_string(t.tm)+"_"+std::to_string(t.tn)+"_"+
                                std::to_string(t.tk)+"_"+std::to_string(t.sg);
         if(__builtin_expect(gpu::metal::prof_level()>0,0)) {

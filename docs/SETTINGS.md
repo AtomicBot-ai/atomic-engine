@@ -198,6 +198,9 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_LIKELIEST_V4` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_LIN_MIXED` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MM_INDEXED` | on / off | Mac | - |
+| `STRATA_METAL_MM_TILE` | text | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_MM_TILE_16` | text | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_MM_TILE_32` | text | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MOE_SUM_V4` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MUL_AT` | on / off | Mac | [MAC.md](MAC.md) |

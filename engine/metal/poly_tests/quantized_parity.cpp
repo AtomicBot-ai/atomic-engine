@@ -43,7 +43,7 @@ static int check_pruned(int type, int outputs, g::Stream stream) {
     return compare(y.read(expected.size()), expected, label.c_str(), 0.f);
 }
 
-static int check_mul_at(g::Stream stream) {
+static int check_mul_at(g::Stream stream, bool tiles = false) {
     int bad = 0;
     // Mmq::mul_at parity: scattered non-contiguous offsets inside one Metal buffer
     // across IQ3_XXS (18), IQ2_XS (17), Q4_K (12), Q8_0 (8), multiple tile classes,
@@ -140,8 +140,10 @@ static int check_mul_at(g::Stream stream) {
                 y_at.put(init_y.data(), init_y.size() * 4);
 
                 const int32_t* d_from = cc.use_from ? df_at.as<int32_t>() : nullptr;
+                if (tiles) p::metal_detail::set_mm_tile("64,64,64,4");
                 mmq.mul(dw_contig.ptr, t, no_at, ni_at, wb_aligned, n_exp, qx_at.ptr,
                         db_at.as<int32_t>(), ds_at.as<int32_t>(), x_rows, max_r, y_ref.as(), ld, stream, d_from);
+                if (tiles) p::metal_detail::set_mm_tile(nullptr);
                 mmq.mul_at(w_base, d_at.as<int64_t>(), t, no_at, ni_at, n_exp, qx_at.ptr,
                            db_at.as<int32_t>(), ds_at.as<int32_t>(), x_rows, max_r, y_at.as(), ld, stream, d_from);
                 ck(g::stream_synchronize(stream));
@@ -301,6 +303,24 @@ static int check_groups(g::Stream stream) {
 }
 
 int main(int argc, char** argv){
+    if (argc == 2 && std::string(argv[1]) == "--mm-tiles") {
+        for (auto v : {"32,64,0,2", "16,64", "64,64,64,4junk", "0,64,32,4"}) {
+            try {
+                p::metal_detail::set_mm_tile(v);
+                return 1;
+            } catch (const std::invalid_argument&) {}
+        }
+        if (setenv("STRATA_METAL_MM_TILE_16", "16,64,32,2", 1) ||
+            setenv("STRATA_METAL_MM_TILE_32", "32,64,32,2", 1) ||
+            setenv("STRATA_METAL_MM_TILE", "64,64,32,4", 1)) return 1;
+        g::Stream stream;
+        ck(g::stream_create(&stream));
+        g::metal::set_optimize(true);
+        if (!p::metal_detail::mm_rows(256) || p::metal_detail::mm_rows(96)) return 1;
+        const int bad = check_mul_at(stream, true);
+        ck(g::stream_destroy(stream));
+        return bad != 0;
+    }
     if (argc==2 && std::string(argv[1])=="--lin-mixed") {
         g::Stream stream;
         ck(g::stream_create(&stream));

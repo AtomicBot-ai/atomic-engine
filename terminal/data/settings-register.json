@@ -22715,7 +22715,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 388,
+     "line": 426,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -22729,7 +22729,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:505"
+    "docs/MAC.md:508"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -23210,7 +23210,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:508"
+    "docs/MAC.md:511"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -23498,7 +23498,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 26,
+     "line": 27,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23842,7 +23842,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:507"
+    "docs/MAC.md:510"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -23872,7 +23872,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:506"
+    "docs/MAC.md:509"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -23987,13 +23987,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 130,
+     "line": 132,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 130,
+     "line": 132,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24026,13 +24026,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 661,
+     "line": 699,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 661,
+     "line": 699,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24049,6 +24049,96 @@
    "status": "opt-in",
    "owner": "",
    "note": "Metal strata-poly: set 1 to enable indexed row reads in prompt MMQ.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MM_TILE",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 158,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:497"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Select an explicit prefill tile for direct Metal matrix products with all rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MM_TILE_16",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 159,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:498"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Select an explicit prefill tile for direct Metal matrix products with up to 16 rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_MM_TILE_32",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 160,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:499"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Select an explicit prefill tile for direct Metal matrix products with 17 to 32 rows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24074,7 +24164,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:498"
+    "docs/MAC.md:501"
    ],
    "status": "opt-in",
    "owner": "kernels/metal",
@@ -24968,7 +25058,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 33,
+     "line": 34,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24982,7 +25072,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:503"
+    "docs/MAC.md:506"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -25072,7 +25162,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 40,
+     "line": 41,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25086,7 +25176,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:504"
+    "docs/MAC.md:507"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -25116,7 +25206,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:509"
+    "docs/MAC.md:512"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -25179,7 +25269,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:497"
+    "docs/MAC.md:500"
    ],
    "status": "opt-in",
    "owner": "poly",
