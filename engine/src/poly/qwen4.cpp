@@ -1499,7 +1499,9 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
     if (!ffn_quantized) kernels::native_quantize_q8_1(xn_, xq_, n * E, 1, st_);
     // Whole passes route on the GPU. The doorbell supplies any CPU misses,
     // so there is no reason to copy every layer's scores and input to the host.
-    if (!whole_rec_ && !batched(l, n))
+    if (whole_early_ && l.moe)
+        lin_pair(l.gate_inp, b.sh_gate_inp, xn_, rl_, sg_, n, xq_);
+    else if (!whole_rec_ && !batched(l, n))
         moe_router(l, n);
 }
 

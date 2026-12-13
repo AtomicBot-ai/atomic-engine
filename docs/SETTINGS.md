@@ -304,7 +304,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_PREFILL_MIN_CHUNK` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_PREFILL_SLICE_MS` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_QWEN4_BATCH_PLE` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
-| `STRATA_POLY_QWEN4_EARLY_BELL` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_EARLY_BELL` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_HOT_REFILL` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_IDLE_RETURN` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_JOIN_RETURN` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |

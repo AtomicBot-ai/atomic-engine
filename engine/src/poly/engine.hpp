@@ -858,6 +858,7 @@ protected:
         (void) n;
         return true;
     }
+    bool whole_early_ = false; ///< Qwen4 computed both gates in layer_head for this whole pass
     bool whole_rec_ = false;   ///< a call's whole pass is being recorded (head, experts and tail of every layer)
     /// The scores of a layer's router for n tokens, into rl_.  The engine's own: the router's matrix times the
     /// experts' input (xn_).

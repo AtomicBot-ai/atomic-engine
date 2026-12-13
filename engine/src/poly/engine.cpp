@@ -12144,17 +12144,18 @@ void Engine::run(const int32_t* tokens, int n) {
     } bell_off{*this};
     const bool card = n < kStageRows && card_moe(n);
     int prev_il = -1, prev_pass = 0;
-    // PolyStrata 762a86dc. In Atomic a whole pass produces router scores
-    // inside moe_shared(), so only move the shared expert for layer replay.
-    bool early_shared = false;
+    // PolyStrata 762a86dc. Layer replay has scores ready. A whole
+    // pass must move both gate projections ahead of the doorbell.
+    bool early_shared = false, early_pass = false;
 #ifdef STRATA_ARV_CUDA
     if (card && bell_ && replay && !bell_defer_ && !opt_.batch && !split_ && draft_ && opt_.qwen4_mtp &&
         opt_.qwen4_dflash.empty() && !opt_.qwen4_tree && opt_.expert_gpu < 0 && !like_alone) {
-        static const bool enabled = [] {
+        static const int mode = [] {
             const char* v = std::getenv("STRATA_POLY_QWEN4_EARLY_BELL");
-            return v && !std::strcmp(v, "1");
+            return v && !std::strcmp(v, "2") ? 2 : v && !std::strcmp(v, "1") ? 1 : 0;
         }();
-        early_shared = enabled;
+        early_shared = mode != 0;
+        early_pass = mode == 2 && pool_bells_ && !block_pass_ && !tree_shape_;
     }
 #endif
     const auto on_card = [&](int il, int m, size_t rec, bool early) {
@@ -12192,7 +12193,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // A block of guesses is recorded whole or not at all: a layer's own recordings are a window's, of other kernels.
     if ((block_pass_ || tree_shape_) && !whole) replay = false;
     if (whole) {
-        std::vector<int> key{block_pass_ ? -n : n, bell_ ? (bell_defer_ ? 2 : 1) : 0};
+        std::vector<int> key{block_pass_ ? -n : n, early_pass ? 3 : bell_ ? (bell_defer_ ? 2 : 1) : 0};
         if (tree_shape_) key.push_back(-0x1000000); // Topology lives in at_, one graph per width.
         for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, n));
         // Two recordings where the family asks for it: the card starts on the first few layers while this thread
@@ -12209,17 +12210,21 @@ void Engine::run(const int32_t* tokens, int n) {
                 prev_pass = from_prev_pass;
                 struct Whole {
                     bool& on;
+                    bool& early;
                     bool pdl;
-                    ~Whole() { on = false, whole_pdl_scope() = pdl; }
-                } whole_rec{whole_rec_, whole_pdl_scope()};
+                    ~Whole() { on = early = false, whole_pdl_scope() = pdl; }
+                } whole_rec{whole_rec_, whole_early_, whole_pdl_scope()};
                 whole_rec_ = true;
+                whole_early_ = early_pass;
                 whole_pdl_scope() = whole_pdl();
                 for (int done = 0; il < hi_ && done < count; il = next_layer(il), ++done) {
                     Layer& L = layers_[(size_t) il];
                     layer_head(L, il, n);
                     if (!L.moe) continue;
-                    moe_shared(L, il, n);
-                    moe_card(L, il, n, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il));
+                    if (!early_pass) moe_shared(L, il, n);
+                    if (!moe_card(L, il, n, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il),
+                                  nullptr, early_pass) && early_pass)
+                        throw std::logic_error("Qwen4 early pass lost GPU routing");
                     prev_il = il;
                     prev_pass = current_pass();
                     if (direct_ && bell_) bell_serve();   // unrecorded (run_direct())
@@ -12292,6 +12297,11 @@ void Engine::run(const int32_t* tokens, int n) {
 #endif
             ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
             if (bell_) bell_pending_ = true;
+            if (early_pass && std::getenv("STRATA_POLY_QWEN4_TRACE")) {
+                static const int logged = std::fprintf(stderr, "Qwen4 early pass launched rows=%d pos=%lld\n",
+                                                       n, (long long) pos_);
+                (void) logged;
+            }
         }
         if (rest && *rest) {
             ck(cudaGraphLaunch((cudaGraphExec_t) *rest, cs(st_)), "layer graph");

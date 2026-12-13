@@ -1897,8 +1897,10 @@ void Qwen35::shared_with_router(const Layer& L, int il, int n, bool route, bool 
         return;
     }
 #endif
-    if (route) lin_pair(L.gate_inp, gate, xn_, rl_, sg_, n, xq_);
-    else lin(gate, xn_, sg_, n);
+    // The early Qwen4 graph already ran this exact pair before bell_ring.
+    // sg_ is independent of the shared expert's products and the picks.
+    if (!route) lin(gate, xn_, sg_, n);
+    else if (!whole_early_) lin_pair(L.gate_inp, gate, xn_, rl_, sg_, n, xq_);
     if (!defer_gate) mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
 }
 

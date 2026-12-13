@@ -37585,12 +37585,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 11795,
+     "line": 12154,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -37599,11 +37599,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1485"
+    "docs/QWEN4_POLY.md:1545",
+    "docs/QWEN4_POLY.md:1548"
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Ring the CPU doorbell before shared expert work in Qwen4 CUDA MTP layer graphs with a partial cache.",
+   "note": "Qwen4 CUDA MTP with CPU misses. 1 rings before the shared expert in layer graphs. 2 also overlaps whole passes with bounded pool replay.",
    "retire_after": "",
    "retired_in": ""
   },

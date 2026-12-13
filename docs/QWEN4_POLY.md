@@ -1544,10 +1544,16 @@ look for `CUDA pass evicted` to check that the limit was reached.
 
 For Qwen4 MTP on one CUDA GPU, set `STRATA_POLY_QWEN4_EARLY_BELL=1`
 to send misses to the CPU before the GPU computes the shared expert.
-This requires a partial expert cache and layer graph replay with the
-CPU doorbell. The first call that establishes GPU routing, whole-model
-graphs, batch requests and deferred experts keep their usual order.
-With `STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 early bell`.
+Mode 1 requires a partial expert cache and layer graph replay with the
+CPU doorbell. Mode 2 (`STRATA_POLY_QWEN4_EARLY_BELL=2`) also covers
+whole passes with bounded expert pool replay. It moves the paired
+router and shared gate calculation ahead of the CPU notification.
+The shared expert can then run while the CPU handles missing experts.
+With device QSA, whole passes require sparse attention. Mode 2 keeps
+mode 1's layer order for short histories. Initial routing, batches,
+trees and deferred experts keep their usual order. Both modes are off
+by default. Set `STRATA_POLY_QWEN4_TRACE=1` to see `Qwen4 early bell`
+and, on the first whole graph launch, `Qwen4 early pass launched`.
 
 ### Sending the first token before returning prompt memory
 
