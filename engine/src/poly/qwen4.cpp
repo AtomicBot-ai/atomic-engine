@@ -398,6 +398,7 @@ void Qwen4::load_geometry() {
 #endif
     const char* parallel = std::getenv("STRATA_POLY_QWEN4_PARALLEL_PLE");
     parallel_ple_ = parallel ? std::strcmp(parallel, "1") == 0 : qwen4_auto_cuda_;
+    if (parallel && !parallel_ple_) batch_ple_ = false;
     Qwen35::load_geometry();
 #if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
     if ((opt_.draft_head_q4 || !opt_.draft_vocab_file.empty()) && opt_.qwen4_dflash.empty() &&
@@ -1101,7 +1102,11 @@ float* Qwen4::prepare_ple(int n, float* ids, float* staging) {
         gather_direct(n, prev, rows, tail);
     } else
 #endif
-    if (batch_ple_ && n >= 16 && parallel_ple_ && locked_.empty() && threads() > 1) {
+    // Batch the mapped prompt across tokens independently of per-head
+    // threading at decode. A speculative tree needs its actual parent IDs.
+    if (batch_ple_ && n >= 4 && !tree_shape_ && !rows_of_ && locked_.empty() && threads() > 1) {
+        static const int logged = std::fprintf(stderr, "Qwen4 CUDA: batched PLE active n=%d threads=%d\n", n, threads());
+        (void) logged;
         // Publish both preceding IDs before dispatch. Each worker writes only its own row.
         for (int i = 0; i < n; ++i) {
             tail[2 * i] = i ? tail[2 * i - 1] : prev[1];
@@ -1159,8 +1164,26 @@ void Qwen4::ple(int n) {
     const bool prepared = prepared_ || (pass_replay_ && whole_rec_);
     float* tail = prepared ? nullptr : prepare_ple(n, ids);
     prepared_ = false;
-    lin(key_, emb_, gate_, n);
-    lin(value_, emb_, value_buf_, n);
+#ifdef STRATA_ARV_CUDA
+    // Both native products consume the same Q8_1 embedding. Keep MMQ
+    // prompt batches and non-quantized projections on their own paths.
+    static const bool pair_ple = [] {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_PLE_PAIR");
+        return v && !std::strcmp(v, "1");
+    }();
+    if (pair_ple && n <= 8 && !rows_of_ && kernels::native_mmvq_supported(key_.type) &&
+        kernels::native_mmvq_supported(value_.type)) {
+        kernels::native_quantize_q8_1(emb_, q8_, E * n, 1, st_);
+        lin_pair(key_, value_, emb_, gate_, value_buf_, n, q8_);
+        static const int logged = std::fprintf(stderr, "Qwen4 CUDA: PLE shared Q8_1 active types=%u/%u\n",
+                                               key_.type, value_.type);
+        (void) logged;
+    } else
+#endif
+    {
+        lin(key_, emb_, gate_, n);
+        lin(value_, emb_, value_buf_, n);
+    }
     q4_run(st_, 4 * n, {{gate_, fp(kn_), gate_}, Q4Op::StreamNorm, n});
     q4_run(st_, 4 * n, {{r_, fp(qn_), norm_}, Q4Op::StreamNorm, n});
     q4_run(st_, 4 * n, {{gate_, norm_, gated_, value_buf_}, Q4Op::PleGate, n});
