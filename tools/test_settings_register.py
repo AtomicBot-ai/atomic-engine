@@ -25,6 +25,13 @@ def _register():
 
 
 class Qwen4KernelSettings(unittest.TestCase):
+    def test_prompt_vmm_cuda_only(self):
+        name = "STRATA_POLY_QWEN4_PROMPT_VMM"
+        entry = next(e for e in _register() if e["name"] == name)
+        self.assertEqual({s["backend"] for s in sr.scan_engine()[0][name]}, {"cuda"})
+        self.assertEqual(entry["backends"], ["cuda"])
+        self.assertEqual(entry["default_state"], "off")
+
     def test_dense_tc_cuda_threshold(self):
         sites = sr.scan_engine()[0]
         register = {entry["name"]: entry for entry in _register()}

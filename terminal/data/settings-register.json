@@ -37648,6 +37648,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_PROMPT_VMM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6209,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1413"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Size remapped CUDA Qwen4 MTP prompt buffers to the current read. Requires a movable expert cache and QSA.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_SHARED_FUSE",
    "backends": [
     "cuda"

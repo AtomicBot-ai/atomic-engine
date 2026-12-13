@@ -1407,3 +1407,20 @@ from `cases()` in the benchmark. Compare the outputs with Strata's `--dump-logit
 1026 --max-new 1` on those IDs using `tools/bench/qwen4_compare.py`. Each line gives the sample
 index, both top IDs, top-ten overlap and KL divergence in nats. The Poly probe also restores a
 checkpoint after rejecting a token that completed an attention group.
+
+### Smaller prompt buffers for short follow-ups
+
+On one CUDA GPU, `STRATA_POLY_QWEN4_PROMPT_VMM=1` lets Qwen4 with embedded
+MTP and BasinKV QSA map fewer pages when a prompt takes its buffers back
+from the expert cache. The first allocation still covers the full batch.
+For later reads the worker allows four rows per input token, rounds up
+to 256 rows and stops at the batch limit. Buffers already in use keep
+their capacity for the rest of the read. Decode graphs keep their own
+scratch addresses.
+
+This requires CUDA virtual memory, a movable GPU expert cache and a prompt
+batch above 256. Leave the VRAM pool, locked experts, tree drafting and
+multi-sequence mode off. The worker checks device and desktop headroom
+before returning pages to the expert cache. Changes in expert placement
+can change the generated tokens. Set `STRATA_POLY_QWEN4_TRACE=1` and look
+for `Qwen4 prompt VMM` records to check the row capacity and bytes mapped.

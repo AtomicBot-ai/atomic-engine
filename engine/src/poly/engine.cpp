@@ -53,6 +53,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -4219,26 +4220,75 @@ bool Engine::reclaim_for_prompt(size_t bytes, size_t* returned) {
     return need.can_cover_need;
 }
 
+// Pricing, initial allocation and short remaps must agree on every offset.
+struct Engine::PromptLayout {
+    std::array<size_t, 10> sizes, at;
+    size_t total = 0;
+    PromptLayout(const Engine& e, int width, size_t batch_floats, size_t work) {
+        const size_t rr = size_t(width) * e.n_used_;
+        sizes = {rr * 2 * e.n_ff_exp_ * sizeof(float), rr * e.n_ff_exp_ * sizeof(float),
+                 rr * e.n_embd_ * sizeof(float), rr * sizeof(float),
+                 Mmq::q8_bytes((int64_t) rr, e.n_embd_), Mmq::q8_bytes((int64_t) rr, e.n_ff_exp_),
+                 e.prompt_mixed_tiles_ ? Mmq::q8_bytes((int64_t) rr, e.n_embd_) : 0,
+                 Mmq::q8_bytes(width, e.prompt_q_max_), batch_floats * sizeof(float), work};
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            at[i] = total;
+            total += (sizes[i] + 255) / 256 * 256;
+        }
+    }
+};
+
+void Engine::bind_prompt_layout(const PromptLayout& layout, uint8_t* base) {
+    const auto& at = layout.at;
+    gu_ = (float*) (base + at[0]);
+    hx_ = (float*) (base + at[1]);
+    dx_ = (float*) (base + at[2]);
+    hf_ = (float*) (base + at[3]);
+    mq_ = base + at[4];
+    mq2_ = base + at[5];
+    if (prompt_mixed_tiles_) mqu_ = base + at[6];
+    mqx_ = base + at[7];
+    mqx_bytes_ = layout.sizes[7];
+    if (two_scratch_) scratch_batch_ = (float*) (base + at[8]);
+}
+
 // A call of kStageRows rows or more needs the buffers lend_prompt() gave the expert cache: it takes the VRAM back,
 // the cache's least used experts first, and maps them again.  The products' work memory (work_map_) is lent from
 // the start, so the first prompt takes it here.
-void Engine::take_prompt() {
-    if (!prompt_lent_ && !work_lent_) {
+void Engine::take_prompt(int needed) {
+    const int cap = size_prompt_ ? mtp_prompt_capacity(rows_, needed, prompt_lent_ ? 0 : prompt_cap_rows_) : rows_;
+    const bool rebind = size_prompt_ && cap != prompt_cap_rows_;
+    if (!prompt_lent_ && !work_lent_ && !rebind) {
         if (two_scratch_ && !prompt_scratch_) use_scratch(true);
         return;
     }
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "a prompt's buffers");
     sync_st("a prompt's buffers");
     const size_t grain = pool_on_ ? pg_ : grain_;
-    const size_t mine = prompt_lent_ ? up_to(prompt_bytes_, grain) : 0;
+    // A scratch sizing pass temporarily replaces derived pointers. Restore the
+    // old layout before reclaiming memory, including on a failed mapping.
+    std::optional<PromptLayout> layout;
+    if (rebind) {
+        scratch_ = nullptr;
+        buf_rows_ = cap;
+        scratch_at_ = 0;
+        shared_scratch();
+        assign_scratch();
+        layout.emplace(*this, cap, scratch_at_, 0);
+        use_scratch(prompt_scratch_);
+    }
+    const size_t bytes = layout ? layout->total : prompt_bytes_;
+    if (size_prompt_ && bytes > prompt_map_.reserved) throw std::logic_error("prompt layout exceeds reservation");
+    const size_t target = up_to(bytes, grain);
+    const size_t mine = prompt_lent_ ? target : (rebind ? target - std::min(target, prompt_map_.mapped) : 0);
     const size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
     size_t free_b = 0, total_b = 0;
-    if (!opt_.adaptive_vram) ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
+    if (!opt_.adaptive_vram && !size_prompt_) ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     work_over_ = 0;
-    if (opt_.adaptive_vram) {
-        if (!reclaim_for_prompt(want)) throw KvFull("adaptive VRAM: insufficient room for prompt buffers");
+    if (opt_.adaptive_vram || size_prompt_) {
+        if (want && !reclaim_for_prompt(want)) throw KvFull("adaptive VRAM: insufficient room for prompt buffers");
     } else if (exp_ && free_b < want + quarter) {
         // shrink_cache() cuts whole pieces (kArenaPiece) from the cache's end, more than the need.  The part of that
         // excess the prompt's buffers alone would not have cut is the work memory's, and lend_prompt() gives it back
@@ -4262,16 +4312,26 @@ void Engine::take_prompt() {
         vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
     }
     // A failed second map must not charge the first mapping again on retry.
-    if (prompt_lent_) {
-        vmm_map(prompt_map_, prompt_bytes_, SIZE_MAX, "a prompt's buffers");
+    if (prompt_lent_ || mine) {
+        vmm_map(prompt_map_, bytes, SIZE_MAX, "a prompt's buffers");
         if (!pool_on_) budget_ -= std::min(budget_, mine);
         prompt_lent_ = false;
     }
+    if (layout) {
+        bind_prompt_layout(*layout, (uint8_t*) prompt_map_.base);
+        prompt_cap_rows_ = cap;
+        prompt_bytes_ = bytes;
+        if (prompt_scratch_) use_scratch(true);
+    }
+    if (size_prompt_ && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+        std::fprintf(stderr, "Qwen4 prompt VMM need=%d cap=%d mapped=%zu added=%zu\n",
+                     needed, cap, prompt_map_.mapped, mine);
     if (work_lent_) {
         vmm_map(work_map_, work_bytes_, SIZE_MAX, "the prompt products' work memory");
         if (!pool_on_) budget_ -= std::min(budget_, want - mine);
         work_lent_ = false;
     }
+    if (size_prompt_) held_is_budget();
     if (two_scratch_) use_scratch(true);
 }
 
@@ -4281,6 +4341,7 @@ void Engine::lend_prompt() {
     if (two_scratch_ && prompt_scratch_) use_scratch(false);
     if (prompt_lent_ || !prompt_lends_ || freeze_experts_ || !exp_ || all_cached()) return;
     sync_st("a prompt's buffers");
+    const size_t mapped = prompt_map_.mapped + work_map_.mapped;
     vmm_unmap(prompt_map_, 0);
     prompt_lent_ = true;
     size_t bytes = prompt_bytes_, budget = up_to(prompt_bytes_, grain_);
@@ -4290,7 +4351,19 @@ void Engine::lend_prompt() {
         bytes += work_bytes_ + work_over_;
         budget += work_bytes_;
     }
-    if (!pool_on_) budget_ += budget;
+    if (size_prompt_) {
+        // The layout can change between calls. Account for physical mappings,
+        // never the maximum reservation or a previous larger layout.
+        held_is_budget();
+        bytes = mapped;
+        if (!opt_.adaptive_vram) {
+            const auto snapshot = query_vram_snapshot(0, true);
+            const auto margin = evaluate_vram_budget(vram_budget_config(), snapshot).grow_margin_bytes;
+            bytes = (size_t) prompt_loan_bytes(snapshot, margin,
+                prompt_kv_growth(std::min<int64_t>(opt_.max_context, pos_ + rows_)), bytes, grain_);
+        }
+        if (!bytes) return;
+    } else if (!pool_on_) budget_ += budget;
     grow_cache(bytes, true);
 }
 
@@ -5854,7 +5927,7 @@ void Engine::shared_scratch() {
 
 void Engine::use_scratch(bool batch) {
     scratch_ = batch ? scratch_batch_ : scratch_few_;
-    buf_rows_ = batch ? rows_ : kStageRows - 1;
+    buf_rows_ = batch ? (size_prompt_ ? prompt_cap_rows_ : rows_) : kStageRows - 1;
     scratch_at_ = 0;
     shared_scratch();
     assign_scratch();
@@ -5889,7 +5962,8 @@ int Engine::prompt_span(int unread) const {
     // allocation under pressure, keeping layer-major reads when they fit.
     const size_t room = pool_on_ && pool_claimed_ ? vpool_bytes()
         : size_t(std::max<int64_t>(0, vram_free_mib() - reserve_mib_)) << 20;
-    const size_t borrowed = (prompt_lent_ ? prompt_bytes_ : 0) + (work_lent_ ? work_bytes_ : 0);
+    const size_t prompt_max = size_prompt_ ? prompt_map_.reserved : prompt_bytes_;
+    const size_t borrowed = (prompt_lent_ ? prompt_max : 0) + (work_lent_ ? work_bytes_ : 0);
     int span = unread;
     while (span > 64 && prompt_kv_growth(pos_ + span) + borrowed > room) {
         // If even the next KV page requires eviction, let cover() handle it
@@ -6020,14 +6094,8 @@ void Engine::alloc() {
 #endif
         return need;
     };
-    const auto layout = [&](int width, size_t batch_floats, size_t work) {
-        const size_t rr = (size_t) width * n_used_;
-        return std::array<size_t, 10> {rr * 2 * n_ff_exp_ * sizeof(float), rr * n_ff_exp_ * sizeof(float),
-                                rr * n_embd_ * sizeof(float), rr * sizeof(float),
-                                Mmq::q8_bytes((int64_t) rr, n_embd_), Mmq::q8_bytes((int64_t) rr, n_ff_exp_),
-                                mixed_tiles ? Mmq::q8_bytes((int64_t) rr, n_embd_) : 0, Mmq::q8_bytes(width, q_max),
-                                batch_floats * sizeof(float), work};
-    };
+    prompt_q_max_ = q_max;
+    prompt_mixed_tiles_ = mixed_tiles;
     // Price the actual layouts before the expert cache claims the remaining space.
     if (adaptive_prompt_ && (horizon_auto_ || rows_ > 64)) {
         size_t free_b, total_b;
@@ -6054,7 +6122,8 @@ void Engine::alloc() {
             size_t bytes = scratch_at_ * sizeof(float);
             if (tiles) {
                 const auto w = products(rows_);
-                for (size_t b : layout(rows_, 0, w.floats * sizeof(float) + w.halves * 2)) bytes += b;
+                const PromptLayout layout(*this, rows_, 0, w.floats * sizeof(float) + w.halves * 2);
+                for (size_t b : layout.sizes) bytes += b;
             }
             return bytes;
         };
@@ -6134,36 +6203,29 @@ void Engine::alloc() {
         // of 16 runs of Inkling 2 Mini IQ4_NL on an RX 9070 XT with 2,443 of its 3,072 experts in VRAM, ROCm 7.2.4
         // under WSL2 (librocdxg), and issue 305's access violation in amdhip64_7.dll on Windows fits the same path.
         prompt_lends_ = lends;
-        const auto sizes = layout(rows_, two_scratch_ ? batch_floats : 0, prompt_lends_ ? 0 : work);
-        size_t at[10], total = 0;
-        for (int i = 0; i < 10; ++i) {
-            at[i] = total;
-            total += (sizes[i] + 255) / 256 * 256;
-        }
+        const PromptLayout layout(*this, rows_, two_scratch_ ? batch_floats : 0, prompt_lends_ ? 0 : work);
+        const size_t total = layout.total;
+#ifdef STRATA_ARV_CUDA
+        const char* sized = std::getenv("STRATA_POLY_QWEN4_PROMPT_VMM");
+        size_prompt_ = sized && !std::strcmp(sized, "1") && two_scratch_ && rows_ > 256 &&
+                       opt_.qwen4_mtp && draft_ && opt_.basinkv && opt_.basin_index == "qsa" &&
+                       !opt_.batch && !pool_on_ && !freeze_experts_ && opt_.gpu_experts &&
+                       !opt_.lock_experts && opt_.qwen4_dflash.empty() && !opt_.qwen4_tree;
+#endif
         uint8_t* base = nullptr;
         if (prompt_lends_) {
             vmm_reserve(prompt_map_, total);
             vmm_map(prompt_map_, total, SIZE_MAX, "a prompt's buffers");
             base = (uint8_t*) prompt_map_.base;
             prompt_bytes_ = total;
+            prompt_cap_rows_ = rows_;
         } else {
             base = (uint8_t*) dmalloc(total, "scratch");
         }
-        gu_ = (float*) (base + at[0]);
-        hx_ = (float*) (base + at[1]);
-        dx_ = (float*) (base + at[2]);
-        hf_ = (float*) (base + at[3]);
-        mq_ = base + at[4];
-        mq2_ = base + at[5];
-        if (mixed_tiles) mqu_ = base + at[6];
-        mqx_ = base + at[7];
-        mqx_bytes_ = sizes[7];
-        if (two_scratch_) {
-            scratch_batch_ = (float*) (base + at[8]);
-            use_scratch(false);
-        }
+        bind_prompt_layout(layout, base);
+        if (two_scratch_) use_scratch(false);
 #if !defined(STRATA_GPU_METAL)
-        uint8_t* w = base + at[9];
+        uint8_t* w = base + layout.at[9];
         if (prompt_lends_ && work > 0) {
             work_bytes_ = up_to(work, grain_);
             vmm_reserve(work_map_, work_bytes_);
@@ -11263,7 +11325,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
     if (!block_pass_) mind_card_vram(/*during_eval=*/true);
-    if (n >= kStageRows) take_prompt();
+    if (n >= kStageRows) take_prompt(n);
     if (pos_ + n > opt_.max_context)
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
 #ifdef STRATA_GPU_METAL
@@ -12750,7 +12812,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (n < (n_co > 0 ? 0 : 1) || all > read_rows_)
         throw std::logic_error("read takes 1 to max_read() tokens, co-reads among them");
     lock_idle_.store(false, std::memory_order_relaxed);
-    if (all >= kStageRows) take_prompt();
+    if (all >= kStageRows) take_prompt(all);
     for (const Image& im : images_)
         if (im.at < pos_ + n && im.at + im.n > pos_)
             throw std::logic_error("read takes no rows of a picture: eval() does, a picture a call");

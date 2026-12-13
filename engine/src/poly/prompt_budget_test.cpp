@@ -1,8 +1,18 @@
 #include "prompt_budget.hpp"
+#include <string>
 
 using strata::poly::plan_prompt_rows;
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--mtp-capacity") {
+        using strata::poly::mtp_prompt_capacity;
+        if (mtp_prompt_capacity(1536, 64, 0) != 256 || mtp_prompt_capacity(1536, 65, 0) != 512) return 8;
+        if (mtp_prompt_capacity(1536, 16, 512) != 512 || mtp_prompt_capacity(1536, 129, 512) != 768) return 9;
+        if (mtp_prompt_capacity(700, 200, 0) != 700 || mtp_prompt_capacity(32, 1, 0) != 32) return 10;
+        if (mtp_prompt_capacity(1536, 0, 0) != 1536 || mtp_prompt_capacity(1536, 2063, 0) != 1536) return 11;
+        if (mtp_prompt_capacity(INT32_MAX, INT32_MAX - 1, 0) != INT32_MAX) return 12;
+        return 0;
+    }
     // One byte per row makes the budget boundaries exact. Even with many
     // missing experts Horizon should give the largest fitting batch priority.
     auto price = [](int rows) { return std::size_t(rows); };
