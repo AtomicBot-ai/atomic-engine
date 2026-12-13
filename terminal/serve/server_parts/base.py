@@ -204,6 +204,40 @@ class MalformedToolLoopGuard:
         self.start = None
         self.closers = OrphanTagLoopGuard()
         self.active = True
+        self.nested = ""
+        self.pairs = 0
+        self.want_header = False
+
+    def nested_loop(self, text: str) -> bool:
+        # #634: count alternating broken openers only in parsed text. Wait
+        # for the tool name and stray '>' so a real call cannot be the
+        # fourth opener. Keep at most one incomplete tag between events.
+        rest = (self.nested + text).lstrip()
+        while rest:
+            if self.want_header:
+                m = self._header.match(rest)
+                if not m:
+                    if "<tool_call>".startswith(rest) or self._partial.fullmatch(rest):
+                        break
+                    self.nested = None
+                    return False
+                if m[1] not in self.names:
+                    self.nested = None
+                    return False
+                self.pairs += 1
+                rest = rest[m.end():].lstrip()
+            else:
+                tags = ("</think>", "</reasoning>", "</thought>")
+                tag = next((t for t in tags if rest.startswith(t)), None)
+                if not tag:
+                    if any(t.startswith(rest) for t in tags):
+                        break
+                    self.nested = None
+                    return False
+                rest = rest[len(tag):].lstrip()
+            self.want_header = not self.want_header
+        self.nested = rest
+        return self.pairs >= 4
 
     def observe(self, state, events, ids) -> bool:
         if state == "reasoning" and self.start is None:
@@ -227,9 +261,17 @@ class MalformedToolLoopGuard:
             self.start = len(ids)
             text = head[m.end():]
 
+        if self.nested is not None and self.nested_loop(text):
+            return True
+        if self.pairs and self.nested is None:
+            # Text interrupted the pairs. Do not start a command scan mid-answer.
+            self.active = False
+            return False
         possible_tag = self.closers.pending or "<" in text
         if self.closers.active and self.closers.feed(text):
             return True
+        if self.nested is not None and (self.want_header or self.pairs):
+            return False
         if (possible_tag and not self.closers.active) or any(c in text for c in ('`', '"', "'", "{", "[")):
             self.active = False
             return False

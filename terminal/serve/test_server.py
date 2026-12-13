@@ -3495,6 +3495,29 @@ class MalformedToolLoopStop(unittest.TestCase):
                 self.assertIsNone(reason)
                 self.assertEqual(done["finish"], "stop")
 
+    def test_alternating_broken_openers(self):
+        pairs = "".join(f"</{tag}>\n{self.HEADER}\n" for tag in ("think", "reasoning", "thought", "think"))
+        text = self.HEADER + pairs
+        done, reason, _ = self.run_script(text + "more")
+        self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+        self.assertLess(done["completion_tokens"], len(text + "more"))
+        for script in (text[:-2], text.rsplit("bash>", 1)[0] + "unknown>",
+                       self.HEADER + "</think>" + self.HEADER + "echo hello && " * 25,
+                       "Example " + text, self.HEADER + "```xml\n" + pairs + "```",
+                       json.dumps({"literal": text}), "<xml>" + "</invoke>" * 8):
+            with self.subTest(script=script):
+                done, reason, _ = self.run_script(script)
+                self.assertEqual((done["finish"], reason), ("stop", None))
+
+    def test_nested_text_in_real_call(self):
+        prefix = self.HEADER + ("</think>" + self.HEADER) * 3 + "</think>"
+        value = self.HEADER + ("</reasoning>" + self.HEADER) * 5 + "</invoke>" * 8
+        script = (prefix + "<tool_call>\n<function=bash>\n<parameter=command>\n" + value
+                  + "\n</parameter>\n</function>\n</tool_call>")
+        _, reason, events = self.run_script(script)
+        self.assertIsNone(reason)
+        self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"], [{"command": value}])
+
     def test_repeated_text_in_declared_call_remains_intact(self):
         value = self.HEADER + "echo hello && " * 25 + "ok"
         script = ("<tool_call>\n<function=bash>\n<parameter=command>\n" + value
