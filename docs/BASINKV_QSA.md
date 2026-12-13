@@ -140,11 +140,13 @@ for up to one proposal. Keep FP16 for deferred compression and window 4.
 For one greedy text request, device QSA also accepts a compatible native
 DFlash2 draft with Q8_0. Use `--qwen4-dflash2 FILE --window 2 --lookup 0`
 in place of the embedded MTP options. Use `--tokens` for this mode.
-For up to two proposals use `--window 3`. For three proposals use
-`--window 4 --lookup 0`. Leave `STRATA_DF2_UNION` and `STRATA_DF2_FAST` off
-for both. The verifier shortens the window at a four-key boundary. Each
-row finishes attention before the next row can seal a block. Wider windows
-and trees need FP16 resident rows. Q8_0 MTP remains limited to three rows.
+For up to two proposals use `--window 3`. For three to seven proposals
+choose a fixed window from 4 to 8 and set `--lookup 0`. Leave
+`STRATA_DF2_UNION` and `STRATA_DF2_FAST` off. Up to four rows the verifier
+shortens the window at a four-key boundary. Larger windows save the
+unfinished group so rejected keys can be replaced. Each row finishes
+attention before the next row can seal a block. Trees need FP16 resident
+rows. Q8_0 MTP remains limited to three rows.
 
 Check `hot=q8_0` and `hot_bytes` in the startup log.
 On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS and 512 resident rows,

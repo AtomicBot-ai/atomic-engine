@@ -315,18 +315,18 @@ void Qwen4::load_geometry() {
     const char* device = std::getenv("STRATA_BASINKV_DEVICE");
     const bool q8_qsa = qsa_hot_q8();
     // Four-row MTP diverged on continuation. Linear DFlash2 is a separate
-    // one-shot mode. verification_limit() bounds each pass by the remaining
-    // raw index keys, except for a pair whose sealing anchor is always kept.
+    // one-shot mode. Above four rows the existing index rollback restores
+    // the partial group. verification_limit() still protects the KV seal.
     const bool q8_mtp = q8_qsa && opt_.draft && opt_.qwen4_mtp && opt_.window >= 2 && opt_.window <= 3 &&
                         opt_.draft_model.empty() && !opt_.qwen4_tree;
-    const bool q8_df = q8_qsa && !opt_.qwen4_dflash.empty() && opt_.window >= 2 && opt_.window <= 4 &&
+    const bool q8_df = q8_qsa && !opt_.qwen4_dflash.empty() && opt_.window >= 2 && opt_.window <= 8 &&
                        !opt_.qwen4_tree && !opt_.draft && opt_.draft_model.empty();
     if (q8_qsa && (((opt_.draft || opt_.qwen4_mtp) && !q8_mtp) || opt_.batch ||
                    (!opt_.qwen4_dflash.empty() && !q8_df) || opt_.qwen4_probe))
-        throw std::invalid_argument("Q8_0 QSA requires one sequence with no draft, MTP window 2 or 3 or linear DFlash2 window 2 to 4");
+        throw std::invalid_argument("Q8_0 QSA requires one sequence with no draft, MTP window 2 or 3 or linear DFlash2 window 2 to 8");
     if (q8_df && opt_.window >= 3) {
-        // Stay within the four-key group. The optional union writer
-        // and open-group shortcuts assume an FP16 tail.
+        // Keep the ordered qsa_row writer. Union writes and the fast
+        // proposal path have separate assumptions about the FP16 tail.
         for (const char* key : {"STRATA_DF2_UNION", "STRATA_DF2_FAST"}) {
             const char* v = std::getenv(key);
             if (v && !std::strcmp(v, "1"))

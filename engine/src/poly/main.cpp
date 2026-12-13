@@ -3841,9 +3841,9 @@ int main(int argc, char** argv) {
         // prompt capacity are known. Explicit numeric windows stay fixed.
         if (!o.window) budget_df = true;
         if (!lookup_set) lookup = 8;
-        if (o.basinkv && o.basin_index == "qsa" && o.window == 4 &&
+        if (o.basinkv && o.basin_index == "qsa" && o.window >= 4 &&
             (o.basin_hot_quant == "q8_0" || o.basin_hot_quant == "q8") && (auto_window || budget_df || lookup)) {
-            std::fprintf(stderr, "Q8_0 QSA DFlash2 needs fixed --window 4 and --lookup 0 for three proposals\n");
+            std::fprintf(stderr, "Q8_0 QSA DFlash2 needs a fixed window and --lookup 0 for three or more proposals\n");
             return 2;
         }
         if (lookup && (lookup < 3 || lookup > 64)) {
