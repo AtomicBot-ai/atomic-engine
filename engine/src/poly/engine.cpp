@@ -10687,7 +10687,6 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     const int rr = n * n_used_;
-    const size_t cap = (size_t) rows_ * n_used_;
     // PolyStrata a4fc612c9 / #650. Charge the whole unread suffix, even
     // when a checkpoint or a batch boundary made this call smaller.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -10696,6 +10695,12 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #else
     constexpr bool pbias = false;
 #endif
+    // PolyStrata f674f9fd44fd. On a short MTP read only rr entries of
+    // tok, place and w are live. Use the same stride on host and device.
+    // The router fence protects both pinned tables before the next refill.
+    const bool compact = kernel_tables_ == 2 && pbias && opt_.qwen4_mtp && in_read_ && !shared_ahead_ &&
+                         !recording_ && !windowed_ && !opt_.batch && n <= 256 && n < rows_;
+    const size_t cap = compact ? size_t(rr) : size_t(rows_) * n_used_;
     const bool ahead = !pbias && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
 #ifdef STRATA_ARV_CUDA
     // Halving a routed round changes its MMQ launch shape. Use it only
@@ -10776,7 +10781,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         } else {
             for (int e = 0; e < n_expert_; ++e)
                 h_prefill_bias_[e] = L.slot[(size_t) e] ? opt_.prefill_cache_bias : 0.f;
-            h2d(d_prefill_bias_, h_prefill_bias_, sizeof(float) * n_expert_);
+            if (compact) copy2(h_prefill_bias_, d_prefill_bias_, n_expert_, nullptr, nullptr, 0, st_);
+            else h2d(d_prefill_bias_, h_prefill_bias_, sizeof(float) * n_expert_);
         }
         route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, bias, nullptr,
                    true, 0.f, d_ids_, d_wts_, st_);
@@ -11060,7 +11066,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // MTP path the prompt also runs ahead, but the decode graphs must not.
     const bool mtp_next = opt_.stage_next && opt_.qwen4_mtp && in_read_ && !shared_ahead_ &&
                           ahead && (ring || single_next) && !recording_ && !windowed_;
-    if (kernel_tables_ && opt_.stage_ahead > 0 && (shared_ahead_ || mtp_next)) {
+    if (compact || (kernel_tables_ && opt_.stage_ahead > 0 && (shared_ahead_ || mtp_next))) {
+        if (compact && opt_.trace_events && il == first_moe_layer())
+            std::fprintf(stderr, "Qwen4 compact tables rows=%d words=%zu saved=%zu\n",
+                         n, n_tab, 3 * size_t(rows_ - n) * n_used_);
         if (il == first_moe_layer() && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
             std::fprintf(stderr, "stage-ring tables: kernel rows=%d words=%zu\n", n, n_tab);
         copy2(h_tab_, tab_, (int) n_tab, h_ex_, d_ex_, n_ex, st_);

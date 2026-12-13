@@ -179,7 +179,14 @@ the next-layer upload below. The default is off.
 With `STRATA_POLY_TRACE_STAGE_RING=1`, the first expert layer logs
 `stage-ring tables: kernel` when it uses this path.
 
-With that setting, add `--stage-ring 1 --stage-next 1` to let a layer
+Set `STRATA_QWEN4_KERNEL_TABLES=2` to also use a kernel for short,
+single-call MTP reads with a prefill cache bonus. For up to 256 rows
+below the batch limit, the engine packs token indices, expert positions
+and weights for just the rows in use. The selection rule stays the same.
+With `--trace-events`, look for `Qwen4 compact tables`. The counts are
+in 32-bit words per layer.
+
+With either setting, add `--stage-ring 1 --stage-next 1` to let a layer
 upload the first group of experts for the next layer while it finishes
 its own work. The group must fit in the free half of the existing staging
 buffer. The upload waits for its last reader. If the list of experts

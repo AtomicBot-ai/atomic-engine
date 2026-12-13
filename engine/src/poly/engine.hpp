@@ -1463,7 +1463,8 @@ protected:
     /// pinned memory (copy2()), not by a copy: the copies to the card go one after the other, and a call's tables
     /// (about 100 KB) waited behind the layer's experts on their way to the staging buffer.  Inkling 2's on CUDA
     /// unless STRATA_INK_KERNEL_TABLES=0, else off.
-    bool kernel_tables_ = false;
+    /// Qwen4 mode 2 also packs short biased reads at their actual row count.
+    uint8_t kernel_tables_ = 0;
 
     std::vector<Layer> layers_;   ///< the model's, and after them the draft block
     Dev out_norm_, output_;

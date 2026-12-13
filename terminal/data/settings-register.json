@@ -45377,12 +45377,12 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 273,
+     "line": 274,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -45391,11 +45391,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:174"
+    "docs/QWEN4_POLY.md:174",
+    "docs/QWEN4_POLY.md:182"
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Set to 1 to read routing tables from pinned memory with a CUDA kernel during multi-call Qwen4 prompt staging or a single MTP prompt with --stage-next 1.",
+   "note": "1 reads routing tables with a CUDA kernel for staged Qwen4 prompts. 2 also packs short single-call MTP tables with a prefill cache bonus.",
    "retire_after": "",
    "retired_in": ""
   },
