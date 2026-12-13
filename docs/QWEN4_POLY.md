@@ -1436,7 +1436,13 @@ set `STRATA_TEST_LOOP_ADAPTER_DIR` to a directory containing
 reads the weights into host memory, prepares the projections and gates,
 and reports the pass count and ranks. It rejects layer LoRA tensors.
 
-This check runs outside the server. Recurrent generation, snapshots and
+For a CUDA build with `STRATA_GEOMETRY=q4_lite`, build and run
+`poly_qwen4_loop_cuda_test` to check the computations between passes.
+It compares the entry projections’ inputs, the gated updates and the
+final hidden state correction with CPU calculations. It uses synthetic
+inputs with four streams, widths 256 and 2048, and one or five rows.
+
+Both checks run outside the server. Recurrent generation, snapshots and
 MTP with these adapters are still unsupported.
 
 ## Reproducing the measurements
