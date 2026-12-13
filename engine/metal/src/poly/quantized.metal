@@ -718,6 +718,138 @@ MV_TYPES(MULIDX)
 #undef MULIDX
 #define DEQSPLIT(name,QK) typedef SplitDeq<block_##name,dequantize_##name<float4x4>> split_##name; MULR2(name,QK,split_##name)
 MV_TYPES_DEQ(DEQSPLIT)
+#if defined(STRATA_METAL_DEDUP_256)
+// GPU expert deduplication table (3080 B <= kMmvqIdsGroupBytes = 4096 B) for multi-token verify & batch-MTP (count <= 256).
+struct MmvqIdsGroup {
+    int n_groups;
+    int expert_id[256];
+    int start[257];
+    int member[256];
+};
+kernel void poly_mmvq_ids_group(constant QArgs& a [[buffer(0)]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup int s_ids[256];
+    threadgroup int s_gid[256];
+    threadgroup int s_cnt[256];
+    threadgroup int s_pos[256];
+    threadgroup int s_sg[8];
+    const int count = a.rows;
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    device const int* ids = static_cast<device const int*>(a.p[0]);
+    device MmvqIdsGroup* g = static_cast<device MmvqIdsGroup*>(a.p[1]);
+
+    const int my_id = (int(tid) < count) ? ids[tid] : -1;
+    s_ids[tid] = my_id;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool valid = int(tid) < count && my_id >= 0;
+    int first_idx = int(tid), rank = 0, gsize = 0;
+    if (valid) {
+        for (int j = 0; j < count; ++j) {
+            if (s_ids[j] == my_id) {
+                if (j < int(tid)) {
+                    if (first_idx == int(tid)) first_idx = j;
+                    ++rank;
+                } else {
+                    ++gsize;
+                }
+            }
+        }
+    }
+    const int is_rep = (valid && first_idx == int(tid)) ? 1 : 0;
+    const int rep_pre = simd_prefix_exclusive_sum(is_rep);
+    const int rep_tot = simd_sum(is_rep);
+    if (lane == 0u) s_sg[sg] = rep_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int ng = 0, sg_rep_base = 0;
+    for (uint s = 0u; s < 8u; ++s) {
+        if (s < sg) sg_rep_base += s_sg[s];
+        ng += s_sg[s];
+    }
+    if (is_rep) {
+        const int my_g = sg_rep_base + rep_pre;
+        s_gid[tid] = my_g;
+        s_cnt[my_g] = gsize;
+        g->expert_id[my_g] = my_id;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int c0 = (int(tid) < ng) ? s_cnt[tid] : 0;
+    const int p0 = simd_prefix_exclusive_sum(c0);
+    const int tot0 = simd_sum(c0);
+    if (lane == 0u) s_sg[sg] = tot0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int sg_pos_base = 0;
+    for (uint s = 0u; s < sg; ++s) sg_pos_base += s_sg[s];
+    if (int(tid) < ng) {
+        const int base_off = sg_pos_base + p0;
+        s_pos[tid] = base_off;
+        g->start[tid] = base_off;
+    }
+    if (tid == 0u) {
+        g->n_groups = ng;
+        int tot = 0;
+        for (uint s = 0u; s < 8u; ++s) tot += s_sg[s];
+        g->start[ng] = tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid) {
+        const int my_g = s_gid[first_idx];
+        g->member[s_pos[my_g] + rank] = int(tid);
+    }
+}
+
+// #652: reuse one decoded weight tile across up to eight routes to
+// this expert. Keep the same floating-point split dots as poly_mulr2.
+template<typename Block,int QK,typename Split>
+kernel void poly_mul_k1g(constant QArgs& a [[buffer(0)]],uint2 group [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    device const MmvqIdsGroup* grp=static_cast<device const MmvqIdsGroup*>(a.p[4]);
+    const int g=int(group.y),lane=int(tid&31u),o0=int(group.x)*16+int(tid>>5u)*4;
+    if(g>=grp->n_groups || o0>=a.no) return;
+    device const uchar* w=static_cast<device const uchar* device const*>(a.p[0])[grp->expert_id[g]]+a.offset;
+    device const uchar* x=static_cast<device const uchar*>(a.p[1]);
+    device float* out=static_cast<device float*>(a.p[2]);
+    const int end=grp->start[g+1];
+    for(int base=grp->start[g];base<end;base+=8) {
+        const int rows=min(8,end-base);
+        int slot[8];
+        for(int i=0;i<rows;++i) slot[i]=grp->member[base+i];
+        for(int o=o0;o<min(o0+4,a.no);++o) {
+            device const Block* weights=reinterpret_cast<device const Block*>(w)+ulong(o)*(a.ni/QK);
+            float acc[8]={};
+            for(int start=lane*16;start<a.ni;start+=32*16) {
+                float decoded[16],k;
+                Split::decode(weights+start/QK,short((start%QK)/16),decoded,k);
+                for(int i=0;i<rows;++i) {
+                    device const uchar* block=x+ulong(slot[i]/a.every)*a.xstride+(start/32)*36;
+                    const float d=float(*reinterpret_cast<device const half*>(block));
+                    device const char4* q=reinterpret_cast<device const char4*>(block+4+start%32);
+                    float xv[16];
+                    for(int j=0;j<4;++j) {
+                        const float4 v=d*float4(q[j]);
+                        xv[4*j]=v[0]; xv[4*j+1]=v[1]; xv[4*j+2]=v[2]; xv[4*j+3]=v[3];
+                    }
+                    float xs=0;
+                    if(Split::kSum) for(int j=0;j<16;++j) xs+=xv[j];
+                    acc[i]+=Split::apply(decoded,k,xv,xs);
+                }
+            }
+            for(int i=0;i<rows;++i) {
+                const float sum=simd_sum(acc[i]);
+                if(!lane) out[ulong(slot[i])*a.ystride+o]=sum;
+            }
+        }
+    }
+}
+#define MULK1G(name,QK) template [[host_name("poly_mul_" #name "_k1g")]] kernel decltype(poly_mul_k1g<block_##name,QK,split_##name>) poly_mul_k1g<block_##name,QK,split_##name>;
+MULK1G(q5_K,256) MULK1G(q6_K,256) MULK1G(q8_0,32)
+MULK1G(iq2_xs,256) MULK1G(iq3_xxs,256) MULK1G(iq3_s,256)
+#undef MULK1G
+#endif
+
 // Fast uint4-load split for Q5_K: decodes 16 weights once for all rows (bit-identical to dequantize_q5_K) with 2 uint4
 // loads instead of 32 byte loads, keeping NR=1 MAXR=4 at ~36 regs with zero spills.
 struct split_q5_K_fast {

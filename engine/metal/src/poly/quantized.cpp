@@ -43,7 +43,8 @@ bool routed_k1_enabled() {
     return enabled;
 }
 std::string quant_source() {
-    return block_source()+(iq3s_k1_enabled()?"\n#define STRATA_METAL_IQ3S_K1 1\n":"")+
+    return block_source()+(kernels::metal_group_ids_enabled()?"\n#define STRATA_METAL_DEDUP_256 1\n":"")+
+           (iq3s_k1_enabled()?"\n#define STRATA_METAL_IQ3S_K1 1\n":"")+
            (q568_k1_enabled()?"\n#define STRATA_METAL_Q568_K1 1\n":"")+
            (routed_k1_enabled()?"\n#define STRATA_METAL_ROUTED_K1 1\n":"")+read_source(STRATA_POLY_QUANT_SOURCE);
 }
@@ -382,6 +383,29 @@ bool native_mmvq_slots(int t,const MmvqSlots& a,int count,int ni,int no,void* s)
     qrun(std::string("poly_mul_")+quant_name(t),q,s,{uint32_t(no),uint32_t(count),1},w_b);
     return true;
 }
+bool metal_group_ids_enabled() {
+    static const bool enabled=[] {
+        const char* v=std::getenv("STRATA_METAL_DEDUP_256");
+        return v && std::string(v)=="1";
+    }();
+    return enabled;
+}
+
+bool metal_group_ids_supports(int t) {
+    // Preserve the explicit integer K1 path when selected.
+    return t==17 || t==18 || (t==21 && !iq3s_k1_enabled()) ||
+           ((t==8 || t==13 || t==14) && !q568_k1_enabled());
+}
+
+void native_mmvq_ids_group(const int32_t* ids,int count,void* group_buf,void* s) {
+    if(!ids || !group_buf || count<=0 || count>256 || !metal_group_ids_enabled()) return;
+    static const auto source=quant_source();
+    QArgs q; q.p[0]=ids; q.p[1]=group_buf; q.rows=count;
+    const gpu::metal::Access modes[2]={gpu::metal::Access::R,gpu::metal::Access::W};
+    const size_t sizes[2]={4ULL*size_t(count),kMmvqIdsGroupBytes};
+    dispatch("poly_quantized",source,"poly_mmvq_ids_group",q,s,{1,1,1},256,{q.p,2,true,nullptr,modes,sizes});
+}
+
 bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
     if(!native_mmvq_supported(t)) return false;
     if(!count) return true;
@@ -391,6 +415,18 @@ bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
         const uint64_t b=uint64_t(quant::row_bytes(t,ni))*no*uint64_t(count)+native_q8_1_bytes(ni,count)+4ULL*uint64_t(no)*count;
         gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,b,2ULL*uint64_t(count)*ni*no});
+    }
+    if(a.group_buf && a.group_ready && count>1 && count<=256 && metal_group_ids_enabled() &&
+       metal_group_ids_supports(t) && gpu::metal::optimize() && uint64_t(no)*count>=8192) {
+        static const auto source=quant_source();
+        q.p[4]=a.group_buf;
+        using A=gpu::metal::Access;
+        const A modes[]={A::R,A::R,A::W,A::R,A::R};
+        const size_t sizes[]={0,0,4ULL*(size_t(count-1)*a.y_stride+size_t(no)),4ULL*size_t(count),kMmvqIdsGroupBytes};
+        const std::string name=std::string("poly_mul_")+quant_name(t)+"_k1g";
+        dispatch("poly_quantized",source,name.c_str(),q,s,{(uint32_t(no)+15)/16,uint32_t(count),1},128,
+                 {q.p,5,true,q.p[0],modes,sizes,true});
+        return true;
     }
     const bool iq=(t==16 || t==21) && iq3s_k1_enabled();
     const bool q568=(t==8 || t==13 || t==14) && q568_k1_enabled();

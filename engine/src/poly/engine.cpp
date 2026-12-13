@@ -6147,9 +6147,10 @@ void Engine::alloc() {
         const size_t routed_rows = std::max(rr, size_t(card_rows()));
         d_ids_ = (int32_t*) dmalloc(routed_rows * sizeof(int32_t), "scratch");
         d_wts_ = (float*) dmalloc(routed_rows * sizeof(float), "scratch");
-#if !defined(STRATA_GPU_METAL)
-        d_grp_ = dmalloc(kernels::kMmvqIdsGroupBytes, "scratch");
+#ifdef STRATA_GPU_METAL
+        if (opt_.metal_optimize && kernels::metal_group_ids_enabled())
 #endif
+            d_grp_ = dmalloc(kernels::kMmvqIdsGroupBytes, "scratch");
         h_ids_ = (int32_t*) hmalloc(rr * sizeof(int32_t), "pinned memory");
         // the weights of step()'s rows and a window's, back from the card where a token alone routes there (doorbell)
         if (bells() && (opt_.batch > 0 || opt_.window > 1))
@@ -8806,10 +8807,13 @@ void Engine::card_products(const Layer& L, int il, int n, const void* const* tab
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_), ff = (size_t) n_ff_exp_;
 #if !defined(STRATA_GPU_METAL)
     void* const grp = (n > 1 && rr <= 64 && d_grp_) ? d_grp_ : nullptr;
-    if (grp) kernels::native_mmvq_ids_group(d_ids_, rr, grp, st_);
 #else
-    void* const grp = nullptr;
+    const bool group = d_grp_ && n > 2 && rr <= 256 &&
+        (kernels::metal_group_ids_supports(int(L.gu_type)) || kernels::metal_group_ids_supports(int(L.d_type)) ||
+         (L.mixed() && kernels::metal_group_ids_supports(int(L.u_type))));
+    void* const grp = group ? d_grp_ : nullptr;
 #endif
+    if (grp) kernels::native_mmvq_ids_group(d_ids_, rr, grp, st_);
     // a mixed layer's gate and up are each a matrix of n_ff rows of its own type, up's into the second half
     const kernels::MmvqIds gate_up{table, d_ids_, 0, xq_, xq_row, n_used_, g_, 2 * ff, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.gu_type, gate_up, rr, n_embd_, L.mixed() ? n_ff_exp_ : 2 * n_ff_exp_, st_);

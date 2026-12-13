@@ -22481,6 +22481,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_DEDUP_256",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 388,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:504"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Group repeated routed expert IDs for Metal decode with up to 256 assignments and reuse decoded weights.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_DRAFT_VOCAB",
    "backends": [
     "metal"

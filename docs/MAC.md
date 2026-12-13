@@ -501,6 +501,7 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_MACOS_SENSORS=1` | The Monitor's GPU temperature and power without root (see below) |
 | `STRATA_METAL_Q568_K1=1` | With `--metal-optimize`, compute 16 output rows per threadgroup for routed Q5_K, Q6_K and Q8_0 experts. Requires a multiple of four outputs per expert and at least 8,192 outputs per call. Rounding can differ. Off by default. |
 | `STRATA_METAL_ROUTED_K1=1` | With `--metal-optimize`, compute 16 output rows per group for Q4_K or 64 for IQ2_XS, IQ2_S and IQ3_XXS routed experts. Requires a multiple of four outputs per expert and at least 8,192 outputs per call. Rounding can differ. Off by default. |
+| `STRATA_METAL_DEDUP_256=1` | With `--metal-optimize`, group up to 256 GPU expert assignments across three or more rows. Reuse decoded weights for IQ2_XS, IQ3_XXS, IQ3_S, Q5_K, Q6_K and Q8_0. Requires at least 8,192 outputs. Explicit IQ3_S and Q568 integer K1 switches take priority. Off by default. |
 
 ### Temperature and power in the Monitor
 

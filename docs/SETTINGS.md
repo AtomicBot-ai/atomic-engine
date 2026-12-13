@@ -180,6 +180,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_ARENA_GB` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_BELL` | on / off | Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_METAL_CONTIG` | number | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_DEDUP_256` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_EXP_CACHE_GB` | number | NVIDIA and AMD | - |
 | `STRATA_METAL_FAST_CTRL` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_FAST_GEMV` | on / off | Mac | [MAC.md](MAC.md) |

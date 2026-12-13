@@ -193,7 +193,7 @@ static int check_mul_at(g::Stream stream) {
 
 // #498, #647 and #652. Actual packed weights, shared input rows, nonzero offsets,
 // a pruned slot, output padding and a partial last threadgroup.
-static int check_routed_k1(int type, int ni, int no, int count, g::Stream stream) {
+static int check_routed_k1(int type, int ni, int no, int count, g::Stream stream, bool grouped=false) {
     const auto t = ggml_type(type);
     ggml_quantize_init(t);
     const int stride = no + 3;
@@ -231,10 +231,16 @@ static int check_routed_k1(int type, int ni, int no, int count, g::Stream stream
             ref[r * stride + o] = float(dot);
         }
     }
+    Buffer group(grouped ? k::kMmvqIdsGroupBytes : 4);
     for (bool enabled : {false, true}) {
         g::metal::set_optimize(enabled);
         k::MmvqIds args{tab.as<const void*>(), di.as<int32_t>(), 16, q.ptr,
                         k::native_q8_1_bytes(ni), 2, enabled ? fast.as() : old.as(), size_t(stride)};
+        if (grouped && enabled) {
+            k::native_mmvq_ids_group(args.ids, count, group.ptr, stream);
+            args.group_buf = group.ptr;
+            args.group_ready = true;
+        }
         if (!k::native_mmvq_ids(type, args, count, ni, no, stream)) return 1;
         ck(g::stream_synchronize(stream));
     }
@@ -242,10 +248,44 @@ static int check_routed_k1(int type, int ni, int no, int count, g::Stream stream
     const auto label = std::string(ggml_type_name(t)) + " K1 " + std::to_string(ni);
     const bool routed = type == 12 || type == 17 || type == 18 || type == 22;
     return compare(got, ref, (label + " vs CPU").c_str(), 1e-4f) +
-           compare(got, prev, (label + " vs regular").c_str(), routed ? 0.f : 1e-4f);
+           compare(got, prev, (label + " vs regular").c_str(), (routed || grouped) ? 0.f : 1e-4f);
+}
+
+static int check_groups(g::Stream stream) {
+    // All unique, all absent, and duplicates crossing SIMD group boundaries.
+    for (int n : {256, 255, 129}) {
+        std::vector<int32_t> ids(n);
+        for (int i=0; i<n; ++i) ids[i]=n==256 ? i : n==255 || i%11==0 ? -1 : (i*37)%57;
+        Buffer di(n*4), group(k::kMmvqIdsGroupBytes);
+        di.put(ids.data(), n*4);
+        k::native_mmvq_ids_group(di.as<int32_t>(), n, group.ptr, stream);
+        ck(g::stream_synchronize(stream));
+        const auto gbuf=group.read<int32_t>(k::kMmvqIdsGroupBytes/4);
+        int groups=0, member=0;
+        for (int i=0; i<n; ++i) {
+            if (ids[i]<0 || std::find(ids.begin(),ids.begin()+i,ids[i])!=ids.begin()+i) continue;
+            if (gbuf[1+groups]!=ids[i] || gbuf[257+groups]!=member) return 1;
+            for (int j=i;j<n;++j)
+                if (ids[j]==ids[i] && gbuf[514+member++]!=j) return 1;
+            ++groups;
+        }
+        if (gbuf[0]!=groups || gbuf[257+groups]!=member) return 1;
+        std::printf("Metal grouped routes %d groups %d members %d\n",n,groups,member);
+    }
+    return 0;
 }
 
 int main(int argc, char** argv){
+    if (argc==2 && std::string(argv[1])=="--dedup") {
+        if (setenv("STRATA_METAL_DEDUP_256","1",1)) return 1;
+        g::Stream stream;
+        ck(g::stream_create(&stream));
+        int bad=check_groups(stream);
+        for (int t : {8,13,14,17,18,21})
+            bad+=check_routed_k1(t,512,132,t==17 ? 256 : 128,stream,true);
+        ck(g::stream_destroy(stream));
+        return bad!=0;
+    }
     const bool routed=argc==2 && std::string(argv[1])=="--routed-k1";
     if (routed || (argc == 2 && std::string(argv[1]) == "--q568-k1")) {
         if (setenv(routed ? "STRATA_METAL_ROUTED_K1" : "STRATA_METAL_Q568_K1", "1", 1)) return 1;
