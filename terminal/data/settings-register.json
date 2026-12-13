@@ -23189,6 +23189,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GR_FUSED",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 1004,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:577"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Extend optimized Qwen4 gated residual projections to 3 through 8 rows in single-sequence prefill with Q5_K or Q8_0 weights.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GR_NORM_VEC4",
    "backends": [
     "metal"

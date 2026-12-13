@@ -299,6 +299,38 @@ int hc_norm_vec4(g::Stream s) {
     return bad;
 }
 
+// The single-row kernel is the reference for each row in the widened grid.
+// Include the output head, where no injection matrix is present.
+int hc_rows(g::Stream s, bool five) {
+    const auto type = five ? GGML_TYPE_Q5_K : GGML_TYPE_Q8_0;
+    Matrix down(256, 8192, type), inj(4, 8192, type), up(8192, 256, type);
+    Buffer d(down.data.size()), g(inj.data.size()), u(up.data.size()), in(values(8 * 8192));
+    down.upload(d);
+    inj.upload(g);
+    up.upload(u);
+    Buffer low(8 * 256 * sizeof(float)), inject(8 * 4 * sizeof(float)), out(8 * 2048 * sizeof(float));
+    Buffer ref_inject(8 * 4 * sizeof(float)), ref_out(8 * 2048 * sizeof(float));
+    int bad = 0;
+    for (int rows : {3, 4, 8}) {
+        for (bool has_inj : {true, false}) {
+            const int width = has_inj ? 260 : 256;
+            auto run = [&](int start, int count, Buffer& y, Buffer& gate) {
+                auto* x = in.as() + start * 8192;
+                q4_run(s, width * count, {{d.ptr, has_inj ? g.ptr : nullptr, x, low.ptr,
+                                           has_inj ? gate.as() + start * 4 : nullptr},
+                                          Q4Op::HcDown, count, width, int(five)});
+                q4_run(s, 128 * count, {{u.ptr, low.ptr, x, y.as() + start * 2048}, Q4Op::HcUp, count, 0, int(five)});
+            };
+            run(0, rows, out, inject);
+            for (int t = 0; t < rows; ++t) run(t, 1, ref_out, ref_inject);
+            ck(g::stream_synchronize(s));
+            bad += compare(out.read(rows * 2048), ref_out.read(rows * 2048), "GR rows", 0);
+            if (has_inj) bad += compare(inject.read(rows * 4), ref_inject.read(rows * 4), "GR injection", 0);
+        }
+    }
+    return bad;
+}
+
 int hc(g::Stream s, bool five = false) {
     const auto type = five ? GGML_TYPE_Q5_K : GGML_TYPE_Q8_0;
     Matrix down(256, 8192, type), inj(4, 8192, type), up(8192, 256, type);
@@ -381,6 +413,12 @@ int main(int argc, char** argv) {
     g::Stream s;
     ck(g::stream_create(&s));
     const std::string_view which = argc == 2 ? argv[1] : "all";
+    if (which == "gr-rows") {
+        int bad = hc_rows(s, false);
+        bad += hc_rows(s, true);
+        ck(g::stream_destroy(s));
+        return bad != 0;
+    }
     if (which == "gr-norm-vec4") {
         const int bad = hc_norm_vec4(s);
         ck(g::stream_destroy(s));

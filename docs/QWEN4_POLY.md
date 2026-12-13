@@ -574,6 +574,14 @@ On Metal, `STRATA_METAL_GR_NORM_VEC4=1` reads four floats at a time in the
 gated residual normalization of the optimized one- and two-token path.
 Unaligned buffers use the original kernel.
 
+For short Metal prompt chunks, `STRATA_METAL_GR_FUSED=1` extends the
+optimized Qwen4 gated residual projections to 3 through 8 rows. Use
+`--qwen4-metal-fast` with Q5_K or optimized Metal with Q8_0. It is
+off by default and excludes batch and DFlash. On a 48 GiB M4 Max using
+AD-IQ2_XS, a 7-token append after restoring 132 tokens took 55.1 ms
+to process versus 61.7 ms with the switch off. The GPU handled six
+rows together. Both runs generated the same 24 tokens. This was one pair.
+
 #### MTP expert cache priority
 
 `--draft-cache-boost 2` doubles the priority of experts in the draft layer

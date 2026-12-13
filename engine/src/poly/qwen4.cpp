@@ -998,9 +998,18 @@ bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
 #if defined(STRATA_GPU_METAL)
     // Window::gr_read, using Poly's per-row buffers and optional final injection.
     const bool five = metal_piecewise_ && m.down.type == uint32_t(quant::Type::Q5_K);
-    if (opt_.metal_optimize && n <= 2 && (five || m.down.type == q8) && m.up.type == m.down.type &&
+    // PolyStrata #647/#652. Use Atomic's packed GGUF kernels on short
+    // prompt chunks. Keep verification and DFlash on their existing paths.
+    static const bool wide_gr = [] {
+        const char* v = std::getenv("STRATA_METAL_GR_FUSED");
+        return v && !std::strcmp(v, "1");
+    }();
+    const bool prompt = wide_gr && in_read_ && n >= 3 && n <= 8 && !opt_.batch && opt_.qwen4_dflash.empty();
+    if (opt_.metal_optimize && (n <= 2 || prompt) && (five || m.down.type == q8) && m.up.type == m.down.type &&
         (!m.inject.p || m.inject.type == m.down.type) &&
         m.down.scale == 1 && m.up.scale == 1 && m.inject.scale == 1) {
+        if (prompt && opt_.trace_events && &m == &mixes_.front().attention)
+            std::fprintf(stderr, "Qwen4 Metal fused GR prompt rows=%d type=%u\n", n, m.down.type);
         q4_run(st_, 4 * n, {{r, fp(m.norm), norm_, add, inject_}, Q4Op::HcNorm, n});
         q4_run(st_, n * (m.inject.p ? 260 : 256),
                {{m.down.p, m.inject.p, norm_, low_, inject_}, Q4Op::HcDown, n, m.inject.p ? 260 : 256, int(five)});
