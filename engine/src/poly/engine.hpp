@@ -541,6 +541,8 @@ public:
     int max_window() const { return opt_.window; }
     /// Safe width at the current position, including the known token.
     int verification_limit() const;
+    /// Can adaptive Q8_0 MTP use the same frozen expert route for every width?
+    bool mtp_three_replay_ready() const;
     void window(const int32_t* tokens, int t);
     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
@@ -1724,7 +1726,8 @@ protected:
     bool bell_ = false;                           ///< this call rings (run())
     bool bell_defer_ = false;                     ///< this call uses deferred doorbell slots (dslot[0..1], ack_def)
     bool bell_counts_ = false;                    ///< a call since follow() last read d_use_ rang: picks to read
-    bool bell_on(int n) const;
+    bool bell_on(int n) const { return bell_on(n, windowed_); }
+    bool bell_on(int n, bool verifying) const;
     // Where a token alone routes on the card (the doorbell), rows the host takes are routed there too (route_card(),
     // step_ids_): the host's route() need not round the gates like the card's.  The first: whether a token alone is
     // routed on the card at all; the second: whether layer L is (moe_card() would find its kernels).

@@ -369,6 +369,20 @@ round. For chained proposals use 3 with Q8_0 or 3 and 4 with FP16.
 The worker can choose fewer rows based on confidence, timing and the current QSA
 group boundary. Set `STRATA_POLY_QWEN4_TRACE=1` to see the actual counts.
 
+For Q8_0, `--window auto3` can try two proposals per round on CUDA.
+Use one sequence, device QSA, `--qwen4-mtp --lookup 0` and a fixed
+partial expert cache (`STRATA_GPU_EXPERTS`). Enable bounded pool replay
+with `STRATA_POLY_QWEN4_POOL_REPLAY=1` and `STRATA_POLY_BELL_MULTI=1`.
+The engine rejects this mode if all three widths cannot send missed
+experts to the same CPU queue. Leave expert deferral and filtering off.
+A change of route on the third row can change the first row's scores.
+The ordinary Q8_0 `--window auto` still stops at two rows.
+
+On the Legion RTX 4070 Laptop with AD-IQ2_XS and 2500 fixed experts,
+greedy auto3 matched scalar output on the short prompt, a continuation,
+and a request crossing 2048 tokens. A forced-width check also matched
+after restoring 2063 tokens. Other placements and sampling are untested.
+
 With FP16 the default `--window auto` reserves the same maximum width as
 `--window 4`. It times real greedy decode rounds on CUDA Qwen4 with
 device-managed BasinKV and embedded MTP. Width 1 skips

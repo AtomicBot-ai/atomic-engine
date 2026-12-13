@@ -3038,6 +3038,7 @@ void usage() {
                  "                         the block guesses 3, and 4 for GLM 5.3 Flash)\n"
                  "                         CUDA Qwen4 BasinKV device MTP defaults to auto (numeric limits 2..4)\n"
                  "                         auto times MTP widths 1..4 (1..2 with Q8_0 QSA) or DFlash2 widths 2..4\n"
+                 "                         auto3 requires Qwen4 Q8_0 QSA, fixed GPU experts and three-row pool replay.\n"
                  "                         DFlash2 auto4/auto8 selects draft and verify widths by confidence and cost.\n"
                  "                         tree8 adds experimental UBTree to auto8 on resident CUDA.\n"
                  "                         Above 4 requires CUDA device BasinKV QSA. Numeric widths stay fixed.\n"
@@ -3304,7 +3305,7 @@ int main(int argc, char** argv) {
     o.trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
     bool want_serve = false;
     long long max_new = 32;
-    bool lookup_set = false, auto_window = false, budget_df = false;
+    bool lookup_set = false, auto_window = false, auto3 = false, budget_df = false;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
     bool scripted = false;  // test-only proposal override
@@ -3473,7 +3474,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--window" || a == "--auto8") {
             const char* value = a == "--auto8" ? "auto8" : val();
-            auto_window = !std::strcmp(value, "auto");
+            auto3 = !std::strcmp(value, "auto3");
+            auto_window = auto3 || !std::strcmp(value, "auto");
             o.qwen4_tree = !std::strcmp(value, "tree8");
             budget_df = o.qwen4_tree || !std::strcmp(value, "auto8") || !std::strcmp(value, "auto4");
             if (budget_df || auto_window) {
@@ -3482,7 +3484,7 @@ int main(int argc, char** argv) {
                 char* end = nullptr;
                 const long width = std::strtol(value, &end, 10);
                 if (end == value || *end || width < 0 || width > 8) {
-                    std::fprintf(stderr, "--window requires 0..8, auto, auto4, auto8 or tree8\n");
+                    std::fprintf(stderr, "--window requires 0..8, auto, auto3, auto4, auto8 or tree8\n");
                     return 2;
                 }
                 o.window = int(width);
@@ -3861,7 +3863,15 @@ int main(int argc, char** argv) {
     const bool q8_auto = auto_window && o.qwen4_mtp && o.qwen4_dflash.empty() &&
                          o.basinkv && o.basin_index == "qsa" &&
                          (o.basin_hot_quant == "q8_0" || o.basin_hot_quant == "q8");
-    if (q8_auto) o.window = 2;
+    if (auto3 && (!q8_auto || (lookup_set && lookup != 0) || o.batch || o.defer_rank >= 0)) {
+        std::fprintf(stderr, "--window auto3 requires single-sequence Qwen4 Q8_0 QSA MTP with --lookup 0 and no deferral\n");
+        return 2;
+    }
+    if (auto3) {
+        lookup = 0;
+        lookup_set = true;
+    }
+    if (q8_auto) o.window = auto3 ? 3 : 2;
     std::unique_ptr<Engine> loaded;
     try {
         check_options_abi(o, "main");
@@ -3976,7 +3986,7 @@ int main(int argc, char** argv) {
         }
         ss.basin_pairs = !engine.steps_guesses() && engine.basinkv_enabled() && engine.qwen4_mtp_enabled();
         if (auto_window && !ss.native_df &&
-            (!ss.basin_pairs || !engine.draft_card_picks() || engine.max_window() != (q8_auto ? 2 : 4))) {
+            (!ss.basin_pairs || !engine.draft_card_picks() || engine.max_window() != (q8_auto ? o.window : 4))) {
             std::fprintf(stderr, "--window auto requires native DFlash2 or CUDA Qwen4 device BasinKV with MTP\n");
             return 2;
         }
@@ -3986,13 +3996,18 @@ int main(int argc, char** argv) {
             !ss.native_df && !ss.basin_pairs && !auto_window)
             ss.wide = strata::poly::WideCap(std::min(ss.most, kBlockWindow));
 #endif
+        if (auto3 && !engine.mtp_three_replay_ready()) {
+            std::fprintf(stderr, "--window auto3 needs STRATA_GPU_EXPERTS, STRATA_POLY_QWEN4_POOL_REPLAY=1 "
+                                 "and STRATA_POLY_BELL_MULTI=1 with a partial cache and unfiltered routing\n");
+            return 2;
+        }
         ss.auto_window = auto_window;
         ss.budget_df = budget_df;
         ss.tree_df = o.qwen4_tree;
         if (ss.basin_pairs || ss.native_df)
             std::fprintf(stderr, "%s window=%s max=%d lookup=%d draft-vocab=%d\n",
                          ss.native_df ? "DFlash2" : "BasinKV MTP",
-                         budget_df ? "adaptive" : auto_window ? "auto" : "fixed", engine.max_window(), lookup, engine.draft_rows());
+                         budget_df ? "adaptive" : auto3 ? "auto3" : auto_window ? "auto" : "fixed", engine.max_window(), lookup, engine.draft_rows());
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;

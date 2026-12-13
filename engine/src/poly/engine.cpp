@@ -9495,8 +9495,21 @@ void Engine::metal_bell_layer(Layer& l, int il, const void* const* table) {
 }
 #endif
 
-bool Engine::bell_on(int n) const {
+bool Engine::mtp_three_replay_ready() const {
+#ifdef STRATA_ARV_CUDA
+    // A triple on the host route changed even the anchor logits in #653.
+    // Ask the actual dispatcher before the first window, including all
+    // of its model, routing, pool and device constraints.
+    return opt_.qwen4_mtp && opt_.window == 3 && expert_cap_ >= 0 && pool_bells_ &&
+           opt_.defer_rank < 0 && bell_on(1, false) && bell_on(2, true) && bell_on(3, true);
+#else
+    return false;
+#endif
+}
+
+bool Engine::bell_on(int n, bool verifying) const {
 #if defined(STRATA_GPU_METAL)
+    (void) verifying;
     return metal_bell_slot_ && n == 1 && !in_step_ && !block_pass_ && !recording_ && !opt_.graphs &&
            !trunk_cached() && freeze_experts_ && !pool_ && !n_swap_ && !prefetch_k_ && !cold_lut_active();
 #else
@@ -9504,7 +9517,7 @@ bool Engine::bell_on(int n) const {
     // three-token MTP. Only the bounded-pool path drains misses here.
     bool mtp3 = false;
 #ifdef STRATA_ARV_CUDA
-    if (n == 3 && pool_bells_ && windowed_ && opt_.qwen4_mtp && opt_.window == 3 &&
+    if (n == 3 && pool_bells_ && verifying && opt_.qwen4_mtp && opt_.window == 3 &&
         !in_step_ && !opt_.batch && !ecard_ && n_used_ == 8 && n * n_used_ <= card_rows() &&
         !opt_.route_top && !opt_.tail_skip && opt_.skip_weight == 0.f && opt_.cache_bias == 0.f) {
         static const bool multi = [] {
@@ -9516,7 +9529,7 @@ bool Engine::bell_on(int n) const {
 #endif
     // A DFlash window fits the existing 32 routed slots (four rows of eight).
     const bool wide = n > 2 && n <= 4 && !opt_.qwen4_dflash.empty() && n * n_used_ <= card_rows();
-    const bool verify = windowed_ && (n == 2 || wide || mtp3) && paired_bells();
+    const bool verify = verifying && (n == 2 || wide || mtp3) && paired_bells();
     return (n == 1 || verify || (ecard_ && n >= 1 && n <= kCpuRows)) &&
            n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
            !card_far_ && (!pool_ || ecard_ || pool_bells_) && !split_ && !block_pass_ && !opt_.dump;
