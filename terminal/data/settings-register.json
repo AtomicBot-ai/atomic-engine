@@ -22729,7 +22729,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:504"
+    "docs/MAC.md:505"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -22997,6 +22997,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_FUSED_GU_SITU",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 9407,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:496"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Fuse Q8_0 gate and up with SiTU and Q8_1 packing on a single Inkling 2 decode row.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_FUSED_OUT_HEAD",
    "backends": [
     "metal"
@@ -23180,7 +23210,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:507"
+    "docs/MAC.md:508"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -23812,7 +23842,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:506"
+    "docs/MAC.md:507"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -23842,7 +23872,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:505"
+    "docs/MAC.md:506"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -23996,13 +24026,13 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 583,
+     "line": 661,
      "backend": "metal",
      "fn": "getenv"
     },
     {
      "file": "engine/metal/src/poly/quantized.cpp",
-     "line": 583,
+     "line": 661,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24044,7 +24074,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:497"
+    "docs/MAC.md:498"
    ],
    "status": "opt-in",
    "owner": "kernels/metal",
@@ -24952,7 +24982,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:502"
+    "docs/MAC.md:503"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -25056,7 +25086,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:503"
+    "docs/MAC.md:504"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -25086,7 +25116,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:508"
+    "docs/MAC.md:509"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -25135,7 +25165,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 9421,
+     "line": 9435,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -25149,7 +25179,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:496"
+    "docs/MAC.md:497"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -25639,7 +25669,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 13389,
+     "line": 13404,
      "backend": "metal",
      "fn": "getenv"
     }

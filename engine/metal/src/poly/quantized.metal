@@ -73,6 +73,64 @@ struct dot_nvfp4 {
         return nvfp4_scale(b->d[il])*s;
     }
 };
+// Adapted from PolyStrata 8f5251751854. Preserve poly_mul's 32-lane
+// reduction for each projection. Eight SIMD groups produce one Q8_1 block.
+struct GuSituArgs {
+    device void* p[6];
+    ulong stride, offset;
+    int ni, ff, every;
+    float beta, lb;
+};
+kernel void poly_gu_situ_q8_0(constant GuSituArgs& a [[buffer(0)]], uint2 group [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    const uint row = group.y, lane = tid & 31, warp = tid >> 5;
+    const int id = static_cast<device int*>(a.p[3])[row];
+    if (id < 0) return;
+    device const uchar* w = static_cast<device const uchar* device const*>(a.p[0])[id] + a.offset;
+    device const uchar* x = static_cast<device uchar*>(a.p[1]) + ulong(row / a.every) * a.stride;
+    const ulong per = a.ni / 32;
+    device const block_q8_0* g = reinterpret_cast<device const block_q8_0*>(w) + (group.x * 32 + warp * 4) * per;
+    device const block_q8_0* u = g + a.ff * per;
+    float ag[4] = {}, au[4] = {};
+    for (int start = lane * 16; start < a.ni; start += 512) {
+        device const uchar* b = x + (start / 32) * 36;
+        const float d = float(*reinterpret_cast<device const half*>(b));
+        device const char4* q = reinterpret_cast<device const char4*>(b + 4 + start % 32);
+        float xv[16];
+        for (int j = 0; j < 4; ++j) {
+            const float4 v = d * float4(q[j]);
+            for (int k = 0; k < 4; ++k) xv[4*j+k] = v[k];
+        }
+        for (int j = 0; j < 4; ++j) {
+            const ulong off = j * per + start / 32;
+            ag[j] += dot_q8_0::run(g + off, short((start % 32) / 16), xv, 0.f);
+            au[j] += dot_q8_0::run(u + off, short((start % 32) / 16), xv, 0.f);
+        }
+    }
+    threadgroup float sh[32];
+    for (int j = 0; j < 4; ++j) {
+        float gv = simd_sum(ag[j]), uv = simd_sum(au[j]);
+        if (!lane) {
+            if (a.p[4]) gv *= static_cast<device float*>(a.p[4])[id];
+            if (a.p[5]) uv *= static_cast<device float*>(a.p[5])[id];
+            if (a.lb > 0.f) uv = a.lb * precise::tanh(uv / a.lb);
+            sh[warp * 4 + j] = a.beta * precise::tanh(gv / a.beta) * (1.f / (1.f + exp(-gv))) * uv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!warp) {
+        const float v = sh[lane], d = simd_max(abs(v)) / 127.f;
+        float sum = v;
+        for (uint k = 16; k; k >>= 1) sum += simd_shuffle_xor(sum, k);
+        device uchar* dst = static_cast<device uchar*>(a.p[2]) + (ulong(row) * (a.ff / 32) + group.x) * 36;
+        reinterpret_cast<device char*>(dst + 4)[lane] = char(d ? round(v / d) : 0);
+        if (!lane) {
+            reinterpret_cast<device half*>(dst)[0] = half(d);
+            reinterpret_cast<device half*>(dst)[1] = half(sum);
+        }
+    }
+}
+
 struct dot_q4_K {
     enum { kSum=1 };
     static float run(device const block_q4_K* b,short il,thread const float* xv,float xs) {

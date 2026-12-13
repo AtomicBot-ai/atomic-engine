@@ -199,6 +199,11 @@ struct MmvqIds {
     void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (64 routes, Metal up to 256)
     bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
 };
+#ifdef STRATA_GPU_METAL
+// Contiguous Q8_0 gate and up matrices. False leaves the caller on the separate products.
+bool metal_gu_situ_q8(int type, const MmvqIds& a, int rows, int ni, int ff, void* packed,
+                      const float* gate, const float* up, float beta, float lb, void* stream);
+#endif
 bool native_mmvq_ids_supported(int ggml_type);
 void native_mmvq_ids_group(const int32_t* ids, int count, void* group_buf, void* stream);
 bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream);

@@ -636,6 +636,44 @@ int vector_controllers() {
     return bad;
 }
 
+int fused_situ(int ni, bool scaled) {
+    constexpr int ff = 96, rows = 4;
+    const size_t stride = kernels::native_mmvq_weight_bytes(8, ni, 2 * ff);
+    std::vector<uint8_t> weights(2 * stride);
+    unsigned seed = 1349;
+    for (size_t j = 0; j < weights.size(); j += 34) {
+        const auto scale = to_half(.002f);
+        std::memcpy(&weights[j], &scale, 2);
+        for (int k = 2; k < 34; ++k) weights[j+k] = uint8_t((seed = seed * 1664525u + 1013904223u) >> 24);
+    }
+    Buffer W(weights.size()), X(values(ni * 2, .8f)), Q(kernels::native_q8_1_bytes(ni, 2));
+    W.put(weights.data(), weights.size());
+    const void* table[] = {W.ptr, W.as<uint8_t>() + stride};
+    int ids[] = {1, 0, 1, -1};
+    Buffer Tab(sizeof table), Id(sizeof ids), G(values(2, .5f)), U(values(2, .8f));
+    Tab.put(table, sizeof table);
+    Id.put(ids, sizeof ids);
+    const size_t nb = kernels::native_q8_1_bytes(ff, rows);
+    Buffer Out(nb), Ref(nb), GU(2 * rows * ff * sizeof(float)), H(rows * ff * sizeof(float));
+    const std::vector<uint8_t> sentinel(nb, 173);
+    Out.put(sentinel.data(), nb);
+    kernels::native_quantize_q8_1(X.as(), Q.ptr, ni, 2, nullptr);
+    kernels::MmvqIds a{Tab.as<const void*>(), Id.as<int32_t>(), 0, Q.ptr, kernels::native_q8_1_bytes(ni),
+                       2, GU.as(), 2 * ff};
+    ExpertScales es;
+    if (scaled) es.gate = G.as(), es.up = U.as(), es.ids = Id.as<int32_t>();
+    const float beta = 1.7f, lb = scaled ? 2.4f : 0.f;
+    kernels::native_mmvq_ids(8, a, rows - 1, ni, 2 * ff, nullptr);
+    situ_rows(GU.as(), H.as(), ff, rows - 1, beta, lb, nullptr, Ref.ptr, &es);
+    if (kernels::metal_gu_situ_q8(12, a, rows, ni, ff, Out.ptr, es.gate, es.up, beta, lb, nullptr) ||
+        !kernels::metal_gu_situ_q8(8, a, rows, ni, ff, Out.ptr, es.gate, es.up, beta, lb, nullptr)) return 1;
+    auto ref = Ref.read<uint8_t>(nb - nb / rows);
+    ref.resize(nb, 173);  // A missed expert must leave the entire last row alone.
+    const bool same = Out.read<uint8_t>(nb) == ref;
+    std::printf("fused SiTU ni=%d scales=%d: %s\n", ni, int(scaled), same ? "byte exact" : "mismatch");
+    return !same;
+}
+
 int situ_gates(bool q8_only = false) {
     const int n = 1152, rows = 3, experts = 5, rank = 64, ne = 2304;
     const float beta = 4, lb = 25;
@@ -1098,6 +1136,7 @@ int attention_scoped_gate() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "fused-situ") == 0) return (fused_situ(256, false) + fused_situ(2304, true)) != 0;
     if (argc == 2 && std::strcmp(argv[1], "situ-q8") == 0) return situ_gates(true) != 0;
     if (argc == 2 && std::strcmp(argv[1], "output-head") == 0)
         return (output_head(256) + output_head(2304) + output_head(4096)) != 0;
@@ -1115,7 +1154,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::strcmp(argv[1], "scoped-gate") == 0) return attention_scoped_gate() != 0;
     if (argc != 1) {
-        std::fprintf(stderr, "usage: poly_inkling_parity [situ-q8|output-head|controllers|chunk|hot|scoped-gate]\n");
+        std::fprintf(stderr, "usage: poly_inkling_parity [fused-situ|situ-q8|output-head|controllers|chunk|hot|scoped-gate]\n");
         return 2;
     }
     int bad = mixes() + vector_controllers();

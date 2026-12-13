@@ -406,6 +406,29 @@ void native_mmvq_ids_group(const int32_t* ids,int count,void* group_buf,void* s)
     dispatch("poly_quantized",source,"poly_mmvq_ids_group",q,s,{1,1,1},256,{q.p,2,true,nullptr,modes,sizes});
 }
 
+bool metal_gu_situ_q8(int type, const MmvqIds& a, int rows, int ni, int ff, void* packed,
+                      const float* gate, const float* up, float beta, float lb, void* stream) {
+    // MmvqIds::lanes is an Inkling CUDA scheduling hint. Metal uses the same slot table.
+    if (type != 8 || rows <= 0 || ni <= 0 || ni % 32 || ff <= 0 || ff % 32 || !(beta > 0) ||
+        !a.table || !a.ids || !a.x || !packed || a.x_every <= 0 || a.group_ready ||
+        a.x_stride < native_q8_1_bytes(ni) || q568_k1_enabled()) return false;
+    struct Args {
+        const void* p[6];
+        uint64_t stride, offset;
+        int ni, ff, every;
+        float beta, lb;
+    } args{{a.table, a.x, packed, a.ids, gate, up}, a.x_stride, a.offset, ni, ff, a.x_every, beta, lb};
+    static_assert(sizeof(Args) == 88);
+    using A = gpu::metal::Access;
+    const A modes[] = {A::R, A::R, A::W, A::R, A::R, A::R};
+    const size_t sizes[] = {0, ((rows - 1) / a.x_every) * a.x_stride + native_q8_1_bytes(ni),
+                            native_q8_1_bytes(ff, rows), sizeof(int32_t) * rows, 0, 0};
+    static const auto source = quant_source();
+    dispatch("poly_quantized", source, "poly_gu_situ_q8_0", args, stream, {uint32_t(ff / 32), uint32_t(rows), 1},
+             256, {args.p, 6, true, a.table, modes, sizes, true});
+    return true;
+}
+
 bool native_mmvq_ids(int t,const MmvqIds& a,int count,int ni,int no,void* s) {
     if(!native_mmvq_supported(t)) return false;
     if(!count) return true;
