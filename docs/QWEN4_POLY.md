@@ -595,6 +595,12 @@ expert pool replay (`STRATA_POLY_QWEN4_POOL_REPLAY=1`).
 Filtered routing keeps its ordinary path. Look for `MTP doorbell rows=3`
 when a CPU worker receives a job.
 
+Keep `STRATA_POLY_BELL_MULTI` off when comparing saved sessions across modes.
+On a Legion RTX 4070 Laptop with AD-IQ2_XS and 2500 fixed experts, both
+modes reproduced 16 tokens after restoring each of two prefixes (1119
+and 2063 tokens). Switching modes changed the fourth generated token
+after the shorter prefix and a 65-token append.
+
 For explicit `--defer-rank N`, set `STRATA_POLY_QWEN4_DEFER_POOL=1`
 as well as `STRATA_POLY_QWEN4_POOL_REPLAY=1` to let the GPU send immediate
 and deferred jobs to a bounded RAM pool. This requires CUDA, one GPU,
@@ -605,12 +611,6 @@ for missing weights before reading them. With `--trace-events`, look for
 full window with deferred jobs. The switch is off by default. Delaying
 experts to the next layer can change the answer. A rank of 8 keeps all
 eight picks immediate.
-
-Keep this switch off when comparing saved sessions across modes.
-On a Legion RTX 4070 Laptop with AD-IQ2_XS and 2500 fixed experts, both
-modes reproduced 16 tokens after restoring each of two prefixes (1119
-and 2063 tokens). Switching modes changed the fourth generated token
-after the shorter prefix and a 65-token append.
 
 #### Single requests with AD-IQ3_S and embedded MTP
 
