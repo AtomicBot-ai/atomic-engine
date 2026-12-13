@@ -1609,6 +1609,7 @@ protected:
     float prefill_cut(bool biased) const {
         return opt_.prefill_skip_weight >= 0.f ? opt_.prefill_skip_weight : (biased ? opt_.skip_weight : 0.f);
     }
+    bool prefill_mask_ = false, prefill_mask_valid_ = false;
     float* h_prefill_bias_ = nullptr;
     float* d_prefill_bias_ = nullptr;
 #endif

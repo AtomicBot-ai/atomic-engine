@@ -1608,6 +1608,11 @@ engine processes it separately. The bonus does not apply to that single
 row, generated tokens or draft verification. It also turns off speculative
 expert uploads for affected batches, so only selected experts are staged.
 
+With Qwen4 MTP, set `STRATA_POLY_PREFILL_MASK=1` to send the cache
+bonuses for all layers in one copy. Each layer still checks for changes
+before routing. This uses one float per expert per layer in both pinned
+RAM and VRAM. It has no effect without a positive prefill bonus.
+
 This path supports single text requests on Qwen4 and Qwen3.5 MoE.
 Batch serving, DFlash2, probe and tree modes are excluded. Session files
 saved with the bonus require the same bonus and limit when restored.

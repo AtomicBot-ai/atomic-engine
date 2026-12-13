@@ -37163,6 +37163,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_PREFILL_MASK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6525,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1611"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Group prefill cache bonus transfers on CUDA Qwen4 MTP and recheck each layer after slot changes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_PREFILL_MAX_CHUNK",
    "backends": [
     "cuda-hip",

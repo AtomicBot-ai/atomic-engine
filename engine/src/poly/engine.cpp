@@ -6522,9 +6522,15 @@ void Engine::alloc() {
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
         if (opt_.prefill_cache_bias > 0.f) {
-            const size_t bytes = sizeof(float) * n_expert_;
+            const char* mask = std::getenv("STRATA_POLY_PREFILL_MASK");
+            prefill_mask_ = mask && !std::strcmp(mask, "1") && opt_.qwen4_mtp;
+            const size_t bytes = sizeof(float) * n_expert_ * (prefill_mask_ ? layers_.size() : 1);
             h_prefill_bias_ = (float*) hmalloc(bytes, "pinned memory");
             d_prefill_bias_ = (float*) dmalloc(bytes, "scratch");
+            if (prefill_mask_) {
+                std::memset(h_prefill_bias_, 0, bytes);
+                prefill_mask_valid_ = false;
+            }
         }
 #endif
         const size_t routed_rows = std::max(rr, size_t(card_rows()));
@@ -10661,13 +10667,34 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // than the card took for its experts.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (pbias) {
-        // Atomic can move slots at a call boundary. Sample only this layer
-        // after swaps settle. The router event below joins the copy before
-        // the pinned row is reused. Gate 4 normalizes the unmodified logits.
-        for (int e = 0; e < n_expert_; ++e)
-            h_prefill_bias_[e] = L.slot[(size_t) e] ? opt_.prefill_cache_bias : 0.f;
-        h2d(d_prefill_bias_, h_prefill_bias_, sizeof(float) * n_expert_);
-        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, d_prefill_bias_, nullptr,
+        float* bias = d_prefill_bias_;
+        if (prefill_mask_) {
+            // PolyStrata #636, #650. After VMM reclamation snapshot all layers
+            // in one transfer. Recheck each later layer in case a swap landed
+            // since then. The router event joins the copy before host reuse.
+            const size_t ne = n_expert_, off = size_t(il) * ne;
+            bias += off;
+            const bool full = !prefill_mask_valid_ || il == first_moe_layer();
+            bool changed = !prefill_mask_valid_;
+            const size_t begin = full ? 0 : size_t(il), end = full ? layers_.size() : begin + 1;
+            for (size_t i = begin; i < end; ++i) {
+                if (!layers_[i].moe) continue;
+                changed |= refresh_prefill_bias(h_prefill_bias_ + i * ne, ne, layers_[i].slot,
+                                                opt_.prefill_cache_bias);
+            }
+            if (changed) {
+                prefill_mask_valid_ = false;
+                h2d(d_prefill_bias_ + begin * ne, h_prefill_bias_ + begin * ne, (end - begin) * ne * sizeof(float));
+                prefill_mask_valid_ = true;
+            }
+            if (opt_.trace_events && (full || changed))
+                std::fprintf(stderr, "Qwen prefill mask layer=%d copied=%zu\n", il, changed ? end - begin : size_t(0));
+        } else {
+            for (int e = 0; e < n_expert_; ++e)
+                h_prefill_bias_[e] = L.slot[(size_t) e] ? opt_.prefill_cache_bias : 0.f;
+            h2d(d_prefill_bias_, h_prefill_bias_, sizeof(float) * n_expert_);
+        }
+        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, bias, nullptr,
                    true, 0.f, d_ids_, d_wts_, st_);
         if (il == first_moe_layer() && opt_.trace_events)
             std::fprintf(stderr, "Qwen prefill bias=%.4g unread=%lld rows=%d\n",

@@ -1,11 +1,25 @@
 #include "prompt_budget.hpp"
 #include "ranked_route.hpp"
 #include <limits>
+#include <vector>
 #include <string>
 
 using strata::poly::plan_prompt_rows;
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--prefill-mask") {
+        using strata::poly::refresh_prefill_bias;
+        float rows[] = {7.f, 0.f, 0.f, 0.f, 7.f};
+        std::vector<float*> slots{nullptr, rows, nullptr};
+        if (!refresh_prefill_bias(rows + 1, 3, slots, .25f) || rows[2] != .25f) return 25;
+        slots[1] = rows + 1;
+        if (refresh_prefill_bias(rows + 1, 3, slots, .25f)) return 26;
+        slots = {rows};
+        if (!refresh_prefill_bias(rows + 1, 3, slots, .25f) || rows[1] != .25f || rows[2] != 0.f) return 27;
+        slots.clear();
+        if (!refresh_prefill_bias(rows + 1, 3, slots, .25f) || rows[1] != 0.f) return 28;
+        return rows[0] == 7.f && rows[4] == 7.f ? 0 : 29;
+    }
     if (argc == 2 && std::string(argv[1]) == "--prefill-skip") {
         using strata::poly::prune_prefill_row;
         const auto cached = [](int e) { return e == 2; };
