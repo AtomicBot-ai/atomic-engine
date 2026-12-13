@@ -1431,3 +1431,18 @@ multi-sequence mode off. The worker checks device and desktop headroom
 before returning pages to the expert cache. Changes in expert placement
 can change the generated tokens. Set `STRATA_POLY_QWEN4_TRACE=1` and look
 for `Qwen4 prompt VMM` records to check the row capacity and bytes mapped.
+
+### Returning experts while generation starts
+
+On CUDA, `STRATA_POLY_ASYNC_RETURN=1` uses the expert upload worker to refill
+empty slots after a prompt. Enable one of the two prompt VMM modes above
+and allow expert swaps. The setting has no effect with `--expert-swaps 0`,
+a pinned expert mirror, a separate expert GPU or a cold lookup table.
+
+The worker starts with experts used often in the prompt or recent output.
+It reuses the two pinned upload buffers. The first decode call can start
+without waiting for a group. Later calls publish one complete group each,
+up to 64 experts or the configured swap limit if smaller. A new read or a
+cache resize waits for the entire transfer. With `STRATA_POLY_QWEN4_TRACE=1`,
+look for `Qwen4 async return published` to see how many slots became usable.
+The option can change generated tokens through expert placement.

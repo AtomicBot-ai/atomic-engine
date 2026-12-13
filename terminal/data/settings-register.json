@@ -36297,6 +36297,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_ASYNC_RETURN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6325,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1437"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Return Qwen4 prompt loans in usage-ranked groups on the CUDA swap worker. Requires prompt VMM and positive expert swaps.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BELL",
    "backends": [
     "cuda-hip"

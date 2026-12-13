@@ -1177,6 +1177,18 @@ struct Engine::Swap {
     bool wait_freed = false;
 };
 
+// PolyStrata 69f80359c. Preserve Atomic's fixed publication boundaries
+// instead of letting the time of a CUDA event decide a greedy token.
+struct Engine::LoanReturn {
+    struct Entry {
+        Refill target;
+        bool mapped;
+    };
+    std::vector<Entry> entries;
+    size_t batch = 0, submitted = 0, landed = 0, published = 0;
+    bool first = true;
+};
+
 Engine::Engine() = default;
 
 // Derived destructors own buffers and side streams that disappear before ~Engine runs.
@@ -2771,8 +2783,33 @@ size_t Engine::trim_card_kv(int64_t end) {
     return freed;
 }
 
+// The first decode runs with the prompt's placement. Each subsequent
+// call admits one completed group. A read or a mapping change drains all.
+void Engine::publish_return(bool drain) {
+    std::unique_lock<std::mutex> lk(swap_m_);
+    auto& q = *loan_;
+    if (!drain && std::exchange(q.first, false)) return;
+    const size_t total = q.entries.size();
+    const size_t end = drain ? total : std::min(total, q.published + q.batch);
+    swap_cv_.wait(lk, [&] { return q.landed >= end || !swap_error_.empty(); });
+    if (!swap_error_.empty()) throw std::runtime_error("expert return: " + swap_error_);
+    for (; q.published < end; ++q.published) {
+        const auto& r = q.entries[q.published].target;
+        layers_[(size_t) r.il].slot[(size_t) r.e] = r.slot;
+        coming_[(size_t) r.il * n_expert_ + r.e] = 0;
+        ++cached_;
+        ++stats_.swapped_experts;
+    }
+    staged_il_ = ring_il_ = -1;
+    if ((end == total || end == q.batch) && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+        std::fprintf(stderr, "Qwen4 async return published=%zu/%zu landed=%zu drain=%d\n",
+                     end, total, q.landed, int(drain));
+    if (end == total) loan_.reset();
+}
+
 // Every expert on its way into the cache arrives and takes its slot.
 void Engine::settle_swaps() {
+    if (loan_) publish_return(true);
     if (n_swap_ == 0) return;
     const auto failed = [&] {
         std::lock_guard<std::mutex> l(swap_m_);
@@ -4271,6 +4308,7 @@ void Engine::settle_prompt_placement() {
 // the cache's least used experts first, and maps them again.  The products' work memory (work_map_) is lent from
 // the start, so the first prompt takes it here.
 void Engine::take_prompt(int needed) {
+    if (loan_) publish_return(true);
     const int cap = size_prompt_ ? mtp_prompt_capacity(rows_, needed, prompt_lent_ ? 0 : prompt_cap_rows_) : rows_;
     const bool rebind = size_prompt_ && cap != prompt_cap_rows_;
     if (!prompt_lent_ && !work_lent_ && !rebind) {
@@ -4384,7 +4422,7 @@ void Engine::lend_prompt() {
         }
         if (!bytes) return;
     } else if (!pool_on_) budget_ += budget;
-    grow_cache(bytes, true);
+    grow_cache(bytes, true, true);
 }
 
 // A read of several calls copies each layer's experts that are not cached through the staging buffer, a round
@@ -4552,7 +4590,7 @@ size_t Engine::other_rows() const {
 // keeps what was mapped.  Returns the experts it took.  `later`: the follower uploads them while the answer is
 // written (follow()), in place of a wait here: 57 ms for the 148 experts Gemma 4 lent a read's staging buffer.
 // Options::lock_experts: an expert that comes back this way keeps its slot in the mirror (refills_mirror()).
-int Engine::grow_cache(size_t bytes, bool later) {
+int Engine::grow_cache(size_t bytes, bool later, bool prompt_return) {
     if (!vmm_ || !exp_) return 0;
     // As shrink_cache(): a frozen answer's cache does not change under it.
     if (freeze_experts_) return 0;
@@ -4569,6 +4607,8 @@ int Engine::grow_cache(size_t bytes, bool later) {
         if (!bytes) return 0;
     }
     later = later && n_swap_ > 0;
+    const bool background = prompt_return && later && async_return_ && refill_.empty() &&
+                            mirror_of_.empty() && !cold_lut_active() && !card_far_ && opt_.expert_gpu < 0;
     settle_swaps();
     sync_st("the expert cache");
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
@@ -4583,7 +4623,11 @@ int Engine::grow_cache(size_t bytes, bool later) {
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
             if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
-            const double used = cache_priority(il, i);
+            double used = cache_priority(il, i);
+            if (background) {
+                if (i < prompt_use_.size()) used += 10.0 * prompt_use_[i];
+                if (i < recent_.size()) used += recent_[i];
+            }
             cands.push_back({il, e, used / (double) L.slot_bytes});
         }
     }
@@ -4603,6 +4647,28 @@ int Engine::grow_cache(size_t bytes, bool later) {
         if (n > room) continue;
         room -= n;
         taken.push_back(c);
+    }
+    if (background && !taken.empty()) {
+        // The swap stream cannot overwrite the zero fill still pending on st_.
+        sync_st("expert return");
+        auto q = std::make_unique<LoanReturn>();
+        q->batch = std::min(64, n_swap_);
+        q->entries.reserve(taken.size());
+        for (const Cand& c : taken) {
+            const size_t i = size_t(c.il) * n_expert_ + c.e;
+            const bool mapped = (!pool_ && opt_.ram_experts_mib < 0) || (!kept_.empty() && kept_[i]);
+            q->entries.push_back({{c.il, c.e, exp_ + exp_at_}, mapped});
+            exp_at_ += layers_[(size_t) c.il].slot_bytes;
+            coming_[i] = 1;
+        }
+        staged_il_ = ring_il_ = -1;
+        held_is_budget();
+        {
+            std::lock_guard<std::mutex> lock(swap_m_);
+            loan_ = std::move(q);
+        }
+        swap_cv_.notify_one();
+        return int(taken.size());
     }
     std::sort(taken.begin(), taken.end(),
               [](const Cand& a, const Cand& b) { return a.il != b.il ? a.il < b.il : a.e < b.e; });
@@ -4712,13 +4778,26 @@ void Engine::follow_loop() {
     cudaSetDevice(device_);   // a thread starts on card 0
     std::unique_lock<std::mutex> lk(swap_m_);
     for (int b = 0;; b = (b + 1) % kSwapPins) {
+        Swap upload;
         Swap* s = nullptr;
+        bool batch_end = false;
         swap_cv_.wait(lk, [&] {
+            if (loan_ && loan_->submitted < loan_->entries.size()) return true;
             for (int j = 0; j < n_swap_ && !s; ++j)
                 if (swap_[(size_t) j].at.load() == Swap::kAsked) s = &swap_[(size_t) j];
             return swap_quit_ || s;
         });
         if (swap_quit_) return;
+        if (!s) {
+            auto& q = *loan_;
+            const auto& entry = q.entries[q.submitted++];
+            upload.il = entry.target.il;
+            upload.e = entry.target.e;
+            upload.slot = entry.target.slot;
+            upload.mapped = entry.mapped;
+            s = &upload;
+            batch_end = q.submitted % q.batch == 0 || q.submitted == q.entries.size();
+        }
         // Under the RAM budget an expert comes from its pool_ slot, or else from the files: through the mapping its
         // pages stayed in the working set.  A copy from RAM is many times faster than a read: with every one read,
         // Qwen3.6's cache kept up with an answer after a 32K prompt so much more slowly that the CPU computed 14%
@@ -4782,14 +4861,22 @@ void Engine::follow_loop() {
                 pool_cv_.notify_all();
             }
         }
-        if (err == cudaSuccess) err = cudaEventRecord(s->done, cs(swap_st_));
+        if (err == cudaSuccess && s != &upload) err = cudaEventRecord(s->done, cs(swap_st_));
         if (err == cudaSuccess) err = cudaEventRecord((cudaEvent_t) swap_pin_ev_[b], cs(swap_st_));
+        // The last pin event covers the whole group on the same stream.
+        if (err == cudaSuccess && batch_end) err = cudaEventSynchronize((cudaEvent_t) swap_pin_ev_[b]);
         lk.lock();
         if (err != cudaSuccess) {
             swap_error_ = cudaGetErrorString(err);
+            swap_cv_.notify_all();
             return;
         }
-        s->at.store(Swap::kSent);
+        if (s == &upload) {
+            if (batch_end) {
+                loan_->landed = loan_->submitted;
+                swap_cv_.notify_all();
+            }
+        } else s->at.store(Swap::kSent);
     }
 }
 
@@ -4883,6 +4970,7 @@ void Engine::follow(int written, int prompt_layer) {
         const float keep = std::exp2(-(float) written / (float) swap_half());
         for (float& r : recent_) r *= keep;
     }
+    if (loan_) return;   // no trades while the follower owns the return queue
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
         s.from = -1;
         if (!pool_) return;
@@ -6234,6 +6322,8 @@ void Engine::alloc() {
                        !opt_.batch && !pool_on_ && !freeze_experts_ && opt_.gpu_experts &&
                        !opt_.lock_experts && opt_.qwen4_dflash.empty() && !opt_.qwen4_tree;
         lazy_prompt_ = size_prompt_ && lazy;
+        const char* async_return = std::getenv("STRATA_POLY_ASYNC_RETURN");
+        async_return_ = size_prompt_ && async_return && !std::strcmp(async_return, "1");
 #endif
         uint8_t* base = nullptr;
         if (prompt_lends_) {
@@ -11384,7 +11474,8 @@ void Engine::run(const int32_t* tokens, int n) {
     // card_far_ call that routes to it goes to the host.
     lock_settle();
     if (n_swap_ > 0) {
-        settle_swaps();
+        if (loan_) publish_return(in_read_ || n >= kStageRows);
+        else settle_swaps();
         follow(n < kStageRows ? n : 0);
     }
     tok_ = tokens;
@@ -12819,6 +12910,7 @@ void Engine::prepare_host_request(int tokens) {
 // the layer's state is what save_state() would find there, and it is copied before the next call changes it.
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co) {
+    if (loan_) publish_return(true);
     struct InReadGuard {
         bool& flag;
         bool prev;

@@ -292,7 +292,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA700000B;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA700000C;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1169,7 +1169,7 @@ protected:
     bool reclaim_for_prompt(size_t bytes, size_t* returned = nullptr);
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
     void shrink_cache(size_t bytes);
-    int grow_cache(size_t bytes, bool later = false);
+    int grow_cache(size_t bytes, bool later = false, bool prompt_return = false);
     /// The buffers only a prompt's calls use (alloc()): mapped apart, and the expert cache's between prompts.
     Mapped prompt_map_;
     size_t prompt_bytes_ = 0;
@@ -1210,6 +1210,7 @@ protected:
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's
     void held_is_budget();
     void settle_swaps();
+    void publish_return(bool drain);
     virtual void clear_arch_graphs() {}
 #if defined(STRATA_GPU_METAL)
     virtual std::optional<uint64_t> metal_host_available() const;
@@ -1749,6 +1750,11 @@ protected:
         int il, e;
         uint8_t* slot;
     };
+    // The existing swap worker owns copies, only the engine publishes slots.
+    // swap_m_ protects the handoff and completion count.
+    struct LoanReturn;
+    std::unique_ptr<LoanReturn> loan_;
+    bool async_return_ = false;
     std::vector<Refill> refill_;   ///< empty slots of the cache the follower is to fill (grow_cache(later))
     /// with Options::ram_experts_mib: the CPU's experts read through the mapping, whose pages stay in the working set
     /// (ram_keep(), at the load and after a long prompt); the others come from pool_
