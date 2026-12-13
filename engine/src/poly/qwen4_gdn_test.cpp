@@ -2,6 +2,9 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include <cuda_runtime.h>
+#include "qwen4_gdn_prompt.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -26,9 +29,78 @@ void reference(Buffers& b, int rows) {
     gdn_step(b.qkv, b.alpha, b.beta, b.dt, b.decay, b.state, b.z, b.norm, b.out, 128, 32, 16, rows,
              1.e-6f, nullptr, b.saved_state, state_size, (1u << (rows - 1)) - 1, true);
 }
+// Same error bounds as upstream qsa_gdn_opt_test, with the separate projections
+// and scratch size used by Atomic. Exercise a full chunk and a partial final one.
+void test_chunk16() {
+    using namespace strata::poly;
+    constexpr int max_rows = 33, hidden = 4096;
+    struct Prompt {
+        float proj[max_rows * channels], conv[4 * channels], past[3 * channels], work[max_rows * channels];
+        float alpha[max_rows * 32], beta[max_rows * 32], dt[32], decay[32], state[state_size];
+        float z[max_rows * hidden], norm[128], out[max_rows * hidden];
+    };
+    Prompt *ref, *got;
+    check(cudaMallocManaged(&ref, sizeof(Prompt)));
+    check(cudaMallocManaged(&got, sizeof(Prompt)));
+    std::mt19937 rng(42);
+    auto fill = [&](auto& a, float sigma) {
+        std::normal_distribution<float> sample(0, sigma);
+        for (auto& v : a) v = sample(rng);
+    };
+    auto compare = [](const float* a, const float* b, int n, bool state) {
+        double dot = 0, aa = 0, bb = 0;
+        float err = 0, peak = 0;
+        for (int i = 0; i < n; ++i) {
+            dot += double(a[i]) * b[i];
+            aa += double(a[i]) * a[i];
+            bb += double(b[i]) * b[i];
+            err = std::max(err, std::abs(a[i] - b[i]));
+            peak = std::max(peak, std::abs(a[i]));
+        }
+        const double cosine = dot / std::sqrt(aa * bb);
+        std::printf("%s max_abs=%g cosine=%.8f\n", state ? "state" : "output", err, cosine);
+        if (!(cosine >= 0.9999 && err <= (state ? 0.03f : std::max(0.05f, 0.015f * peak))))
+            throw std::runtime_error("chunk16 mismatch");
+    };
+    for (int n : {16, 33}) {
+        std::memset(ref, 0, sizeof(Prompt));
+        fill(ref->proj, .5f);
+        fill(ref->conv, .5f);
+        fill(ref->past, .5f);
+        fill(ref->state, .25f);
+        fill(ref->alpha, .8f);
+        fill(ref->beta, .8f);
+        fill(ref->dt, .5f);
+        fill(ref->norm, 1.f);
+        fill(ref->z, .5f);
+        for (auto& v : ref->decay) v = std::uniform_real_distribution<float>(-.5f, -.1f)(rng);
+        *got = *ref;
+        auto run = [&](size_t bytes) {
+            return q4_gdn_prompt_fused(got->proj, channels, got->z, hidden, got->alpha, got->beta, 32,
+                                       got->conv, got->past, got->dt, got->decay, got->state, got->norm,
+                                       got->out, got->work, bytes, 128, 32, 16, n, 1.e-6f, true, nullptr);
+        };
+        if (run(0)) throw std::runtime_error("accepted missing workspace");
+        conv4_silu(ref->proj, ref->past, ref->conv, ref->work, channels, n, nullptr);
+        gdn_step(ref->work, ref->alpha, ref->beta, ref->dt, ref->decay, ref->state, ref->z, ref->norm,
+                 ref->out, 128, 32, 16, n, 1.e-6f, nullptr, nullptr, 0, 0, true);
+        if (!run(size_t(n) * channels * sizeof(float))) throw std::runtime_error("chunk16 inactive");
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(ref->past, got->past, sizeof(ref->past))) throw std::runtime_error("history mismatch");
+        std::printf("chunk16 rows=%d history exact\n", n);
+        compare(ref->out, got->out, n * hidden, false);
+        compare(ref->state, got->state, state_size, true);
+    }
+    check(cudaFree(got));
+    check(cudaFree(ref));
+}
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "--chunk16")) {
+        test_chunk16();
+        return 0;
+    }
     Buffers *original, *expected, *actual;
     for (auto p : {&original, &expected, &actual}) check(cudaMallocManaged(p, sizeof(Buffers)));
     std::mt19937 rng(42);

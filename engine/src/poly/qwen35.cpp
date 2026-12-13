@@ -1,6 +1,9 @@
 // src/poly/qwen35.cpp - the layers of Qwen3.5 and Qwen3.6 with routed experts.  The reference for the math is
 // llama.cpp's qwen35moe graph.
 #include "qwen35.hpp"
+#ifdef STRATA_ARV_CUDA
+#include "qwen4_gdn_prompt.hpp"
+#endif
 
 #include "q35_scratch_arena.hpp"
 
@@ -810,6 +813,20 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
 void Qwen35::gdn(Block& B, int n) {
     lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
     lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+#ifdef STRATA_ARV_CUDA
+    // Reuse the convolution output buffer. Verification and multi-slot calls
+    // require intermediate snapshots that the chunk kernel does not produce.
+    if (n >= 16 && !rows_of_ && !snap_bits_ && !recording_ && hyper_connections() &&
+        q4_gdn_prompt_fused(proj_, conv_dim_, z_, d_inner_, alpha_, beta_, v_heads_,
+                            fp(B.conv), B.past, fp(B.dt), fp(B.a), B.s, fp(B.o_norm), gated_,
+                            qkv_, size_t(n) * conv_dim_ * sizeof(float),
+                            s_dim_, v_heads_, k_heads_, n, rms_eps_, true, st_)) {
+        static const int logged = std::fprintf(stderr, "Qwen4 CUDA: GDN chunk16 prompt active rows=%d\n", n);
+        (void) logged;
+        lin(B.wo, gated_, ao_, n);
+        return;
+    }
+#endif
 #if !defined(STRATA_GPU_METAL)
     if (rows_of_) {   // step(): each sequence's rows with its own convolution and state, all sequences a launch
         // a token and its guess (step() with guesses) are a sequence's two rows, leaving the state after the first
