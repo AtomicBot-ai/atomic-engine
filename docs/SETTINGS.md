@@ -184,6 +184,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_EXP_CACHE_GB` | number | NVIDIA and AMD | - |
 | `STRATA_METAL_FAST_CTRL` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_FAST_GEMV` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_GEMV_SG` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_GPU_PLE` | on / off | Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_METAL_GYRO_TILES` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_IQ3S_K1` | on / off | Mac | [M4_QUICK_BENCH.md](M4_QUICK_BENCH.md), [MAC.md](MAC.md) |

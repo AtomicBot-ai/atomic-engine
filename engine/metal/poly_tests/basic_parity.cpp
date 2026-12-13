@@ -20,13 +20,18 @@ struct Dev {
     std::vector<float> read(size_t n) { std::vector<float> v(n); ck(g::memcpy_sync(v.data(),ptr,n*4,g::kDeviceToHost)); return v; }
 };
 bool near(float a, double b) { return std::isfinite(a) && std::abs(a-b) <= 3e-5 * (1+std::abs(b)); }
-static int vector_gemv(g::Stream stream) {
+static int vector_gemv(g::Stream stream, bool sg = false) {
     int fails = 0;
     // Vectorized poly_gemv_v4 shapes (Inkling router 2304->128, sink 2304->24, k_dyn/v_dyn 2304->32, odd no=13)
     struct GemvCase { int ni, no, group, rows; };
-    for (GemvCase c : {GemvCase{2304, 128, 128, 1}, GemvCase{2304, 24, 24, 1}, GemvCase{2304, 32, 32, 1},
+    const std::vector<GemvCase> cases = sg ? std::vector<GemvCase>{
+        {128, 257, 257, 1}, {260, 256, 256, 2}, {512, 513, 513, 3}, {1024, 512, 512, 4},
+        {256, 259, 259, 5}, {256, 256, 256, 6}, {256, 256, 256, 7}, {2048, 512, 512, 8},
+        {256, 256, 128, 3}, {256, 256, 256, 9}, {257, 256, 256, 1}} :
+        std::vector<GemvCase>{GemvCase{2304, 128, 128, 1}, GemvCase{2304, 24, 24, 1}, GemvCase{2304, 32, 32, 1},
                        GemvCase{2304, 13, 13, 1}, GemvCase{2304, 128, 32, 3}, GemvCase{2304, 24, 8, 3},
-                       GemvCase{256, 7, 7, 2}, GemvCase{260, 9, 3, 2}, GemvCase{257, 9, 3, 2}}) {
+                       GemvCase{256, 7, 7, 2}, GemvCase{260, 9, 3, 2}, GemvCase{257, 9, 3, 2}};
+    for (GemvCase c : cases) {
         const int ng = c.no / c.group;
         std::vector<float> x(size_t(c.rows) * ng * c.ni), w(size_t(c.no) * c.ni);
         for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(double(i) * .37);
@@ -163,6 +168,14 @@ int main(int argc, char** argv) {
         g::metal::set_optimize(true);
         fails=vector_likeliest(stream);
         ck(g::stream_destroy(stream));
+        return fails ? 1 : 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--gemv-sg")) {
+        if (setenv("STRATA_METAL_GEMV_SG","1",1) || setenv("STRATA_METAL_FAST_GEMV","0",1)) return 1;
+        g::metal::set_optimize(true);
+        fails = vector_gemv(stream, true);
+        ck(g::stream_destroy(stream));
+        std::printf("Metal SG GEMV CPU-reference mismatches: %d\n", fails);
         return fails ? 1 : 0;
     }
     if (argc == 2 && !std::strcmp(argv[1], "--gemv")) {

@@ -136,6 +136,19 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
         const char* v = std::getenv("STRATA_METAL_FAST_GEMV");
         return v && std::string_view(v) == "1";
     }();
+    static const bool sg_gemv = [] {
+        const char* v = std::getenv("STRATA_METAL_GEMV_SG");
+        return v && std::string_view(v) == "1";
+    }();
+    if (sg_gemv && !fast_gemv && group == no && rows <= 8 && ni >= 128 && ni % 4 == 0 &&
+        no >= (ni < 512 ? 256 : 512) && gpu::metal::optimize()) {
+        a.count = uint64_t(rows);
+        const char* name = rows == 1 ? "poly_gemv_v4_sg_1" : rows == 2 ? "poly_gemv_v4_sg_r2" :
+                           rows <= 4 ? "poly_gemv_v4_sg_r4" : "poly_gemv_v4_sg_r8";
+        launch(name, a, stream, {(uint32_t(no) + 3u) / 4u, 1, 1}, 128,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
     if (fast_gemv && ni >= 256 && ni % 4 == 0 &&
         !(reinterpret_cast<uintptr_t>(w) & (kind ? 7u : 15u)) && !(reinterpret_cast<uintptr_t>(x) & 15u)) {
         static const bool announced = [] {

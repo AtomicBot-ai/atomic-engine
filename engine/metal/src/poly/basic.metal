@@ -87,6 +87,74 @@ kernel void poly_gemv_v4(constant BasicArgs& a [[buffer(0)]], uint2 group [[thre
     if (!lane) a.p[2][token * ulong(a.rows) + o] = sum;
 }
 
+// Barrier-free 4-SG multi-row BF16/F32 GEMV (1 SG = 32 lanes per output row, 4 outputs/TG, zero TG memory).
+kernel void poly_gemv_v4_sg_1(constant BasicArgs& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    const uint o = grp * 4u + warp;
+    if (o >= uint(a.rows)) return;
+    const int n4 = a.n >> 2;
+    device const packed_float4* x4 = reinterpret_cast<device const packed_float4*>(a.p[1]);
+    float acc = 0.0f;
+    if (a.kind) {
+        device const packed_ushort4* w4 = reinterpret_cast<device const packed_ushort4*>(a.p[0]) + ulong(o) * ulong(n4);
+#pragma clang loop unroll_count(2)
+        for (int i = int(lane); i < n4; i += 32) {
+            const float4 wf = as_type<float4>(uint4(ushort4(w4[i])) << 16u);
+            acc += dot(wf, float4(x4[i]));
+        }
+    } else {
+        device const packed_float4* w4 = reinterpret_cast<device const packed_float4*>(a.p[0]) + ulong(o) * ulong(n4);
+#pragma clang loop unroll_count(2)
+        for (int i = int(lane); i < n4; i += 32) acc += dot(float4(w4[i]), float4(x4[i]));
+    }
+    const float sum = simd_sum(acc);
+    if (lane == 0u) a.p[2][o] = sum;
+}
+
+template<int MAXR>
+kernel void poly_gemv_v4_sg_r_t(constant BasicArgs& a [[buffer(0)]], uint grp [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    const uint o = grp * 4u + warp;
+    if (o >= uint(a.rows)) return;
+    const int n4 = a.n >> 2;
+    const int ntok = int(a.count);
+    device const packed_float4* x4 = reinterpret_cast<device const packed_float4*>(a.p[1]);
+    float acc[MAXR];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) acc[t] = 0.0f;
+    if (a.kind) {
+        device const packed_ushort4* w4 = reinterpret_cast<device const packed_ushort4*>(a.p[0]) + ulong(o) * ulong(n4);
+        for (int i = int(lane); i < n4; i += 32) {
+            const float4 wf = as_type<float4>(uint4(ushort4(w4[i])) << 16u);
+#pragma clang loop unroll(full)
+            for (int t = 0; t < MAXR; ++t) {
+                if (MAXR == 2 || t < ntok) acc[t] += dot(wf, float4(x4[ulong(t) * ulong(n4) + uint(i)]));
+            }
+        }
+    } else {
+        device const packed_float4* w4 = reinterpret_cast<device const packed_float4*>(a.p[0]) + ulong(o) * ulong(n4);
+        for (int i = int(lane); i < n4; i += 32) {
+            const float4 wf = float4(w4[i]);
+#pragma clang loop unroll(full)
+            for (int t = 0; t < MAXR; ++t) {
+                if (MAXR == 2 || t < ntok) acc[t] += dot(wf, float4(x4[ulong(t) * ulong(n4) + uint(i)]));
+            }
+        }
+    }
+#pragma clang loop unroll(full)
+    for (int t = 0; t < MAXR; ++t) {
+        if (MAXR == 2 || t < ntok) {
+            const float sum = simd_sum(acc[t]);
+            if (lane == 0u) a.p[2][ulong(t) * ulong(a.rows) + o] = sum;
+        }
+    }
+}
+template [[host_name("poly_gemv_v4_sg_r2")]] kernel decltype(poly_gemv_v4_sg_r_t<2>) poly_gemv_v4_sg_r_t<2>;
+template [[host_name("poly_gemv_v4_sg_r4")]] kernel decltype(poly_gemv_v4_sg_r_t<4>) poly_gemv_v4_sg_r_t<4>;
+template [[host_name("poly_gemv_v4_sg_r8")]] kernel decltype(poly_gemv_v4_sg_r_t<8>) poly_gemv_v4_sg_r_t<8>;
+
 kernel void poly_elementwise(constant BasicArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i >= a.count) return;
     if (a.kind == 0) a.p[1][i] = as_type<float>(uint(reinterpret_cast<device ushort*>(a.p[0])[i]) << 16);

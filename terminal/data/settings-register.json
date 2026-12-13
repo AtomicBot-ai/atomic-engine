@@ -22902,6 +22902,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GEMV_SG",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/basic.cpp",
+     "line": 140,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:507"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Four SIMD groups compute independent outputs. The order of floating point sums can differ.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GPU_PLE",
    "backends": [
     "metal"
@@ -23451,7 +23481,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/basic.cpp",
-     "line": 385,
+     "line": 398,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23683,7 +23713,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/basic.cpp",
-     "line": 336,
+     "line": 349,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24695,7 +24725,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/basic.cpp",
-     "line": 236,
+     "line": 249,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -24709,7 +24739,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:507"
+    "docs/MAC.md:508"
    ],
    "status": "opt-in",
    "owner": "poly",

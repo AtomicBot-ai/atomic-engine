@@ -504,6 +504,7 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_DEDUP_256=1` | With `--metal-optimize`, group up to 256 GPU expert assignments across three or more rows. Reuse decoded weights for IQ2_XS, IQ3_XXS, IQ3_S, Q5_K, Q6_K and Q8_0. Requires at least 8,192 outputs. Explicit IQ3_S and Q568 integer K1 switches take priority. Off by default. |
 | `STRATA_METAL_LIN_MIXED=1` | On Qwen4 with `--metal-optimize`, run two compatible projections in one launch for 3 to 8 rows. They must use the same weight format, input width and Q8_1 input. Look for `Qwen4 Metal paired projections` in the log. Off by default. |
 | `STRATA_METAL_LIKELIEST_V4=1` | With `--metal-optimize`, read four scores at a time when picking the most likely token. Ties still use the lowest token ID. The probability may round differently and change a draft decision. Off by default. |
+| `STRATA_METAL_GEMV_SG=1` | With `--metal-optimize`, share BF16 or FP32 weights across up to eight inputs. Requires one input per token and a width divisible by four. `STRATA_METAL_FAST_GEMV=1` takes priority. Off by default. |
 | `STRATA_METAL_ROUTE_256=1` | With `--metal-optimize`, use 256 threads per token for the shared router with 64 to 512 experts. Equal scores favor lower IDs. Softmax rounding can differ. Off by default. |
 
 ### Temperature and power in the Monitor
