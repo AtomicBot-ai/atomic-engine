@@ -1528,6 +1528,10 @@ It requires lazy prompt VMM (mode 2), asynchronous return, a partial
 cache with swaps and a text prompt that borrowed expert memory. Requests
 for one token keep the usual order by default. Prefix capture and batch
 calls always keep the usual order.
+Set `STRATA_POLY_QWEN4_LATE_RETURN=2` to also defer unmapping a short
+prompt that fit without evicting any experts. This keeps the usual
+expert swaps. The memory stays mapped until the first token is sent.
+Look for `Qwen4 late unmap` in the trace for this case.
 Check the pause before token two and total response time too. With
 `STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 post-token return`.
 

@@ -37637,7 +37637,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1561"
+    "docs/QWEN4_POLY.md:1565"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -37653,7 +37653,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4540,
+     "line": 4547,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37667,7 +37667,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1537"
+    "docs/QWEN4_POLY.md:1541"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -37683,12 +37683,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4407,
+     "line": 4429,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -37697,11 +37697,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1494"
+    "docs/QWEN4_POLY.md:1525",
+    "docs/QWEN4_POLY.md:1531"
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Defer Qwen4 CUDA prompt loan release until after the first token with lazy VMM and asynchronous swaps.",
+   "note": "Use 1 to return borrowed CUDA Qwen4 prompt memory after the first token or 2 to include mappings that needed no eviction. Requires lazy VMM and asynchronous swaps.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37925,7 +37926,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6369,
+     "line": 6480,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37939,8 +37940,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1413",
-    "docs/QWEN4_POLY.md:1421"
+    "docs/QWEN4_POLY.md:1446",
+    "docs/QWEN4_POLY.md:1454"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -37956,7 +37957,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4753,
+     "line": 4760,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37970,7 +37971,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1548"
+    "docs/QWEN4_POLY.md:1552"
    ],
    "status": "opt-in",
    "owner": "poly",

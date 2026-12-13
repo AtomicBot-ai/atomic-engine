@@ -57,6 +57,7 @@ class Qwen4KernelSettings(unittest.TestCase):
         name = "STRATA_POLY_QWEN4_LATE_RETURN"
         entry = next(e for e in _register() if e["name"] == name)
         self.assertEqual({s["backend"] for s in sr.scan_engine()[0][name]}, {"cuda"})
+        self.assertEqual(entry["parse"], "int")
         self.assertEqual(entry["backends"], ["cuda"])
         self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
 

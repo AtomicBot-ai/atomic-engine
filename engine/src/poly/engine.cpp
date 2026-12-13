@@ -4422,19 +4422,26 @@ void Engine::take_prompt(int needed) {
 bool Engine::try_prompt_tail([[maybe_unused]] const int32_t* token) {
 #ifdef STRATA_ARV_CUDA
     if (!async_return_ || !lazy_prompt_ || !prompt_scratch_ || !prompt_lends_ || prompt_lent_ ||
-        !prompt_cut_ || freeze_experts_ || n_swap_ <= 0 || !refill_.empty() || loan_ || split_ ||
+        freeze_experts_ || n_swap_ <= 0 || !refill_.empty() || loan_ || split_ ||
         !mirror_of_.empty() || cold_lut_active() || card_far_ || opt_.expert_gpu >= 0 ||
         ((stage_lent_ || stage_cut_) && !combine_stage_return()) || carry_lent_ || carry_cut_ || dense_tc_) return false;
-    static const bool enabled = [] {
+    static const int mode = [] {
         const char* v = std::getenv("STRATA_POLY_QWEN4_LATE_RETURN");
-        return v && !std::strcmp(v, "1");
+        return v && !std::strcmp(v, "2") ? 2 : v && !std::strcmp(v, "1") ? 1 : 0;
     }();
-    if (!enabled) return false;
+    if (!mode) return false;
+    // A small prompt can fit without evicting any experts. There is still
+    // a VMM unmap to defer, but no loan to repay or reason to skip swaps.
+    if (!prompt_cut_) {
+        if (mode != 2 || !prompt_map_.mapped || !exp_ || all_cached() || stage_lent_ || stage_cut_) return false;
+        if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "Qwen4 late unmap mapped=%zu reclaimed=0\n", prompt_map_.mapped);
+    }
     use_scratch(false);
     struct Guard {
         bool& active;
         ~Guard() { active = false; }
-    } guard{tail_before_return_ = true};
+    } guard{tail_before_return_ = prompt_cut_ != 0};
     eval(token, 1, true);
     return true;
 #else
