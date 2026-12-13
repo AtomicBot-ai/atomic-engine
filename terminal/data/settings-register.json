@@ -37655,12 +37655,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6209,
+     "line": 6230,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -37669,11 +37669,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1413"
+    "docs/QWEN4_POLY.md:1413",
+    "docs/QWEN4_POLY.md:1421"
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Size remapped CUDA Qwen4 MTP prompt buffers to the current read. Requires a movable expert cache and QSA.",
+   "note": "Use 1 for smaller Qwen4 MTP prompt remaps or 2 to also defer initial mapping and refill only reclaimed pages. Requires a movable expert cache and QSA.",
    "retire_after": "",
    "retired_in": ""
   },

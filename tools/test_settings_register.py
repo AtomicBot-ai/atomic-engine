@@ -31,6 +31,7 @@ class Qwen4KernelSettings(unittest.TestCase):
         self.assertEqual({s["backend"] for s in sr.scan_engine()[0][name]}, {"cuda"})
         self.assertEqual(entry["backends"], ["cuda"])
         self.assertEqual(entry["default_state"], "off")
+        self.assertEqual(entry["parse"], "int")
 
     def test_dense_tc_cuda_threshold(self):
         sites = sr.scan_engine()[0]

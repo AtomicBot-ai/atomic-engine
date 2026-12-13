@@ -292,7 +292,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA700000A;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA700000B;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1185,6 +1185,9 @@ protected:
     void bind_prompt_layout(const PromptLayout& layout, uint8_t* base);
     int prompt_q_max_ = 0, prompt_cap_rows_ = 0;
     bool prompt_mixed_tiles_ = false, size_prompt_ = false;
+    bool lazy_prompt_ = false;
+    size_t prompt_cut_ = 0;  ///< expert pages reclaimed for the current prompt, including VMM rounding
+    void settle_prompt_placement();
     void take_prompt(int needed);
     void lend_prompt();
     /// The scratch in two layouts (scratch_layouts()): one for a call of fewer than kStageRows tokens, which stays,

@@ -1418,7 +1418,14 @@ to 256 rows and stops at the batch limit. Buffers already in use keep
 their capacity for the rest of the read. Decode graphs keep their own
 scratch addresses.
 
-This requires CUDA virtual memory, a movable GPU expert cache and a prompt
+With `STRATA_POLY_QWEN4_PROMPT_VMM=2` the worker reserves addresses at
+startup and maps pages on demand. A partial expert cache can use the space
+until the first prompt. A fully resident model gets its buffers at load.
+The worker keeps checking for memory pressure during the read. It waits
+until the read ends to refill the cache and limits that refill to the pages
+the prompt took from it, subject to the current VRAM budget.
+
+Both modes require CUDA virtual memory, a movable GPU expert cache and a prompt
 batch above 256. Leave the VRAM pool, locked experts, tree drafting and
 multi-sequence mode off. The worker checks device and desktop headroom
 before returning pages to the expert cache. Changes in expert placement

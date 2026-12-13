@@ -4073,6 +4073,7 @@ void Engine::resize_card_cache(int mib) {
     fill_expert_cache();
     trim_stage();
     ensure_stage();
+    if (lazy_prompt_) settle_prompt_placement();
     start_swaps();
 }
 
@@ -4179,6 +4180,9 @@ bool Engine::mind_card_vram(bool during_eval) {
     }
     if (first_call) return false;   // nothing is recorded before the first request
     if (dec.action == VramPressureAction::GrowCache) {
+        // Continue checking for pressure, but a refill during a prompt
+        // would compete with its mappings and be counted twice at return.
+        if (lazy_prompt_ && !prompt_lent_) return false;
         if (pool_on_) {
             if (vpool_bytes() < (size_t) dec.grow_budget_bytes && pool_bytes_total() < pool_cap_bytes_) {
                 size_t claimed = 0;
@@ -4252,6 +4256,17 @@ void Engine::bind_prompt_layout(const PromptLayout& layout, uint8_t* base) {
     if (two_scratch_) scratch_batch_ = (float*) (base + at[8]);
 }
 
+// A load or an explicit resize creates a new cache. If everything fits,
+// establish the largest prompt mapping before deciding whether CPU staging
+// is needed. A partial cache can yield its least-used slots on demand.
+void Engine::settle_prompt_placement() {
+    prompt_cut_ = prompt_map_.mapped + work_map_.mapped;
+    if (all_cached() && (prompt_lent_ || work_lent_ || prompt_cap_rows_ != rows_)) {
+        take_prompt(rows_);
+        use_scratch(false);
+    }
+}
+
 // A call of kStageRows rows or more needs the buffers lend_prompt() gave the expert cache: it takes the VRAM back,
 // the cache's least used experts first, and maps them again.  The products' work memory (work_map_) is lent from
 // the start, so the first prompt takes it here.
@@ -4288,7 +4303,8 @@ void Engine::take_prompt(int needed) {
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     work_over_ = 0;
     if (opt_.adaptive_vram || size_prompt_) {
-        if (want && !reclaim_for_prompt(want)) throw KvFull("adaptive VRAM: insufficient room for prompt buffers");
+        if (want && !reclaim_for_prompt(want, lazy_prompt_ ? &prompt_cut_ : nullptr))
+            throw KvFull("adaptive VRAM: insufficient room for prompt buffers");
     } else if (exp_ && free_b < want + quarter) {
         // shrink_cache() cuts whole pieces (kArenaPiece) from the cache's end, more than the need.  The part of that
         // excess the prompt's buffers alone would not have cut is the work memory's, and lend_prompt() gives it back
@@ -4355,10 +4371,14 @@ void Engine::lend_prompt() {
         // The layout can change between calls. Account for physical mappings,
         // never the maximum reservation or a previous larger layout.
         held_is_budget();
-        bytes = mapped;
+        bytes = lazy_prompt_ ? std::exchange(prompt_cut_, size_t(0)) : mapped;
+        if (lazy_prompt_ && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "Qwen4 VMM return mapped=%zu reclaimed=%zu\n", mapped, bytes);
+        if (!bytes) return;
         if (!opt_.adaptive_vram) {
             const auto snapshot = query_vram_snapshot(0, true);
-            const auto margin = evaluate_vram_budget(vram_budget_config(), snapshot).grow_margin_bytes;
+            auto margin = evaluate_vram_budget(vram_budget_config(), snapshot).grow_margin_bytes;
+            if (lazy_prompt_) margin = vram_saturating_add(margin, kArenaPiece);
             bytes = (size_t) prompt_loan_bytes(snapshot, margin,
                 prompt_kv_growth(std::min<int64_t>(opt_.max_context, pos_ + rows_)), bytes, grain_);
         }
@@ -5387,6 +5407,7 @@ void Engine::load(const Options& o) {
 #endif
     trim_stage();
     ensure_stage();
+    if (lazy_prompt_) settle_prompt_placement();
     if (mmq_ && !trunk_cached()) stage_pins();
     // The weights and the expert cache are written on st_ now (h2d(), zero_vram()): the load is not over until
     // those are done, so that everything after it - a read of what the cache holds, the first request's cover()
@@ -6207,15 +6228,24 @@ void Engine::alloc() {
         const size_t total = layout.total;
 #ifdef STRATA_ARV_CUDA
         const char* sized = std::getenv("STRATA_POLY_QWEN4_PROMPT_VMM");
-        size_prompt_ = sized && !std::strcmp(sized, "1") && two_scratch_ && rows_ > 256 &&
+        const bool lazy = sized && !std::strcmp(sized, "2");
+        size_prompt_ = sized && (lazy || !std::strcmp(sized, "1")) && two_scratch_ && rows_ > 256 &&
                        opt_.qwen4_mtp && draft_ && opt_.basinkv && opt_.basin_index == "qsa" &&
                        !opt_.batch && !pool_on_ && !freeze_experts_ && opt_.gpu_experts &&
                        !opt_.lock_experts && opt_.qwen4_dflash.empty() && !opt_.qwen4_tree;
+        lazy_prompt_ = size_prompt_ && lazy;
 #endif
         uint8_t* base = nullptr;
         if (prompt_lends_) {
             vmm_reserve(prompt_map_, total);
-            vmm_map(prompt_map_, total, SIZE_MAX, "a prompt's buffers");
+            if (lazy_prompt_) {
+                prompt_lent_ = true;
+                if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+                    std::fprintf(stderr, "Qwen4 lazy prompt VMM reserved=%zu mapped=%zu\n",
+                                 prompt_map_.reserved, prompt_map_.mapped);
+            } else {
+                vmm_map(prompt_map_, total, SIZE_MAX, "a prompt's buffers");
+            }
             base = (uint8_t*) prompt_map_.base;
             prompt_bytes_ = total;
             prompt_cap_rows_ = rows_;
