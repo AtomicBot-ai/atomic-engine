@@ -141,8 +141,10 @@ For one greedy text request, device QSA also accepts a compatible native
 DFlash2 draft with Q8_0. Use `--qwen4-dflash2 FILE --window 2 --lookup 0`
 in place of the embedded MTP options. Use `--tokens` for this mode.
 For up to two proposals use `--window 3`. For three to seven proposals
-choose a fixed window from 4 to 8 and set `--lookup 0`. Leave
-`STRATA_DF2_UNION` and `STRATA_DF2_FAST` off. Up to four rows the verifier
+choose a fixed window from 4 to 8 and set `--lookup 0`. You can also use
+`--window auto4` or `--window auto8` with `--lookup 0` to let the draft
+budget choose how many proposals to check at each step. Leave
+`STRATA_DF2_UNION` and `STRATA_DF2_FAST` off. With a maximum of four rows the verifier
 shortens the window at a four-key boundary. Larger windows save the
 unfinished group so rejected keys can be replaced. Each row finishes
 attention before the next row can seal a block. Trees need FP16 resident
