@@ -106,13 +106,32 @@ It is off by default. With `STRATA_POLY_QWEN4_TRACE=1`, look for
 To compare both keys and values with the archive on CUDA, leave the
 switch on and run `poly_basinkv_test --qsa-q8-prefix-read`.
 
-Keep `--no-draft` for host-managed QSA. On device-managed QSA, you can
+For two Qwen4 requests on CUDA with host-managed QSA, use
+`--serve --batch 2 --basinkv --basinkv-index qsa --no-graphs`
+with FP16 resident rows and the INT8 archive. Start with `--no-draft`.
+To test the embedded draft, replace that flag with
+`--qwen4-mtp --batch-mtp --window 2 --lookup 0`. Keep
+`STRATA_BASINKV_DEVICE=0` and deferred compression off. Each slot can
+accept one proposal. The last two positions of a block take single steps
+to keep rejected rows from changing a sealed block.
+
+Use `--batch-mtp auto` to limit drafting when only part of the expert
+cache fits on the card. With this mode the worker checks the number of
+active requests, the fraction of expert calls handled on the GPU, the
+CPU time and the fraction of proposals accepted. The initial limits are
+`--batch-mtp-max-seqs 2` and `--batch-mtp-min-hit 0.60`. On a partial
+cache auto skips proposals with deferral off or with selective deferral.
+To test it with CPU misses deferred together, set `--defer-rank 0`.
+Deferral itself can change answers. Compare against the same rank.
+
+For one conversation with host-managed QSA, keep `--no-draft`.
+On device-managed QSA, you can
 use the embedded Qwen4 draft for one sequence. Replace `--no-draft`
 with `--qwen4-mtp --window 2 --lookup 0`. For two proposals, try
 `--window 3`. The worker limits the chain at QSA group boundaries
 and finishes attention for each row before the next can seal a block.
-Selective prefill can read the archive directly. Keep FP16 for deferred
-compression, window 4 and automatic window selection.
+Selective prefill can read the archive directly. Use `--window auto` with Q8_0
+for up to one proposal. Keep FP16 for deferred compression and window 4.
 
 For one greedy text request, device QSA also accepts a compatible native
 DFlash2 draft with Q8_0. Use `--qwen4-dflash2 FILE --window 2 --lookup 0`
