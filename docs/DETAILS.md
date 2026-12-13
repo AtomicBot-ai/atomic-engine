@@ -517,6 +517,13 @@ Transfer counts cover instrumented expert uploads. They do not measure all PCIe 
 Without events, the endpoint shows recent request totals marked `history_fallback`.
 It uses the same access checks as `/v1/telemetry`.
 
+With tracing enabled, the engine also writes timings to standard error. For a single request, `dispatch`
+covers setup after the worker takes the request from the queue and before the prompt timer starts.
+After sending `DONE`, the worker logs `cleanup` for the engine and conversation cache. An immediate
+follow-up can wait for this work. The `trim` line breaks down the engine part into checkpoint buffers
+and page locks, expert pages, the host residual buffer and other work. These timings overlap the
+client's wait when requests arrive back to back. Do not add them to client timings.
+
 On NVIDIA, the `hardware` object in `GET /metrics` reports `gpu_mem_used` in bytes and `gpu_mem_util` as a
 percentage of time the GPU memory was active. NVML can include driver reservations in the byte count.
 `gpu_sm_clock_mhz` and `gpu_mem_clock_mhz` give current clock rates. `gpu_throttle_reasons` is the NVML bit mask.

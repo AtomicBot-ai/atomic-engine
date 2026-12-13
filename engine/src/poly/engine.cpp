@@ -7132,8 +7132,10 @@ size_t Engine::covering(int pct) const {
 }
 
 void Engine::trim() {
+    const auto start = opt_.trace_events ? Clock::now() : Clock::time_point{};
     relock();   // first: under Linux the pages dropped below must not be locked
     mark_buffers();   // between requests: the next read's checkpoints all go through pinned memory
+    const double marks_ms = opt_.trace_events ? ms_since(start) : 0.;
     struct Held {
         float recent;
         int64_t used;
@@ -7169,7 +7171,10 @@ void Engine::trim() {
                     drop_pages);
         }
     }
+    const double pages_ms = opt_.trace_events ? ms_since(start) : 0.;
+    const size_t residual_bytes = h_res_.bytes;
     free_host_residual();
+    const double residual_ms = opt_.trace_events ? ms_since(start) : 0.;
 #if !defined(STRATA_GPU_METAL)
     if (h_bell_ && n_swap_ == 0 && d_use_) {   // the doorbell's picks into the profile, which follow() does with swaps
         const size_t count = layers_.size() * (size_t) n_expert_;
@@ -7193,6 +7198,10 @@ void Engine::trim() {
         }
         lock_cv_.notify_one();
     }
+    if (opt_.trace_events)
+        std::fprintf(stderr, "strata-poly: trim marks_ms=%.3f pages_ms=%.3f residual_ms=%.3f residual_bytes=%zu "
+                             "other_ms=%.3f\n", marks_ms, pages_ms - marks_ms, residual_ms - pages_ms,
+                     residual_bytes, ms_since(start) - residual_ms);
     if (next_) next_->trim();
     else drop_images();   // once, by the last card's engine
 }

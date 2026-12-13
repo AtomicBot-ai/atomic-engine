@@ -2201,6 +2201,7 @@ int serve(Session& ss) {
             continue;
         }
         flush_batch_decode_window(true);
+        const auto dispatch = ss.trace_events ? Clock::now() : Clock::time_point{};
         std::vector<int32_t> bin_ids = lines.take_last_ids();
         if (line == "QUIT") break;
         if (line.empty()) continue;
@@ -2612,6 +2613,8 @@ int serve(Session& ss) {
                     update_piece();
                     piece_t0 = Clock::now();
                 }
+                if (ss.trace_events)
+                    std::fprintf(stderr, "strata serve: dispatch tokens=%lld ms=%.3f\n", (long long) n, ms_since(dispatch));
                 r = ss.generate(
                     ids, pictures, pad, turn_at, max_new, s, lines.stop,
                     [&](int32_t t) {
@@ -2682,8 +2685,13 @@ int serve(Session& ss) {
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
         std::fflush(stdout);
+        // DONE is already on the wire. An immediate continuation can wait
+        // for this work before Session::generate starts its prompt timer.
+        const auto cleanup = ss.trace_events ? Clock::now() : Clock::time_point{};
         engine.trim();
         ss.kept.release();
+        if (ss.trace_events)
+            std::fprintf(stderr, "strata serve: cleanup tokens=%lld ms=%.3f\n", (long long) n, ms_since(cleanup));
         if (admit >= 0) {
             Slot& sl = slots[(size_t) admit];
             const bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
