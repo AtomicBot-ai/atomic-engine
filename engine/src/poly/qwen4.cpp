@@ -2496,6 +2496,15 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
         const char* value = std::getenv(name);
         return !value || !std::strcmp(value, "1");
     };
+    static const bool reference_order = [] {
+        const char* v = std::getenv("STRATA_QSA_G8_ORDER");
+        return v && !std::strcmp(v, "1");
+    }();
+    static const bool selected_q8 = [] {
+        const char* v = std::getenv("STRATA_QSA_V3_SELECTIVE_Q8");
+        return v && !std::strcmp(v, "1");
+    }();
+    bool direct_q8 = false;
     const bool use_g8 = selective && sparse_batch_ && n > 16 && !prompt_mma_ && enabled("STRATA_BASINKV_PREFILL_G8");
     const char* tile = selective && n > 16 ? std::getenv("STRATA_QSA_TILED") : nullptr;
     const bool tiled = tile && !std::strcmp(tile, "1");
@@ -2612,10 +2621,22 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                     // Each query keeps its own causal list. Only the set of rows to restore is shared.
                     if (tiled) q4_cells_tiled(st_, selection_, pools, pos, n, prefill_ids_, prefill_steps_);
                     else q4_cells(st_, selection_, pools, nullptr, pos, n, prefill_ids_, prefill_steps_, complete);
-                    ck(cudaMemsetAsync(prefill_rows_, 0xff, size_t(stride) * sizeof(int), cs(st_)), "clear QSA row map");
-                    q4_mark_selected(st_, prefill_ids_, prefill_steps_, n, prefill_rows_);
-                    ck(cudaGetLastError(), "mark QSA rows");
-                    basin_->stage_prefill_map_f16(layer, prefill_rows_, stride, basin_stage_k_, basin_stage_v_, st_);
+                    // Absolute IDs are physical Q8 rows only until the first eviction.
+                    // Keep the archive update above, including the last partial block.
+                    if (use_g8 && selected_q8 && !reference_order && basin_->config().hot_is_q8() &&
+                        stride <= basin_->resident_tokens()) {
+                        direct_q8 = q4_qsa_selected_q8_tc(q_, basin_->hot_k_q8(layer), basin_->hot_k_scale(layer),
+                            basin_->hot_v_q8(layer), basin_->hot_v_scale(layer), prefill_ids_, prefill_steps_,
+                            n, att_, st_);
+                        if (direct_q8 && layer == 0 && opt_.trace_events)
+                            std::fprintf(stderr, "QSA v3 selective Q8 active pos=%d rows=%d\n", pos, n);
+                    }
+                    if (!direct_q8) {
+                        ck(cudaMemsetAsync(prefill_rows_, 0xff, size_t(stride) * sizeof(int), cs(st_)), "clear QSA row map");
+                        q4_mark_selected(st_, prefill_ids_, prefill_steps_, n, prefill_rows_);
+                        ck(cudaGetLastError(), "mark QSA rows");
+                        basin_->stage_prefill_map_f16(layer, prefill_rows_, stride, basin_stage_k_, basin_stage_v_, st_);
+                    }
                     if (!selective_logged_) {
                         std::fprintf(stderr, "BasinKV selective prefill active at pos=%d n=%d\n", pos, n);
                         if (use_g8) std::fprintf(stderr, "BasinKV G8 prefill active at pos=%d n=%d\n", pos, n);
@@ -2651,11 +2672,9 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
     const auto* ks = quantized ? b.k_scales : nullptr;
     const auto* vs = quantized ? b.v_scales : nullptr;
 #ifdef STRATA_ARV_CUDA
-    if (use_g8) {
-        static const bool reference_order = [] {
-            const char* v = std::getenv("STRATA_QSA_G8_ORDER");
-            return v && !std::strcmp(v, "1");
-        }();
+    if (direct_q8) {
+        first_tile = n;
+    } else if (use_g8) {
         static const bool selected_tc = [] {
             const char* v = std::getenv("STRATA_QSA_V3_SELECTIVE");
             return v && !std::strcmp(v, "1");

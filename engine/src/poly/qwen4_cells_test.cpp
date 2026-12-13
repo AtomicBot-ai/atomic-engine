@@ -165,8 +165,10 @@ void deferred_attention(void*, const float*, const void*, const void*, const int
 
 // Quantized hot storage has a separate array of scales for each pool.
 // Check every output, including the first partially filled tile at pos 0.
-static void check_hot_q8(int pos, int n) {
+static void check_hot_q8(int pos, int n, bool selected = false) {
     using strata::poly::q4_qsa_hot_q8_tc;
+    using strata::poly::q4_qsa_selected_q8_tc;
+    int *ids = nullptr, *steps = nullptr;
     float *q, *out;
     int8_t *k, *v;
     uint16_t *ks, *vs;
@@ -177,11 +179,21 @@ static void check_hot_q8(int pos, int n) {
     check(cudaMallocManaged(&v, cap * 512));
     check(cudaMallocManaged(&ks, cap * 16 * sizeof(uint16_t)));
     check(cudaMallocManaged(&vs, cap * 16 * sizeof(uint16_t)));
+    if (selected) {
+        check(cudaMallocManaged(&ids, n * 2052 * sizeof(int)));
+        check(cudaMallocManaged(&steps, n * 4 * sizeof(int)));
+        std::fill_n(ids, n * 2052, 1);   // Unused entries point at NaN scales.
+        for (int i = 0; i < n; ++i) {
+            const int count = i == n - 1 ? 2052 : i * i;
+            steps[4 * i + 3] = count;
+            for (int j = 0; j < count; ++j) ids[2052 * i + j] = 2 * ((j + i) % 2052);
+        }
+    }
     std::mt19937 rng(897);
     auto scale = [&]() { return uint16_t((rng() % 5 + 6) << 10); };
     for (int i = 0; i < cap * 16; ++i) {
-        ks[i] = i / 16 < pos + n ? scale() : 0x7e00;
-        vs[i] = i / 16 < pos + n ? scale() : 0x7e00;
+        ks[i] = i / 16 < pos + n && (!selected || (i / 16) % 2 == 0) ? scale() : 0x7e00;
+        vs[i] = i / 16 < pos + n && (!selected || (i / 16) % 2 == 0) ? scale() : 0x7e00;
     }
     for (int i = 0; i < cap * 512; ++i) {
         k[i] = int(rng() % 255) - 127;
@@ -189,7 +201,13 @@ static void check_hot_q8(int pos, int n) {
     }
     for (int i = 0; i < n * 4096; ++i) q[i] = (int(rng() % 129) - 64) / 64.f;
     check(cudaMemset(out, 0xff, n * 4096 * sizeof(float)));
-    if (q4_qsa_hot_q8_tc(q, k, ks, v, vs, -1, n, out, nullptr) ||
+    if (selected) {
+        if (q4_qsa_selected_q8_tc(q, k, ks, v, vs, nullptr, steps, n, out, nullptr) ||
+            q4_qsa_selected_q8_tc(q, k, ks, v, vs, ids, nullptr, n, out, nullptr) ||
+            q4_qsa_selected_q8_tc(q, k, ks + 1, v, vs, ids, steps, n, out, nullptr) ||
+            !q4_qsa_selected_q8_tc(q, k, ks, v, vs, ids, steps, n, out, nullptr))
+            throw std::runtime_error("QSA v3 selective Q8 dispatch");
+    } else if (q4_qsa_hot_q8_tc(q, k, ks, v, vs, -1, n, out, nullptr) ||
         q4_qsa_hot_q8_tc(q, k, ks, v, vs, pos, 0, out, nullptr) ||
         q4_qsa_hot_q8_tc(q, k, nullptr, v, vs, pos, n, out, nullptr) ||
         q4_qsa_hot_q8_tc(q, k, ks, v, vs + 1, pos, n, out, nullptr) ||
@@ -200,7 +218,9 @@ static void check_hot_q8(int pos, int n) {
     for (int i = 0; i < n; ++i) for (int h = 0; h < 16; ++h) {
         const int base = (i * 16 + h) * 256;
         double sum = 0., acc[256] = {};
-        for (int j = 0; j <= pos + i; ++j) {
+        const int count = selected ? steps[4 * i + 3] : pos + i + 1;
+        for (int l = 0; l < count; ++l) {
+            const int j = selected ? ids[2052 * i + l] : l;
             const int off = (2 * j + h / 8) * 256;
             double dot = 0.;
             for (int g = 0; g < 8; ++g) {
@@ -217,12 +237,13 @@ static void check_hot_q8(int pos, int n) {
             }
         }
         for (int d = 0; d < 256; ++d) {
-            const double err = std::abs(out[base + d] - acc[d] / sum);
+            const double err = std::abs(out[base + d] - (count ? acc[d] / sum : 0.));
             if (!(err < 5e-3)) throw std::runtime_error("Q8 attention differs from FP64");
             worst = std::max(worst, err);
         }
     }
     std::printf("QSA hot Q8 pos=%d n=%d max error %.9g\n", pos, n, worst);
+    if (selected) { check(cudaFree(ids)); check(cudaFree(steps)); }
     check(cudaFree(q)); check(cudaFree(out));
     check(cudaFree(k)); check(cudaFree(v));
     check(cudaFree(ks)); check(cudaFree(vs));
@@ -757,6 +778,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", e.what());
             return 1;
         }
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-selective-q8-tc") {
+        check_hot_q8(4103, 17, true);
+        return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-hot-q8-tc") {
         try {

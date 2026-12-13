@@ -566,7 +566,6 @@ prompt_kernel(const float* queries, const void* keys, const void* values, int po
               const int* ids, const int* steps, const uint16_t* k_scales, const uint16_t* v_scales) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    static_assert(!Selected || !Q8, "selected rows use the staged FP16 pool");
     constexpr int VOFF = PromptSmem<Q8>::stage_bytes;
     auto& S = *reinterpret_cast<PromptSmem<Q8>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
@@ -610,20 +609,27 @@ prompt_kernel(const float* queries, const void* keys, const void* values, int po
 
     auto issue = [&](int tile, const void* data, const uint16_t* scales, unsigned char* dst) {
         if constexpr (Q8) {
-            // One contiguous Qwen4 KV row is two heads of 256 codes and
-            // 16 FP16 scales. Never fetch the unused suffix of a tail tile.
+            // PolyStrata 71ceb110: select the same physical row for codes
+            // and scales. The last tile may use only part of the list.
             const auto* codes = static_cast<const int8_t*>(data);
+            const int c = tile * TILE + (lane & (TILE - 1));
+            int cell = -1;
+            if constexpr (Selected) {
+                if (c < n) cell = __ldg(ids + size_t(qi) * 2052 + c);
+            }
 #pragma unroll
             for (int j = 0; j < TILE / 2; ++j) {
-                const int row = 2 * j + (lane >> 4), c = lane & 15;
-                const int r = tile * TILE + row;
-                const size_t off = r < n ? (size_t(r) * n_kv + kvh) * HD + c * 16 : 0;
-                cp_async_zfill(dst + swz16(row, KROW, c), codes + off, r < n);
+                const int row = 2 * j + (lane >> 4);
+                const int idx = Selected ? __shfl_sync(0xffffffffu, cell, row) : tile * TILE + row;
+                const bool valid = Selected ? idx >= 0 : idx < n;
+                const size_t off = valid ? (size_t(idx) * n_kv + kvh) * HD + (lane & 15) * 16 : 0;
+                cp_async_zfill(dst + swz16(row, KROW, lane & 15), codes + off, valid);
             }
             if (lane < TILE) {
-                const int r = tile * TILE + lane;
-                const size_t off = r < n ? (size_t(r) * n_kv + kvh) * NSC_Q8 : 0;
-                cp_async_zfill(dst + TILE * KROW + lane * 16, scales + off, r < n);
+                const int idx = Selected ? cell : c;
+                const bool valid = Selected ? idx >= 0 : idx < n;
+                const size_t off = valid ? (size_t(idx) * n_kv + kvh) * NSC_Q8 : 0;
+                cp_async_zfill(dst + TILE * KROW + lane * 16, scales + off, valid);
             }
         } else {
             const auto* pool = static_cast<const uint16_t*>(data);
@@ -906,6 +912,21 @@ bool q4_qsa_selected_tc(const float* q, const uint16_t* keys, const uint16_t* va
     prompt_kernel<true><<<dim3(rows, 2), THREADS, sizeof(PromptSmem<false>), cs(stream)>>>(
         q, keys, values, 0, out, ids, steps, nullptr, nullptr);
     checked_launch("QSA v3 selective prompt");
+    return true;
+}
+
+bool q4_qsa_selected_q8_tc(const float* q, const int8_t* keys, const uint16_t* ks, const int8_t* values,
+                           const uint16_t* vs, const int* ids, const int* steps, int rows, float* out, void* stream) {
+    int dev = 0;
+    if (rows <= 0 || rows > INT32_MAX / 4 || !ids || !steps || !q || !keys || !values || !ks || !vs || !out ||
+        !a16(q) || !a16(keys) || !a16(values) || !a16(ks) || !a16(vs) || !a16(out) || !device_is_sm80(dev))
+        return false;
+    static std::atomic<bool> done[64];
+    constexpr size_t bytes = sizeof(PromptSmem<true>);
+    if (!opt_in_smem_once(dev, done, prompt_kernel<true, true>, bytes)) return false;
+    prompt_kernel<true, true><<<dim3(rows, 2), THREADS, bytes, cs(stream)>>>(
+        q, keys, values, 0, out, ids, steps, ks, vs);
+    checked_launch("QSA v3 selective hot Q8 prompt");
     return true;
 }
 

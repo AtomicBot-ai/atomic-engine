@@ -569,6 +569,20 @@ or when the reference order is requested. Look for
 replies. Run `poly_qwen4_cells_test --qsa-selective-tc` to check empty,
 partial and full selections against scalar FP64 attention.
 
+With Qwen4 on CUDA SM80 or newer, `STRATA_QSA_V3_SELECTIVE_Q8=1`
+lets Horizon G8 read selected Q8_0 keys and values directly. This
+requires `--basinkv-hot-quant q8_0` and enough resident rows for the
+entire prefix and new batch. For example, 2304 resident rows cover
+2175 past tokens and 64 new ones. Once the batch exceeds the window,
+the worker stages selected rows again. The reference order takes
+priority. The switch is off by default.
+
+Direct reads use the hot codes and scales even for sealed blocks.
+The staged path can read a different INT8 representation from the
+archive. This can change replies. With `--trace-events`, look for
+`QSA v3 selective Q8 active`. Run
+`poly_qwen4_cells_test --qsa-selective-q8-tc` to compare against FP64.
+
 ### Reuse sealed INT8 blocks during selective prefill
 
 With FP16 hot rows the worker sizes a mirror of the sealed prefix after placing experts.

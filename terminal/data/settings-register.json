@@ -44889,7 +44889,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2654,
+     "line": 2500,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -44903,7 +44903,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BASINKV_QSA.md:549"
+    "docs/BASINKV_QSA.md:558"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -45248,7 +45248,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2658,
+     "line": 2679,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45262,11 +45262,41 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BASINKV_QSA.md:555"
+    "docs/BASINKV_QSA.md:564"
    ],
    "status": "opt-in",
    "owner": "poly",
    "note": "Use CUDA SM80+ Tensor Cores for Horizon G8 selected FP16 rows. The explicit reference order takes precedence.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_V3_SELECTIVE_Q8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2504,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:572"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "CUDA SM80+ Horizon G8 gathers Q8_0 rows directly while the whole prefix is resident. Results can differ from staged archive reads.",
    "retire_after": "",
    "retired_in": ""
   },
