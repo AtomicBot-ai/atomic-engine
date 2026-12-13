@@ -418,6 +418,15 @@ include scratch space, recurrent state and the expert cache.
   in their identity. If you replace weights in place, start with a fresh cache
   and new sessions because the engine does not hash every row.
 * `--ple-io mmap` lets the operating system page the n-gram embedding table in as needed.
+* On Metal, `STRATA_METAL_PREFILL_EMBED=1` reads quantized token embeddings
+  from the mapped GGUF for prompt chunks of at least 32 rows. Use
+  `--metal-optimize` with one sequence, no DFlash and GPU PLE off.
+  Decode and short continuations keep CPU lookup. The table must fit in
+  a single Metal buffer with at least 1 GiB of host memory left.
+  With Qwen4 AD-IQ2_XS on a 48 GiB M4 Max the GPU read 42 rows of a
+  43-token prompt. The model produced the same 32 tokens as CPU lookup
+  and the same 16-token continuation before and after restoring 74 tokens.
+  The first run included warm-up, so it cannot establish a speedup.
 * On Metal, `STRATA_METAL_GPU_PLE=1` lets the GPU read the mapped table directly
   during optimized single-sequence runs. Use `--ple-io mmap --metal-optimize`
   without DFlash. Leave it off on small Macs. The table must fit in one Metal

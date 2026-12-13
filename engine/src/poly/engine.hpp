@@ -1047,6 +1047,7 @@ protected:
     float *metal_bell_x_ = nullptr, *metal_bell_cpu_ = nullptr;
     uint64_t metal_bell_layers_ = 0, metal_bell_misses_ = 0;
     void metal_bell_layer(Layer&, int il, const void* const* table);
+    virtual bool metal_embed_tokens(const int32_t*, int) { return false; }
     virtual void metal_prepare_tokens(const int32_t*, int) {}
     virtual bool metal_submit_after_layer(int) const { return false; }
     virtual bool metal_decode_experts(const Layer&, int, int, const void* const*) { return false; }

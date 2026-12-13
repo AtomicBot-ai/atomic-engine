@@ -232,6 +232,7 @@ Qwen4::~Qwen4() {
                      (unsigned long long) metal_bell_layers_, (unsigned long long) metal_bell_misses_);
     // Release the no-copy view before the GGUF (possibly ple_gg_) is unmapped.
     if (metal_ple_base_) gpu::host_unregister(metal_ple_base_);
+    if (metal_token_base_) gpu::host_unregister(metal_token_base_);
 #endif
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     read_ends();
@@ -683,7 +684,39 @@ void Qwen4::load_geometry() {
 
 #include "qwen4_dflash2.inc"
 
+#ifdef STRATA_GPU_METAL
+// Register only once, after the loader has checked the token tensor.
+void Qwen4::setup_metal_token_table() {
+    const char* enable = std::getenv("STRATA_METAL_PREFILL_EMBED");
+    if (metal_token_base_ || !enable || std::strcmp(enable, "1") != 0) return;
+    if (!opt_.metal_optimize || opt_.batch || !opt_.qwen4_dflash.empty())
+        throw std::runtime_error("Metal prefill embed requires --metal-optimize, one sequence without DFlash");
+    // Adjacent tensors in one GGUF can share a page. Do not register it twice.
+    if (metal_ple_base_)
+        throw std::runtime_error("STRATA_METAL_PREFILL_EMBED requires STRATA_METAL_GPU_PLE off");
+    if (!metal_detail::quant_name(tok_type_) || embed_scale() != 1.f)
+        throw std::runtime_error("Metal prefill embed requires quantized unscaled Qwen4 token rows");
+    constexpr size_t page = 16384;
+    const size_t delta = uintptr_t(tok_embd_) % page;
+    const size_t limit = metal_max_buffer_length() / page * page;
+    if (!tok_row_ || n_vocab_ <= 0 || limit < delta || size_t(n_vocab_) > (limit - delta) / tok_row_)
+        throw std::runtime_error("Qwen4 token table does not fit one Metal buffer");
+    const size_t bytes = tok_row_ * size_t(n_vocab_);
+    if (core::available_host_bytes().value_or(0) < bytes + (1ull << 30))
+        throw std::runtime_error("insufficient memory for the mapped Metal token table and 1 GiB reserve");
+    const size_t span = (delta + bytes + page - 1) / page * page;
+    const auto* base = reinterpret_cast<const void*>(uintptr_t(tok_embd_) - delta);
+    ck(gpu::metal::register_file_view(&metal_token_base_, base, span), "Metal token no-copy registration");
+    metal_token_table_ = static_cast<uint8_t*>(metal_token_base_) + delta;
+    std::fprintf(stderr, "strata-poly: Metal prefill embed no-copy %s, %d rows\n",
+                 metal_detail::quant_name(tok_type_), n_vocab_);
+}
+#endif
+
 void Qwen4::begin_pass() {
+#ifdef STRATA_GPU_METAL
+    setup_metal_token_table();
+#endif
     if (!opt_.qwen4_dflash.empty() && !df_) df_=std::make_shared<DFlash>(*this);
     Qwen35::begin_pass();
     mixes_.resize(layers_.size());
@@ -814,6 +847,7 @@ void Qwen4::assign_scratch() {
     }
 #if defined(STRATA_GPU_METAL)
     metal_tail_ = fbuf(2 * n);
+    if (metal_token_table_) metal_token_ids_ = reinterpret_cast<int32_t*>(fbuf(n));
     if (metal_ple_table_) metal_ple_ctx_ = reinterpret_cast<int32_t*>(fbuf(3 * n));
     if (opt_.metal_balanced)
         score_ = fbuf(size_t(chunk_) * 16 * opt_.max_context);
@@ -1175,6 +1209,20 @@ void Qwen4::gather_row(int32_t token, const float* prev, float* out, bool parall
 }
 
 #if defined(STRATA_GPU_METAL)
+bool Qwen4::metal_embed_tokens(const int32_t* tokens, int n) {
+    if (!metal_token_table_) return false;
+    auto* ids = static_cast<int32_t*>(gpu::host_view(metal_token_ids_));
+    if (!ids || size_t(n) > buf_rows_) throw std::runtime_error("invalid Qwen4 Metal token staging");
+    for (int i = 0; i < n; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= n_vocab_)
+            throw std::runtime_error("a token id is outside the vocabulary");
+        ids[i] = tokens[i];
+    }
+    q4_embed_gather(metal_token_table_, tok_type_, tok_row_, n_vocab_, metal_token_ids_, r_, n, st_);
+    if (opt_.trace_events) std::fprintf(stderr, "Qwen4 Metal GPU embed rows=%d\n", n);
+    return true;
+}
+
 void Qwen4::metal_prepare_tokens(const int32_t* tokens, int n) {
     // Window::run gathers before submission. Engine::run has already waited
     // for the previous call, so read the authoritative history here instead

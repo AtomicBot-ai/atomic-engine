@@ -1066,3 +1066,27 @@ kernel void q4_ple_gather_q(constant Q4PleArgs& a [[buffer(0)]],
         q4_ple_gather_q<block_##name, dequantize_##name<float4x4>>;
 PLE_Q(q4_0) PLE_Q(q4_1) PLE_Q(q5_0) PLE_Q(q5_1) PLE_Q(q8_0) PLE_Q(iq4_nl)
 #undef PLE_Q
+
+// Qwen4 (#656) broadcasts each unscaled token vector to all four residual streams.
+template<typename Block, int QK, void Deq(device const Block*, short, thread float4x4&)>
+kernel void q4_embed_gather_q(constant QArgs& a [[buffer(0)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_threadgroup]]) {
+    const uint col = (tg.x * 32 + lane) * 16;
+    const int tok = static_cast<device const int*>(a.p[1])[tg.y];
+    device float* out = static_cast<device float*>(a.p[2]) + ulong(tg.y) * 4 * 2048 + col;
+    float4x4 d = float4x4(0.0f);
+    if (tok >= 0 && tok < a.no) {
+        device const Block* w = reinterpret_cast<device const Block*>(
+            static_cast<device const uchar*>(a.p[0]) + ulong(tok) * a.stride);
+        Deq(w + col / QK, short((col % QK) / 16), d);
+    }
+    for (int c = 0; c < 4; ++c)
+        for (int j = 0; j < 16; ++j) out[c * 2048 + j] = d[j >> 2][j & 3];
+}
+#define Q4_EMB(name,QK) \
+    template [[host_name("q4_embed_gather_" #name)]] kernel decltype( \
+        q4_embed_gather_q<block_##name, QK, dequantize_##name<float4x4>>) \
+        q4_embed_gather_q<block_##name, QK, dequantize_##name<float4x4>>;
+MV_TYPES(Q4_EMB)
+#undef Q4_EMB

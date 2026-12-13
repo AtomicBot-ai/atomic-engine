@@ -11974,16 +11974,27 @@ void Engine::run(const int32_t* tokens, int n) {
     }
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
-    if (pass_)   // a later card: the card before it left the rows
-        std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
-    else
-        embed_rows(tokens, pos_, n, h_r_);
+#if defined(STRATA_GPU_METAL)
+    // Keep decode, verification and short continuation rows on the CPU path.
+    const bool gpu_input = n >= kStageRows && in_read_ && opt_.metal_optimize && !pass_ && images_.empty() &&
+                           metal_embed_tokens(tokens, n);
+    if (!gpu_input)
+#endif
+    {
+        if (pass_)   // a later card: the card before it left the rows
+            std::memcpy(h_r_, pass_ + (size_t) (pos_ - pass_at_) * r_row, (size_t) n * r_row * sizeof(float));
+        else
+            embed_rows(tokens, pos_, n, h_r_);
+    }
 #if defined(STRATA_GPU_METAL)
     // The previous evaluation is synchronized and no layer has been submitted.
     if (opt_.metal_optimize) metal_prepare_tokens(tokens, n);
+    if (!gpu_input)
 #endif
-    if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
-    else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+    {
+        if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
+        else ck(cudaMemcpyAsync(r_, h_r_, (size_t) n * r_row * sizeof(float), cudaMemcpyHostToDevice, cs(st_)), "embed");
+    }
     carry_in(pos_ - pass_at_, n);
 
     // A token alone, or a window of guessed ones, hands the card the same launches every time, some thirty a

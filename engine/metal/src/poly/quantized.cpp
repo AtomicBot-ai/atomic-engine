@@ -542,6 +542,25 @@ Mmq::Mmq() {
 }
 Mmq::~Mmq() = default;
 
+void q4_embed_gather(const void* table, int type, size_t stride, int vocab, const int32_t* tokens,
+                     float* out, int rows, void* stream) {
+    if (rows <= 0) return;
+    if (!quant_name(type) || stride != quant::row_bytes(type, 2048) || vocab <= 0)
+        throw std::invalid_argument("invalid Qwen4 Metal token table");
+    QArgs a;
+    a.p[0] = table;
+    a.p[1] = tokens;
+    a.p[2] = out;
+    a.stride = stride;
+    a.no = vocab;
+    const gpu::metal::Access modes[] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[] = {size_t(vocab) * stride, size_t(rows) * sizeof(int32_t), size_t(rows) * 4 * 2048 * sizeof(float)};
+    static const auto source = quant_source();
+    const auto name = std::string("q4_embed_gather_") + quant_name(type);
+    dispatch("poly_quantized", source, name.c_str(), a, stream, {4, uint32_t(rows), 1}, 32,
+             {a.p, 3, true, nullptr, modes, sizes});
+}
+
 size_t metal_max_buffer_length() noexcept {
     auto* dev = gpu::metal::device();
     return dev ? dev->maxBufferLength() : 0;
