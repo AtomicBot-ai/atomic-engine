@@ -116,7 +116,7 @@ For one text prompt, use `qwen35moe`, `inkling2` or `inkling2_loop` with
 
 You can also use `sphere` or `wht_int4`. Look for `Qwen35 BasinKV` or
 `Inkling 2 BasinKV` in the startup log. QSA and prefix pins are unavailable in this mode.
-Batch decoding requires the paged Qwen3.5 mode below.
+Batch decoding requires the paged mode below.
 
 Both models read longer prompts in chunks and combine the attention
 weights. Inkling 2 keeps the original positions for its relative bias.
@@ -144,7 +144,7 @@ Generation can change with quantization. Load each saved session with
 the same resident format. Q8_0 snapshots keep the original codes and scales.
 The worker rejects a format mismatch before replacing the current history.
 
-#### Limit history storage on Metal Qwen3.5
+#### Limit history storage on Metal Qwen3.5 and Inkling 2
 
 Add `--basinkv-pool-mib N` to cap the space reserved for compressed
 history in MiB. The engine rounds down to whole blocks and rejects a cap
@@ -159,9 +159,9 @@ static allocation. Single-conversation snapshots keep the same logical
 block order in both modes. Restore needs space for a second pool of
 the configured size and rejects a history that cannot fit.
 
-#### Batched generation on Metal Qwen3.5
+#### Batched generation on Metal Qwen3.5 and Inkling 2
 
-Add `--basinkv-paged --batch 2` to the Qwen3.5 worker options above
+Add `--basinkv-paged --batch 2` to the worker options above
 for two simultaneous answers. The log shows `sequences=3`. One sequence
 reads prompts and hands them to the two slots. Each sequence keeps its
 own resident rows and index. Compressed blocks are shared until a slot

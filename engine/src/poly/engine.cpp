@@ -3142,7 +3142,7 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
     }
     const bool native_archive = inkling || name == "qwen35moe";
 #ifdef STRATA_GPU_METAL
-    const bool archive_batch = o.basinkv && name == "qwen35moe" && o.basin_pool_mib && !o.graphs;
+    const bool archive_batch = o.basinkv && native_archive && o.basin_pool_mib && !o.graphs;
 #elif defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
     const bool archive_batch = o.basinkv && native_archive && (!o.graphs || o.basin_batch_graphs);
 #else
@@ -3173,14 +3173,12 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
 #endif
         }
 #ifdef STRATA_GPU_METAL
-        if (o.basin_pool_mib && name != "qwen35moe")
-            throw std::invalid_argument("--basinkv-pool-mib requires qwen35moe on Metal");
         if (!native_archive || o.graphs)
             throw std::invalid_argument("Metal BasinKV requires --no-graphs --no-draft and qwen35moe or Inkling 2");
 #endif
         if (native_archive) {
             if (o.batch && !archive_batch)
-                throw std::invalid_argument("native BasinKV --batch needs --no-graphs with CUDA Inkling 2 or Qwen3.5, or paged Metal Qwen3.5");
+                throw std::invalid_argument("native BasinKV --batch needs --no-graphs with Inkling 2 or Qwen3.5 on CUDA or paged Metal");
             if ((o.basin_index != "quest" && o.basin_index != "sphere") || ((o.draft || o.batch_mtp) && !archive_mtp) ||
                 !o.draft_model.empty() || o.kv_resident || o.dump || o.qwen4_mtp ||
                 o.qwen4_probe || !o.qwen4_dflash.empty() || !o.layer_split.empty() ||
@@ -6446,6 +6444,40 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
 }
 
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+void Engine::alloc_sequence_archives(const BasinKvConfig& cfg, const char* model,
+                                     std::vector<std::unique_ptr<BasinKvPool>>& pools) {
+    const int slots = opt_.batch + 1;   // The lead reads the prompt before handing off to a slot.
+#ifdef STRATA_GPU_METAL
+    std::shared_ptr<BasinKvBlockStore> store;
+    if (opt_.basin_pool_mib) {
+        const int32_t capacity = basinkv_resolve_pool_blocks(cfg, slots, opt_.basin_pool_mib);
+        require_host(HostUse::scratch, size_t(capacity) * cfg.phys_block_bytes());
+        store = BasinKvBlockStore::create(cfg, slots, opt_.basin_pool_mib);
+        std::fprintf(stderr, "%s BasinKV: paged blocks=%d cold_bytes=%zu sequences=%d\n",
+                     model, capacity, store->host_bytes(), slots);
+    } else
+#endif
+    {
+        const size_t per_slot = basinkv_estimate_footprint(cfg).host_pinned_bytes;
+        if (slots < 1 || per_slot > SIZE_MAX / size_t(slots)) throw KvFull("BasinKV archive size overflow");
+        require_host(HostUse::scratch, per_slot * size_t(slots));
+        if (slots > 1)
+            std::fprintf(stderr, "%s BasinKV: static sequences=%d cold_bytes=%zu\n", model, slots, per_slot * slots);
+    }
+    for (int seq = 0; seq < slots; ++seq) {
+        auto pool = std::make_unique<BasinKvPool>();
+#ifdef STRATA_GPU_METAL
+        if (store) pool->init(cfg, store);
+        else
+#endif
+            pool->init(cfg);
+#ifdef STRATA_GPU_METAL
+        pool->set_seq_tag(seq);
+#endif
+        pools.push_back(std::move(pool));
+    }
+}
+
 #ifdef STRATA_GPU_METAL
 bool Engine::paged_prompt_pressure(size_t tokens, bool extends) {
     if (!opt_.basinkv || !opt_.basin_pool_mib || tokens > size_t(opt_.max_context)) return false;

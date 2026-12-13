@@ -48,6 +48,7 @@ namespace strata::poly {
 
 class Shards;
 class BasinKvPool;
+struct BasinKvConfig;
 struct Likeliest;
 
 /// The attention caches could not grow to the rows asked for (balanced Metal: not memory enough beside the experts).
@@ -726,6 +727,8 @@ protected:
     /// Copy architecture-owned cache state not registered with kv_alloc() or seq_alloc().
     virtual void copy_sequence_cache(int, int, int64_t) {}
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+    void alloc_sequence_archives(const BasinKvConfig& cfg, const char* model,
+                                 std::vector<std::unique_ptr<BasinKvPool>>& pools);
     virtual BasinKvPool* packed_session_pool() { return nullptr; }
 #endif
     virtual void finish_placement() {}

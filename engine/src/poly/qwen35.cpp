@@ -335,36 +335,7 @@ void Qwen35::alloc_caches() {
         cfg.host_quant = basinkv_parse_host_quant(opt_.basin_quant);
         cfg.hot_quant = basinkv_parse_hot_quant(opt_.basin_hot_quant);
         basinkv_validate_config(cfg);
-        const int slots = opt_.batch + 1;   // The lead reads the prompt before handing off to a slot.
-#ifdef STRATA_GPU_METAL
-        std::shared_ptr<BasinKvBlockStore> store;
-        if (opt_.basin_pool_mib) {
-            const int32_t capacity = basinkv_resolve_pool_blocks(cfg, slots, opt_.basin_pool_mib);
-            require_host(HostUse::scratch, size_t(capacity) * cfg.phys_block_bytes());
-            store = BasinKvBlockStore::create(cfg, slots, opt_.basin_pool_mib);
-            std::fprintf(stderr, "Qwen35 BasinKV: paged blocks=%d cold_bytes=%zu sequences=%d\n",
-                         capacity, store->host_bytes(), slots);
-        } else
-#endif
-        {
-            const size_t per_slot = basinkv_estimate_footprint(cfg).host_pinned_bytes;
-            if (slots < 1 || per_slot > SIZE_MAX / size_t(slots)) throw KvFull("BasinKV archive size overflow");
-            require_host(HostUse::scratch, per_slot * size_t(slots));
-            if (slots > 1)
-                std::fprintf(stderr, "Qwen35 BasinKV: static sequences=%d cold_bytes=%zu\n", slots, per_slot * slots);
-        }
-        for (int seq = 0; seq < slots; ++seq) {
-            auto pool = std::make_unique<BasinKvPool>();
-#ifdef STRATA_GPU_METAL
-            if (store) pool->init(cfg, store);
-            else
-#endif
-                pool->init(cfg);
-#ifdef STRATA_GPU_METAL
-            pool->set_seq_tag(seq);
-#endif
-            archives_.push_back(std::move(pool));
-        }
+        alloc_sequence_archives(cfg, "Qwen35", archives_);
 #ifdef STRATA_ARV_CUDA
         if (opt_.batch_mtp && draft_) {
             // The draft layer processes committed tokens only.
@@ -372,7 +343,7 @@ void Qwen35::alloc_caches() {
             step_archive_stride_ = size_t(n_head_) * head_dim_;
             if (step_archive_layers_ < 1 || blocks_[n_layer_].archive_layer != step_archive_layers_)
                 throw std::invalid_argument("BasinKV batch MTP requires a final attention draft block");
-            step_archive_q_ = (float*) dmalloc(size_t(slots) * step_archive_layers_ * step_archive_stride_ *
+            step_archive_q_ = (float*) dmalloc(archives_.size() * step_archive_layers_ * step_archive_stride_ *
                                                sizeof(float), "BasinKV pending proposal queries");
         }
 #endif

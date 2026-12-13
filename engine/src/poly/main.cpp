@@ -2975,7 +2975,7 @@ void usage() {
                  "  --kv-whole             give the attention caches VRAM for the whole context at load (default: as\n"
                  "                         the conversation grows, the expert cache having the rest until then)\n"
 #ifdef STRATA_GPU_METAL
-                 "  --basinkv-pool-mib N    paged cold storage on qwen35moe (MiB, auto, or off by default)\n"
+                 "  --basinkv-pool-mib N    paged cold storage for qwen35moe or Inkling 2 (MiB, auto, or off)\n"
                  "  --basinkv-paged         same as --basinkv-pool-mib auto, enables optional --batch with no session files\n"
                  "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe only) for resident rows\n"
                  "  --basinkv-index quest|sphere  qwen35moe or Inkling 2 (--tokens or --serve)\n"

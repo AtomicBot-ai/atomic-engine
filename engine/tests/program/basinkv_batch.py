@@ -11,7 +11,7 @@ def require(ok, detail):
         raise RuntimeError(detail)
 
 
-def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=False, mtp=False):
+def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=False, mtp=False, cancel=False):
     cmd = [engine, "--model", model, "--serve", "--max-context", "1024", "--prompt-batch", "32",
            "--no-graphs", "--no-draft", "--kv", "fp16", "--threads", "4", "--expert-swaps", "0",
            "--basinkv-index", "quest", "--basinkv-resident", "256", "--basinkv-cap", "4",
@@ -65,7 +65,35 @@ def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=
             ready = reply("READY")
             require(any("batch_slots=2" in r for r in ready), ready)
             require(any("sessions=0" in r for r in ready), ready)
-            if pressure:
+            if cancel:
+                a = [(13 * i + 17) % 61 + 1 for i in range(267)]
+                b = [(7 * i + 2) % 60 + 1 for i in range(257)]
+                first = single(a, 48, 0)
+                second = single(b, 16, 0)
+                rows = reply("BADM", request(a, 48, 0) + "\n" + request(b, 128, 1))
+                require(rows[-1][1:] == ["0", "1"], rows)
+                admitted = reply("BADM")
+                require(admitted[-1][1:] == ["1", "1"], admitted)
+                rows += admitted
+                # Wait for the second slot to actually decode before cancelling it.
+                while rows[-1][:2] != ["BT", "1"]:
+                    rows += reply("BT")
+                    require(not any(r[0] == "BDONE" for r in rows), rows)
+                rows += reply("BDONE", "BSTOP 1")
+                rows += reply("BDONE")
+                done = {int(r[1]): r[2:4] for r in rows if r[0] == "BDONE"}
+                require(done[0] == ["48", "length"] and done[1][1] == "cancel", done)
+                initial = [int(r[1]) for r in rows if r[0] == "T"]
+                require(len(initial) == 2, rows)
+                survivor = initial[:1] + [int(r[2]) for r in rows if r[:2] == ["BT", "0"]]
+                require(survivor == first, (survivor, first))
+                restarted = reply("BADM", request(b, 16, 1))
+                require(restarted[-1][1:] == ["1", "1"], restarted)
+                restarted += reply("BDONE")
+                got = [int(r[-1]) for r in restarted if r[0] in ("T", "BT")]
+                require(got == second, (got, second))
+                print("Cancelled slot 1 after", done[1][0], "tokens, matched 48 survivor and 16 restart tokens")
+            elif pressure:
                 # The fixture has 240 physical blocks. The second answer crosses the limit
                 # with the first idle history retained. Its next step must retry just once.
                 def prompt(seed, n):
@@ -125,7 +153,7 @@ def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=
         if graph == "fallback":
             require("CUDA batch capture fell back" in trace, trace)
         print("Batch capture mode", graph, "two-slot launch", launched)
-    if not pressure:
+    if not pressure and not cancel:
         return first, second, continuation
 
 
@@ -133,6 +161,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--cancel", action="store_true", help="cancel an active second slot and restart it")
     parser.add_argument("--pressure", action="store_true", help="test idle slot reclaim with the 1-layer fixture")
     parser.add_argument("--cuda", action="store_true", help="use independent static archives on CUDA")
     parser.add_argument("--graph", choices=("replay", "fallback"), help="CUDA batch graph or forced direct fallback")
@@ -143,7 +172,9 @@ if __name__ == "__main__":
         parser.error("--mtp needs --cuda with direct FP16 rows")
     if args.graph and not args.cuda:
         parser.error("--graph needs --cuda")
+    if args.cancel and args.pressure:
+        parser.error("select either --cancel or --pressure")
     if args.cuda and args.pressure:
         parser.error("--pressure requires paged Metal")
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda, args.graph, args.hot_q8, args.mtp)
+        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda, args.graph, args.hot_q8, args.mtp, args.cancel)

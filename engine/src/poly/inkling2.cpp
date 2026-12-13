@@ -1936,7 +1936,7 @@ bool Inkling2::scratch_layouts() const { return scores_apart() && !every_expert_
 
 int Inkling2::widest() const { return std::max(n_head_ * head_dim_, (ds2_ ? 4 : 2) * n_embd_); }
 
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
 void Inkling2::copy_sequence_cache(int from, int to, int64_t pos) {
     // Engine::copy_seq handles the sliding windows and convolutions. Full layers live in the archive.
     if (basins_.empty()) return;
@@ -1978,12 +1978,9 @@ void Inkling2::alloc_caches() {
         }
     }
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
-#ifdef STRATA_ARV_CUDA
     if (!basins_.empty()) {
         basin_ = basins_.at(bound()).get();
-    } else
-#endif
-    if (opt_.basinkv) {
+    } else if (opt_.basinkv) {
         if (!basin_layers) throw std::invalid_argument("Inkling 2 BasinKV needs full attention layers");
         BasinKvConfig cfg;
         cfg.n_layers     = basin_layers;
@@ -2013,24 +2010,8 @@ void Inkling2::alloc_caches() {
         cfg.host_quant   = basinkv_parse_host_quant(opt_.basin_quant);
         cfg.device_id    = device_;
         basinkv_validate_config(cfg);
-#ifdef STRATA_ARV_CUDA
-        const int count = opt_.batch + 1;
-        const size_t bytes_per_seq = basinkv_estimate_footprint(cfg).host_pinned_bytes;
-        if (count < 1 || bytes_per_seq > SIZE_MAX / size_t(count)) throw KvFull("Inkling 2 archive size overflow");
-        require_host(HostUse::scratch, bytes_per_seq * count);
-        for (int seq = 0; seq < count; ++seq) {
-            auto pool = std::make_unique<BasinKvPool>();
-            pool->init(cfg);
-            basins_.push_back(std::move(pool));
-        }
+        alloc_sequence_archives(cfg, "Inkling 2", basins_);
         basin_ = basins_.at(bound()).get();
-        if (count > 1)
-            std::fprintf(stderr, "Inkling 2 BasinKV: static sequences=%d cold_bytes=%zu\n", count, bytes_per_seq * count);
-#else
-        require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
-        basin_ = std::make_unique<BasinKvPool>();
-        basin_->init(cfg);
-#endif
         // Share a fixed pair of buffers across layers and prompt batches. Preserve the recent
         // blocks above so learned relative positions remain exact during sparse decode.
         const auto align64 = [](int64_t n) { return (n + 63) & ~int64_t(63); };
@@ -3165,7 +3146,7 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
                 b.q8 = xqo_;   // and the output quantized for wo
                 att_q8 = true;
             }
-#ifdef STRATA_ARV_CUDA
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
             if (layer >= 0) {
                 // Preserve the absolute position for relative bias and read this row's sparse page map.
                 auto& pool = *basins_.at(rows_of_[i].seq);
