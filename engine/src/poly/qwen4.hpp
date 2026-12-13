@@ -95,6 +95,10 @@ class Qwen4 final : public Qwen35 {
     void reset_archive() override;
     void copy_sequence_cache(int from, int to, int64_t pos) override;
     BasinKvPool* packed_session_pool() override { return basin_; }
+    bool serial_step_verifier() const override { return opt_.batch_mtp; }
+    bool allow_step_proposal() const override;
+    void discard_step_suffix(int64_t pos) override;
+    void draft_rows_of(const Row*, const int32_t*, int, Likeliest*) override;
     void finish_placement() override;
     size_t extra_bytes() const override;
     void load_extra(const uint8_t*, int64_t) override;
@@ -102,8 +106,10 @@ class Qwen4 final : public Qwen35 {
     struct BasinSequence {
         std::unique_ptr<BasinKvPool> pool;
         std::vector<float*> index_rows;
+        uint16_t *draft_k = nullptr, *draft_v = nullptr;
     };
     void init_basin(BasinSequence&, const BasinKvConfig&);
+    void alloc_sequence_draft(BasinSequence&);
     void bind_basin(BasinSequence&);
     BasinSequence primary_basin_;
     std::vector<BasinSequence> batch_basins_;
@@ -159,14 +165,14 @@ class Qwen4 final : public Qwen35 {
     bool mtp_pooled_hnorm_ = false;
     void draft_rows(const int32_t*, int, int) override;
     void draft_step(int32_t, int) override;
-    void project_draft(int first, int n, bool store_only, int offset);
+    void project_draft(const float* hidden, int n, bool store_only, int offset);
     bool resident_draft();
     void refresh_draft_slots();
 #if defined(STRATA_GPU_METAL)
     uint64_t draft_bell_steps_ = 0, draft_bell_misses_ = 0;
 #endif
     bool joined_draft(const int32_t*, int) override;
-    void run_draft(bool resident, int rows, bool chained = false);
+    void run_draft(bool resident, int rows, bool chained = false, const float* hidden = nullptr);
     void** draft_slots_ = nullptr;
     std::vector<uint8_t*> last_draft_slots_;
     float* joined_ = nullptr;

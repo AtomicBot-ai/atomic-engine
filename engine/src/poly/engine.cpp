@@ -3722,6 +3722,10 @@ void Engine::fill_expert_cache() {
     }
     std::stable_sort(cands.begin(), cands.end(),
                      [](const Cand& a, const Cand& b) { return a.value != b.value ? a.value > b.value : a.e < b.e; });
+    // With a fixed expert budget, keep the same target placement as --no-draft.
+    // An explicit boost or a profile still controls the draft layer's priority.
+    if (expert_cap_ >= 0 && serial_step_verifier() && opt_.draft_cache_boost == 1.f && prior_.empty())
+        std::stable_partition(cands.begin(), cands.end(), [&](const Cand& c) { return c.il < n_layer_; });
     if (expert_cap_ >= 0) {   // the first N and nothing but them: the cache is sized to hold them
         if ((size_t) expert_cap_ > cands.size())
             throw std::runtime_error("STRATA_GPU_EXPERTS=" + std::to_string(expert_cap_) + ": the model has " +
@@ -6307,7 +6311,8 @@ void Engine::alloc() {
             step_snap_ = (float*) dmalloc(size_t(step_places) * rec_n_ * sizeof(float), "the recurrent state");
     }
     if (opt_.batch_mtp && opt_.batch > 0 && draft_) {
-        step_h_ = (float*) dmalloc(size_t(opt_.batch + 1) * n_embd_ * sizeof(float), "scratch");
+        const size_t count = size_t(opt_.batch + 1) * (serial_step_verifier() ? 2 : 1);
+        step_h_ = (float*) dmalloc(count * draft_width() * sizeof(float), "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
     }
     // window()'s, step()'s (two rows a sequence with guesses), and sliced all-logits evaluation
@@ -6477,7 +6482,7 @@ void Engine::alloc() {
     q8_ = dmalloc(std::max(q8_bytes, routed_q8), "scratch");
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
-    const size_t at_rows = (size_t) std::max(opt_.window, opt_.batch + 1);   // window()'s tokens, step()'s
+    const size_t at_rows = (size_t) std::max(opt_.window, most_step);   // positions including verification rows
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_ = (long long*) hmalloc(at_rows * 2 * sizeof(long long), "pinned memory");
     h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
@@ -12399,8 +12404,9 @@ void Engine::run(const int32_t* tokens, int n) {
 void Engine::step(const int* seqs, const int32_t* tokens, int n) { step(seqs, tokens, n, nullptr); }
 
 bool Engine::steps_guesses() const {
-    return opt_.batch_mtp && draft_ && step_h_ && !block_guess_ && !next_ && !pass_ && batch_heads() &&
-           (rec_n_ == 0 || (rows_snaps() && step_snap_));
+    const bool serial = serial_step_verifier();
+    return opt_.batch_mtp && draft_ && step_h_ && !block_guess_ && !next_ && !pass_ &&
+           (batch_heads() || serial) && (rec_n_ == 0 || ((rows_snaps() || serial) && step_snap_));
 }
 
 int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
@@ -12416,6 +12422,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     } in_step{in_step_ = true};
     if (n < 1 || n > std::min(rows_, sequences())) throw std::logic_error("step takes 1 to sequences() tokens");
     if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
+    if (!guesses && serial_step_verifier()) throw std::logic_error("step: pass proposals or -1 for Qwen4 --batch-mtp");
     if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     OnCard here(device_, split_);
     end_read();
@@ -12465,6 +12472,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     for (int i = 0; i < n; ++i) {
         use(seqs[i]);
         const int m = guesses && guesses[i] >= 0 ? 2 : 1;
+        if (m == 2 && !allow_step_proposal())
+            throw std::logic_error("step: unsupported proposal position");
         if (pos_ + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
 #ifdef STRATA_GPU_METAL
@@ -12587,7 +12596,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     } bell_off{*this};
     const bool card = !consensus && R < kStageRows && card_moe(R);
     // a token alone is routed on the card (the doorbell, bell_on()), so the rows the host takes are too (below)
-    const bool like_alone = R > 1 && !guesses && picks_like_alone();
+    const bool serial = serial_step_verifier();
+    const bool like_alone = R > 1 && (!guesses || serial) && picks_like_alone();
     // an architecture that takes the rows in one head: their sequences and positions while it does
     std::vector<Row> rows;
     const auto prepare_rows = [&] {
@@ -12616,15 +12626,16 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                                cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
         }
-        // with guesses: each row's output for its sequence's draft block, in its rows after the first, as window()
-        // leaves them (draft_rows())
+        // The serialized Qwen4 heads draft from the raw four-stream residual,
+        // not the width-E input to the vocabulary projection.
         if (guesses)
             for (int i = r0, j = 0; i < r0 + m; ++i, ++j) {
                 if (i > r0 && rseq[(size_t) i] != rseq[(size_t) i - 1]) j = 0;
-                ck(cudaMemcpyAsync(seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * e_row,
-                                   xn_ + (size_t) (i - r0) * e_row, e_row * sizeof(float), cudaMemcpyDeviceToDevice,
-                                   cs(st_)),
-                   "step");
+                const size_t width = serial ? r_row : e_row;
+                const float* source = serial ? r_ : xn_;
+                ck(cudaMemcpyAsync(seq_state(rseq[(size_t) i], hn_) + (size_t) (1 + j) * width,
+                                   source + (size_t) (i - r0) * width, width * sizeof(float), cudaMemcpyDeviceToDevice,
+                                   cs(st_)), "step");
             }
     };
     bool out_done[2] = {false, false};   // the halves whose logits are on their way
@@ -12846,14 +12857,19 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         } else {
             for (int i = 0; i < R; ++i) {
                 use(rseq[(size_t) i]);
+                const int64_t keep = pos_;
                 shift_rows(i);
                 pos_ = at[(size_t) i];
+                snap_at_ = rsnap[(size_t) i] ? rsnap[(size_t) i] : snap_;
+                snap_bits_ = rsnap[(size_t) i] ? 1 : 0;
                 const size_t head = (size_t) head_key(il, 1) * recs + 3 * wn + (size_t) i;
                 if (replay && L.fixed) replayed(L.heads, head, [&] { layer_head(L, il, 1); });
                 else layer_head(L, il, 1);
                 shift_rows(-i);
-                pos_ = at[(size_t) i];
+                pos_ = keep;
             }
+            snap_at_ = snap_;
+            snap_bits_ = 0;
         }
         if (!L.moe) continue;
         if (batched(L, R)) {
@@ -12977,7 +12993,7 @@ void Engine::keep_step(const int* kept) {
     if (step_seqs_.empty()) throw std::logic_error("keep_step: no step with guesses to keep");
     OnCard here(device_, split_);
     const int home = bound_;
-    const size_t e = (size_t) n_embd_;
+    const size_t e = (size_t) draft_width();
     // The draft block's rows of the kept tokens, every sequence's in one pass: token j at the sequence's position
     // + j, with the model's output for the token before it (hn_'s row j).  draft() wrote the first token's already
     // where it guessed from it.
@@ -13020,7 +13036,8 @@ void Engine::keep_step(const int* kept) {
         }
 #endif
         // the output the next token pairs with
-        if (draft_) copy2(hn_ + (size_t) k * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
+        if (draft_) copy2(hn_ + (size_t) k * e, hn_, (int) e, nullptr, nullptr, 0, st_);
+        if (k < m) discard_step_suffix(pos_ + k);
         pos_ += k;
         ahead_pos_ = -1;
         stats_.tokens += k;
@@ -13095,7 +13112,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     OnCard here(device_, split_);
     end_read();
     const int home = bound_;
-    const size_t e = (size_t) n_embd_;
+    const size_t e = (size_t) draft_width();
     // a sequence with no room for its token and a guess after it gets no guess
     std::vector<Row> rows;
     std::vector<int32_t> toks;
@@ -13103,7 +13120,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     for (int i = 0; i < n; ++i) {
         guesses[i] = -1;
         hold(seqs[i]);
-        if (pos_ + 2 > opt_.max_context) continue;
+        if (pos_ + 2 > opt_.max_context || !allow_step_proposal()) continue;
 #ifdef STRATA_ARV_CUDA
         // A proposal cannot seal or rotate a block. Truncating a sealed
         // block would reconstruct the accepted prefix from lossy INT8.

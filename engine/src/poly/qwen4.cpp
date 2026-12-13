@@ -277,10 +277,15 @@ void Qwen4::load_geometry() {
 #endif
     if (!opt_.layer_split.empty() || !opt_.draft_model.empty())
         throw std::runtime_error("Qwen4 supports one GPU and the embedded draft only");
+#ifndef STRATA_ARV_CUDA
+    if (opt_.batch_mtp) throw std::invalid_argument("Qwen4 --batch-mtp requires CUDA");
+#endif
+    if (opt_.batch_mtp && (!opt_.batch || !opt_.draft || !opt_.qwen4_mtp || (opt_.window && opt_.window != 2)))
+        throw std::invalid_argument("Qwen4 --batch-mtp requires --batch, --qwen4-mtp and --window 2 or omitted");
     if (opt_.batch && (!opt_.basinkv || opt_.basin_index != "qsa" || opt_.basin_quant != "int8" ||
-                       opt_.graphs || opt_.draft || opt_.batch_mtp || opt_.qwen4_mtp ||
+                       opt_.graphs || (!opt_.batch_mtp && (opt_.draft || opt_.qwen4_mtp)) ||
                        !opt_.qwen4_dflash.empty() || opt_.qwen4_probe || opt_.dump))
-        throw std::runtime_error("Qwen4 --batch needs BasinKV QSA INT8 with --no-graphs and --no-draft (no draft or diagnostic modes)");
+        throw std::runtime_error("Qwen4 --batch needs eager BasinKV QSA INT8 with --no-graphs and either --no-draft or --batch-mtp");
     if (const char* path = std::getenv("STRATA_POLY_QWEN4_TAPS"); path && *path) {
         if (opt_.qwen4_mtp) throw std::invalid_argument("DFlash2 tap capture excludes MTP");
         if (opt_.batch) throw std::invalid_argument("Qwen4 --batch excludes DFlash2 taps");
@@ -339,9 +344,9 @@ void Qwen4::load_geometry() {
         throw std::invalid_argument("Q8_0 DFlash2 requires device QSA");
     if (basin_device_ && opt_.basin_index != "qsa")
         throw std::invalid_argument("STRATA_BASINKV_DEVICE requires QSA");
-    if (opt_.basinkv && opt_.qwen4_mtp && !basin_device_)
+    if (opt_.basinkv && opt_.qwen4_mtp && !basin_device_ && !opt_.batch_mtp)
         throw std::invalid_argument("BasinKV MTP requires STRATA_BASINKV_DEVICE=1");
-    if (opt_.batch) {
+    if (opt_.batch && !opt_.batch_mtp) {
         const char* batch_gdn = std::getenv("STRATA_POLY_QWEN4_BATCH_GDN");
         batch_gdn_ = batch_gdn && std::strcmp(batch_gdn, "1") == 0;
         batch_gdn_trace_ = batch_gdn_ && std::getenv("STRATA_POLY_QWEN4_TRACE");
@@ -443,14 +448,14 @@ void Qwen4::load_geometry() {
     expand_mix_ = mix ? compatible && std::strcmp(mix, "bf16") == 0 : q5_mix && !keep_q5;
     cuda_mix_ = mix ? expand_mix_ || std::strcmp(mix, "1") == 0 : fast;
     group_pairs_ = enabled("STRATA_POLY_QWEN4_CUDA_GROUP");
-    pass_replay_ = cuda_attention_ && enabled(opt_.draft ? "STRATA_POLY_QWEN4_CUDA_MTP" : "STRATA_POLY_QWEN4_CUDA_PASS");
+    pass_replay_ = !opt_.batch_mtp && cuda_attention_ && enabled(opt_.draft ? "STRATA_POLY_QWEN4_CUDA_MTP" : "STRATA_POLY_QWEN4_CUDA_PASS");
     // Reserve the wider window only when the CLI can time device verification.
     if (default_window && pass_replay_) opt_.window = 4;
     if (opt_.cli_kernel_defaults && basin_device_ && fast) {
         if (!std::getenv("STRATA_B6_MMVQ_ROWS")) kernels::native_mmvq_set_b6_rows(2);
         std::fprintf(stderr, "Qwen4 CUDA: device QSA, B6 rows=%d\n", kernels::native_mmvq_b6_rows());
     }
-    fuse_quant_ = cuda_mix_ && enabled("STRATA_POLY_QWEN4_CUDA_QFUSE") && (!opt_.draft || pass_replay_);
+    fuse_quant_ = cuda_mix_ && enabled("STRATA_POLY_QWEN4_CUDA_QFUSE") && (!opt_.draft || pass_replay_ || opt_.batch_mtp);
     if (opt_.draft && pass_replay_ && q5_mix && expand_mix_) q4_cuda::fused_gr_check();
     std::fprintf(stderr, "Qwen4 CUDA: graphs=%d attention=%d pass=%d mix=%d q5_bf16=%d qfuse=%d group=%d\n",
                  int(opt_.graphs), cuda_attention_, pass_replay_, cuda_mix_, q5_mix && expand_mix_, fuse_quant_, group_pairs_);
@@ -1527,7 +1532,7 @@ void Qwen4::output_rows(int first, int n, float* h) {
     float* residual = r_ + size_t(first) * H;
     // Verification can reject any suffix. Store all pre-head residuals
     // until keep() tells draft_rows which one becomes the next draft input.
-    if (draft_)
+    if (draft_ && !(in_step_ && opt_.batch_mtp))
         ck(cudaMemcpyAsync(hn_ + H, residual, size_t(n) * H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
            "MTP residuals");
     mix(head_, residual, n, h);
@@ -1599,9 +1604,8 @@ void Qwen4::pick_guess() {
 }
 #endif
 
-void Qwen4::project_draft(int first, int n, bool store_only, int offset) {
+void Qwen4::project_draft(const float* hidden, int n, bool store_only, int offset) {
     rms_norm(cur_, fp(d_enorm_), emb_, E, n, rms_eps_, st_);
-    const float* hidden = hn_ + size_t(first) * H;
     if (mtp_pooled_hnorm_)
         rms_norm(hidden, fp(d_hnorm_), norm_, H, n, rms_eps_, st_);
     else
@@ -1620,7 +1624,7 @@ void Qwen4::draft_rows(const int32_t* tokens, int first, int n) {
     if (first < n) {
         draft_embeddings(tokens + first, pos_ + first, n - first);
         // A committed draft row only supplies K/V and the sparse index.
-        project_draft(first, n - first, draft_card_picks() && !kv_ring(), first);
+        project_draft(hn_ + size_t(first) * H, n - first, draft_card_picks() && !kv_ring(), first);
     }
     ck(cudaMemcpyAsync(hn_, hn_ + size_t(n) * H, H * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
        "keep MTP residual");
@@ -1695,12 +1699,12 @@ void Qwen4::refresh_draft_slots() {
     }
 }
 
-void Qwen4::run_draft(bool resident, int rows, bool chained) {
+void Qwen4::run_draft(bool resident, int rows, bool chained, const float* hidden) {
     auto& l = layers_[n_layer_];
     const auto step = [&] {
         // Joined rows consume verified residuals 1..rows. A chained
         // proposal consumes the preceding draft residual in slot one.
-        project_draft(chained || rows > 1 ? 1 : 0, rows, false, 0);
+        project_draft(hidden ? hidden : hn_ + (chained || rows > 1 ? H : 0), rows, false, 0);
         if (rows > 1) {
             auto last = [&](float* dst, const float* src, int width) {
                 ck(cudaMemcpyAsync(dst, src, size_t(width) * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
@@ -1807,10 +1811,23 @@ void Qwen4::init_basin(BasinSequence& seq, const BasinKvConfig& cfg) {
     seq.pool->init(cfg);
 }
 
+void Qwen4::alloc_sequence_draft(BasinSequence& seq) {
+    const size_t rows = opt_.max_context;
+    const size_t bytes = rows * n_kv_ * head_dim_ * sizeof(uint16_t);
+    seq.draft_k = static_cast<uint16_t*>(dmalloc(bytes, "BasinKV draft K"));
+    seq.draft_v = static_cast<uint16_t*>(dmalloc(bytes, "BasinKV draft V"));
+    seq.index_rows[n_layer_] = static_cast<float*>(dmalloc(rows * 256 * sizeof(float), "BasinKV draft index"));
+}
+
 void Qwen4::bind_basin(BasinSequence& seq) {
     basin_ = seq.pool.get();
     for (int il = 0; il < n_layer_; ++il)
         if (!blocks_[il].gdn) index_[il].rows = seq.index_rows[il];
+    if (draft_) {
+        blocks_[n_layer_].keys = seq.draft_k;
+        blocks_[n_layer_].vals = seq.draft_v;
+        index_[n_layer_].rows = seq.index_rows[n_layer_];
+    }
 }
 
 void Qwen4::copy_sequence_cache(int from, int to, int64_t pos) {
@@ -1824,6 +1841,45 @@ void Qwen4::copy_sequence_cache(int from, int to, int64_t pos) {
         if (!blocks_[il].gdn)
             ck(cudaMemcpyAsync(dst.index_rows[il], src.index_rows[il], rows * 128 * sizeof(float),
                                cudaMemcpyDeviceToDevice, cs(st_)), "copy QSA index");
+    if (draft_) {
+        const size_t bytes = size_t(pos) * n_kv_ * head_dim_ * sizeof(uint16_t);
+        const auto copy = [&](void* dest, const void* source, size_t count) {
+            ck(cudaMemcpyAsync(dest, source, count, cudaMemcpyDeviceToDevice, cs(st_)), "copy Qwen4 draft prefix");
+        };
+        copy(dst.draft_k, src.draft_k, bytes);
+        copy(dst.draft_v, src.draft_v, bytes);
+        copy(dst.index_rows[n_layer_], src.index_rows[n_layer_], size_t(pos) * 256 * sizeof(float));
+    }
+}
+
+bool Qwen4::allow_step_proposal() const {
+    // At a block boundary a speculative row would wrap the resident FP16
+    // slot (including the transition out of the dense window).
+    return pos_ % basin_->config().block_size < basin_->config().block_size - 2;
+}
+
+void Qwen4::discard_step_suffix(int64_t pos) {
+    // An eager proposal can only overwrite its own row. Summaries and
+    // archive blocks from the rejected position stay invisible until resealed.
+    basin_->resume_qsa(int(pos), st_);
+}
+
+void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) {
+    // The target verifier still batches MoE over all rows. Reuse the
+    // single-row draft projection and norm with each slot's committed state.
+    for (int i = 0; i < n; ++i) {
+        hold(rows[i].seq);
+        struct Restore { int64_t& pos; int64_t saved; ~Restore() { pos = saved; } } restore{pos_, pos_};
+        pos_ = rows[i].pos;
+        draft_embeddings(tokens + i, pos_, 1);
+        const float* hidden = step_h_ + size_t(i) * H;
+        if (out) {
+            run_draft(false, 1, false, hidden);
+            likeliest(logits_, Engine::draft_rows(), out + i, st_);
+        } else {
+            project_draft(hidden, 1, true, 0);
+        }
+    }
 }
 #endif
 
@@ -1848,6 +1904,7 @@ void Qwen4::alloc_caches() {
             const size_t bytes = (4 + size_t(opt_.max_context) / 4) * 128 * sizeof(float);
             for (int il = 0; il < n_layer_; ++il)
                 if (!blocks_[il].gdn) seq.index_rows[il] = static_cast<float*>(dmalloc(bytes, "BasinKV QSA index"));
+            if (draft_) alloc_sequence_draft(seq);
         }
         bind_basin(seq);
         return;
@@ -1983,7 +2040,10 @@ void Qwen4::alloc_caches() {
                     index_[il].rollback = static_cast<float*>(dmalloc(
                         (4 + opt_.window) * 128 * sizeof(float), "DFlash2 QSA rollback"));
             }
-        if (draft_) {
+        if (draft_ && opt_.batch) {
+            alloc_sequence_draft(primary_basin_);
+            bind_basin(primary_basin_);
+        } else if (draft_) {
             // The one draft layer keeps its native FP16 history and position-indexed
             // raw keys. A rejected proposal is overwritten by the next draft.
             auto& d = blocks_[n_layer_];

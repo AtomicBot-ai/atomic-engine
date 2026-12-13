@@ -1943,6 +1943,7 @@ int serve(Session& ss) {
         return reclaimed;
     };
 #endif
+    const bool trace_batch_mtp = engine.qwen4_mtp_enabled() && std::getenv("STRATA_POLY_QWEN4_TRACE");
     const auto step = [&] {
         if (ss.trace_events && !bdec_open) {
             bdec_open = true;
@@ -2086,6 +2087,11 @@ int serve(Session& ss) {
                 std::fflush(stdout);
                 return false;
             }
+            if (trace_batch_mtp)
+                for (size_t i = 0; i < which.size(); ++i)
+                    std::fprintf(stderr, "Qwen4 batch MTP: live=%zu slot=%zu pos=%zu guess=%d pick=%d kept=%d\n",
+                                 which.size(), which[i], slots[which[i]].held.size() - kept[i],
+                                 guess[i], picked[2 * i], kept[i]);
         }
         flush_batch_decode_window(!writing());
         std::fflush(stdout);
@@ -3168,7 +3174,8 @@ void usage() {
                  "                         --slots N is the same\n"
                  "  --batch-mtp            with --batch and a draft block: each answer written together guesses its\n"
                  "                         next token and the step checks it, a guess right gives two tokens\n"
-                 "                         (Qwen3.6's family; STRATA_BATCH_MTP=1 does the same)\n"
+                 "                         (Qwen3.6's family; Qwen4 with eager CUDA BasinKV QSA INT8, --qwen4-mtp\n"
+                 "                         and --no-graphs; STRATA_BATCH_MTP=1 does the same)\n"
                  "  --check-batch K        with --tokens and --batch K or more: K prompts answered on their own and\n"
                  "                         then together, compared token by token (takes --kv-whole and\n"
                  "                         --cpu-share 0 and freezes the experts' split, so the expert cache stays as\n"
@@ -3928,7 +3935,7 @@ int main(int argc, char** argv) {
             if (!ss.probe || engine.max_window() < 2 || engine.drafts())
                 throw std::runtime_error("probe requires a Qwen4 verifier without MTP");
         }
-        ss.basin_pairs = engine.basinkv_enabled() && engine.qwen4_mtp_enabled();
+        ss.basin_pairs = !engine.steps_guesses() && engine.basinkv_enabled() && engine.qwen4_mtp_enabled();
         if (auto_window && !ss.native_df &&
             (!ss.basin_pairs || !engine.draft_card_picks() || engine.max_window() != (q8_auto ? 2 : 4))) {
             std::fprintf(stderr, "--window auto requires native DFlash2 or CUDA Qwen4 device BasinKV with MTP\n");
