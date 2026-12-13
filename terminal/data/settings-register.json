@@ -45202,7 +45202,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_cells_test.cpp",
-     "line": 915,
+     "line": 974,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -45227,6 +45227,42 @@
    "status": "research",
    "owner": "poly",
    "note": "CUDA only. Keep the four queries per row in registers for Qwen4 QSA graph replay on one to eight rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_SELECT_V2_TOPK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_cells_test.cpp",
+     "line": 968,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4_ops.cu",
+     "line": 1365,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:567"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA QSA graph replay uses per-warp histograms for top-k on one to sixteen rows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45410,7 +45446,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_qsa_verify.cu",
-     "line": 475,
+     "line": 533,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45424,7 +45460,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:508"
+    "docs/QWEN4_POLY.md:568"
    ],
    "status": "research",
    "owner": "poly",
@@ -45440,7 +45476,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2297,
+     "line": 2416,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45454,7 +45490,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:556"
+    "docs/QWEN4_POLY.md:570"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -45470,7 +45506,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_qsa_verify.cu",
-     "line": 882,
+     "line": 946,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45484,7 +45520,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:557"
+    "docs/QWEN4_POLY.md:571"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -45574,7 +45610,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:568"
+    "docs/QWEN4_POLY.md:569"
    ],
    "status": "research",
    "owner": "poly",

@@ -878,6 +878,59 @@ static void test_head2_pick(cudaStream_t st) {
                 trials);
 }
 
+static int check_selected_ids(const float* row, const int* ids, int last, bool complete) {
+    const int pools = (last + int(complete)) / 4;
+    std::vector<int> chosen(pools);
+    std::iota(chosen.begin(), chosen.end(), 0);
+    std::stable_sort(chosen.begin(), chosen.end(), [row](int a, int b) { return row[a] > row[b]; });
+    chosen.resize(std::min(pools, 512));
+    std::sort(chosen.begin(), chosen.end());
+    chosen.push_back(pools);
+    int k = 0;
+    for (int p : chosen)
+        for (int j = 4 * p; j <= std::min(last, 4 * p + 3); ++j)
+            if (ids[k++] != j) throw std::runtime_error("wrong selected cell");
+    return k;
+}
+
+static void check_live_topk() {
+    constexpr int max_stride = 33799, cap = 2052;
+    float* scores;
+    int *ids, *steps;
+    long long* live;
+    check(cudaMallocManaged(&scores, 3 * max_stride * sizeof(float)));
+    check(cudaMallocManaged(&ids, 3 * cap * sizeof(int)));
+    check(cudaMallocManaged(&steps, 3 * 4 * sizeof(int)));
+    check(cudaMallocManaged(&live, sizeof(long long)));
+    {
+        for (int n : {1, 3}) {
+            for (int pos : {2050, 2055, 135164, 135177, 2052}) {
+                const int stride = pos < 3000 ? 1024 : pos == 135164 ? 33792 : max_stride;
+                for (int bins : {1, 13, 65521}) {
+                    *live = pos;
+                    for (int j = 0; j < n * stride; ++j)
+                        scores[j] = float((unsigned(j) * 2654435761u) % bins);
+                    std::fill_n(ids, n * cap, -1);
+                    strata::poly::q4_cells(nullptr, scores, stride, live, 0,
+                                           n, ids, steps, true);
+                    check(cudaDeviceSynchronize());
+                    for (int r = 0; r < n; ++r) {
+                        const int last = pos + r, pools = (last + 1) / 4;
+                        const int k = check_selected_ids(scores + r * stride, ids + r * cap, last, true);
+                        if (steps[4*r] != last || steps[4*r + 1] != last + 1 || steps[4*r + 2] != pools ||
+                            steps[4*r + 3] != k || ids[r * cap + k] != -1) throw std::runtime_error("wrong attention width");
+                    }
+                }
+            }
+        }
+    }
+    check(cudaFree(live));
+    check(cudaFree(steps));
+    check(cudaFree(ids));
+    check(cudaFree(scores));
+    std::puts("QSA live top-k: stable CPU order and metadata exact");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--horizon-g8-bits") {
         try {
@@ -909,6 +962,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--qsa-prompt-tc") {
         check_prefill_g8(false, false, 0);
         check_prefill_g8(false, false, 1535);
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-topk-live") {
+        const auto* flag = std::getenv("STRATA_QSA_SELECT_V2_TOPK");
+        if (!flag || std::strcmp(flag, "1")) return 2;
+        check_live_topk();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-score-registers") {
@@ -994,6 +1053,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     const bool only = argc == 2 && std::string(argv[1]) == "--qsa";
+    if (!only && argc != 1) return 2;
     if (!only) check_ple();
     check_index();
     constexpr int max_stride = 17000, cap = 2052;
@@ -1016,18 +1076,7 @@ int main(int argc, char** argv) {
                                            n, ids, steps, complete);
                     check(cudaDeviceSynchronize());
                     for (int r = 0; r < n; ++r) {
-                        const int last = pos + r, pools = (last + int(complete)) / 4;
-                        std::vector<int> chosen(pools);
-                        std::iota(chosen.begin(), chosen.end(), 0);
-                        const float* row = scores + r * stride;
-                        std::stable_sort(chosen.begin(), chosen.end(), [row](int a, int b) { return row[a] > row[b]; });
-                        chosen.resize(std::min(pools, 512));
-                        std::sort(chosen.begin(), chosen.end());
-                        chosen.push_back(pools);
-                        int k = 0;
-                        for (int p : chosen)
-                            for (int j = 4 * p; j <= std::min(last, 4 * p + 3); ++j)
-                                if (ids[r * cap + k++] != j) throw std::runtime_error("wrong selected cell");
+                        const int k = check_selected_ids(scores + r * stride, ids + r * cap, pos + r, complete);
                         if (steps[4 * r + 3] != k) throw std::runtime_error("wrong attention width");
                     }
                 }
