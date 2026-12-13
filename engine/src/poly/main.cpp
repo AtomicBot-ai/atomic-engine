@@ -2965,6 +2965,7 @@ void usage() {
 #if defined(STRATA_GPU_METAL)
     std::fprintf(stderr, "Metal defaults: optimized expert overlap and compact MMQ (disable: --no-metal-optimize), "
                          "--metal-memory legacy|balanced (default balanced)\n"
+                         "  --prefill-prefetch    advise macOS to read cold prompt experts with --ram-experts-mib N >= 0\n"
                          "  --partial-window N     partial-cache window limit on Metal (0 off, 2..8)\n"
                          "  --qwen4-metal-fast     incremental expert buffers, spin polling and automatic placement\n"
                          "                         (ignores STRATA_FREEZE_EXPERTS and STRATA_GPU_EXPERTS)\n");
@@ -3315,6 +3316,7 @@ int main(int argc, char** argv) {
             }
             o.partial_window = (int) width;
         }
+        else if (a == "--prefill-prefetch") o.prefill_prefetch = true;
         else if (a == "--qwen4-metal-fast") o.qwen4_metal_fast = true;
         else if (a == "--metal-optimize") o.metal_optimize = true;
         else if (a == "--no-metal-optimize") o.metal_optimize = false;

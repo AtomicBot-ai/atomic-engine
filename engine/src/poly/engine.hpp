@@ -210,6 +210,9 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+#if defined(STRATA_GPU_METAL)
+    bool prefill_prefetch = false; ///< macOS file read hints for prompt experts
+#endif
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
 };
 
@@ -295,7 +298,11 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
+#if defined(STRATA_GPU_METAL)
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000011;  // Metal Options::prefill_prefetch
+#else
 constexpr uint32_t kPolyEngineAbiRev = 0xA7000010;  // Atomic has its own layout.
+#endif
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1008,6 +1015,7 @@ protected:
     int metal_stagers_ = 4;
     std::vector<int> metal_stage_order_;
     uint64_t metal_stage_rounds_ = 0, metal_stage_reuses_ = 0;
+    void metal_prefetch_experts(int il, const int32_t* routed = nullptr, int count = 0) const;
     void metal_stage_copy(const Layer&, const int32_t*, int, unsigned, bool);
     bool metal_lin_mixed_ = false, metal_lin_reported_ = false;
     bool metal_bell_requested_ = false;

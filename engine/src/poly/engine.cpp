@@ -89,6 +89,8 @@
 #include <psapi.h>
 #endif
 #if defined(__APPLE__)
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/mman.h>
 #endif
 
@@ -7373,6 +7375,65 @@ size_t Engine::shrink_host_ram(uint64_t recover_bytes, size_t* advised_file_byte
     return freed;
 }
 
+#if defined(STRATA_GPU_METAL)
+// PolyStrata #650. Advise only file ranges, never a private buffer.
+// The OS may ignore a hint. An unsuccessful hint must not change routing.
+void Engine::metal_prefetch_experts(int il, const int32_t* routed, int count) const {
+    if (!opt_.prefill_prefetch || host_pages_dropped_ || pool_uncached_ || opt_.pool_uncached ||
+        views_.empty() || il < 0 || il >= n_layer_ || opt_.lock_experts) return;
+    const Layer& L = layers_[size_t(il)];
+    if (!L.moe || L.slot.empty() || !L.exp_gate || !L.exp_up || !L.exp_down) return;
+    const int ne = std::min(n_expert_, int(L.slot.size()));
+    const auto cold = [&](int e) {
+        return e >= 0 && e < ne && !L.slot[size_t(e)] && !pool_has(il, e) && !mirror(il, e);
+    };
+    constexpr int cap = 64;
+    std::vector<int32_t> guesses;
+    const bool predicted = !routed;
+    if (predicted) {
+        for (int e = 0; e < ne; ++e)
+            if (cold(e)) guesses.push_back(e);
+        if (guesses.empty()) return;
+        if (prior_.size() >= size_t(il + 1) * n_expert_) {
+            const auto* used = prior_.data() + size_t(il) * n_expert_;
+            std::stable_sort(guesses.begin(), guesses.end(), [used](int a, int b) { return used[a] > used[b]; });
+        }
+        routed = guesses.data();
+        count = int(guesses.size());
+    }
+
+    // One descriptor at a time, released before returning even on a split model.
+    const FileView* view = nullptr;
+    int fd = -1, accepted = 0;
+    const auto advise = [&](const uint8_t* src, size_t bytes) {
+        if (!bytes || bytes > size_t(INT_MAX)) return;
+        for (const FileView& f : views_) {
+            const uintptr_t off = uintptr_t(src) - uintptr_t(f.base);
+            if (bytes > f.bytes || off > f.bytes - bytes) continue;
+            if (view != &f) {
+                if (fd >= 0) ::close(fd);
+                fd = ::open(f.path.c_str(), O_RDONLY | O_CLOEXEC);
+                view = &f;
+            }
+            struct radvisory range{off_t(off), int(bytes)};
+            if (fd >= 0 && ::fcntl(fd, F_RDADVISE, &range) == 0) ++accepted;
+            return;
+        }
+    };
+    for (int j = 0; j < std::min(count, cap); ++j) {
+        const int e = routed[j];
+        if (!cold(e)) continue;
+        advise(L.exp_gate + size_t(e) * L.gu_stride, L.gu_bytes);
+        advise(L.exp_up + size_t(e) * L.u_stride, L.u_bytes);
+        advise(L.exp_down + size_t(e) * L.d_bytes, L.d_bytes);
+    }
+    if (fd >= 0) ::close(fd);
+    if (opt_.trace_events)
+        std::fprintf(stderr, "Metal prefill prefetch layer=%d source=%s accepted_ranges=%d\n",
+                     il, predicted ? "profile" : "route", accepted);
+}
+#endif
+
 // n bytes of the mapped files from src into dst, read through the file cache instead of the mapping, so that the
 // pages stay out of this process's working set; false when src is in none of the files or the read fails.  A
 // thread keeps a handle to each file.  For the experts the RAM budget leaves out (Options::ram_experts_mib), which
@@ -11173,6 +11234,19 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         }
         const int from = mine && kept < 0 ? 1 : 0;
         holds = ring ? -1 : early ? 0 : kept;
+#if defined(STRATA_GPU_METAL)
+        if (opt_.prefill_prefetch && !metal_ring && !ring && in_read_) {
+            // Use the same order as the staging loop below. A retained or
+            // already queued round needs no file read.
+            for (int turn = 0; turn < n_round; ++turn) {
+                const int r = kept < 0 ? (turn + from) % n_round : turn == 0 ? kept : turn - (turn <= kept ? 1 : 0);
+                if (r == kept || (early && r == 0) || round_rows(r) <= 0) continue;
+                const int first = round_[size_t(r)];
+                metal_prefetch_experts(il, group_.data() + first, round_[size_t(r) + 1] - first);
+                break;
+            }
+        }
+#endif
         // The ring: the rounds whose copy is enqueued.  Those of the first two rounds that were not copied before the
         // routing go now (the layer before is done with both halves), and each round's multiplications are followed
         // by the copy of the round two on, into the half it has just left.
@@ -13577,6 +13651,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pos_ = pos0;
                 return false;
             }
+#if defined(STRATA_GPU_METAL)
+            if (opt_.prefill_prefetch && k == 0 && all >= kStageRows) metal_prefetch_experts(il);
+#endif
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
                 struct EndPack {
@@ -13603,6 +13680,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         }
                     }
                 }
+#if defined(STRATA_GPU_METAL)
+                if (opt_.prefill_prefetch && p == 0 && all >= kStageRows) {
+                    const int end = std::min(hi_, n_layer_);
+                    int next = il + 1;
+                    while (next < end && !layers_[size_t(next)].moe) ++next;
+                    if (next < end) metal_prefetch_experts(next);
+                }
+#endif
                 const Call& call = calls_[(size_t) (pk.first + pk.n - 1)];   // (a mark ends its pack)
                 if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
                     uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
