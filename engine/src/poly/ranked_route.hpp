@@ -8,6 +8,36 @@
 
 namespace strata::poly {
 
+// PolyStrata a4fc612c9. Qwen uses the raw router weights here, before
+// the expert-specific down scales are applied. Keep both leading ranks.
+template<class Resident>
+inline int prune_prefill_row(int32_t* ids, float* weights, int used, int experts,
+                             float threshold, bool renorm, Resident resident) {
+    if (used <= 2 || !(threshold > 0.f)) return 0;
+    float total = 0.f;
+    for (int k = 0; k < used; ++k) total += weights[k];
+    if (!(total > 0.f && std::isfinite(total))) return 0;
+    float kept = weights[0] + weights[1];
+    int dropped = 0;
+    for (int k = 2; k < used; ++k) {
+        const int e = ids[k];
+        if (e >= 0 && e < experts && weights[k] / total < threshold && !resident(e)) {
+            ids[k] = -1;
+            weights[k] = 0.f;
+            ++dropped;
+        } else {
+            kept += weights[k];
+        }
+    }
+    if (dropped && renorm && kept > 0.f && std::isfinite(kept)) {
+        const float scale = total / std::max(kept, 6.103515625e-5f * total);
+        if (std::isfinite(scale))
+            for (int k = 0; k < used; ++k)
+                if (ids[k] >= 0) weights[k] *= scale;
+    }
+    return dropped;
+}
+
 // #645. Use router mass before quantization scales. An empty tail, an
 // empty retained set or non-finite mass must not change any weight.
 #if defined(__CUDACC__)

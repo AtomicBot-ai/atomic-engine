@@ -190,6 +190,7 @@ struct Options {
                                   ///< AMD's RDNA3 / RDNA4 (gemm_iq_i8_turing()); -1: the default (Turing off, AMD on);
                                   ///< 1: --prompt-int8; 0: --no-prompt-int8, the halves and BLAS
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    float prefill_skip_weight = -1.f; ///< -1 inherits skip_weight only with active prompt bias
     float prefill_cache_bias = 0.f; ///< Qwen, prompt picks only. Weights use the original scores.
     int prefill_cache_bias_max = 256; ///< unread request tokens, including the last row. Zero disables the cap.
     float consensus_bias = 0;     ///< CUDA batch: favor cold experts needed by another row
@@ -294,7 +295,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA700000F;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000010;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -425,6 +426,11 @@ public:
         if (opt_.prefill_cache_bias > 0.f) {
             key.f64("prefill_cache_bias", opt_.prefill_cache_bias);
             key.i64("prefill_cache_bias_max", opt_.prefill_cache_bias_max);
+        }
+        const float cut = prefill_cut(opt_.prefill_cache_bias > 0.f);
+        if (cut > 0.f) {
+            key.f64("prefill_skip_weight", cut);
+            key.i64("prefill_skip_inherited", opt_.prefill_skip_weight < 0.f);
         }
         if (opt_.consensus_bias > 0.f) {
             key.f64("consensus_bias", opt_.consensus_bias);
@@ -1599,6 +1605,9 @@ protected:
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
     int64_t prefill_unread_ = 0; ///< request size before splitting into reads, zero outside text prefill
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    float prefill_cut(bool biased) const {
+        return opt_.prefill_skip_weight >= 0.f ? opt_.prefill_skip_weight : (biased ? opt_.skip_weight : 0.f);
+    }
     float* h_prefill_bias_ = nullptr;
     float* d_prefill_bias_ = nullptr;
 #endif

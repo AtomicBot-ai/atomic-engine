@@ -1,9 +1,34 @@
 #include "prompt_budget.hpp"
+#include "ranked_route.hpp"
+#include <limits>
 #include <string>
 
 using strata::poly::plan_prompt_rows;
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--prefill-skip") {
+        using strata::poly::prune_prefill_row;
+        const auto cached = [](int e) { return e == 2; };
+        // Top two and cached experts are protected. A tie with the
+        // threshold also survives. The last choice alone is pruned.
+        for (bool renorm : {false, true}) {
+            int32_t ids[] = {0, 1, 2, 3, 4};
+            float w[] = {10, 1, 1, 3, 1};
+            if (prune_prefill_row(ids, w, 5, 5, 3.f / 16, renorm, cached) != 1) return 18;
+            if (ids[4] != -1 || w[4] != 0.f) return 19;
+            for (int i = 0; i < 4; ++i) if (ids[i] != i) return 20;
+            const float scale = renorm ? 16.f / 15 : 1.f;
+            if (w[0] != 10 * scale || w[1] != scale || w[2] != scale || w[3] != 3 * scale) return 21;
+        }
+        int32_t ids[] = {0, 1, 3};
+        float w[] = {1, 1, 0};
+        if (prune_prefill_row(ids, w, 3, 4, 0.f, true, cached)) return 22;
+        w[0] = std::numeric_limits<float>::quiet_NaN();
+        if (prune_prefill_row(ids, w, 3, 4, .1f, true, cached) || ids[2] != 3) return 23;
+        w[0] = w[1] = 0.f;
+        if (prune_prefill_row(ids, w, 3, 4, .1f, true, cached) || ids[2] != 3) return 24;
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--prefill-bias") {
         using strata::poly::prefill_bias_eligible;
         if (prefill_bias_eligible(0, 0) || prefill_bias_eligible(-1, 256)) return 14;

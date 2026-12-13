@@ -3176,6 +3176,8 @@ void usage() {
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                 "  --prefill-skip-weight F  CUDA Qwen: skip cold prompt ranks after the top two below F in [0,1).\n"
+                 "                         0 disables, -1 inherits --skip-weight during biased reads only. Can change answers.\n"
                  "  --prefill-cache-bias F  CUDA Qwen3.5/Qwen4: favor cached experts in text prompt batches\n"
                  "                         (0..16, default 0). Can change answers. Single request, one GPU.\n"
                  "  --prefill-cache-bias-max N  unread tokens eligible for bias (32..1048576, default 256, 0 unlimited)\n"
@@ -3458,6 +3460,19 @@ int main(int argc, char** argv) {
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        else if (a == "--prefill-skip-weight") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) ||
+                !(x == -1.f || (x >= 0.f && x < 1.f))) {
+                std::fprintf(stderr,
+                             "strata-poly: --prefill-skip-weight %s: expected -1 (default) or a finite number in [0, 1)\n",
+                             raw);
+                return 2;
+            }
+            o.prefill_skip_weight = x;
+        }
         else if (a == "--prefill-cache-bias") {
             const char* raw = val();
             char* end = nullptr;

@@ -1527,3 +1527,17 @@ Batch serving, DFlash2, probe and tree modes are excluded. Session files
 saved with the bonus require the same bonus and limit when restored.
 With `STRATA_TRACE_EVENTS=1`, look for `Qwen prefill bias` and compare
 `htod_bytes` on identical histories. Check the generated text as well.
+
+### Skipping small expert weights during prompt reading
+
+On the same CUDA text path, `--prefill-skip-weight F` skips an expert
+outside VRAM if its share of a token's selected weight is below F.
+The first two choices and all experts in VRAM stay. For example, 0.06
+means less than 6%. Skipping work can change the answer.
+
+An explicit value between 0 and 1 (exclusive) applies to prompt batches
+even without a cache bonus or above its token limit. Use 0 to disable
+skipping. The default, -1, uses `--skip-weight` only while the prompt
+bonus applies. The default for `--skip-weight` is zero. Keep these
+settings when restoring a session. With `STRATA_TRACE_EVENTS=1`,
+`Qwen prefill skip` reports the number skipped in the first MoE layer.

@@ -3295,10 +3295,13 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
         throw std::invalid_argument("--prefill-cache-bias requires a finite number in 0..16");
     if (o.prefill_cache_bias_max && (o.prefill_cache_bias_max < 32 || o.prefill_cache_bias_max > 1048576))
         throw std::invalid_argument("--prefill-cache-bias-max requires 0 or 32..1048576");
-    if (o.prefill_cache_bias > 0.f && ((!qwen35 && name != "qwen4exp") || o.batch || !o.layer_split.empty() ||
-                                     !o.qwen4_dflash.empty() || o.qwen4_probe || o.qwen4_tree || o.skip_weight != 0.f))
-        throw std::invalid_argument("--prefill-cache-bias needs single-GPU, single-request Qwen3.5 or Qwen4 "
-                                    "without DFlash2, probe, tree or --skip-weight");
+    if (!(o.prefill_skip_weight == -1.f || (o.prefill_skip_weight >= 0.f && o.prefill_skip_weight < 1.f)))
+        throw std::invalid_argument("--prefill-skip-weight requires -1 or a finite number in [0, 1)");
+    if ((o.prefill_cache_bias > 0.f || o.prefill_skip_weight > 0.f) &&
+        ((!qwen35 && name != "qwen4exp") || o.batch || !o.layer_split.empty() ||
+         !o.qwen4_dflash.empty() || o.qwen4_probe || o.qwen4_tree))
+        throw std::invalid_argument("--prefill-cache-bias and --prefill-skip-weight need single-GPU, "
+                                    "single-request Qwen3.5 or Qwen4 without DFlash2, probe or tree");
     if (!(o.consensus_bias >= 0.f && o.consensus_bias <= 16.f))
         throw std::runtime_error("--consensus-bias must be finite and in 0..16");
     if (o.consensus_bias > 0.f && (o.cache_bias_from_rank <= 0 || o.batch < 2 || o.batch >= kCpuRows ||
@@ -10679,6 +10682,23 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             route(il, h_rl_ + (size_t) t * n_expert_, tok_ ? tok_[t] : -1, ids_.data() + (size_t) t * n_used_,
                   w + (size_t) t * n_used_, tmp);
     });
+    // d_ids_ and d_wts_ are no longer consumed. Placement, launches and
+    // the final sum all use the host tables built from these edited rows.
+    int64_t pruned = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    const float cut = prefill_cut(pbias);
+    if (cut > 0.f && prefill_unread_ > 0 && !block_pass_ && !in_step_ && !all_cached()) {
+        for (int t = 0; t < n; ++t) {
+            const size_t at = size_t(t) * n_used_;
+            pruned += prune_prefill_row(ids_.data() + at, w + at, n_used_, n_expert_, cut, opt_.tail_renorm,
+                                       [&](int e) { return L.slot[(size_t) e] != nullptr; });
+        }
+        stats_.tail_experts += pruned;
+        if (opt_.trace_events && il == first_moe_layer())
+            std::fprintf(stderr, "Qwen prefill skip=%.4g unread=%lld rows=%d dropped=%lld\n",
+                         cut, (long long) prefill_unread_, n, (long long) pruned);
+    }
+#endif
     count_.assign((size_t) n_expert_, 0);
     for (int i = 0; i < rr; ++i) {
         const int32_t id = ids_[(size_t) i];
@@ -10953,7 +10973,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "expert staging");
             prime_ring();
         }
-        if (n_cpu > 0) ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
+        // A zero weight cannot mask a stale NaN in a skipped product.
+        if (n_cpu > 0 || pruned)
+            ck(cudaMemsetAsync(dx_, 0, (size_t) rr * n_embd_ * sizeof(float), cs(st_)), "expert rows");
         if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
         if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
 
