@@ -314,24 +314,23 @@ void Qwen4::load_geometry() {
     }
     const char* device = std::getenv("STRATA_BASINKV_DEVICE");
     const bool q8_qsa = qsa_hot_q8();
-    // A four-row trial diverged on continuation. Keep the ordered
-    // qsa_row path limited to a pair or one additional proposal. The
-    // verification limit protects the four raw index keys and the open
-    // KV block. DFlash2 union and tree paths still write FP16 directly.
+    // Four-row MTP diverged on continuation. Linear DFlash2 is a separate
+    // one-shot mode. verification_limit() bounds each pass by the remaining
+    // raw index keys, except for a pair whose sealing anchor is always kept.
     const bool q8_mtp = q8_qsa && opt_.draft && opt_.qwen4_mtp && opt_.window >= 2 && opt_.window <= 3 &&
                         opt_.draft_model.empty() && !opt_.qwen4_tree;
-    const bool q8_df = q8_qsa && !opt_.qwen4_dflash.empty() && (opt_.window == 2 || opt_.window == 3) &&
+    const bool q8_df = q8_qsa && !opt_.qwen4_dflash.empty() && opt_.window >= 2 && opt_.window <= 4 &&
                        !opt_.qwen4_tree && !opt_.draft && opt_.draft_model.empty();
     if (q8_qsa && (((opt_.draft || opt_.qwen4_mtp) && !q8_mtp) || opt_.batch ||
                    (!opt_.qwen4_dflash.empty() && !q8_df) || opt_.qwen4_probe))
-        throw std::invalid_argument("Q8_0 QSA requires one sequence with no draft or MTP/DFlash2 window 2 or 3");
-    if (q8_df && opt_.window == 3) {
+        throw std::invalid_argument("Q8_0 QSA requires one sequence with no draft, MTP window 2 or 3 or linear DFlash2 window 2 to 4");
+    if (q8_df && opt_.window >= 3) {
         // Stay within the four-key group. The optional union writer
         // and open-group shortcuts assume an FP16 tail.
         for (const char* key : {"STRATA_DF2_UNION", "STRATA_DF2_FAST"}) {
             const char* v = std::getenv(key);
             if (v && !std::strcmp(v, "1"))
-                throw std::invalid_argument(std::string("Q8_0 DFlash2 window 3 excludes ") + key);
+                throw std::invalid_argument("Q8_0 DFlash2 window " + std::to_string(opt_.window) + " excludes " + key);
         }
     }
     if (q8_qsa && opt_.graphs && (!device || std::strcmp(device, "1")))
