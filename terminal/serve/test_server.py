@@ -3540,6 +3540,37 @@ class MalformedToolLoopStop(unittest.TestCase):
                     self.assertFalse(guard.feed(piece, ids))
                 self.assertFalse(guard.active)
 
+    def test_unquoted_closers_in_broken_json_call(self):
+        head = '<tool_call>{"name":"bash","arguments":'
+        tags = "</invoke>" * 8
+        for prefix in (head, head + '{"command":'):
+            with self.subTest(prefix=prefix):
+                done, reason, events = self.run_script(prefix + tags + "tail")
+                self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+                self.assertEqual(done["completion_tokens"], len(prefix + tags))
+                self.assertFalse(any(ev.kind in ("tool_call", "tool_start") for ev in events))
+        for text, flags in ((head + "</invoke>" * 7, {}), (head + tags, {"enabled": "0"}),
+                            (head + tags, {"master": "0"}), (head.replace("bash", "unknown") + tags, {})):
+            done, reason, _ = self.run_script(text, **flags)
+            self.assertEqual((done["finish"], reason), ("stop", None))
+
+    def test_invalid_json_tags_and_tail_in_one_piece(self):
+        from serve.server_parts.base import MalformedToolLoopGuard
+        guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
+        body = '{"name":"bash","arguments":' + "</reasoning>" * 8 + "trailing words in same piece"
+        self.assertTrue(guard.observe("json", [], [], body))
+
+    def test_json_argument_closers_are_data(self):
+        for value in ("</invoke>" * 10, '{"command":' + "</think>" * 8,
+                      "0123456789" * 53 + "</function>" * 12):
+            with self.subTest(value=value[:25]):
+                payload = {"name": "bash", "arguments": {"command": value}}
+                script = "<tool_call>" + json.dumps(payload) + "</tool_call>"
+                _, reason, events = self.run_script(script)
+                self.assertIsNone(reason)
+                self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"],
+                                 [{"command": value}])
+
     def test_nested_text_in_real_call(self):
         prefix = self.HEADER + ("</think>" + self.HEADER) * 3 + "</think>"
         value = self.HEADER + ("</reasoning>" + self.HEADER) * 5 + "</invoke>" * 8

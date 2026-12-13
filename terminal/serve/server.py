@@ -8880,7 +8880,7 @@ class Service:
                                     # Inspect parsed content before the markup retry can hold it until EOS.
                                     malformed_loop = False
                                     if malformed_guard is not None:
-                                        malformed_loop = malformed_guard.observe(parser.state, parsed, raw_ids)
+                                        malformed_loop = malformed_guard.observe(parser.state, parsed, raw_ids, parser.buf)
                                         if not malformed_guard.active:
                                             malformed_guard = None
                                     evs = cut(parsed)

@@ -188,10 +188,10 @@ class OrphanTagLoopGuard:
 
 
 class MalformedToolLoopGuard:
-    """#634, limited to a leading <tool_call>NAME> the Qwen parser returned as text.
+    """#634, limited to malformed headers or invalid, unquoted JSON values.
 
-    The raw token list supplies exact periods only after that header. Never
-    search through an actual call, a quoted example or an ordinary reply.
+    Raw token periods are checked only after a leading <tool_call>NAME>
+    returned as text. Never scan inside a parameter value for a loop.
     """
 
     _header = re.compile(r"<tool_call>[ \t]{0,16}([\w.:-]{1,40})>")
@@ -245,7 +245,26 @@ class MalformedToolLoopGuard:
         self.nested = rest
         return self.pairs >= 4
 
-    def observe(self, state, events, ids) -> bool:
+    # Match the entire prefix from the opening brace. In particular a
+    # quoted value, even one containing JSON and escaped quotes, cannot
+    # begin with a raw closing tag at either of these value positions.
+    _broken_json = re.compile(
+        r'\s*\{\s*"name"\s*:\s*"([\w.:-]{1,40})"\s*,\s*"arguments"\s*:\s*'
+        r'(?:\{\s*"[\w.:-]{1,64}"\s*:\s*)?'
+        r'(?:</(?:invoke|think|thought|reasoning|function|parameter)>\s*){8}'
+    )
+
+    def observe(self, state, events, ids, buf="") -> bool:
+        if state == "json" and self.start is None and not events:
+            # OutputParser holds the incomplete JSON wrapper. Bound work
+            # even if a large write call never closes.
+            if len(buf) > 512:
+                self.active = False
+                return False
+            if ">" not in buf:
+                return False
+            match = self._broken_json.match(buf)
+            return bool(match and match[1] in self.names)
         if state == "reasoning" and self.start is None:
             return False
         if state != "content" or any(e.kind in ("tool_start", "tool_call") for e in events):
