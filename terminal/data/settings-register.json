@@ -2393,6 +2393,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BASINKV_Q8_WARP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/basinkv.cu",
+     "line": 5320,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:507"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA Qwen4 device QSA. Unpack a 256-element head in one warp for aligned Q8_0 staging.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BASINKV_QSA_FLASH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2013,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:506"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Use flash attention for dense BasinKV QSA prompt rows in Q8_0 or a single FP16 staging buffer.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BASINKV_REUSE",
    "backends": [
     "cuda-hip"
@@ -2449,6 +2509,34 @@
    "status": "research",
    "owner": "poly",
    "note": "Skip unused trunk summaries with QSA.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BASINKV_TEST_LOSE_BLOCK",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/basinkv.cpp",
+     "line": 4228,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "poly",
+   "note": "Metal tests only. Simulate a missing cold block or a failed host lease for a selected commit and slot.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -22962,6 +23050,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_GR_NORM_VEC4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_ops.hpp",
+     "line": 122,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:510"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Vectorize Qwen4 residual normalization for aligned one- and two-row Metal calls.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GYRO_TILES",
    "backends": [
     "metal"
@@ -36435,6 +36553,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_FDEC_XOR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/fattn.cu",
+     "line": 653,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:323"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA HD256 decode attention with XOR shared memory layout for FP16 and Q8_0.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_GDN_PROMPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_gdn_prompt.cu",
+     "line": 35,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:505"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA SM80+ Qwen4 prompt recurrence in chunks of 16. BF16 can change token choices.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HIP_GROUPED",
    "backends": [
     "cuda-hip"
@@ -36898,7 +37076,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 133,
+     "line": 375,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -36912,11 +37090,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:342"
+    "docs/QWEN4_POLY.md:489"
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Set to 1 to split Qwen4 prompt batches of at least 16 tokens across CPU workers when parallel mapped token-table reads are enabled on CUDA.",
+   "note": "Split mapped linear batches of four or more tokens across CPU workers unless parallel PLE reads are explicitly disabled.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36983,6 +37161,66 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_DENSE_GATE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2102,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:309"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Pack gated Qwen4 dense QSA output directly into Q8_1 for a compatible projection.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_EXPERT_Q8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 7862,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:316"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Fuse Qwen4 CUDA expert SwiGLU with Q8_1 packing for the 512-wide MTP path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_FORCE_WINDOW",
    "backends": [
     "cuda-hip"
@@ -37007,6 +37245,66 @@
    "status": "research",
    "owner": "poly",
    "note": "Override automatic Qwen4 window selection.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_GDN128",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/kernels.cu",
+     "line": 5818,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:312"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA Qwen4 streaming GDN snapshots for linear two- or three-row verification.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_LIN_MIXED",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 49,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:304"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Combine eligible Qwen4 CUDA projections with different weight formats for one or two tokens.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37068,6 +37366,36 @@
    "status": "default",
    "owner": "",
    "note": "The automatic CUDA policy reads independent PLE rows in parallel. Set to 0 to use serial reads.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_PLE_PAIR",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 1171,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:504"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Share Q8_1 packing for supported Qwen4 CUDA PLE key and value projections at up to eight rows.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44003,6 +44331,36 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Set to 1 to tile scores and coalesce group selection during Qwen4 BasinKV selective prefill of more than 16 queries.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_V3",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_verify.cu",
+     "line": 475,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:508"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA SM80+ Qwen4 sparse attention for single staged FP16 rows. Tensor-core rounding can change continuations.",
    "retire_after": "",
    "retired_in": ""
   },

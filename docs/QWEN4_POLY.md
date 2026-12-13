@@ -486,10 +486,30 @@ selected positions and buffers. Rounding can change generated tokens.
 The default is off. Unsupported launches fall back to the usual kernel.
 Decode and two-token MTP verification keep their usual kernel.
 
-On CUDA, set `STRATA_POLY_QWEN4_BATCH_PLE=1` to distribute prompt rows
-across CPU workers when parallel mapped PLE reads are enabled. This applies
-to batches of at least 16 tokens. By default workers share the heads of
-each row. Both paths use the same two preceding token IDs.
+On CUDA, `STRATA_POLY_QWEN4_BATCH_PLE=1` splits mapped PLE reads across
+CPU workers for linear batches of four or more tokens. This also works with
+a fixed expert count. Setting `STRATA_POLY_QWEN4_PARALLEL_PLE=0` disables it.
+Direct reads, speculative trees and multi-slot calls keep their own paths.
+Each worker reads the two preceding token IDs for its row.
+
+#### Experimental Qwen4 kernels
+
+These switches are off by default. Set one to `1` to test it. Compare
+the generated token IDs and a continuation with the switch off and on.
+The prompt and verification kernels can round differently. In particular,
+a matching first reply does not guarantee a matching continuation.
+
+| CUDA switch | When it applies |
+| --- | --- |
+| `STRATA_POLY_QWEN4_PLE_PAIR` | Share one Q8_1 embedding between the key and value projections for up to eight rows with supported quantized weights. |
+| `STRATA_POLY_GDN_PROMPT` | Process prompt rows in blocks of 16 on SM80 or later. This uses BF16 and skips calls that need intermediate snapshots. |
+| `STRATA_BASINKV_QSA_FLASH` | Use flash attention for dense QSA prompts in resident Q8_0 or a single staged FP16 slice. Requires `STRATA_FATTN` support. |
+| `STRATA_BASINKV_Q8_WARP` | Unpack a 256-element key or value head with one warp in device QSA decode. |
+| `STRATA_QSA_V3` | After the dense prefix, use tensor cores on SM80 or later to verify one staged FP16 row at a time. The next proposal can change which keys are quantized. |
+
+On Metal, `STRATA_METAL_GR_NORM_VEC4=1` reads four floats at a time in the
+gated residual normalization of the optimized one- and two-token path.
+Unaligned buffers use the original kernel.
 
 #### Single requests with AD-IQ3_S and embedded MTP
 

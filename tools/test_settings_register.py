@@ -24,6 +24,16 @@ def _register():
     return json.loads(sr.REGISTER.read_text(encoding="utf-8"))["settings"]
 
 
+class Qwen4KernelSettings(unittest.TestCase):
+    def test_sm80_sources_are_cuda_only(self):
+        sites = sr.scan_engine()[0]
+        register = {entry["name"]: entry for entry in _register()}
+        for name in ("STRATA_POLY_GDN_PROMPT", "STRATA_QSA_V3"):
+            with self.subTest(name=name):
+                self.assertEqual({site["backend"] for site in sites[name]}, {"cuda"})
+                self.assertEqual(register[name]["backends"], ["cuda"])
+
+
 class DirectPleSettings(unittest.TestCase):
     def test_prefetch_on_cuda_and_metal(self):
         sites = sr.scan_engine()[0]["STRATA_QWEN4_PLE_AHEAD"]
