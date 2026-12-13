@@ -1097,3 +1097,21 @@ other cache formats (an FP16 cache runs the default path) and text quality beyon
 `poly_hip_prefill_fp32_test` (32 checks, about 10 s, needs a card; exits 77 without one) compares both levels
 with an FP64 reference and the default path at several lengths and chunk sizes, for heads of 64, 128 and 256,
 and checks the fallbacks.
+
+## Session copies across HIP memory mappings
+
+For a HIP build of `strata-poly`, add `-DSTRATA_HIP_VMM_CACHE_COPY=ON`
+when configuring CMake to try the workaround from PolyStrata #554.
+It is off by default. It affects saving and loading Qwen3.5 MoE,
+GLM and DeepSeek V4 session rows with gaps between them.
+
+A single two-dimensional copy can span separate virtual memory mappings.
+This option uses one-dimensional transfers. It gathers or scatters rows
+on the host in chunks of up to 8 MiB (at least one row). Restoring
+interleaved device rows takes a separate copy per row to preserve the
+other layers. That can slow down session restores.
+
+The host test `poly_hip_cache_rows_test` checks row contents, gaps and
+error handling. Validation on ROCm is pending. Save a session across a
+mapping boundary, restore it, then compare the next greedy tokens with
+an uninterrupted run on the same device.

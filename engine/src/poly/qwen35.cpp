@@ -10,6 +10,7 @@
 #include "fattn.hpp"
 
 #include "runtime.hpp"
+#include "cache_copy.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/quant/types.hpp"
@@ -46,7 +47,7 @@ constexpr size_t kQ8WorkRows = 2048;
 void copy_rows(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t n, cudaMemcpyKind kind,
                const char* what) {
 #if !defined(STRATA_GPU_METAL)
-    if (dpitch != width || spitch != width) return ck(cudaMemcpy2D(dst, dpitch, src, spitch, width, n, kind), what);
+    if (dpitch != width || spitch != width) return ck(cache_copy_2d(dst, dpitch, src, spitch, width, n, kind), what);
 #endif
     ck(cudaMemcpy(dst, src, n * width, kind), what);
 }

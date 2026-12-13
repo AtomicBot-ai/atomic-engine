@@ -77,6 +77,7 @@ endif()
 
 # The opt-in lifecycle is a host-only test, including on non-CUDA builds.
 if(STRATA_BUILD_TESTS)
+  add_executable(poly_hip_cache_rows_test EXCLUDE_FROM_ALL src/poly/hip_cache_rows_test.cpp)
   add_executable(poly_hip_value_split_policy_test src/poly/hip_value_split_policy_test.cpp)
   add_test(NAME poly_hip_value_split_policy_test COMMAND poly_hip_value_split_policy_test)
   add_executable(poly_device_pick_test src/poly/device_pick_test.cpp)
@@ -251,6 +252,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
                             src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
+  if(STRATA_ENABLE_HIP)
+    option(STRATA_HIP_VMM_CACHE_COPY "Use 1D transfers for strided session caches on ROCm" OFF)
+    if(STRATA_HIP_VMM_CACHE_COPY)
+      target_compile_definitions(strata-poly PRIVATE STRATA_HIP_VMM_CACHE_COPY=1)
+    endif()
+  endif()
   if(NOT STRATA_ENABLE_HIP)
     add_executable(poly_dense_tc_test EXCLUDE_FROM_ALL src/poly/dense_tc_test.cpp src/poly/dense_tc.cu)
     target_include_directories(poly_dense_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
