@@ -1488,3 +1488,13 @@ This requires a partial expert cache and layer graph replay with the
 CPU doorbell. The first call that establishes GPU routing, whole-model
 graphs, batch requests and deferred experts keep their usual order.
 With `STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 early bell`.
+
+### Sending the first token before returning prompt memory
+
+On CUDA, `STRATA_POLY_QWEN4_LATE_RETURN=1` lets Qwen4 MTP send the first
+token before unmapping the prompt buffers and starting expert uploads.
+It requires lazy prompt VMM (mode 2), asynchronous return, a partial
+cache with swaps and a text prompt that borrowed expert memory. Requests
+for one token, prefix capture and batch calls keep the usual order.
+Check the pause before token two and total response time too. With
+`STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 post-token return`.

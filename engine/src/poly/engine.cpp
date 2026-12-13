@@ -4394,6 +4394,40 @@ void Engine::take_prompt(int needed) {
     if (two_scratch_) use_scratch(true);
 }
 
+// Atomic adaptation of the asynchronous loan in PolyStrata 69f80359c.
+// A single row needs only decode scratch. Keep the mapping until the
+// caller has sent the token, but do not trade away the prompt placement.
+bool Engine::try_prompt_tail([[maybe_unused]] const int32_t* token) {
+#ifdef STRATA_ARV_CUDA
+    if (!async_return_ || !lazy_prompt_ || !prompt_scratch_ || !prompt_lends_ || prompt_lent_ ||
+        !prompt_cut_ || freeze_experts_ || n_swap_ <= 0 || !refill_.empty() || loan_ || split_ ||
+        !mirror_of_.empty() || cold_lut_active() || card_far_ || opt_.expert_gpu >= 0 ||
+        stage_lent_ || stage_cut_ || carry_lent_ || carry_cut_ || dense_tc_) return false;
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_LATE_RETURN");
+        return v && !std::strcmp(v, "1");
+    }();
+    if (!enabled) return false;
+    use_scratch(false);
+    struct Guard {
+        bool& active;
+        ~Guard() { active = false; }
+    } guard{tail_before_return_ = true};
+    eval(token, 1, true);
+    return true;
+#else
+    return false;
+#endif
+}
+
+void Engine::finish_prompt_tail(bool more) {
+    end_read(more);
+    // The usual first call without publications was the single row above.
+    if (loan_) publish_return(false);
+    if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+        std::fprintf(stderr, "Qwen4 post-token return more=%d queued=%d\n", int(more), int(bool(loan_)));
+}
+
 // Between prompts, the expert cache has the VRAM of the buffers only a prompt's calls use (alloc()), the scratch's
 // layout for a prompt's batch among them: a call of a few tokens has its own.
 void Engine::lend_prompt(bool allow_background) {
@@ -4977,7 +5011,7 @@ void Engine::follow(int written, int prompt_layer) {
         const float keep = std::exp2(-(float) written / (float) swap_half());
         for (float& r : recent_) r *= keep;
     }
-    if (loan_) return;   // no trades while the follower owns the return queue
+    if (loan_ || tail_before_return_) return;   // keep the prompt placement through the first token
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
         s.from = -1;
         if (!pool_) return;

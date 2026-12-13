@@ -686,6 +686,7 @@ struct Session {
         // the text before and after that picture is read like a prompt without pictures.
         if (native_df && !between && !r.resume && !prefill_only) engine.dflash_prompt_end(n);
         const bool allow_background = !prefill_only && max_new > 1;
+        bool late_return = false;
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
@@ -760,8 +761,12 @@ struct Session {
                     co_read.clear();
                 }
                 // The first token uses these logits. Only a later call can use a returned group.
-                if (last) engine.end_read(allow_background);
-                engine.eval(ids.data() + i, (int) m, last && !prefill_only);
+                late_return = last && allow_background && !between && !capture && !pictures_any &&
+                              engine.try_prompt_tail(ids.data() + i);
+                if (!late_return) {
+                    if (last) engine.end_read(allow_background);
+                    engine.eval(ids.data() + i, (int) m, last && !prefill_only);
+                }
             }
             kept.read(ids.data() + i, m);
             i += m;
@@ -796,7 +801,7 @@ struct Session {
                 break;
             }
         }
-        engine.end_read(allow_background && std::strcmp(r.finish, "cancel") != 0);
+        if (!late_return) engine.end_read(allow_background && std::strcmp(r.finish, "cancel") != 0);
         if (native_df) engine.dflash_prompt_end(0);
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
@@ -850,6 +855,10 @@ struct Session {
         const auto show = [&](int32_t t) {
             if (budget_df) budget.emitted(t);
             on_token(t);
+            if (late_return) {
+                late_return = false;
+                engine.finish_prompt_tail(!stop.load() && !is_eos(t));
+            }
             ++r.produced;
             if (trace_events) flush_decode_window(false);
             history.push_back(t);

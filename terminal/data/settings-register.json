@@ -37586,6 +37586,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_LATE_RETURN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4407,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1494"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Defer Qwen4 CUDA prompt loan release until after the first token with lazy VMM and asynchronous swaps.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_LIN_MIXED",
    "backends": [
     "cuda"

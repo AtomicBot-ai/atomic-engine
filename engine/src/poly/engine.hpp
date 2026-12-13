@@ -482,6 +482,10 @@ public:
     bool co_reads() const { return !opt_.basinkv && !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
+    /// If true the last prompt row has been evaluated on decode scratch.
+    /// Call finish_prompt_tail() once the first token has been sent.
+    bool try_prompt_tail(const int32_t* token);
+    void finish_prompt_tail(bool more);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
     /// Skip a bulk return if there will be no further decode call to use it.
@@ -1763,7 +1767,7 @@ protected:
     // swap_m_ protects the handoff and completion count.
     struct LoanReturn;
     std::unique_ptr<LoanReturn> loan_;
-    bool async_return_ = false;
+    bool async_return_ = false, tail_before_return_ = false;
     std::vector<Refill> refill_;   ///< empty slots of the cache the follower is to fill (grow_cache(later))
     /// with Options::ram_experts_mib: the CPU's experts read through the mapping, whose pages stay in the working set
     /// (ram_keep(), at the load and after a long prompt); the others come from pool_
