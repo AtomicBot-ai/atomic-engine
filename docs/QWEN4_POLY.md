@@ -1444,7 +1444,7 @@ a pinned expert mirror, a separate expert GPU or a cold lookup table.
 The worker starts with experts used often in the prompt or recent output.
 It reuses the two pinned upload buffers. The first decode call can start
 without waiting for a group. Later calls publish one complete group each,
-up to 64 experts or the configured swap limit if smaller. A prompt-only
+up to 64 experts or the configured swap limit if smaller. By default a prompt-only
 request or a request for one token keeps the usual incremental refill.
 Its first token uses the prompt logits and cannot use a returned group.
 A new read or a cache resize waits for any bulk transfer to finish.
@@ -1495,9 +1495,31 @@ On CUDA, `STRATA_POLY_QWEN4_LATE_RETURN=1` lets Qwen4 MTP send the first
 token before unmapping the prompt buffers and starting expert uploads.
 It requires lazy prompt VMM (mode 2), asynchronous return, a partial
 cache with swaps and a text prompt that borrowed expert memory. Requests
-for one token, prefix capture and batch calls keep the usual order.
+for one token keep the usual order by default. Prefix capture and batch
+calls always keep the usual order.
 Check the pause before token two and total response time too. With
 `STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 post-token return`.
+
+### Refilling the cache between requests
+
+With the late return path above, `STRATA_POLY_QWEN4_IDLE_RETURN=1`
+also lets the upload worker fill the cache after sending a one-token
+answer. A pause before the next request can hide this work. An immediate
+follow-up may have to wait for the remaining copies. A different set of
+cached experts can change the next answer.
+
+The worker still uses the normal VRAM budget. Prefill-only requests,
+cancellation before upload and end-of-sequence tokens keep incremental
+refill. With `STRATA_POLY_QWEN4_TRACE=1`, check for
+`Qwen4 idle return requested=1` and the number of experts published at
+the next read. Compare both turns together when choosing a setting.
+
+A session saves the conversation state. Expert placement belongs to
+the running worker and can change between calls. Even a byte-identical
+restored session can produce different tokens. The prompt bonus and
+weight cutoff below both depend on which experts are in VRAM. For
+repeatable comparisons use a fixed expert set, the same expert profile
+and no adaptive VRAM. This also disables idle return.
 
 ### Prioritizing expert uploads after a short request
 

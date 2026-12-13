@@ -686,6 +686,11 @@ struct Session {
         // the text before and after that picture is read like a prompt without pictures.
         if (native_df && !between && !r.resume && !prefill_only) engine.dflash_prompt_end(n);
         const bool allow_background = !prefill_only && max_new > 1;
+        // PolyStrata 69f80359c also queues uploads after a one-token
+        // reply. Do this only after streaming that token. Keep the usual
+        // bounded queue on cancellation, EOS or a failed tail admission.
+        const char* idle = max_new == 1 ? std::getenv("STRATA_POLY_QWEN4_IDLE_RETURN") : nullptr;
+        const bool idle_return = idle && !std::strcmp(idle, "1") && !prefill_only;
         bool late_return = false;
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
@@ -762,7 +767,7 @@ struct Session {
                     co_read.clear();
                 }
                 // The first token uses these logits. Only a later call can use a returned group.
-                late_return = last && allow_background && !between && !capture && !pictures_any &&
+                late_return = last && (allow_background || idle_return) && !between && !capture && !pictures_any &&
                               engine.try_prompt_tail(ids.data() + i);
                 if (!late_return) {
                     if (last) engine.end_read(allow_background);
@@ -858,7 +863,10 @@ struct Session {
             on_token(t);
             if (late_return) {
                 late_return = false;
-                engine.finish_prompt_tail(!stop.load() && !is_eos(t));
+                const bool upload = !stop.load() && !is_eos(t);
+                engine.finish_prompt_tail(upload);
+                if (idle_return && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+                    std::fprintf(stderr, "Qwen4 idle return requested=%d\n", int(upload));
             }
             ++r.produced;
             if (trace_events) flush_decode_window(false);
