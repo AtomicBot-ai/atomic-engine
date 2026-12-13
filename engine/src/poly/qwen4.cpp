@@ -842,8 +842,21 @@ bool Qwen4::mix(const Mix& m, float* r, int n, float* out, const float* add) {
         m.down.type == uint32_t(quant::Type::Q5_K) && m.inject.type == m.down.type) {
         qwen4_stream_q8(r, fp(m.norm), add, inject_, norm_, q8_, n, st_);
         lin_pair(m.down, m.inject, norm_, low_, inject_, n, q8_);
-        q4_run(st_, n, {{low_}, Q4Op::LowSilu, n});
-        lin(m.up, low_, gate_, n);
+        static const bool gr_pack = [] {
+            const char* v = std::getenv("STRATA_POLY_QWEN4_GR_PACK");
+            return v && !std::strcmp(v, "1");
+        }();
+        // The down and injection projections have consumed q8_ on this
+        // stream. Only the native quantized up projection can ignore low_.
+        if (gr_pack && n < kStageRows && m.up.n_in == 256 && kernels::native_mmvq_supported(int(m.up.type))) {
+            qwen4_low_silu_q8(low_, q8_, n, st_);
+            lin(m.up, low_, gate_, n, q8_);
+            static const int logged = std::fprintf(stderr, "Qwen4 CUDA: GR packing active up=%u\n", m.up.type);
+            (void) logged;
+        } else {
+            q4_run(st_, n, {{low_}, Q4Op::LowSilu, n});
+            lin(m.up, low_, gate_, n);
+        }
         qwen4_mix_q8(norm_, gate_, out, xq_, n, st_);
         return true;
     }

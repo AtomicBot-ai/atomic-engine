@@ -168,6 +168,8 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
 namespace strata::poly {
 void q4_run(void* stream, unsigned groups, Q4Args a);
 #if !defined(STRATA_USE_HIP)
+// Pack 256 low-rank values per row after the four-stream SiLU.
+void qwen4_low_silu_q8(const float* low, void* packed, int rows, void* stream);
 void q4_combine(void* stream, const float* experts, const float* weights, const float* shared,
                 const float* gate, const float* inject, float* residual, int n);
 void q4_pages(void* stream, int* pages, int n);

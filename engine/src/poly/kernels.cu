@@ -4,6 +4,7 @@
 #include "bell.cuh"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
 #include "ranked_route.hpp"
+#include "qwen4_ops.hpp"
 #define STRATA_Q81_FASTMATH_DIV
 #include "strata/kernels/q8_1_finite.hpp"
 #undef STRATA_Q81_FASTMATH_DIV
@@ -5688,6 +5689,14 @@ __global__ void q4_mix_pack(const float* norm, const float* gate, float* out, vo
     pack_activation(packed, i, .25f * sum);
 }
 
+// PolyStrata q4_gr_silu_quant for the four-stream, rank-256 mixer.
+// Match Q4Op::LowSilu before quantization, including the division order.
+__global__ void q4_low_silu_pack(const float* low, void* packed) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const float x = .25f * low[i];
+    pack_activation(packed, i, x / (1.f + expf(-x)));
+}
+
 // Adapt PolyStrata q4_shexp_gate_mul to the CUDA gemv_f32 reduction.
 // One block per row computes the same dot product as the scalar gate and
 // applies its sigmoid directly to the shared expert's down projection.
@@ -5798,6 +5807,10 @@ void qwen4_stream_q8(float* residual, const float* scale, const float* add, cons
 
 void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream) {
     q4_mix_pack<<<16 * rows, 128, 0, cs(stream)>>>(norm, gate, out, packed);
+}
+
+void qwen4_low_silu_q8(const float* low, void* packed, int rows, void* stream) {
+    q4_low_silu_pack<<<rows, 256, 0, cs(stream)>>>(low, packed);
 }
 
 void qwen4_shared_gate(const float* weight, const float* input, float* output, int rows, void* stream) {

@@ -37279,6 +37279,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_GR_PACK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 846,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:510"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA Qwen4. Combine SiLU and Q8_1 packing for the low-rank mixer.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_LIN_MIXED",
    "backends": [
     "cuda"

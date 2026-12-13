@@ -59,6 +59,30 @@ int main(int argc, char** argv) {
     using namespace strata::kernels;
     cudaStream_t stream;
     check(cudaStreamCreate(&stream));
+    if (argc == 2 && !std::strcmp(argv[1], "--gr-pack")) {
+        float* low;
+        void *plain, *packed;
+        check(cudaMallocManaged(&low, 8 * 256 * sizeof(float)));
+        for (auto p : {&plain, &packed}) check(cudaMallocManaged(p, native_q8_1_bytes(8 * 256)));
+        std::mt19937 rng(44);
+        std::normal_distribution<float> sample(0.f, 8.f);
+        for (int n : {1, 2, 3, 8}) {
+            for (int i = 0; i < n * 256; ++i) low[i] = i < 32 ? 0.f : sample(rng);
+            low[32] = -512.f;
+            low[n * 256 - 1] = 512.f;
+            qwen4_low_silu_q8(low, packed, n, stream);
+            q4_run(stream, n, {{low}, Q4Op::LowSilu, n});
+            native_quantize_q8_1(low, plain, n * 256, 1, stream);
+            check(cudaStreamSynchronize(stream));
+            same(plain, packed, native_q8_1_bytes(n * 256), "GR SiLU packing mismatch");
+            std::printf("GR SiLU Q8_1 exact n=%d\n", n);
+        }
+        check(cudaFree(low));
+        check(cudaFree(plain));
+        check(cudaFree(packed));
+        check(cudaStreamDestroy(stream));
+        return 0;
+    }
     check_pair(stream);
     if (argc == 2 && !std::strcmp(argv[1], "--pair-only")) {
         check(cudaStreamDestroy(stream));
