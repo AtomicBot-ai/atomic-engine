@@ -984,6 +984,7 @@ protected:
     std::vector<int> metal_stage_order_;
     uint64_t metal_stage_rounds_ = 0, metal_stage_reuses_ = 0;
     void metal_stage_copy(const Layer&, const int32_t*, int, unsigned, bool);
+    bool metal_lin_mixed_ = false, metal_lin_reported_ = false;
     bool metal_bell_requested_ = false;
     MetalBellSlot* metal_bell_slot_ = nullptr;
     int32_t* metal_bell_ids_ = nullptr;

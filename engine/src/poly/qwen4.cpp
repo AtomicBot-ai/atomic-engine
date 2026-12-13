@@ -249,6 +249,8 @@ void Qwen4::load_geometry() {
 #if defined(STRATA_GPU_METAL)
     if (adaptive_prompt_ && opt_.metal_optimize) prompt_boundary_ = 2052;
     trace_draft_ = std::getenv("STRATA_POLY_QWEN4_TRACE") != nullptr;
+    const char* mixed = std::getenv("STRATA_METAL_LIN_MIXED");
+    metal_lin_mixed_ = opt_.metal_optimize && mixed && !std::strcmp(mixed, "1");
     const char* pieces = std::getenv("STRATA_POLY_QWEN4_METAL_PIECES");
     metal_piecewise_ = opt_.qwen4_metal_fast || (opt_.metal_balanced && pieces && std::strcmp(pieces, "1") == 0);
     opt_.graphs = opt_.graphs && opt_.metal_optimize;

@@ -23444,6 +23444,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_LIN_MIXED",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 252,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:505"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Combine two compatible Qwen4 projections that share a Q8_1 input on Metal for 3 to 8 rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_LOGPOS",
    "backends": [
     "metal"

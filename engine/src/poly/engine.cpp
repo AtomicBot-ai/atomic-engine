@@ -7151,6 +7151,21 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
     if (pair && kernels::native_mmvq_pair((int) w1.type, w1.p, w2.p, xq, y1, y2, w1.n_in, w1.n_out, n, st_, w2.n_out))
         return;
 #else
+    // Qwen4 has dedicated one- and two-row products that can read the original
+    // floats. Only combine calls that would both consume the supplied Q8_1 rows.
+    if (metal_lin_mixed_ && xq && n >= 3 && n <= 8 && n < kStageRows &&
+        w1.n_in == w2.n_in && w1.type == w2.type && w1.scale == 1.f && w2.scale == 1.f) {
+        kernels::NativeMmvqMany pair{{w1.p, w2.p}, {xq, xq}, {y1, y2}, {w1.n_out, w2.n_out}, 2};
+        if (kernels::native_mmvq_many_rows_fits(int(w1.type), pair, w1.n_in, n)) {
+            kernels::native_mmvq_many_rows(int(w1.type), pair, w1.n_in, n, st_);
+            if (!metal_lin_reported_) {
+                metal_lin_reported_ = true;
+                std::fprintf(stderr, "Qwen4 Metal paired projections: type=%d rows=%d outputs=%d+%d\n",
+                             int(w1.type), n, int(w1.n_out), int(w2.n_out));
+            }
+            return;
+        }
+    }
     if (n >= kStageRows && w1.n_in == w2.n_in) {
         const bool bf16_pair = (w1.type == kTypeBF16 && w2.type == kTypeBF16);
         if (const void* xh = prepare_half_x(x, w1.n_in, n, !bf16_pair)) {

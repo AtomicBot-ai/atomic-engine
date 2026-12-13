@@ -251,6 +251,31 @@ static int check_routed_k1(int type, int ni, int no, int count, g::Stream stream
            compare(got, prev, (label + " vs regular").c_str(), (routed || grouped) ? 0.f : 1e-4f);
 }
 
+// A single Q8_1 input, different output widths, both sides of the four-row tile limit.
+static int check_pair(int type, int rows, g::Stream stream) {
+    constexpr int ni=512, na=129, nb=67;
+    const auto t=ggml_type(type);
+    ggml_quantize_init(t);
+    const auto weights=values((na+nb)*ni,.25f);
+    std::vector<float> imp(ni,1.f);
+    std::vector<uint8_t> packed(k::native_mmvq_weight_bytes(type,ni,na+nb));
+    ggml_quantize_chunk(t,weights.data(),packed.data(),0,na+nb,ni,imp.data());
+    Buffer w(packed.size()), x(values(ni*rows,.4f)), q(k::native_q8_1_bytes(ni,rows));
+    w.put(packed.data(),packed.size());
+    k::native_quantize_q8_1(x.as(),q.ptr,ni,rows,stream);
+    Buffer refa(4*rows*na), refb(4*rows*nb), a(4*rows*na), b(4*rows*nb);
+    const auto* second=w.as<uint8_t>()+k::native_mmvq_weight_bytes(type,ni,na);
+    k::native_mmvq(type,w.ptr,q.ptr,refa.as(),ni,na,rows,stream);
+    k::native_mmvq(type,second,q.ptr,refb.as(),ni,nb,rows,stream);
+    k::NativeMmvqMany pair{{w.ptr,second},{q.ptr,q.ptr},{a.as(),b.as()},{na,nb},2};
+    if (!k::native_mmvq_many_rows_fits(type,pair,ni,rows)) return 1;
+    k::native_mmvq_many_rows(type,pair,ni,rows,stream);
+    ck(g::stream_synchronize(stream));
+    const auto label=std::string(ggml_type_name(t))+" pair "+std::to_string(rows);
+    return compare(a.read(rows*na),refa.read(rows*na),(label+" A").c_str(),0.f)+
+           compare(b.read(rows*nb),refb.read(rows*nb),(label+" B").c_str(),0.f);
+}
+
 static int check_groups(g::Stream stream) {
     // All unique, all absent, and duplicates crossing SIMD group boundaries.
     for (int n : {256, 255, 129}) {
@@ -276,6 +301,16 @@ static int check_groups(g::Stream stream) {
 }
 
 int main(int argc, char** argv){
+    if (argc==2 && std::string(argv[1])=="--lin-mixed") {
+        g::Stream stream;
+        ck(g::stream_create(&stream));
+        g::metal::set_optimize(true);
+        int bad=0;
+        for (int type : {8,13,14})
+            for (int rows : {3,4,8}) bad+=check_pair(type,rows,stream);
+        ck(g::stream_destroy(stream));
+        return bad!=0;
+    }
     if (argc==2 && std::string(argv[1])=="--dedup") {
         if (setenv("STRATA_METAL_DEDUP_256","1",1)) return 1;
         g::Stream stream;
