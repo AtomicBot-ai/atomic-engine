@@ -3166,14 +3166,15 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
             const bool mtp = o.basin_index == "qsa" && o.draft && o.qwen4_mtp && o.window >= 2 && o.window <= 3 &&
                               o.draft_model.empty() && !o.qwen4_probe && !o.qwen4_tree;
-            const bool df_pair = o.basin_index == "qsa" && !o.qwen4_dflash.empty() && o.window == 2 &&
+            const bool df_linear = o.basin_index == "qsa" && !o.qwen4_dflash.empty() &&
+                                 (o.window == 2 || o.window == 3) &&
                                  !o.qwen4_tree && !o.qwen4_probe && !o.qwen4_mtp && !o.draft && o.draft_model.empty();
             if (name != "qwen4exp" || (o.basin_index != "quest" && o.basin_index != "sphere" && o.basin_index != "qsa") ||
                 (o.graphs && o.basin_index != "qsa") || o.batch || ((o.draft || o.qwen4_mtp) && !mtp) ||
-                (!o.qwen4_dflash.empty() && !df_pair))
+                (!o.qwen4_dflash.empty() && !df_linear))
                 throw std::invalid_argument("--basinkv-hot-quant q8_0 requires qwen35moe or single-sequence "
                                             "Qwen4 --no-draft with quest/sphere (--no-graphs) or QSA, "
-                                            "or QSA with MTP window 2 or 3 or DFlash2 window 2");
+                                            "or QSA with MTP or DFlash2 and window 2 or 3");
 #else
             throw std::invalid_argument("--basinkv-hot-quant q8_0 requires qwen35moe");
 #endif

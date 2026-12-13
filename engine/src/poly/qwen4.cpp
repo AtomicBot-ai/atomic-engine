@@ -254,13 +254,20 @@ void Qwen4::load_geometry() {
     // KV block. DFlash2 union and tree paths still write FP16 directly.
     const bool q8_mtp = q8_qsa && opt_.draft && opt_.qwen4_mtp && opt_.window >= 2 && opt_.window <= 3 &&
                         opt_.draft_model.empty() && !opt_.qwen4_tree;
-    // A single linear DFlash2 proposal follows the same ordered writes.
-    // The FP16 union kernel requires at least three rows.
-    const bool q8_df = q8_qsa && !opt_.qwen4_dflash.empty() && opt_.window == 2 && !opt_.qwen4_tree &&
-                       !opt_.draft && opt_.draft_model.empty();
+    const bool q8_df = q8_qsa && !opt_.qwen4_dflash.empty() && (opt_.window == 2 || opt_.window == 3) &&
+                       !opt_.qwen4_tree && !opt_.draft && opt_.draft_model.empty();
     if (q8_qsa && (((opt_.draft || opt_.qwen4_mtp) && !q8_mtp) || opt_.batch ||
                    (!opt_.qwen4_dflash.empty() && !q8_df) || opt_.qwen4_probe))
-        throw std::invalid_argument("Q8_0 QSA requires one sequence with no draft, MTP window 2 or 3, or DFlash2 window 2");
+        throw std::invalid_argument("Q8_0 QSA requires one sequence with no draft or MTP/DFlash2 window 2 or 3");
+    if (q8_df && opt_.window == 3) {
+        // Stay within the four-key group. The optional union writer
+        // and open-group shortcuts assume an FP16 tail.
+        for (const char* key : {"STRATA_DF2_UNION", "STRATA_DF2_FAST"}) {
+            const char* v = std::getenv(key);
+            if (v && !std::strcmp(v, "1"))
+                throw std::invalid_argument(std::string("Q8_0 DFlash2 window 3 excludes ") + key);
+        }
+    }
     if (q8_qsa && opt_.graphs && (!device || std::strcmp(device, "1")))
         throw std::invalid_argument("Q8_0 QSA graphs require STRATA_BASINKV_DEVICE=1");
     const bool use_device = opt_.qwen4_mtp || (!opt_.qwen4_dflash.empty() && opt_.basin_index == "qsa") ||
@@ -2470,7 +2477,8 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
             }
 #ifdef STRATA_ARV_CUDA
             if (archive && basin_decode_) {
-                if (tree_owner_ && position && windowed_ && m == n && n >= 3 && head_dim_ == 256) {
+                if (tree_owner_ && position && windowed_ && m == n && n >= 3 && head_dim_ == 256 &&
+                    !basin_->config().hot_is_q8()) {
                     const int layer = basin_layers_[il], last = n - 1;
                     basin_->qsa_window(layer, position, cells_, steps_, tree_owner_, pools, n, k_, v_,
                                        basin_stage_k_, basin_stage_v_, st_);
@@ -2491,7 +2499,7 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                     // A DFlash verification of three or more rows stays in one KV block.
                     // Only its last row can seal a 16-row block and change the
                     // earlier keys from FP16 to INT8. Finish the prefix first.
-                    const bool batch_prefix = df_ && windowed_ && m == n && n >= 3;
+                    const bool batch_prefix = df_ && windowed_ && m == n && n >= 3 && !basin_->config().hot_is_q8();
                     if (batch_prefix && i < m - 2) continue;
                     const int count = batch_prefix && i == m - 2 ? m - 1 : 1;
                     const int first = i + 1 - count, row = at + first;

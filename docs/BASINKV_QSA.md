@@ -108,7 +108,9 @@ compression, window 4 and automatic window selection.
 For one greedy text request, device QSA also accepts a compatible native
 DFlash2 draft with Q8_0. Use `--qwen4-dflash2 FILE --window 2 --lookup 0`
 in place of the embedded MTP options. Use `--tokens` for this mode.
-Wider DFlash2 windows and trees still need FP16 resident rows.
+For up to two proposals use `--window 3` and leave `STRATA_DF2_UNION`
+and `STRATA_DF2_FAST` off. Each row finishes attention before the
+next row can seal a block. Wider windows and trees need FP16 resident rows.
 
 Check `hot=q8_0` and `hot_bytes` in the startup log.
 On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS and 512 resident rows,
