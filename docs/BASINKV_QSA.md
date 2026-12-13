@@ -103,7 +103,12 @@ with `--qwen4-mtp --window 2 --lookup 0`. For two proposals, try
 `--window 3`. The worker limits the chain at QSA group boundaries
 and finishes attention for each row before the next can seal a block.
 Selective prefill can read the archive directly. Keep FP16 for deferred
-compression, window 4, automatic window selection and DFlash2.
+compression, window 4 and automatic window selection.
+
+For one greedy text request, device QSA also accepts a compatible native
+DFlash2 draft with Q8_0. Use `--qwen4-dflash2 FILE --window 2 --lookup 0`
+in place of the embedded MTP options. Use `--tokens` for this mode.
+Wider DFlash2 windows and trees still need FP16 resident rows.
 
 Check `hot=q8_0` and `hot_bytes` in the startup log.
 On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS and 512 resident rows,

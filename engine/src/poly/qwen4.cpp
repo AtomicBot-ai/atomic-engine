@@ -254,9 +254,13 @@ void Qwen4::load_geometry() {
     // KV block. DFlash2 union and tree paths still write FP16 directly.
     const bool q8_mtp = q8_qsa && opt_.draft && opt_.qwen4_mtp && opt_.window >= 2 && opt_.window <= 3 &&
                         opt_.draft_model.empty() && !opt_.qwen4_tree;
+    // A single linear DFlash2 proposal follows the same ordered writes.
+    // The FP16 union kernel requires at least three rows.
+    const bool q8_df = q8_qsa && !opt_.qwen4_dflash.empty() && opt_.window == 2 && !opt_.qwen4_tree &&
+                       !opt_.draft && opt_.draft_model.empty();
     if (q8_qsa && (((opt_.draft || opt_.qwen4_mtp) && !q8_mtp) || opt_.batch ||
-                   !opt_.qwen4_dflash.empty() || opt_.qwen4_probe))
-        throw std::invalid_argument("Q8_0 QSA requires a single sequence with --no-draft or --qwen4-mtp --window 2 or 3");
+                   (!opt_.qwen4_dflash.empty() && !q8_df) || opt_.qwen4_probe))
+        throw std::invalid_argument("Q8_0 QSA requires one sequence with no draft, MTP window 2 or 3, or DFlash2 window 2");
     if (q8_qsa && opt_.graphs && (!device || std::strcmp(device, "1")))
         throw std::invalid_argument("Q8_0 QSA graphs require STRATA_BASINKV_DEVICE=1");
     const bool use_device = opt_.qwen4_mtp || (!opt_.qwen4_dflash.empty() && opt_.basin_index == "qsa") ||
@@ -264,6 +268,8 @@ void Qwen4::load_geometry() {
     if (opt_.batch && device && !std::strcmp(device, "1"))
         throw std::invalid_argument("Qwen4 --batch requires eager host QSA");
     basin_device_ = !opt_.batch && opt_.basinkv && (device ? !std::strcmp(device, "1") : use_device);
+    if (q8_df && !basin_device_)
+        throw std::invalid_argument("Q8_0 DFlash2 requires device QSA");
     if (basin_device_ && opt_.basin_index != "qsa")
         throw std::invalid_argument("STRATA_BASINKV_DEVICE requires QSA");
     if (opt_.basinkv && opt_.qwen4_mtp && !basin_device_)
