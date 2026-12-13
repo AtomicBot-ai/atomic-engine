@@ -1623,3 +1623,12 @@ skipping. The default, -1, uses `--skip-weight` only while the prompt
 bonus applies. The default for `--skip-weight` is zero. Keep these
 settings when restoring a session. With `STRATA_TRACE_EVENTS=1`,
 `Qwen prefill skip` reports the number skipped in the first MoE layer.
+
+### Releasing adjacent expert pages on Windows
+
+With CUDA Qwen4 bounded pool replay and ranked trimming enabled,
+`STRATA_POLY_QWEN4_TRIM_RUNS=1` groups adjacent experts when releasing
+mapped file pages after a request. Each group stops at a CPU expert
+kept in the mapping. Locked experts keep the regular path. The limit
+on host memory and the pressure checks stay in effect. With
+`--trace-events`, look for `trim runs` and `pages_ms` in standard error.

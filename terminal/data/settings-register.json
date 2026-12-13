@@ -38158,6 +38158,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_TRIM_RUNS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 7153,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1630"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Group adjacent mapped expert spans at request cleanup with bounded CUDA replay and ranked trimming on Windows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_RECORD_DROP",
    "backends": [
     "cuda-hip"

@@ -7143,32 +7143,60 @@ void Engine::trim() {
     };
     std::vector<Held> held;
     const bool answered = std::any_of(use_.begin(), use_.end(), [](int64_t u) { return u > 0; });
-    for (int il = 0; il < (int) layers_.size() && (answered || opt_.ram_experts_mib >= 0); ++il)
-        if (layers_[(size_t) il].moe)
-            for (int e = 0; e < n_expert_; ++e)
-                if (layers_[(size_t) il].slot[(size_t) e]) {
-                    const size_t i = (size_t) il * n_expert_ + e;
-                    held.push_back({recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i],
-                                    il, e});
-                }
-    const size_t n = (pool_ || opt_.ram_experts_mib >= 0) ? held.size() : held.size() / 2;
-    std::partial_sort(held.begin(), held.begin() + (ptrdiff_t) n, held.end(), [](const Held& a, const Held& b) {
-        return a.recent != b.recent ? a.recent > b.recent : a.used > b.used;
-    });
-    for (size_t i = 0; i < n; ++i) expert_bytes(layers_[(size_t) held[i].il], held[i].e, held[i].e + 1, drop_pages);
-    if (pool_ && !kept_.empty()) {   // and the CPU's outside kept_, which come from pool_; kept_'s stay for the next answer
-        const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+    // With a bounded pool every resident expert is selected, so ordering
+    // them by usage cannot affect the set. Use the same neighbouring spans
+    // as the mapped expert pass in PolyStrata d701977d9. Never merge across
+    // a CPU expert retained in the mapping or a page lock.
+    bool grouped = false;
+#if defined(STRATA_ARV_CUDA) && defined(_WIN32)
+    if (trim_ranked_ && pool_bells_ && pool_ && !opt_.lock_experts && locked_.empty()) {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_TRIM_RUNS");
+        grouped = v && !std::strcmp(v, "1");
+    }
+#endif
+    if (grouped) {
+        size_t spans = 0, bytes = 0;
         for (size_t il = 0; il < layers_.size(); ++il) {
             const Layer& L = layers_[il];
-            const uint8_t* k = kept_.data() + il * (size_t) n_expert_;
-            if (L.moe)
-                expert_runs(
-                    L, n_expert_,
-                    [&](int e) {
-                        const size_t x = il * (size_t) n_expert_ + (size_t) e;
-                        return !L.slot[(size_t) e] && !k[e] && (!locks_ready || locked_.empty() || !locked_[x]);
-                    },
-                    drop_pages);
+            if (!L.moe) continue;
+            expert_runs(L, n_expert_, [&](int e) {
+                return L.slot[(size_t) e] || (!kept_.empty() && !kept_[il * (size_t) n_expert_ + e]);
+            }, [&](const uint8_t* p, size_t n) {
+                ++spans;
+                bytes += n;
+                drop_pages(p, n);
+            });
+        }
+        if (opt_.trace_events)
+            std::fprintf(stderr, "strata-poly: trim runs=%zu bytes=%zu\n", spans, bytes);
+    } else {
+        for (int il = 0; il < (int) layers_.size() && (answered || opt_.ram_experts_mib >= 0); ++il)
+            if (layers_[(size_t) il].moe)
+                for (int e = 0; e < n_expert_; ++e)
+                    if (layers_[(size_t) il].slot[(size_t) e]) {
+                        const size_t i = (size_t) il * n_expert_ + e;
+                        held.push_back({recent_.empty() ? 0.f : recent_[i], (prior_.empty() ? 0 : prior_[i]) + use_[i],
+                                        il, e});
+                    }
+        const size_t n = (pool_ || opt_.ram_experts_mib >= 0) ? held.size() : held.size() / 2;
+        std::partial_sort(held.begin(), held.begin() + (ptrdiff_t) n, held.end(), [](const Held& a, const Held& b) {
+            return a.recent != b.recent ? a.recent > b.recent : a.used > b.used;
+        });
+        for (size_t i = 0; i < n; ++i) expert_bytes(layers_[(size_t) held[i].il], held[i].e, held[i].e + 1, drop_pages);
+        if (pool_ && !kept_.empty()) {   // and the CPU's outside kept_, which come from pool_; kept_'s stay for the next answer
+            const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+            for (size_t il = 0; il < layers_.size(); ++il) {
+                const Layer& L = layers_[il];
+                const uint8_t* k = kept_.data() + il * (size_t) n_expert_;
+                if (L.moe)
+                    expert_runs(
+                        L, n_expert_,
+                        [&](int e) {
+                            const size_t x = il * (size_t) n_expert_ + (size_t) e;
+                            return !L.slot[(size_t) e] && !k[e] && (!locks_ready || locked_.empty() || !locked_[x]);
+                        },
+                        drop_pages);
+            }
         }
     }
     const double pages_ms = opt_.trace_events ? ms_since(start) : 0.;
