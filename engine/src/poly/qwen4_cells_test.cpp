@@ -163,6 +163,71 @@ void q4_g8_reference(const float*, const void*, const void*, const int*, const i
 void deferred_attention(void*, const float*, const void*, const void*, const int*, const int*, float*, float*, int, size_t);
 }
 
+// Quantized hot storage has a separate array of scales for each pool.
+// Check every output, including the first partially filled tile at pos 0.
+static void check_hot_q8(int pos, int n) {
+    using strata::poly::q4_qsa_hot_q8_tc;
+    float *q, *out;
+    int8_t *k, *v;
+    uint16_t *ks, *vs;
+    const int cap = pos + n + 16;
+    check(cudaMallocManaged(&q, n * 4096 * sizeof(float)));
+    check(cudaMallocManaged(&out, n * 4096 * sizeof(float)));
+    check(cudaMallocManaged(&k, cap * 512));
+    check(cudaMallocManaged(&v, cap * 512));
+    check(cudaMallocManaged(&ks, cap * 16 * sizeof(uint16_t)));
+    check(cudaMallocManaged(&vs, cap * 16 * sizeof(uint16_t)));
+    std::mt19937 rng(897);
+    auto scale = [&]() { return uint16_t((rng() % 5 + 6) << 10); };
+    for (int i = 0; i < cap * 16; ++i) {
+        ks[i] = i / 16 < pos + n ? scale() : 0x7e00;
+        vs[i] = i / 16 < pos + n ? scale() : 0x7e00;
+    }
+    for (int i = 0; i < cap * 512; ++i) {
+        k[i] = int(rng() % 255) - 127;
+        v[i] = int(rng() % 255) - 127;
+    }
+    for (int i = 0; i < n * 4096; ++i) q[i] = (int(rng() % 129) - 64) / 64.f;
+    check(cudaMemset(out, 0xff, n * 4096 * sizeof(float)));
+    if (q4_qsa_hot_q8_tc(q, k, ks, v, vs, -1, n, out, nullptr) ||
+        q4_qsa_hot_q8_tc(q, k, ks, v, vs, pos, 0, out, nullptr) ||
+        q4_qsa_hot_q8_tc(q, k, nullptr, v, vs, pos, n, out, nullptr) ||
+        q4_qsa_hot_q8_tc(q, k, ks, v, vs + 1, pos, n, out, nullptr) ||
+        !q4_qsa_hot_q8_tc(q, k, ks, v, vs, pos, n, out, nullptr))
+        throw std::runtime_error("QSA v3 hot Q8 dispatch");
+    check(cudaDeviceSynchronize());
+    double worst = 0.;
+    for (int i = 0; i < n; ++i) for (int h = 0; h < 16; ++h) {
+        const int base = (i * 16 + h) * 256;
+        double sum = 0., acc[256] = {};
+        for (int j = 0; j <= pos + i; ++j) {
+            const int off = (2 * j + h / 8) * 256;
+            double dot = 0.;
+            for (int g = 0; g < 8; ++g) {
+                const double sk = std::ldexp(1., (ks[off / 32 + g] >> 10) - 15);
+                for (int d = g * 32; d < (g + 1) * 32; ++d)
+                    dot += q[base + d] * k[off + d] * sk;
+            }
+            const double w = std::exp(dot / 16.);
+            sum += w;
+            for (int g = 0; g < 8; ++g) {
+                const double sv = std::ldexp(1., (vs[off / 32 + g] >> 10) - 15);
+                for (int d = g * 32; d < (g + 1) * 32; ++d)
+                    acc[d] += v[off + d] * sv * w;
+            }
+        }
+        for (int d = 0; d < 256; ++d) {
+            const double err = std::abs(out[base + d] - acc[d] / sum);
+            if (!(err < 5e-3)) throw std::runtime_error("Q8 attention differs from FP64");
+            worst = std::max(worst, err);
+        }
+    }
+    std::printf("QSA hot Q8 pos=%d n=%d max error %.9g\n", pos, n, worst);
+    check(cudaFree(q)); check(cudaFree(out));
+    check(cudaFree(k)); check(cudaFree(v));
+    check(cudaFree(ks)); check(cudaFree(vs));
+}
+
 // Compare every head against scalar FP64 attention or the general batch kernel. Odd KV rows are NaNs,
 // unused IDs point to them, and each query has a different causal list.
 static void check_prefill_g8(bool bits = false, bool verify_tc = false, int prompt_pos = -1,
@@ -687,6 +752,16 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--horizon-g8-bits") {
         try {
             check_prefill_g8(true, false, -1, true);
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 1;
+        }
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-hot-q8-tc") {
+        try {
+            check_hot_q8(0, 65);
+            check_hot_q8(1727, 64);
             return 0;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "%s\n", e.what());

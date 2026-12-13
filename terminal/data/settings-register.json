@@ -44820,7 +44820,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2645,
+     "line": 2654,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45112,14 +45112,14 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_QSA_V3_PROMPT",
+   "name": "STRATA_QSA_V3_HOT_Q8",
    "backends": [
     "cuda"
    ],
    "reads": [
     {
-     "file": "engine/src/poly/qwen4_qsa_verify.cu",
-     "line": 740,
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2297,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45133,7 +45133,37 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:546"
+    "docs/QWEN4_POLY.md:556"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "CUDA SM80+ direct dense Q8_0 attention for a fully resident Qwen4 QSA prefix. Rounding can affect replies.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_V3_PROMPT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_verify.cu",
+     "line": 882,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:557"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -45149,7 +45179,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2649,
+     "line": 2658,
      "backend": "cuda",
      "fn": "getenv"
     }

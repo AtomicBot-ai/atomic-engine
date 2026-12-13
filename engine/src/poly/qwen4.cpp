@@ -2293,7 +2293,15 @@ void Qwen4::basin_attention(int il, int pos, int n) {
             kq = {basin_->hot_k_q8(layer), basin_->hot_k_scale(layer), stride};
             vq = {basin_->hot_v_q8(layer), basin_->hot_v_scale(layer), stride};
         }
-        if (kq.codes && qsa && n >= kStageRows && fattn_ && qsa_prompt_flash() &&
+        static const bool hot_tc = [] {
+            const char* v = std::getenv("STRATA_QSA_V3_HOT_Q8");
+            return v && !std::strcmp(v, "1");
+        }();
+        if (hot_tc && kq.codes && qsa && n >= kStageRows && n_head_ == 16 && n_kv_ == 2 && head_dim_ == 256 &&
+            q4_qsa_hot_q8_tc(q_, kq.codes, kq.scales, vq.codes, vq.scales, pos, n, att_, st_)) {
+            if (opt_.trace_events && layer == 0)
+                std::fprintf(stderr, "QSA v3 hot Q8 active pos=%d rows=%d\n", pos, n);
+        } else if (kq.codes && qsa && n >= kStageRows && fattn_ && qsa_prompt_flash() &&
             fattn_q8(q_, kq, vq, pos, n, att_, head_dim_, n_head_, n_kv_,
                      1.f / std::sqrt(float(head_dim_)), score_, scores, st_)) {
             static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA hot Q8 flash prompt active\n");

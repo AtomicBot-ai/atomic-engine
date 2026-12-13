@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (424)
+## Switches you can turn on (426)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -366,11 +366,13 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_G8_ORDER` | on / off | NVIDIA | [BASINKV_QSA.md](BASINKV_QSA.md) |
 | `STRATA_QSA_SPLIT_ATTN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_QSA_TILED` | on / off | NVIDIA | [BASINKV_QSA.md](BASINKV_QSA.md) |
+| `STRATA_QSA_V3_HOT_Q8` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_QSA_V3_PROMPT` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_QSA_V3_SELECTIVE` | on / off | NVIDIA | [BASINKV_QSA.md](BASINKV_QSA.md) |
 | `STRATA_QWEN4_DRAFT_HEAD2` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_QWEN4_DRAFT_HEAD_Q4` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_QWEN4_DRAFT_VOCAB_FILE` | text | NVIDIA, Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
-| `STRATA_QWEN4_KERNEL_TABLES` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_QWEN4_KERNEL_TABLES` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_QWEN4_PLE_AHEAD` | on / off | NVIDIA, Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |

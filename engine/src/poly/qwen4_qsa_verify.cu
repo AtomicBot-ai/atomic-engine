@@ -496,23 +496,55 @@ bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* valu
 
 namespace {
 
-// PolyStrata 71ceb110f973 through 0903bdb96a62. HD256 and G8 staged FP16.
+// PolyStrata 71ceb110f973 through 0903bdb96a62. HD256, G8 staged FP16 or resident Q8_0.
 // Dense queries see a causal prefix. Horizon queries see only their own
 // selected IDs, even when other rows have staged a larger union.
 constexpr int TILE = 16, THREADS = 128, NWARP = THREADS / 32;
-constexpr int QROW = HD * 2, F16_ROW = QROW, VOFF = TILE * F16_ROW;
+constexpr int QROW = HD * 2, F16_ROW = QROW, KROW = HD, NSC_Q8 = HD / 32;
+constexpr int Q8_TILE_BYTES = TILE * (KROW + NSC_Q8 * 2);
 constexpr int G = 8, OSTRIDE = HD + 16;
 
+template <bool Q8>
 struct PromptSmem {
+    static constexpr int stage_bytes = Q8 ? Q8_TILE_BYTES : TILE * F16_ROW;
     alignas(16) unsigned char q[16 * QROW];
-    alignas(16) unsigned char stage[NWARP][2][VOFF];
+    alignas(16) unsigned char stage[NWARP][2][stage_bytes];
     float qmax[NWARP];
     float mw[NWARP][8];
     float lw[NWARP][8];
 };
-static_assert(G * OSTRIDE * sizeof(float) <= 2 * VOFF, "merge uses K/V storage");
+static_assert(G * OSTRIDE * sizeof(float) <= 2 * Q8_TILE_BYTES, "merge uses K/V storage");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void ldsm_x2(uint32_t* r, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
+}
+__device__ __forceinline__ int q_position(int d) {
+    const int local = d & 15;
+    return (d & ~15) + (((local & 2) != 0 ? 8 : 0) + 2 * (local >> 2) + (local & 1));
+}
+
+__device__ __forceinline__ void widen_codes(uint32_t codes, uint32_t& lo, uint32_t& hi) {
+    const uint32_t biased = codes ^ 0x80808080u;
+    const uint32_t e = __byte_perm(biased, 0x64646464u, 0x5140);
+    const uint32_t o = __byte_perm(biased, 0x64646464u, 0x7362);
+    const __half2 off = __float2half2_rn(1152.0f);
+    const __half2 l = __hsub2(*reinterpret_cast<const __half2*>(&e), off);
+    const __half2 h = __hsub2(*reinterpret_cast<const __half2*>(&o), off);
+    lo = *reinterpret_cast<const uint32_t*>(&l);
+    hi = *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ void decode_v_pair(uint32_t codes, __half2 scales, uint32_t& even, uint32_t& odd) {
+    const uint32_t biased = codes ^ 0x80808080u;
+    const uint32_t e = __byte_perm(biased, 0x64646464u, 0x4240);
+    const uint32_t o = __byte_perm(biased, 0x64646464u, 0x4341);
+    const __half2 off = __float2half2_rn(1152.0f);
+    const __half2 ve = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&e), off), scales);
+    const __half2 vo = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&o), off), scales);
+    even = *reinterpret_cast<const uint32_t*>(&ve);
+    odd = *reinterpret_cast<const uint32_t*>(&vo);
+}
 __device__ __forceinline__ int swz16(int row, int row_bytes, int chunk) {
     return row * row_bytes + ((chunk ^ (row & 7)) << 4);
 }
@@ -528,13 +560,15 @@ __device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, boo
 }
 #endif
 
-template <bool Selected>
+template <bool Selected, bool Q8 = false>
 __global__ void __launch_bounds__(THREADS, 1)
-prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* values, int pos, float* out,
-                   const int* ids, const int* steps) {
+prompt_kernel(const float* queries, const void* keys, const void* values, int pos, float* out,
+              const int* ids, const int* steps, const uint16_t* k_scales, const uint16_t* v_scales) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    PromptSmem& S = *reinterpret_cast<PromptSmem*>(smem_raw);
+    static_assert(!Selected || !Q8, "selected rows use the staged FP16 pool");
+    constexpr int VOFF = PromptSmem<Q8>::stage_bytes;
+    auto& S = *reinterpret_cast<PromptSmem<Q8>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
     constexpr int n_kv = 2;
     const size_t offset = ((size_t) qi * n_kv + kvh) * G * HD;
@@ -565,7 +599,8 @@ prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* v
         for (int k = 0; k < HD / 32; ++k) {
             const int d = lane + 32 * k;
             const float v = r < G ? q[(size_t) r * HD + d] * qup : 0.0f;
-            *reinterpret_cast<__half*>(S.q + swz16(r, QROW, d >> 3) + 2 * (d & 7)) = __float2half_rn(v);
+            const int e = Q8 ? q_position(d) : d;
+            *reinterpret_cast<__half*>(S.q + swz16(r, QROW, e >> 3) + 2 * (e & 7)) = __float2half_rn(v);
         }
     }
     __syncthreads();
@@ -573,19 +608,38 @@ prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* v
     const int n_tiles = (n > 0) ? ((n + TILE - 1) / TILE) : 0;
     unsigned char* stg = &S.stage[warp][0][0];
 
-    auto issue_f16 = [&](int tile, const uint16_t* pool, unsigned char* dst) {
-        const int c = tile * TILE + (lane & (TILE - 1));
-        int cell = -1;
-        if constexpr (Selected) {
-            if (c < n) cell = __ldg(ids + size_t(qi) * 2052 + c);
-        }
+    auto issue = [&](int tile, const void* data, const uint16_t* scales, unsigned char* dst) {
+        if constexpr (Q8) {
+            // One contiguous Qwen4 KV row is two heads of 256 codes and
+            // 16 FP16 scales. Never fetch the unused suffix of a tail tile.
+            const auto* codes = static_cast<const int8_t*>(data);
 #pragma unroll
-        for (int row = 0; row < TILE; ++row) {
-            const int r = tile * TILE + row;
-            const int idx = Selected ? __shfl_sync(0xffffffffu, cell, row) : r;
-            const bool valid = Selected ? idx >= 0 : r < n;
-            const size_t off = valid ? (((size_t) idx * n_kv + kvh) * HD + lane * 8) : 0;
-            cp_async_zfill(dst + swz16(row, F16_ROW, lane), pool + off, valid);
+            for (int j = 0; j < TILE / 2; ++j) {
+                const int row = 2 * j + (lane >> 4), c = lane & 15;
+                const int r = tile * TILE + row;
+                const size_t off = r < n ? (size_t(r) * n_kv + kvh) * HD + c * 16 : 0;
+                cp_async_zfill(dst + swz16(row, KROW, c), codes + off, r < n);
+            }
+            if (lane < TILE) {
+                const int r = tile * TILE + lane;
+                const size_t off = r < n ? (size_t(r) * n_kv + kvh) * NSC_Q8 : 0;
+                cp_async_zfill(dst + TILE * KROW + lane * 16, scales + off, r < n);
+            }
+        } else {
+            const auto* pool = static_cast<const uint16_t*>(data);
+            const int c = tile * TILE + (lane & (TILE - 1));
+            int cell = -1;
+            if constexpr (Selected) {
+                if (c < n) cell = __ldg(ids + size_t(qi) * 2052 + c);
+            }
+#pragma unroll
+            for (int row = 0; row < TILE; ++row) {
+                const int r = tile * TILE + row;
+                const int idx = Selected ? __shfl_sync(0xffffffffu, cell, row) : r;
+                const bool valid = Selected ? idx >= 0 : r < n;
+                const size_t off = valid ? (((size_t) idx * n_kv + kvh) * HD + lane * 8) : 0;
+                cp_async_zfill(dst + swz16(row, F16_ROW, lane), pool + off, valid);
+            }
         }
     };
 
@@ -597,9 +651,9 @@ prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* v
     float m0 = neg_inf(), l0 = 0.0f;
 
     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
-    if (my_tiles > 0) issue_f16(warp, keys, stg);
+    if (my_tiles > 0) issue(warp, keys, k_scales, stg);
     cp_async_commit();
-    if (my_tiles > 0) issue_f16(warp, values, stg + VOFF);
+    if (my_tiles > 0) issue(warp, values, v_scales, stg + VOFF);
     cp_async_commit();
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
@@ -614,19 +668,51 @@ prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* v
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) score[nt][0] = score[nt][1] = score[nt][2] = score[nt][3] = 0.0f;
 
-        const int k_row = (lane & 7) + ((lane >> 4) << 3), k_half = (lane >> 3) & 1;
+        if constexpr (Q8) {
+            const auto* ksc = reinterpret_cast<const __half*>(k_s + TILE * KROW);
+            // PolyStrata Kvq8: 8 scale groups of 32 dims (2 MMA k-steps per scale group).
 #pragma unroll
-        for (int kb = 0; kb < HD / 16; ++kb) {
-            uint32_t qa[4], kb_reg[4];
-            ldsm_x4(qa, smem_addr(S.q + swz16(a_row, QROW, 2 * kb + (a_mat >> 1))));
-            ldsm_x4(kb_reg, smem_addr(k_s + swz16(k_row, F16_ROW, 2 * kb + k_half)));
-            mma16816(score[0], qa, kb_reg);
-            mma16816(score[1], qa, kb_reg + 2);
+            for (int g = 0; g < NSC_Q8; ++g) {
+                float acc[2][4];
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+#pragma unroll
+                for (int kk = 0; kk < 2; ++kk) {
+                    const int kb = g * 2 + kk;
+                    uint32_t qa[4], rb[2], b[2];
+                    ldsm_x4(qa, smem_addr(S.q + swz16(a_row, QROW, 2 * kb + (a_mat >> 1))));
+                    ldsm_x2(rb, smem_addr(k_s + swz16(lane & 15, KROW, kb)));
+                    widen_codes(rb[0], b[0], b[1]);
+                    mma16816(acc[0], qa, b);
+                    widen_codes(rb[1], b[0], b[1]);
+                    mma16816(acc[1], qa, b);
+                }
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int key = nt * 8 + 2 * lid;
+                    const float ks0 = __half2float(ksc[key * NSC_Q8 + g]);
+                    const float ks1 = __half2float(ksc[(key + 1) * NSC_Q8 + g]);
+                    score[nt][0] = fmaf(ks0, acc[nt][0], score[nt][0]);
+                    score[nt][1] = fmaf(ks1, acc[nt][1], score[nt][1]);
+                    score[nt][2] = fmaf(ks0, acc[nt][2], score[nt][2]);
+                    score[nt][3] = fmaf(ks1, acc[nt][3], score[nt][3]);
+                }
+            }
+        } else {
+            const int k_row = (lane & 7) + ((lane >> 4) << 3), k_half = (lane >> 3) & 1;
+#pragma unroll
+            for (int kb = 0; kb < HD / 16; ++kb) {
+                uint32_t qa[4], kb_reg[4];
+                ldsm_x4(qa, smem_addr(S.q + swz16(a_row, QROW, 2 * kb + (a_mat >> 1))));
+                ldsm_x4(kb_reg, smem_addr(k_s + swz16(k_row, F16_ROW, 2 * kb + k_half)));
+                mma16816(score[0], qa, kb_reg);
+                mma16816(score[1], qa, kb_reg + 2);
+            }
         }
 
         // K consumed: kick off next tile's K while softmax and P*V run.
         __syncwarp();
-        if (j + 1 < my_tiles) issue_f16(tile + NWARP, keys, stg);
+        if (j + 1 < my_tiles) issue(tile + NWARP, keys, k_scales, stg);
         cp_async_commit();
 
         // NaN-safe online softmax (log2 domain).
@@ -666,24 +752,66 @@ prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* v
                 }
         }
 
-        uint32_t pa[4];
-        pa[0] = pack_h2(pr[0][0], pr[0][1]);
-        pa[1] = 0;
-        pa[2] = pack_h2(pr[1][0], pr[1][1]);
-        pa[3] = 0;
-        cp_async_wait<1>();
-        __syncwarp();
-        const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_half = lane >> 4;
+        if constexpr (Q8) {
+            const auto* vsc = reinterpret_cast<const __half*>(v_s + TILE * KROW);
+            cp_async_wait<1>();
+            __syncwarp();
+            // Scan all 16 * 8 = 128 FP16 scales (4 halves = 2 half2 per lane) to keep code*scale in FP16 range.
+            const __half2* vp = reinterpret_cast<const __half2*>(vsc) + 2 * lane;
+            const __half2 p0 = vp[0], p1 = vp[1];
+            float vmax = fmaxf(fmaxf(fabsf(__low2float(p0)), fabsf(__high2float(p0))),
+                               fmaxf(fabsf(__low2float(p1)), fabsf(__high2float(p1))));
+            vmax = warp_max(vmax);
+            int shift = 0;
+            while (shift < 14 && ldexpf(vmax, -shift) > 256.0f) ++shift;
+            const float up = ldexpf(1.0f, shift);
+            uint32_t pa[4];
+            pa[0] = pack_h2(pr[0][0] * up, pr[0][1] * up);
+            pa[1] = 0;
+            pa[2] = pack_h2(pr[1][0] * up, pr[1][1] * up);
+            pa[3] = 0;
+            const __half2 down = __float2half2_rn(ldexpf(1.0f, -shift));
+
+            const int key = 2 * lid;
+            const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_mat2 = lane >> 4;
 #pragma unroll
-        for (int c = 0; c < HD / 8; c += 2) {
-            uint32_t r[4];
-            ldsm_x4_t(r, smem_addr(v_s + swz16(v_row, F16_ROW, c + v_half)));
-            mma16816(o[c / 2][0], pa, r);
-            mma16816(o[c / 2][1], pa, r + 2);
+            for (int db = 0; db < 16; db += 2) {
+                uint32_t r[4];
+                ldsm_x4_t(r, smem_addr(v_s + swz16(v_row, KROW, db + v_mat2)));
+                const int g = db >> 1;   // 32-dim scale group covering chunks db and db+1
+                const __half2 s01 = __hmul2(__halves2half2(vsc[key * NSC_Q8 + g], vsc[(key + 1) * NSC_Q8 + g]), down);
+                const __half2 s89 =
+                    __hmul2(__halves2half2(vsc[(key + 8) * NSC_Q8 + g], vsc[(key + 9) * NSC_Q8 + g]), down);
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t e0, o0, e1, o1;
+                    decode_v_pair(r[2 * h], s01, e0, o0);
+                    decode_v_pair(r[2 * h + 1], s89, e1, o1);
+                    const uint32_t be[2] = {e0, e1}, bo[2] = {o0, o1};
+                    mma16816(o[db + h][0], pa, be);
+                    mma16816(o[db + h][1], pa, bo);
+                }
+            }
+        } else {
+            uint32_t pa[4];
+            pa[0] = pack_h2(pr[0][0], pr[0][1]);
+            pa[1] = 0;
+            pa[2] = pack_h2(pr[1][0], pr[1][1]);
+            pa[3] = 0;
+            cp_async_wait<1>();
+            __syncwarp();
+            const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_half = lane >> 4;
+#pragma unroll
+            for (int c = 0; c < HD / 8; c += 2) {
+                uint32_t r[4];
+                ldsm_x4_t(r, smem_addr(v_s + swz16(v_row, F16_ROW, c + v_half)));
+                mma16816(o[c / 2][0], pa, r);
+                mma16816(o[c / 2][1], pa, r + 2);
+            }
         }
 
         __syncwarp();
-        if (j + 1 < my_tiles) issue_f16(tile + NWARP, values, stg + VOFF);
+        if (j + 1 < my_tiles) issue(tile + NWARP, values, v_scales, stg + VOFF);
         cp_async_commit();
     }
     cp_async_wait<0>();
@@ -712,9 +840,14 @@ prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* v
 #pragma unroll
     for (int b = 0; b < 16; ++b) {
         float* r0 = mrg + ((size_t) warp * G + gid) * OSTRIDE;
-        const int dl = 16 * b + 2 * lid;
-        *reinterpret_cast<float2*>(r0 + dl) = make_float2(o[b][0][0] * f0, o[b][0][1] * f0);
-        *reinterpret_cast<float2*>(r0 + dl + 8) = make_float2(o[b][1][0] * f0, o[b][1][1] * f0);
+        if constexpr (Q8) {
+            *reinterpret_cast<float4*>(r0 + 16 * b + 4 * lid) =
+                make_float4(o[b][0][0] * f0, o[b][1][0] * f0, o[b][0][1] * f0, o[b][1][1] * f0);
+        } else {
+            const int dl = 16 * b + 2 * lid;
+            *reinterpret_cast<float2*>(r0 + dl) = make_float2(o[b][0][0] * f0, o[b][0][1] * f0);
+            *reinterpret_cast<float2*>(r0 + dl + 8) = make_float2(o[b][1][0] * f0, o[b][1][1] * f0);
+        }
     }
     __syncthreads();
     for (int i = t; i < G * (HD / 4); i += THREADS) {
@@ -754,9 +887,9 @@ bool q4_qsa_prompt_tc(const float* q, const uint16_t* keys, const uint16_t* valu
         !q || !keys || !values || !out || !a16(q) || !a16(keys) || !a16(values) || !a16(out) ||
         !device_is_sm80(dev)) return false;
     static std::atomic<bool> done[64];
-    if (!opt_in_smem_once(dev, done, prompt_fp16_kernel<false>, sizeof(PromptSmem))) return false;
-    prompt_fp16_kernel<false><<<dim3(rows, 2), THREADS, sizeof(PromptSmem), cs(stream)>>>(
-        q, keys, values, (int) pos, out, nullptr, nullptr);
+    if (!opt_in_smem_once(dev, done, prompt_kernel<false>, sizeof(PromptSmem<false>))) return false;
+    prompt_kernel<false><<<dim3(rows, 2), THREADS, sizeof(PromptSmem<false>), cs(stream)>>>(
+        q, keys, values, (int) pos, out, nullptr, nullptr, nullptr, nullptr);
     checked_launch("QSA v3 prompt");
     static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 staged FP16 prompt active rows=%d\n", rows);
     (void) logged;
@@ -769,10 +902,25 @@ bool q4_qsa_selected_tc(const float* q, const uint16_t* keys, const uint16_t* va
     if (rows <= 0 || rows > INT32_MAX / 4 || !ids || !steps || !q || !keys || !values || !out ||
         !a16(q) || !a16(keys) || !a16(values) || !a16(out) || !device_is_sm80(dev)) return false;
     static std::atomic<bool> done[64];
-    if (!opt_in_smem_once(dev, done, prompt_fp16_kernel<true>, sizeof(PromptSmem))) return false;
-    prompt_fp16_kernel<true><<<dim3(rows, 2), THREADS, sizeof(PromptSmem), cs(stream)>>>(
-        q, keys, values, 0, out, ids, steps);
+    if (!opt_in_smem_once(dev, done, prompt_kernel<true>, sizeof(PromptSmem<false>))) return false;
+    prompt_kernel<true><<<dim3(rows, 2), THREADS, sizeof(PromptSmem<false>), cs(stream)>>>(
+        q, keys, values, 0, out, ids, steps, nullptr, nullptr);
     checked_launch("QSA v3 selective prompt");
+    return true;
+}
+
+bool q4_qsa_hot_q8_tc(const float* q, const int8_t* keys, const uint16_t* ks, const int8_t* values,
+                      const uint16_t* vs, int64_t pos, int rows, float* out, void* stream) {
+    int dev = 0;
+    if (rows <= 0 || pos < 0 || pos > INT32_MAX - rows - TILE ||
+        !q || !keys || !values || !ks || !vs || !out || !a16(q) || !a16(keys) || !a16(values) ||
+        !a16(ks) || !a16(vs) || !a16(out) || !device_is_sm80(dev)) return false;
+    static std::atomic<bool> done[64];
+    constexpr size_t bytes = sizeof(PromptSmem<true>);
+    if (!opt_in_smem_once(dev, done, prompt_kernel<false, true>, bytes)) return false;
+    prompt_kernel<false, true><<<dim3(rows, 2), THREADS, bytes, cs(stream)>>>(
+        q, keys, values, int(pos), out, nullptr, nullptr, ks, vs);
+    checked_launch("QSA v3 hot Q8 prompt");
     return true;
 }
 

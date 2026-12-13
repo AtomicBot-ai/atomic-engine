@@ -10,6 +10,11 @@ namespace strata::poly {
 bool q4_qsa_prompt_tc(const float* q, const uint16_t* keys, const uint16_t* values,
                       int64_t pos, int rows, float* out, void* stream);
 
+// Same causal prefix in the contiguous Q8_0 hot cache, two KV heads,
+// 512 signed codes and 16 FP16 scales per row. No archive or ring.
+bool q4_qsa_hot_q8_tc(const float* q, const int8_t* keys, const uint16_t* ks, const int8_t* values,
+                      const uint16_t* vs, int64_t pos, int rows, float* out, void* stream);
+
 // Horizon provides 2052 slots per query. steps[4*i+3] counts valid
 // absolute row IDs in the staged FP16 pools. Unselected rows can be stale.
 bool q4_qsa_selected_tc(const float* q, const uint16_t* keys, const uint16_t* values,
