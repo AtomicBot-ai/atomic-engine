@@ -1467,3 +1467,13 @@ On CUDA, `STRATA_POLY_CUBLAS_WORKSPACE=1` gives the engine's cuBLAS
 handle a 4 MiB buffer before sizing the expert cache. Prompt products
 that select the stream again also restore the buffer. This option leaves
 the GPU stack limit alone. Look for `cuBLAS workspace bound` at startup.
+
+### Limiting saved CUDA passes
+
+Set `STRATA_POLY_PASS_GRAPHS` to a positive count to keep at most that
+many whole-model target graphs on one GPU with one sequence. The engine
+drops the least recently used graph before recording another. Draft,
+logit, split and batch graphs are separate. A low limit may slow down
+generation by forcing repeated recordings. Zero or unset leaves only
+the existing memory pressure checks. With `STRATA_POLY_QWEN4_TRACE=1`,
+look for `CUDA pass evicted` to check that the limit was reached.

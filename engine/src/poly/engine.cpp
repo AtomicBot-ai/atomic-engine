@@ -5353,6 +5353,12 @@ void Engine::load(const Options& o) {
     ev_ = ev_row_[0];
     blas_ = blas_create(st_);
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    if (const char* flag = std::getenv("STRATA_POLY_PASS_GRAPHS");
+        flag && !opt_.batch && !split_ && whole_first_layers() == 0) {
+        char* end = nullptr;
+        const long cap = std::strtol(flag, &end, 10);
+        if (cap > 0 && !*end) pass_cap_ = size_t(cap);
+    }
     // Allocate before sizing the expert cache. The handle can outlive dev_allocs_.
     if (const char* flag = std::getenv("STRATA_POLY_CUBLAS_WORKSPACE"); flag && !std::strcmp(flag, "1")) {
         ck(cudaMalloc(&blas_ws_, kBlasWsBytes), "cuBLAS workspace");
@@ -11288,6 +11294,12 @@ size_t Engine::drop_recordings() {
         drop_map(L.rows_tails);
     }
     drop_map(passes_);
+#ifdef STRATA_ARV_CUDA
+    // A pressure drop can invalidate a pass while the next one is being recorded.
+    if (!pass_lru_.empty())
+        pass_lru_.erase(std::remove_if(pass_lru_.begin(), pass_lru_.end(),
+                                       [&](void* g) { return gone.count(g) != 0; }), pass_lru_.end());
+#endif
     drop_map(step_passes_);
     drop(tail_);
     drop(tail_picks_);
@@ -11314,6 +11326,24 @@ size_t Engine::drop_recordings() {
                  gone.size(), rec_made_.size(), rec_dropped_, rec_unrecorded_);
     return gone.size();
 }
+
+#ifdef STRATA_ARV_CUDA
+// PolyStrata 69f80359c. Atomic also keeps logits and speculative graphs
+// in passes_. Only a target graph launched by run() enters this list.
+void Engine::make_pass_room() {
+    void* g = pass_lru_.front();
+    auto it = std::find_if(passes_.begin(), passes_.end(), [&](const auto& item) { return item.second == g; });
+    if (it == passes_.end()) throw std::logic_error("missing CUDA pass graph");
+    ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "retiring a CUDA pass");
+    passes_.erase(it);
+    pass_lru_.erase(pass_lru_.begin());
+    graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+    rec_made_.erase(g);
+    ++rec_dropped_;
+    if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+        std::fprintf(stderr, "strata-poly: CUDA pass evicted cap=%zu kept=%zu\n", pass_cap_, pass_lru_.size());
+}
+#endif
 
 // A call's start (run(), step()).  After a recording the card had no VRAM for, even with the older ones dropped, the
 // expert cache gives up its last piece (kArenaPiece: shrink_cache(), its least used experts), and mind_card_vram()
@@ -11846,6 +11876,9 @@ void Engine::run(const int32_t* tokens, int n) {
                 ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a recording");
                 g = nullptr;
             };
+#ifdef STRATA_ARV_CUDA
+            if (pass_cap_ && !rest && pass_lru_.size() >= pass_cap_) make_pass_room();
+#endif
             forget(pass);
             if (rest) forget(*rest);
             pass = record(layers(rest ? first : INT_MAX));
@@ -11855,6 +11888,13 @@ void Engine::run(const int32_t* tokens, int n) {
             }
         }
         if (pass) {
+#ifdef STRATA_ARV_CUDA
+            if (pass_cap_ && !rest) {
+                const auto it = std::find(pass_lru_.begin(), pass_lru_.end(), pass);
+                if (it != pass_lru_.end()) pass_lru_.erase(it);
+                pass_lru_.push_back(pass);
+            }
+#endif
             ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "layer graph");
             if (bell_) bell_pending_ = true;
         }

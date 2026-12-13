@@ -36304,7 +36304,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6370,
+     "line": 6376,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -36524,7 +36524,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5357,
+     "line": 5363,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37006,6 +37006,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_PASS_GRAPHS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5356,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1473"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Limit single-recording CUDA target passes per engine. Draft, logit, split and batch graphs are excluded.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_PCIE_SWAPS",
    "backends": [
     "cuda"
@@ -37013,7 +37043,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5694,
+     "line": 5700,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37745,7 +37775,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6363,
+     "line": 6369,
      "backend": "cuda",
      "fn": "getenv"
     }

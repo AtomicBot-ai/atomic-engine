@@ -292,7 +292,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA700000D;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA700000E;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1074,6 +1074,11 @@ protected:
     void* instantiate(void* graph);
     /// record()'s recordings made before this call are destroyed, and made again where they are next needed.
     size_t drop_recordings();
+#ifdef STRATA_ARV_CUDA
+    void make_pass_room();
+    size_t pass_cap_ = 0;
+    std::vector<void*> pass_lru_;   ///< oldest first, only single-recording target passes
+#endif
     /// At a call's start, after a recording the card had no VRAM for: the expert cache gives up a piece for them.
     void graph_room();
     // step()'s recordings where the tails take the rows (tail_by_rows(): Inkling 2).  They are keyed by the rows'
