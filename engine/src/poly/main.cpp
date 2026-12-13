@@ -3172,10 +3172,14 @@ void usage() {
                  "  --batch N              N answers written together, each in a sequence of its own with its own\n"
                  "                         state and attention rows (default 0 = one at a time; at most 16);\n"
                  "                         --slots N is the same\n"
-                 "  --batch-mtp            with --batch and a draft block: each answer written together guesses its\n"
+                 "  --batch-mtp [MODE]     with --batch and a draft block: each answer written together guesses its\n"
                  "                         next token and the step checks it, a guess right gives two tokens\n"
                  "                         (Qwen3.6's family; Qwen4 with eager CUDA BasinKV QSA INT8, --qwen4-mtp\n"
-                 "                         and --no-graphs; STRATA_BATCH_MTP=1 does the same)\n"
+                 "                         and --no-graphs). MODE is off, on (bare flag), or auto; STRATA_BATCH_MTP\n"
+                 "                         auto with a partial cache proposes only with --defer-rank 0 or a rank\n"
+                 "                         above all experts. Selective deferral can depend on rejected rows.\n"
+                 "  --batch-mtp-max-seqs N auto partial-cache limit 1..16 (default 2)\n"
+                 "  --batch-mtp-min-hit F  auto partial-cache minimum GPU hit rate 0..1 (default 0.60)\n"
                  "  --check-batch K        with --tokens and --batch K or more: K prompts answered on their own and\n"
                  "                         then together, compared token by token (takes --kv-whole and\n"
                  "                         --cpu-share 0 and freezes the experts' split, so the expert cache stays as\n"
@@ -3306,6 +3310,40 @@ int main(int argc, char** argv) {
     bool scripted = false;  // test-only proposal override
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
+    const auto set_mtp_mode = [&](std::string mode) {
+        for (char& c : mode) c = (char) std::tolower((unsigned char) c);
+        if (mode == "on" || mode == "true" || mode == "1") mode = "on";
+        else if (mode == "off" || mode == "false" || mode == "0") mode = "off";
+        else if (mode != "auto") {
+            std::fprintf(stderr, "strata-poly: --batch-mtp or STRATA_BATCH_MTP expects off, on or auto\n");
+            return false;
+        }
+        o.batch_mtp = mode != "off";
+        o.batch_mtp_auto = mode == "auto";
+        return true;
+    };
+    const auto set_mtp_limit = [&](const char* value, bool seqs) {
+        char* end = nullptr;
+        if (seqs) {
+            const long n = std::strtol(value, &end, 10);
+            if (end != value && !*end && n >= 1 && n <= 16) {
+                o.batch_mtp_max_seqs = (int) n;
+                return true;
+            }
+            std::fprintf(stderr, "strata-poly: --batch-mtp-max-seqs expects an integer in 1..16\n");
+        } else {
+            const float x = std::strtof(value, &end);
+            if (end != value && !*end && std::isfinite(x) && x >= 0 && x <= 1) {
+                o.batch_mtp_min_hit = x;
+                return true;
+            }
+            std::fprintf(stderr, "strata-poly: --batch-mtp-min-hit expects a finite number in [0, 1]\n");
+        }
+        return false;
+    };
+    if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && *v && !set_mtp_mode(v)) return 2;
+    if (const char* v = std::getenv("STRATA_BATCH_MTP_MAX_SEQS"); v && *v && !set_mtp_limit(v, true)) return 2;
+    if (const char* v = std::getenv("STRATA_BATCH_MTP_MIN_HIT"); v && *v && !set_mtp_limit(v, false)) return 2;
     const auto set_draft_boost = [&](const char* value, const char* source) {
         char* end = nullptr;
         const float x = std::strtof(value, &end);
@@ -3573,7 +3611,13 @@ int main(int argc, char** argv) {
         else if (a == "--expert-gpu") o.expert_gpu = std::atoi(val());
         else if (a == "--expert-gpu-reserve-mib") o.expert_gpu_reserve_mib = std::atoi(val());
         else if (a == "--batch" || a == "--slots") o.batch = std::atoi(val());
-        else if (a == "--batch-mtp") o.batch_mtp = true;
+        else if (a == "--batch-mtp") {
+            if (!set_mtp_mode(i + 1 < argc && argv[i + 1][0] != '-' ? val() : "on")) return 2;
+        } else if (a.rfind("--batch-mtp=", 0) == 0) {
+            if (!set_mtp_mode(a.substr(12))) return 2;
+        } else if (a == "--batch-mtp-max-seqs" || a == "--batch-mtp-min-hit") {
+            if (!set_mtp_limit(val(), a == "--batch-mtp-max-seqs")) return 2;
+        }
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--check-batch-accept") scripted = true;
@@ -3673,7 +3717,6 @@ int main(int argc, char** argv) {
                              "with tokens left of --tokens\n");
         return 2;
     }
-    if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
     if (scripted && (!check || !o.batch_mtp || want_serve)) {
         std::fprintf(stderr, "--check-batch-accept requires --check-batch with --batch-mtp and --tokens\n");
         return 2;

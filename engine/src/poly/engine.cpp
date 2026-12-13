@@ -12409,6 +12409,77 @@ bool Engine::steps_guesses() const {
            (batch_heads() || serial) && (rec_n_ == 0 || ((rows_snaps() || serial) && step_snap_));
 }
 
+void Engine::record_gate_step_stats(int64_t d_gpu, int64_t d_cpu, double d_cpu_ms, double step_ms) {
+    d_gpu = std::max<int64_t>(0, d_gpu);
+    d_cpu = std::max<int64_t>(0, d_cpu);
+    const int64_t total = d_gpu + d_cpu;
+    if (total > 0) {
+        const double hit = std::clamp<double>((double) d_gpu / (double) total, 0.0, 1.0);
+        hit_ema_ = gate_samples_ == 0 ? hit : (0.15 * hit + 0.85 * hit_ema_);
+    }
+    if (step_ms > 0.01) {
+        const double ratio = d_cpu > 0 ? std::clamp<double>(d_cpu_ms / step_ms, 0.0, 1.5) : 0.0;
+        cpu_ratio_ema_ = gate_samples_ == 0 ? ratio : (0.15 * ratio + 0.85 * cpu_ratio_ema_);
+    }
+    ++gate_samples_;
+}
+
+void Engine::record_gate_accept(int offered, int accepted) {
+    if (offered <= 0) return;
+    const double rate = std::clamp<double>((double) accepted / (double) offered, 0.0, 1.0);
+    // Use faster recovery weight when re-probing from the OFF state so one good probe can re-open the gate.
+    const double alpha = gate_accept_samples_ == 0 ? 1.0 : (auto_draft_on_ ? 0.20 : 0.50);
+    accept_ema_ = alpha * rate + (1.0 - alpha) * accept_ema_;
+    ++gate_accept_samples_;
+}
+
+bool Engine::should_draft_step(int active_seqs) {
+    // The host normally defers an expert according to its best rank over
+    // all rows. A speculative row must never change that decision for a
+    // committed row. Rank zero defers all misses, so it is independent.
+    if (!all_cached() && opt_.defer_rank > 0 && opt_.defer_rank < n_used_) return false;
+    if (all_cached()) return true;
+    // Hard partial-cache preconditions: without defer_rank >= 0 or above max_seqs, skip drafting cleanly
+    // without mutating hysteresis state so dropping back to <= max_seqs resumes immediately.
+    if (opt_.defer_rank < 0 || active_seqs > std::max(1, opt_.batch_mtp_max_seqs)) return false;
+
+    constexpr int kWarmupSamples = 4;
+    constexpr int kGateHoldSteps = 8;
+    constexpr int kReprobeSteps = 64;
+    const double min_hit = std::clamp<double>(opt_.batch_mtp_min_hit, 0.0, 1.0);
+    const double off_hit = min_hit > 0.05 ? (min_hit - 0.05) : (min_hit * 0.5);
+    const bool low_hit = min_hit > 0.0 && hit_ema_ < off_hit;
+    const bool ok_hit = hit_ema_ >= min_hit;
+    const bool low_accept = gate_accept_samples_ >= kWarmupSamples && accept_ema_ < 0.25;
+    const bool ok_accept = gate_accept_samples_ < kWarmupSamples || accept_ema_ >= 0.35;
+    const bool high_cpu = cpu_ratio_ema_ > 0.94;
+    const bool ok_cpu = cpu_ratio_ema_ < 0.88;
+
+    if (gate_hold_ > 0) {
+        --gate_hold_;
+        return auto_draft_on_;
+    }
+    if (gate_samples_ >= kWarmupSamples) {
+        if (auto_draft_on_) {
+            if (low_hit || low_accept || high_cpu) {
+                auto_draft_on_ = false;
+                gate_hold_ = kGateHoldSteps;
+                gate_off_steps_ = 0;
+            }
+        } else {
+            if (ok_hit && ok_accept && ok_cpu) {
+                auto_draft_on_ = true;
+                gate_hold_ = kGateHoldSteps;
+                gate_off_steps_ = 0;
+            } else if (++gate_off_steps_ >= kReprobeSteps) {
+                gate_off_steps_ = 0;
+                return true;   // single-step re-probe
+            }
+        }
+    }
+    return auto_draft_on_;
+}
+
 int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
@@ -12440,6 +12511,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
                 throw std::invalid_argument("BasinKV proposal would seal or rotate an archive block");
         }
 #endif
+        if (m == 2 && opt_.batch_mtp_auto && !all_cached() && opt_.defer_rank > 0 && opt_.defer_rank < n_used_)
+            throw std::invalid_argument("batch MTP auto: selective deferral requires a single row per sequence");
         if (s_pos + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     }
@@ -12567,7 +12640,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     // the card for it): its misses go to this thread's workers from inside the launches, which bell_serve() answers
     // once they are handed to the card.  Without the ring, moe_card() would read the mirror's table that card_moe()
     // did not fill for it.
-    const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !guesses && !opt_.dump && !split_ && R < kStageRows;
+    const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && (!guesses || opt_.batch_mtp_auto) &&
+                            !opt_.dump && !split_ && R < kStageRows;
+    const bool gate = guesses && opt_.batch_mtp_auto;
+    const auto gate_start = gate ? Clock::now() : Clock::time_point{};
+    const auto gate_gpu = stats_.gpu_experts, gate_cpu = stats_.cpu_experts, gate_def = stats_.deferred_experts;
+    const double gate_ms = stats_.cpu_ms;
     // A consensus step uses all real rows in one host routing call. Keep
     // single rows, prompt batches and speculative passes on their own path.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -12963,6 +13041,13 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         if (!(out_done[0] && out_done[1])) logits_rows(0, R);
         sync_st("step");
     }
+    if (gate) {
+        record_gate_step_stats(stats_.gpu_experts - gate_gpu, stats_.cpu_experts - gate_cpu,
+                               stats_.cpu_ms - gate_ms, ms_since(gate_start));
+        if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "batch MTP auto: rows=%d deferred=%lld hit=%.3f cpu=%.3f\n",
+                         R, (long long) (stats_.deferred_experts - gate_def), hit_ema_, cpu_ratio_ema_);
+    }
     if (guesses) {   // keep_step() settles the positions
         step_seqs_.assign(seqs, seqs + n);
         step_rows_.assign((size_t) n, 1);
@@ -13042,6 +13127,10 @@ void Engine::keep_step(const int* kept) {
         ahead_pos_ = -1;
         stats_.tokens += k;
     }
+    if (opt_.batch_mtp_auto) {
+        const int offered = (int) std::count(step_rows_.begin(), step_rows_.end(), 2);
+        record_gate_accept(offered, (int) std::count(kept, kept + step_rows_.size(), 2));
+    }
     step_seqs_.clear();
     hold(home);
 }
@@ -13113,6 +13202,11 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
     end_read();
     const int home = bound_;
     const size_t e = (size_t) draft_width();
+    if (opt_.batch_mtp_auto && !should_draft_step(n)) {
+        // keep_step still stores the committed row in every draft cache.
+        std::fill_n(guesses, n, -1);
+        return;
+    }
     // a sequence with no room for its token and a guess after it gets no guess
     std::vector<Row> rows;
     std::vector<int32_t> toks;

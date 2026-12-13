@@ -210,6 +210,9 @@ struct Options {
     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
+    bool batch_mtp_auto = false;  ///< Qualify each draft_many() using decode samples only.
+    int batch_mtp_max_seqs = 2;
+    float batch_mtp_min_hit = 0.60f;
 #if defined(STRATA_GPU_METAL)
     bool prefill_prefetch = false; ///< macOS file read hints for prompt experts
 #endif
@@ -920,6 +923,18 @@ protected:
     /// The architecture's step() rows leave the recurrent state after a row at Row::snap (step() with guesses).
     virtual bool rows_snaps() const { return false; }
     /// Eager step() verifies each head separately but shares the batched MoE and logits.
+    // Partial-cache gate adapted from PolyStrata #651.
+    bool should_draft_step(int active_seqs);
+    void record_gate_step_stats(int64_t d_gpu, int64_t d_cpu, double d_cpu_ms, double step_ms);
+    void record_gate_accept(int offered, int accepted);
+    double hit_ema_ = 1.0;          ///< decode-only VRAM expert hit rate EMA
+    double accept_ema_ = 0.5;       ///< speculative acceptance rate EMA
+    double cpu_ratio_ema_ = 0.0;    ///< decode CPU expert wall time / step wall time EMA
+    bool auto_draft_on_ = true;     ///< current hysteresis gate state for partial-cache --batch-mtp auto
+    int gate_hold_ = 0;             ///< hysteresis cooldown steps remaining before next state flip
+    int gate_off_steps_ = 0;        ///< consecutive skipped steps while off (triggers periodic 1-step re-probe)
+    int gate_samples_ = 0;          ///< decode step() samples recorded into hit_ema_/cpu_ratio_ema_
+    int gate_accept_samples_ = 0;   ///< keep_step() samples with offered > 0 recorded into accept_ema_
     virtual bool serial_step_verifier() const { return false; }
     virtual bool allow_step_proposal() const { return true; }
     virtual void discard_step_suffix(int64_t) {}
