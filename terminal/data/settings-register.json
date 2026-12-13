@@ -25572,6 +25572,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_UMA_PICKS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 13375,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:494"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Read the greedy token from a shared Metal buffer after single-row decode completes.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_WIRE_ARENA",
    "backends": [
     "metal"

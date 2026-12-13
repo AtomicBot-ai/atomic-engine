@@ -13368,6 +13368,16 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         const bool replay = opt_.graphs && n == 1 && want_logits && !opt_.dump && !prompt_scratch_;
         const int m = draft_ ? n : 1;
         float* h = draft_ ? draft_output() : xn_;
+#if defined(STRATA_GPU_METAL)
+        // PolyStrata 8f5251751854. A host-visible pick stays in the same
+        // buffer through wait_decode. Keep the copy in captured tails.
+        static const bool read_shared_pick = [] {
+            const char* v = std::getenv("STRATA_METAL_UMA_PICKS");
+            return v && !std::strcmp(v, "1");
+        }();
+        const auto* shared_pick = picks && !replay && read_shared_pick
+            ? static_cast<const Likeliest*>(gpu::host_view(d_picks_)) : nullptr;
+#endif
         const auto tail = [&] {
             output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
@@ -13376,6 +13386,9 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             finish_logits(logits_, 1);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
                 likeliest(logits_, n_vocab_, d_picks_, st_);
+#if defined(STRATA_GPU_METAL)
+                if (shared_pick) return;
+#endif
                 ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)), "logits");
                 return;
             }
@@ -13394,6 +13407,13 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             // The output graph can replay without calling output_rows on the host.
             begin_decode();
             wait_decode("eval", n == 1 && !draft_);
+#if defined(STRATA_GPU_METAL)
+            if (shared_pick) {
+                h_picks_[0] = *shared_pick;
+                static const int logged = std::fprintf(stderr, "Metal: reading greedy pick from unified memory\n");
+                (void) logged;
+            }
+#endif
         }
     }
     // behind the logits: the caller has them while the card does this
