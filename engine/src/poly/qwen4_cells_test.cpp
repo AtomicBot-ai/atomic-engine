@@ -42,6 +42,40 @@ static void check_ple() {
     std::puts("Qwen4 parallel PLE matches serial CUDA");
 }
 
+// Distinct values for uncommitted keys and output padding expose stale reads
+// when a captured window crosses a four-token boundary or rolls back.
+static void check_live_registers() {
+    using namespace strata::poly;
+    constexpr int stride = 4099, cap = 8;
+    float *q, *index, *scores, *ref;
+    long long* live;
+    check(cudaMallocManaged(&q, cap * 512 * sizeof(float)));
+    check(cudaMallocManaged(&index, (stride + 4) * 128 * sizeof(float)));
+    check(cudaMallocManaged(&scores, cap * stride * sizeof(float)));
+    check(cudaMallocManaged(&ref, cap * stride * sizeof(float)));
+    check(cudaMallocManaged(&live, sizeof(*live)));
+    std::mt19937 rng(40898);
+    std::uniform_real_distribution<float> random(-2.f, 2.f);
+    for (int i = 0; i < cap * 512; ++i) q[i] = random(rng);
+    for (int i = 0; i < (stride + 4) * 128; ++i) index[i] = random(rng);
+    for (int n : {1, 2, 3, 4, 5, 8}) {
+        for (int pos : {2051, 16383, 2050}) {
+            *live = pos;
+            std::fill_n(scores, cap * stride, -1.f);
+            std::fill_n(ref, cap * stride, -1.f);
+            q4_index_score(nullptr, q, index, ref, pos, n, stride);
+            q4_live_score(nullptr, q, index, scores, live, n, stride);
+            check(cudaDeviceSynchronize());
+            if (std::memcmp(scores, ref, cap * stride * sizeof(float)))
+                throw std::runtime_error("QSA register score mismatch at " + std::to_string(pos) +
+                                         " width " + std::to_string(n));
+        }
+    }
+    for (auto p : {q, index, scores, ref}) check(cudaFree(p));
+    check(cudaFree(live));
+    std::puts("QSA register scores exact, including untouched suffixes");
+}
+
 static void check_index() {
     float *raw, *norm, *a, *b;
     check(cudaMallocManaged(&raw, 13 * 128 * sizeof(float)));
@@ -875,6 +909,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--qsa-prompt-tc") {
         check_prefill_g8(false, false, 0);
         check_prefill_g8(false, false, 1535);
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-score-registers") {
+        const char* mode = std::getenv("STRATA_QSA_SELECT_V2_RG");
+        if (!mode || std::strcmp(mode, "1")) throw std::runtime_error("enable STRATA_QSA_SELECT_V2_RG=1");
+        check_live_registers();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-verify-q8") {

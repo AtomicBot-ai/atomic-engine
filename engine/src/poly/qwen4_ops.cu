@@ -5,6 +5,9 @@
 #include <cuda_fp16.h>
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
+#include <algorithm>
+#include <stdexcept>
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
 #include "draft_head_q4.cuh"
 #include "draft_head2.cuh"
@@ -717,8 +720,89 @@ void q4_live_index(void* stream, const float* raw, const float* norm, float* ind
             raw + i * 128, norm, index, i, theta, eps, live);
 }
 
+// PolyStrata aa9fda40898f, adapted from Infernix / NInfer (Ian Ranson,
+// Neroued and contributors) and Basalt under Apache-2.0. Preserve Atomic's
+// unscaled FP32 scores, untouched future rows and four raw rollback slots.
+// Transposed 4-head butterfly sum: bit-for-bit identical pairing to score_tile.
+__device__ __forceinline__ float live_heads_score(float a0, float a1, float a2, float a3, int lane) {
+    const bool hi = (lane & 16) != 0, b = (lane & 8) != 0;
+    const float r0 = __shfl_xor_sync(0xffffffffu, hi ? a0 : a2, 16);
+    const float r1 = __shfl_xor_sync(0xffffffffu, hi ? a1 : a3, 16);
+    const float e0 = (hi ? a2 : a0) + r0, e1 = (hi ? a3 : a1) + r1;
+    const float r2 = __shfl_xor_sync(0xffffffffu, b ? e0 : e1, 8);
+    float f = (b ? e1 : e0) + r2;
+    f += __shfl_xor_sync(0xffffffffu, f, 4);
+    f += __shfl_xor_sync(0xffffffffu, f, 2);
+    f += __shfl_xor_sync(0xffffffffu, f, 1);
+    const float r = f > 0.0f ? f : 0.0f;
+    const float g1 = __shfl_sync(0xffffffffu, r, 8);
+    const float g2 = __shfl_sync(0xffffffffu, r, 16);
+    const float g3 = __shfl_sync(0xffffffffu, r, 24);
+    return ((r + g1) + g2) + g3;
+}
+
+template<int NQ>
+static __global__ void score_registers(const float4* query, const float4* summaries, float* scores,
+                                       const long long* live, int rows, int stride) {
+    const int first = blockIdx.y * NQ, lane = threadIdx.x & 31;
+    const int n = min(NQ, rows - first);
+    const int base = int(*live) + first;
+    const int limit = min(stride, (base + n) / 4);
+    int pool = blockIdx.x * 8 + threadIdx.x / 32;
+    if (pool >= limit) return;
+    float4 qr[NQ][4];
+#pragma unroll
+    for (int i = 0; i < NQ; ++i) {
+#pragma unroll
+        for (int h = 0; h < 4; ++h)
+            qr[i][h] = query[((first + min(i, n - 1)) * 4 + h) * 32 + lane];
+    }
+    const int step = gridDim.x * 8;
+    float4 next = summaries[pool * 32 + lane];
+    for (; pool < limit; pool += step) {
+        const float4 k = next;
+        if (pool + step < limit) next = summaries[(pool + step) * 32 + lane];
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) {
+            if (i >= n || pool >= (base + i + 1) / 4) continue;
+            float dot[4];
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const float4 q = qr[i][h];
+                float v = fmaf(q.x, k.x, 0.f);
+                v = fmaf(q.y, k.y, v);
+                v = fmaf(q.z, k.z, v);
+                dot[h] = fmaf(q.w, k.w, v);
+            }
+            const float value = live_heads_score(dot[0], dot[1], dot[2], dot[3], lane);
+            if (!lane) scores[size_t(first + i) * stride + pool] = value;
+        }
+    }
+}
+
 void q4_live_score(void* stream, float* query, float* index, float* scores,
                    const long long* live, int n, int pools) {
+    static const bool registers = [] {
+        const char* v = std::getenv("STRATA_QSA_SELECT_V2_RG");
+        return v && !std::strcmp(v, "1");
+    }();
+    if (registers && live && n > 0 && n <= 8 && pools > 0 &&
+        !((reinterpret_cast<uintptr_t>(query) | reinterpret_cast<uintptr_t>(index)) & 15u)) {
+        int device = 0, sms = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0)
+            throw std::runtime_error("QSA register scoring requires CUDA device properties");
+        const int slices = (n + 3) / 4;
+        const dim3 grid(std::max(1, std::min(2 * sms, (pools + 7) / 8) / slices), slices);
+        auto st = static_cast<cudaStream_t>(stream);
+        auto q = reinterpret_cast<const float4*>(query);
+        auto keys = reinterpret_cast<const float4*>(index + 4 * 128);
+        if (n <= 2) score_registers<2><<<grid, 256, 0, st>>>(q, keys, scores, live, n, pools);
+        else score_registers<4><<<grid, 256, 0, st>>>(q, keys, scores, live, n, pools);
+        static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA register scoring active\n");
+        (void) logged;
+        return;
+    }
     Q4Args a{{query, index, scores, nullptr, nullptr, live}, Q4Op::ScorePools, n, 0, pools};
     q4_device::Q4Args args;
     std::memcpy(&args, &a, sizeof(a));

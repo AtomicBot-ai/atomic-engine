@@ -195,8 +195,9 @@ def _pp_states(lines):
 
 def _backend_of(path: str, flavours: set[str]) -> list[str]:
     p = path
-    # These SM80 kernels are only added to the CUDA targets in strata_poly.cmake.
+    # These sources are only added to CUDA targets in strata_poly.cmake.
     if p in ("engine/src/poly/qwen4_gdn_prompt.cu", "engine/src/poly/qwen4_qsa_verify.cu",
+             "engine/src/poly/qwen4_ops.cu", "engine/src/poly/qwen4_cells_test.cpp",
              "engine/src/poly/dense_tc.cu"):
         return ["cuda"]
     if p.startswith("engine/sycl/src"):

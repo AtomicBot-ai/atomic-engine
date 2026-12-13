@@ -45105,6 +45105,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_SELECT_V2_RG",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_cells_test.cpp",
+     "line": 915,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4_ops.cu",
+     "line": 786,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:566"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA only. Keep the four queries per row in registers for Qwen4 QSA graph replay on one to eight rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_SLOTS",
    "backends": [
     "cuda-hip"
@@ -45448,7 +45484,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:567"
+    "docs/QWEN4_POLY.md:568"
    ],
    "status": "research",
    "owner": "poly",
@@ -56685,13 +56721,13 @@
   {
    "name": "STRATA_VERIFY_ROUTES",
    "backends": [
-    "cuda-hip"
+    "cuda"
    ],
    "reads": [
     {
      "file": "engine/src/poly/qwen4_ops.cu",
-     "line": 449,
-     "backend": "cuda-hip",
+     "line": 456,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
