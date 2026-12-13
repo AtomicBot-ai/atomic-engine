@@ -123,6 +123,10 @@ CPU time and the fraction of proposals accepted. The initial limits are
 cache auto skips proposals with deferral off or with selective deferral.
 To test it with CPU misses deferred together, set `--defer-rank 0`.
 Deferral itself can change answers. Compare against the same rank.
+If auto stops drafting, it waits eight steps before checking for recovery.
+While conditions stay poor, it tries again every 64 eligible steps after
+that wait. Each slot still skips guesses in the last two positions of a
+16-token block, so a probe can run for just one of two active requests.
 
 For one conversation with host-managed QSA, keep `--no-draft`.
 On device-managed QSA, you can
