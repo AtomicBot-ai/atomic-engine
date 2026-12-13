@@ -13483,7 +13483,7 @@ void Engine::ensure_host_residual(int rows) {
         h_res_.ensure(rows, read_rows_, size_t(streams()) * n_embd_ * sizeof(float),
             [](void** p, size_t bytes) {
                 cudaError_t err = cudaMallocHost(p, bytes);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
                 // Keep the existing transient invalid-argument retry under container pressure.
                 for (int attempt = 1; err == cudaErrorInvalidValue && attempt < 4; ++attempt) {
                     cudaGetLastError();
@@ -13496,7 +13496,7 @@ void Engine::ensure_host_residual(int rows) {
                     *p = nullptr;
                     // Do not swallow asynchronous launch errors or a lost device.
                     if (err != cudaErrorMemoryAllocation
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
                         && err != cudaErrorAlreadyMapped
 #endif
                     ) ck(err, "prefill host residual");
