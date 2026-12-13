@@ -3298,8 +3298,10 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
                                    o.expert_gpu >= 0 || !o.layer_split.empty()))
         throw std::runtime_error("--consensus-bias needs positive --cache-bias-from-rank, --batch 2..7, "
                                  "--no-draft --no-graphs and one GPU without expert deferral");
-    if (o.stage_next && (!qwen4_bias || o.batch || o.graphs))
-        throw std::runtime_error("--stage-next needs single-sequence CUDA Qwen4 --no-draft --no-graphs");
+    const bool stage_mtp = name == "qwen4exp" && o.qwen4_mtp && !o.batch_mtp && !o.qwen4_probe &&
+                           o.qwen4_dflash.empty() && o.draft_model.empty() && !o.qwen4_tree && o.expert_gpu < 0;
+    if (o.stage_next && (o.batch || (!stage_mtp && (!qwen4_bias || o.graphs))))
+        throw std::runtime_error("--stage-next needs single-sequence CUDA Qwen4 with --qwen4-mtp or --no-draft --no-graphs");
     if (o.tail_renorm && ((!qwen35 && !qwen4_bias) || o.draft || o.batch || o.batch_mtp || !o.draft_model.empty() ||
                           o.expert_gpu >= 0 || !o.layer_split.empty() || o.tail_skip <= 0 ||
                           o.skip_weight != 0.f || o.route_top != 0))
@@ -10737,9 +10739,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const size_t n_tab =
         3 * cap + 3 * (size_t) n_expert_ + 3 + kClasses * cb_row + 2 * n_tile * tile_row * (n_tile > 1);
     const int n_ex = (es.gate || es.up) && rg > 0 ? rg : 0;
-    // A read of several calls copies each layer's experts outside the cache ahead (up_), and a copy of the tables
-    // would wait behind them: there a kernel reads them from pinned memory.  A call alone keeps the copy.
-    if (kernel_tables_ && opt_.stage_ahead > 0 && shared_ahead_) {
+    // A DMA of the tables would queue behind the experts. In the single-call
+    // MTP path the prompt also runs ahead, but the decode graphs must not.
+    const bool mtp_next = opt_.stage_next && opt_.qwen4_mtp && in_read_ && !shared_ahead_ &&
+                          ahead && ring && !recording_ && !windowed_;
+    if (kernel_tables_ && opt_.stage_ahead > 0 && (shared_ahead_ || mtp_next)) {
         if (il == first_moe_layer() && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
             std::fprintf(stderr, "stage-ring tables: kernel rows=%d words=%zu\n", n, n_tab);
         copy2(h_tab_, tab_, (int) n_tab, h_ex_, d_ex_, n_ex, st_);
@@ -10825,9 +10829,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             g0 = g1;
         }
     };
-    // #538 precursor 837329d59809. Reuse a freed half without mapping
-    // more VRAM. Keep the end-of-call waits on BOTH ready events so no
-    // new upload lifetime crosses cancellation, a resize or another read.
+    // 837329d59809: reuse the opposite half without growing the ring.
+    // The next layer will wait for its own ready event before consuming it.
     int next_il = -1, next_count = 0;
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
@@ -10961,7 +10964,9 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         for (int turn = 0; turn < n_round; ++turn) {
             // At the last round, its opposite half is either unused or
             // has just recorded ev_slot_free_. ring_copy waits on it.
-            if (ring_last_call_ && ring && ahead && !n_cpu && n_early == n_round &&
+            // The ring visits rounds in order. Even when routing added
+            // rounds, the penultimate reader has released the opposite half.
+            if ((mtp_next || (ring_last_call_ && n_early == n_round)) && ring && ahead && !n_cpu &&
                 turn == n_round - 1 && il + 1 < hi_) {
                 Layer& next = layers_[(size_t) il + 1];
                 if (next.moe && next.mmq) {
@@ -11083,8 +11088,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 ring_il_ = -1;
             }
             ring_seq_ = ring_base + (unsigned) n_round;
-            for (int h = 0; h < 2; ++h)
+            for (int h = 0; h < 2; ++h) {
+                // In a single MTP prompt, only the immediately following
+                // batched layer can consume this half. Its copy is ordered
+                // on up_ and its first product waits on ev_slot_ready_.
+                if (mtp_next && next_il >= 0 && unsigned(h) == (ring_seq_ & 1u)) continue;
                 ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_slot_ready_[h], 0), "expert staging");
+            }
         }
     } else {   // the card's part on a thread of its own, and the CPU's on the workers
 #if defined(STRATA_GPU_METAL)
@@ -13154,7 +13164,15 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pos_ += call.m;
                 stats_.tokens += call.m;
             } else {
-                eval(tokens + call.at, call.m, false);
+                try {
+                    eval(tokens + call.at, call.m, false);
+                } catch (...) {
+                    if (opt_.stage_next && opt_.qwen4_mtp) {
+                        ring_il_ = -1;
+                        if (up_) cudaStreamSynchronize(cs(up_));
+                    }
+                    throw;
+                }
             }
             if (call.mark >= 0 && marks[call.mark].state && behind_states) {
                 settle.now();   // the copy before is done: h_state_ is free

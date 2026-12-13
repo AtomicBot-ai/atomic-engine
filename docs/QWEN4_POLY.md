@@ -174,22 +174,24 @@ the floor for the machine. A machine with ample free RAM may never trim.
 On CUDA, `STRATA_QWEN4_KERNEL_TABLES=1` lets a kernel read routing tables
 from pinned memory during a prompt split into several calls. This keeps
 the upload engine available for experts. It applies when experts are staged
-ahead of routing. A single call keeps the regular copy. The default is off.
+ahead of routing. A single call keeps the regular copy unless MTP uses
+the next-layer upload below. The default is off.
 With `STRATA_POLY_TRACE_STAGE_RING=1`, the first expert layer logs
 `stage-ring tables: kernel` when it uses this path.
 
 With that setting, add `--stage-ring 1 --stage-next 1` to let a layer
 upload the first group of experts for the next layer while it finishes
 its own work. The group must fit in the free half of the existing staging
-buffer. The upload waits for its last reader. Both halves finish uploading
-before the compute stream moves on. If the list of experts changes, the
-engine loads the group again.
+buffer. The upload waits for its last reader. If the list of experts
+changes, the engine loads the group again.
 
-This option is off by default. It requires a single Qwen4 request on CUDA,
-`--no-draft --no-graphs` and a positive `--stage-ahead`. It applies to
-multi-call reads with up to two packs that stay on the GPU. Longer reads
-that move intermediate rows to RAM keep regular staging. No extra VRAM
-is requested for this option.
+Use a single Qwen4 request on CUDA with a positive `--stage-ahead`.
+With `--no-draft --no-graphs`, this applies to reads with two packs
+that stay on the GPU. With `--qwen4-mtp`, it also works for a single
+prompt call at or above the threshold, including when decode graphs
+are on. In that case the next layer waits for the upload at its first
+use. Reads with intermediate rows in RAM keep regular staging.
+The option is off by default and requests no extra VRAM.
 
 ### Optional MTP proposal weights on CUDA
 
