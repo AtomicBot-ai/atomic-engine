@@ -193,8 +193,9 @@ std::vector<double> exact(const Cache& K, const Cache& V, const float* qh, int g
     return o;
 }
 
-int decode_main() {
-    constexpr int kRows = 172032, kMaxN = 9;
+int decode_main(bool short_window) {
+    const int kRows = short_window ? 2048 : 172032;
+    constexpr int kMaxN = 9;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> q(size_t(kMaxN) * kHeads * kDim);
@@ -252,11 +253,13 @@ int decode_main() {
     };
     int bad = 0;
     struct Case { long long pos; int n; };
-    const Case cases[] = {{0, 1}, {5, 3}, {1022, 2}, {1023, 4}, {1024, 1}, {2047, 5}, {30000, 2},
+    const std::vector<Case> cases = short_window ? std::vector<Case>{{511, 1}, {1536, 2}, {1535, 4}} :
+        std::vector<Case>{{0, 1}, {5, 3}, {1022, 2}, {1023, 4}, {1024, 1}, {2047, 5}, {30000, 2},
                           {120000, 3}, {140000, 1}, {140000, 3}, {170000, 4}, {170000, 6}, {170000, 9}};
     for (const size_t scratch : {kScore, kScore / 4})
     for (const bool half_cache : {false, true})
     for (const Case& c : cases) {
+        if (short_window && scratch != kScore) continue;
         f16 = half_cache;
         floats = scratch;
         const size_t n_cells = size_t(c.n) * kHeads * kDim;
@@ -317,13 +320,14 @@ int decode_main() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool decode = false;
+    bool decode = false, short_window = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg(argv[i]);
         if (arg == "dec") decode = true;
+        else if (arg == "dec-window") short_window = decode = true;
         else if (arg == "gqa16") kHeads = 32;
         else {
-            std::fprintf(stderr, "usage: poly_fattn_test [dec] [gqa16]\n");
+            std::fprintf(stderr, "usage: poly_fattn_test [dec|dec-window] [gqa16]\n");
             return 2;
         }
     }
@@ -344,7 +348,7 @@ int main(int argc, char** argv) {
             std::printf("no decode kernel for this card\n");
             return 1;
         }
-        return decode_main();
+        return decode_main(short_window);
     }
     if (!fattn_fits(kDim, kHeads, kKvHeads, kBatch, kScore)) {
         std::printf("no kernel for this card\n");
