@@ -9,8 +9,8 @@
 #include "mmq.hpp"
 #include "fattn.hpp"
 #include "qwen4_qsa_verify.hpp"
-#include "strata/poly/cold_budget.hpp"
 #endif
+#include "strata/poly/cold_budget.hpp"
 #include "runtime.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/conversation_memory.hpp"
@@ -601,9 +601,22 @@ void Qwen4::load_geometry() {
             row_bytes_ * count != payload)
             throw std::runtime_error("invalid direct Qwen4 PLE table layout");
         // Account for cache keys, replacement cursors, direct I/O slab, queue and staging.
-        constexpr size_t cache_rows = 65536;
+        size_t cache_rows = kDirectPleRows;
+        if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
+            char* end = nullptr;
+            const auto rows = std::strtoull(v, &end, 10);
+            if (*v < '0' || *v > '9' || *end || rows > (1ULL << 26))
+                std::fprintf(stderr, "strata-poly: bad STRATA_PLE_CACHE_ROWS (expected 0..67108864), using %zu\n",
+                             cache_rows);
+            else
+                cache_rows = size_t(rows / 8) * 8;
+        }
         constexpr size_t chunk_rows = kPleChunk * 16;
-        require_host(HostUse::scratch, (cache_rows + chunk_rows) * row_bytes_ + (8u << 20));
+        const size_t bytes = direct_ple_scratch_bytes(cache_rows, chunk_rows, row_bytes_);
+        if (cache_rows > kDirectPleRows && !host_budget_ &&
+            saturating_add_sz(bytes, kPinnedRamHeadroomBytes) > core::available_host_bytes().value_or(0))
+            throw std::runtime_error("STRATA_PLE_CACHE_ROWS exceeds available host memory reserve");
+        require_host(HostUse::scratch, bytes);
         const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
         if (ahead && std::strcmp(ahead, "1") == 0 && !opt_.batch) {
             constexpr size_t rows = size_t(kPleAheadTokens) * 16;

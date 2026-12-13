@@ -35981,6 +35981,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLE_CACHE_ROWS",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 605,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 605,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "65536",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:421"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Qwen4 direct PLE row cache, 0 to 67108864 in sets of eight. Zero disables caching.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_CHECK",
    "backends": [
     "cuda-hip"

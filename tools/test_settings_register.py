@@ -127,6 +127,14 @@ class Qwen4KernelSettings(unittest.TestCase):
 
 
 class DirectPleSettings(unittest.TestCase):
+    def test_row_cache_limit(self):
+        name = "STRATA_PLE_CACHE_ROWS"
+        entry = next(e for e in _register() if e["name"] == name)
+        self.assertEqual(entry["backends"], ["cuda", "metal"])
+        self.assertEqual((entry["parse"], entry["code_default"]), ("int", "65536"))
+        self.assertEqual({(s["backend"], s["parse"]) for s in sr.scan_engine()[0][name]},
+                         {("cuda", "int"), ("metal", "int")})
+
     def test_prefetch_on_cuda_and_metal(self):
         sites = sr.scan_engine()[0]["STRATA_QWEN4_PLE_AHEAD"]
         self.assertEqual({site["backend"] for site in sites}, {"cuda", "metal"})

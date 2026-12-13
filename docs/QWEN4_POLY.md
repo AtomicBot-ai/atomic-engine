@@ -417,8 +417,12 @@ include scratch space, recurrent state and the expert cache.
   43 tokens took 221 ms on the revised path and 220 ms on CPU. Both generated the same
   32 tokens and reproduced a 16-token continuation after restoring 74 tokens.
 * On CUDA and Metal, `--ple-io direct` reads only requested PLE rows from the model file
-  through a separate I/O thread. It caches up to 65,536 quantized rows in RAM and
-  reads up to 128 tokens per chunk. The model file stays mapped. This option
+  through a separate I/O thread. It reads up to 128 tokens per chunk and
+  caches 65,536 quantized rows in RAM by default. Set `STRATA_PLE_CACHE_ROWS`
+  to a decimal number from 0 to 67,108,864 to change the limit. The cache
+  rounds down to groups of eight. Zero disables it. Invalid values warn
+  and keep the default. Larger caches must fit the host budget or leave
+  3 GiB free when there is no managed budget. The model file stays mapped. This option
   bypasses the parallel mapped gather and does not lock the table. An unsupported
   direct read fails explicitly. Use `mmap` on filesystems without direct I/O.
   The exit log lists requests, cache hits, reads, bytes and time spent waiting.

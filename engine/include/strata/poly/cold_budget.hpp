@@ -17,6 +17,16 @@ inline size_t saturating_mul_sz(size_t a, size_t b) {
     return a > std::numeric_limits<size_t>::max() / b ? std::numeric_limits<size_t>::max() : a * b;
 }
 
+// PleReader uses complete eight-way sets. The default scratch allowance
+// already covers keys and replacement cursors for the first 65536 rows.
+inline constexpr size_t kDirectPleRows = 65536;
+inline size_t direct_ple_scratch_bytes(size_t rows, size_t chunk, size_t row_bytes) {
+    const size_t extra_sets = (rows - std::min(rows, kDirectPleRows)) / 8;
+    const size_t metadata = saturating_mul_sz(extra_sets, 8 * sizeof(uint32_t) + sizeof(uint8_t));
+    const size_t payload = saturating_mul_sz(saturating_add_sz(rows, chunk), row_bytes);
+    return saturating_add_sz(saturating_add_sz(payload, metadata), 8u << 20);
+}
+
 // Minimum physical OS headroom preserved when pinning cold experts in RAM.
 inline constexpr size_t kPinnedRamHeadroomBytes = size_t(3) << 30;
 inline constexpr size_t kMinPoolBudgetForPartialLut = size_t(1) << 30;

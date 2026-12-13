@@ -22,6 +22,15 @@ int failed = 0;
 constexpr size_t MiB = size_t(1) << 20;
 constexpr size_t GiB = size_t(1) << 30;
 
+void test_direct_ple_cache() {
+    constexpr size_t chunk = 2048, width = 272;
+    constexpr size_t base = chunk * width + 8 * MiB;
+    CHECK(direct_ple_scratch_bytes(0, chunk, width) == base);
+    CHECK(direct_ple_scratch_bytes(65536, chunk, width) == base + 65536 * width);
+    CHECK(direct_ple_scratch_bytes(65544, chunk, width) == base + 65544 * width + 33);
+    CHECK(direct_ple_scratch_bytes(SIZE_MAX, chunk, width) == SIZE_MAX);
+}
+
 void test_bounded_pinned_coexistence_no_quarter_split() {
     // 20 GiB free on Windows with 0 cached_file_bytes -> safe_avail = 17 GiB; asked 4096 MiB -> 4096 MiB budget.
     const PinnedRamBudget rb = compute_pinned_ram_budget(4096 * MiB, 20 * GiB, 0, true);
@@ -290,11 +299,16 @@ int main(int argc, char** argv) {
         test_mixed_uncached_pool();
         return failed ? 1 : 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--ple-cache") == 0) {
+        test_direct_ple_cache();
+        return failed ? 1 : 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--ple-warm") == 0) {
         test_should_warm_ple_table();
         return failed ? 1 : 0;
     }
     if (argc != 1) return 2;
+    test_direct_ple_cache();
     test_should_warm_ple_table();
     test_mixed_uncached_pool();
     test_host_budget();
