@@ -1228,7 +1228,8 @@ void test_qsa_retry(bool mirror = false, bool q8 = false, bool pair = false) {
         check_cuda(cudaMemcpyAsync(ids, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice, stream), "reset rows");
         check_cuda(cudaMemcpyAsync(pos, &p, sizeof(p), cudaMemcpyHostToDevice, stream), "reset position");
         check_cuda(cudaGraphLaunch(exec, stream), "replay after reset");
-        ref.append_decode_token_f32(0, src, src + width, first, stream);
+        if (q8) ref.append_qsa_token(0, src, src + width, first, stream);
+        else ref.append_decode_token_f32(0, src, src + width, first, stream);
         ref.stage_selected_f16(0, ids, int(rows.size()), out[2], out[3], stream);
         check_cuda(cudaStreamSynchronize(stream), "reset compare");
         const size_t bytes = rows.size() * width * sizeof(uint16_t);
@@ -2545,6 +2546,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-mirror") {
         test_qsa_retry(true);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-q8-pair-mirror") {
+        test_qsa_retry(true, true, true);
         return g_failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-q8-pair") {

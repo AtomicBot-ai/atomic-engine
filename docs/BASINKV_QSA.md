@@ -86,13 +86,16 @@ For a single Qwen4 conversation on CUDA, use these options together.
 
 Sphere with `wht_int4` also supports Q8_0. For QSA, change `quest` to
 `qsa` and keep INT8. This requires CUDA access to host memory (UVA).
-Leave `STRATA_BASINKV_PREFILL_PREFIX_ROWS` unset or set it to zero.
+With Q8_0 the GPU prefix mirror is off by default.
 
 * For host-managed QSA keep `--no-graphs` and leave `STRATA_BASINKV_DEVICE`
   unset or set it to zero.
 * For device-managed QSA set `STRATA_BASINKV_DEVICE=1`. You can then drop
-  `--no-graphs`. The worker reads selected groups from the archive each
-  step. It skips the FP16 group cache and prefix mirror.
+  `--no-graphs`. The worker skips the FP16 group cache. To keep sealed
+  INT8 rows on the GPU, set `STRATA_BASINKV_PREFILL_PREFIX_ROWS=2048`
+  with Horizon enabled. This costs about 20.3 MiB for ten layers with two
+  KV heads of width 256. Dense and selective prompts populate the mirror.
+  Decode reads later sealed rows from host RAM and the open block from Q8_0.
 
 Keep `--no-draft` for host-managed QSA. On device-managed QSA, you can
 use the embedded Qwen4 draft for one sequence. Replace `--no-draft`
@@ -510,7 +513,7 @@ This check does not cover Horizon or decode.
 
 ### Reuse sealed INT8 blocks during selective prefill
 
-After placing experts the worker sizes a mirror of the sealed prefix.
+With FP16 hot rows the worker sizes a mirror of the sealed prefix after placing experts.
 If all experts fit, it uses free VRAM above the reserve and remaining KV
 growth, up to the configured context. It rounds down to whole blocks and
 halves the request on allocation failure. When experts already spill,

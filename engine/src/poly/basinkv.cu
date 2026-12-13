@@ -3143,7 +3143,7 @@ __global__ void materialize_range_int8_q8_kernel(
     int32_t H_kv, int32_t M, int32_t B, int32_t D,
     int32_t row0, int32_t count, int32_t flushed_rows, int32_t tail_slot,
     const int32_t* selected = nullptr, int32_t limit = 0,
-    const long long* live = nullptr, int slots = 0
+    const long long* live = nullptr, int slots = 0, QsaMirror mirror = {}
 ) {
     if constexpr (Decode) {
         if (live) limit += int(*live);
@@ -3160,15 +3160,17 @@ __global__ void materialize_range_int8_q8_kernel(
     const int64_t dst_off = (static_cast<int64_t>(dst_row) * H_kv + h) * D;
 
     if (log_row < flushed_rows) {
-        const int32_t blk = log_row / B;
-        const int32_t off = log_row - blk * B;
-        const int64_t bidx = static_cast<int64_t>(h) * M + blk;
-        const int64_t src_base = (bidx * B + off) * D;
-        const float ks = cpu_sk[bidx * B + off];
-        const float vs = cpu_sv[bidx * B + off];
+        // Graph replay sees the current bound, including any intervening rewind.
+        const bool cached = Decode && mirror.sealed && log_row < *mirror.sealed;
+        const int pitch = cached ? mirror.capacity : M * B;
+        const int64_t row = static_cast<int64_t>(h) * pitch + log_row;
+        const auto* k = (cached ? mirror.k : cpu_k) + row * D;
+        const auto* v = (cached ? mirror.v : cpu_v) + row * D;
+        const float ks = (cached ? mirror.sk : cpu_sk)[row];
+        const float vs = (cached ? mirror.sv : cpu_sv)[row];
         for (int32_t d = threadIdx.x; d < D; d += blockDim.x) {
-            dst_k[dst_off + d] = __float2half(static_cast<float>(cpu_k[src_base + d]) * ks);
-            dst_v[dst_off + d] = __float2half(static_cast<float>(cpu_v[src_base + d]) * vs);
+            dst_k[dst_off + d] = __float2half(static_cast<float>(k[d]) * ks);
+            dst_v[dst_off + d] = __float2half(static_cast<float>(v[d]) * vs);
         }
     } else {
         const int32_t off = log_row - flushed_rows;
@@ -3528,6 +3530,33 @@ struct BasinKvPool::Impl {
         auto* v = k + entries * cfg.head_dim;
         auto* sk = reinterpret_cast<float*>(v + entries * cfg.head_dim);
         return {k, v, sk, sk + entries, layers[layer].d_mirrored_rows, prefix_rows};
+    }
+
+    int refresh_prefix(int layer, cudaStream_t ms) {
+        auto& st = layers[layer];
+        const auto& c = cfg;
+        const int cap = prefix_rows, B = c.block_size, H = c.n_head_kv, D = c.head_dim;
+        const int sealed = std::min(cap, st.flushed_blks * B);
+        const auto dst_prefix = mirror(layer);
+        // The pinned archive is authoritative. Copy each newly sealed interval once,
+        // preserving the exact codes and per-row scales, including after a rewind.
+        const int first = st.mirrored_rows;
+        if (sealed > first) {
+            auto copy = [&](auto* dst, const auto* src, size_t width) {
+                const size_t offset = size_t(first) * width;
+                bck(cudaMemcpy2DAsync(reinterpret_cast<unsigned char*>(dst) + offset, size_t(cap) * width,
+                                      reinterpret_cast<const unsigned char*>(src) + offset,
+                                      size_t(c.max_blocks()) * B * width,
+                                      size_t(sealed - first) * width, H, cudaMemcpyHostToDevice, ms),
+                    "mirror sealed prefix");
+            };
+            copy(dst_prefix.k, st.host_k_i8, D);
+            copy(dst_prefix.v, st.host_v_i8, D);
+            copy(dst_prefix.sk, st.host_k_scale, sizeof(float));
+            copy(dst_prefix.sv, st.host_v_scale, sizeof(float));
+            st.publish_mirror(sealed, ms);
+        }
+        return sealed;
     }
 
     void validate_layer(int32_t l) const {
@@ -5268,7 +5297,7 @@ void BasinKvPool::qsa_row(int layer, const float* k, const float* v, int pos, co
                 a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv,
                 a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale,
                 reinterpret_cast<half*>(keys), reinterpret_cast<half*>(values), H, M, B, D,
-                0, 0, 0, 0, rows, pos + 1, live, W);
+                0, 0, 0, 0, rows, pos + 1, live, W, impl_->mirror(layer));
         bck(cudaGetLastError(), "BasinKV Q8_0 QSA row");
         return;
     }
@@ -5433,7 +5462,8 @@ void BasinKvPool::qsa_session_rows(int layer, int from, int count, int first, in
 }
 
 size_t BasinKvPool::enable_prefill_prefix(int32_t rows, bool optional) {
-    if (impl_->cfg.hot_is_q8() && rows) throw std::invalid_argument("BasinKV: QSA prefix mirror requires FP16 hot rows");
+    if (impl_->cfg.hot_is_q8() && rows && !impl_->cfg.fit_int8_scale)
+        throw std::invalid_argument("BasinKV: Q8_0 prefix mirror requires fitted QSA scales");
     impl_->validate_layer(0);
     const auto& c = impl_->cfg;
     if (impl_->prefix || !impl_->use_uva || c.host_quant != BasinHostQuant::kInt8)
@@ -5472,26 +5502,8 @@ void BasinKvPool::stage_prefill_map_f16(int32_t layer, const int32_t* map, int32
     auto& st = impl_->layers[layer];
     impl_->ensure_completed_tail_flushed(st, ms);
     const int cap = impl_->prefix_rows, B = c.block_size, H = c.n_head_kv, D = c.head_dim;
-    const int sealed = std::min(cap, st.flushed_blks * B);
+    const int sealed = impl_->refresh_prefix(layer, ms);
     const auto mirror = impl_->mirror(layer);
-    // The pinned archive is authoritative. Copy each newly sealed interval once,
-    // preserving the exact codes and per-row scales, including after a rewind.
-    const int first = st.mirrored_rows;
-    if (sealed > first) {
-        auto copy = [&](auto* dst, const auto* src, size_t width) {
-            const size_t offset = size_t(first) * width;
-            bck(cudaMemcpy2DAsync(reinterpret_cast<unsigned char*>(dst) + offset, size_t(cap) * width,
-                                  reinterpret_cast<const unsigned char*>(src) + offset,
-                                  size_t(c.max_blocks()) * B * width,
-                                  size_t(sealed - first) * width, H, cudaMemcpyHostToDevice, ms),
-                "mirror sealed prefix");
-        };
-        copy(mirror.k, st.host_k_i8, D);
-        copy(mirror.v, st.host_v_i8, D);
-        copy(mirror.sk, st.host_k_scale, sizeof(float));
-        copy(mirror.sv, st.host_v_scale, sizeof(float));
-        st.publish_mirror(sealed, ms);
-    }
     // Both launches keep logical offsets. Only the map pointer advances.
     const int cached = std::min(count, sealed);
     if (cached) {
@@ -5561,6 +5573,8 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
     const bool is_q8_hot = impl_->cfg.hot_is_q8();
     if (impl_->use_uva) {
         if (is_q8_hot) {
+            // Dense prompts below the QSA cutoff never build a selective map.
+            if (impl_->prefix) impl_->refresh_prefix(layer, ms);
             impl_->launch_materialize_raw_q8(st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
                                              st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
                                              reinterpret_cast<half*>(dst_k_f16), reinterpret_cast<half*>(dst_v_f16),
