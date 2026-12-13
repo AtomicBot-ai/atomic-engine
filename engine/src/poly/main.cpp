@@ -3104,7 +3104,7 @@ void usage() {
                  "                         STRATA_POLY_STAGE_RING=1); CUDA also uses it below --stage-ahead when the\n"
                  "                         expert kernels preserve results across splits. Needs nonzero --stage-ahead.\n"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                 "  --stage-next 0|1       CUDA Qwen4: copy the next layer's first round into a free ring half\n"
+                 "  --stage-next 0|1       CUDA Qwen4: copy the next layer's first round into a free ring half or the MTP staging buffer\n"
                  "                         (needs --stage-ring 1 and STRATA_QWEN4_KERNEL_TABLES=1, default 0)\n"
 #endif
                  "  --stage-read-mib N     a prompt read of several batches grows the staging buffer to N MiB (at\n"

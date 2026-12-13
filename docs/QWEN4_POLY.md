@@ -193,6 +193,15 @@ are on. In that case the next layer waits for the upload at its first
 use. Reads with intermediate rows in RAM keep regular staging.
 The option is off by default and requests no extra VRAM.
 
+For a single prompt call with embedded MTP, you can also use
+`--stage-ring 0 --stage-next 1` with the same kernel tables and threshold.
+The upload waits for the last reader of the whole staging buffer. It uses
+the existing host buffers and can overlap the next layer's attention.
+Only an exact match of layer and expert IDs can reuse that upload.
+Short calls below the threshold and calls using prefill cache bias skip it.
+Use `STRATA_POLY_TRACE_STAGE_RING=1` to compare `stage-next` uploads with
+`stage-next reuse` records.
+
 ### Automatic MTP width with a Q8_0 hot cache
 
 For one CUDA Qwen4 request with device QSA, add these worker options.

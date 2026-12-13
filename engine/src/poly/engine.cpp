@@ -5357,8 +5357,8 @@ void Engine::load(const Options& o) {
         metal_stage_ring_ = !opt_.stage_ring && !opt_.graphs && opt_.ram_experts_mib == -1;
     }
 #endif
-    if (opt_.stage_next && (!opt_.stage_ring || !kernel_tables_ || opt_.stage_ahead <= 0))
-        throw std::runtime_error("--stage-next needs --stage-ring 1, positive --stage-ahead and STRATA_QWEN4_KERNEL_TABLES=1");
+    if (opt_.stage_next && ((!opt_.stage_ring && !opt_.qwen4_mtp) || !kernel_tables_ || opt_.stage_ahead <= 0))
+        throw std::runtime_error("--stage-next needs --stage-ring 1 or --qwen4-mtp, positive --stage-ahead and STRATA_QWEN4_KERNEL_TABLES=1");
     // STRATA_POLY_STAGED_TILES=8,16,32: a prompt batch's staged experts go to llama.cpp's MMQ in size classes, the
     // experts of up to 8 rows in one launch, up to 16 in the next, up to 32 in the next, the rest in the last.  One
     // launch takes its tile width from its largest expert, and a tile computes that many columns whatever rows
@@ -10648,8 +10648,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (ring_mine || first_ready) ring_base = ring_held_base_;
     if (first_ready && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
         std::fprintf(stderr, "stage-next reuse: layer=%d experts=%d\n", il, ring_n);
+    const bool single_next = stage_last_call_ && !opt_.stage_ring && opt_.qwen4_mtp &&
+                             in_read_ && !shared_ahead_ && !recording_ && !windowed_;
     const bool mine = !ring && !metal_ring && ahead && staged_il_ == il &&
-                      (staged_ == L.ahead || (freeze_experts_ ? true : 2 * route_ms_ < ahead_ms_));
+                      (staged_ == L.ahead || (!single_next && (freeze_experts_ || 2 * route_ms_ < ahead_ms_)));
+    // A changed plan replaces the upload on up_ in order. With no replacement
+    // even an unused group must finish before the first routed overwrite.
+    const bool wait_next = single_next && staged_il_ == il && (mine || !n_ahead);
     const bool early = n_ahead > 0 && !mine;
     int n_early = 0;   // the ring's rounds copied already
     if (early && ring) {
@@ -10875,7 +10880,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     // A DMA of the tables would queue behind the experts. In the single-call
     // MTP path the prompt also runs ahead, but the decode graphs must not.
     const bool mtp_next = opt_.stage_next && opt_.qwen4_mtp && in_read_ && !shared_ahead_ &&
-                          ahead && ring && !recording_ && !windowed_;
+                          ahead && (ring || single_next) && !recording_ && !windowed_;
     if (kernel_tables_ && opt_.stage_ahead > 0 && (shared_ahead_ || mtp_next)) {
         if (il == first_moe_layer() && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
             std::fprintf(stderr, "stage-ring tables: kernel rows=%d words=%zu\n", n, n_tab);
@@ -11095,13 +11100,18 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "Metal cached experts");
         }
 #endif
+        if (wait_next) {
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_ahead_, 0), "next layer staging");
+            if (kept == 0 && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+                std::fprintf(stderr, "stage-next reuse: layer=%d experts=%d\n", il, n_ahead);
+        }
         if (ring && !short_ring) prime_ring();
         for (int turn = 0; turn < n_round; ++turn) {
             // At the last round, its opposite half is either unused or
             // has just recorded ev_slot_free_. ring_copy waits on it.
             // The ring visits rounds in order. Even when routing added
             // rounds, the penultimate reader has released the opposite half.
-            if ((mtp_next || (ring_last_call_ && n_early == n_round)) && ring && ahead && !n_cpu &&
+            if ((mtp_next || (stage_last_call_ && n_early == n_round)) && ring && ahead && !n_cpu &&
                 turn == n_round - 1 && il + 1 < hi_) {
                 Layer& next = layers_[(size_t) il + 1];
                 if (next.moe && next.mmq) {
@@ -11279,6 +11289,25 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
         staged_il_ = il;
+    }
+    // PolyStrata #538, one MTP call only. The next batched layer consumes
+    // this buffer in the same eval, before a turn callback or a VMM resize.
+    // stage() gathers into the existing pins when there is no RAM mirror.
+    if (single_next && ahead && il + 1 < hi_ && up_ && ev_free_ && ev_ahead_) {
+        Layer& next = layers_[(size_t) il + 1];
+        if (next.moe && batched(next, n)) {
+            plan_ahead(next, il + 1);   // capped by the current stage_bytes_
+            if (!next.ahead.empty()) {
+                const int count = (int) next.ahead.size();
+                ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_free_, 0), "next layer staging");
+                stage(next, next.ahead.data(), count, up_);
+                ck(cudaEventRecord((cudaEvent_t) ev_ahead_, cs(up_)), "next layer staging");
+                staged_ = next.ahead;
+                staged_il_ = il + 1;
+                if (std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
+                    std::fprintf(stderr, "stage-next: layer=%d experts=%d\n", il + 1, count);
+            }
+        }
     }
 }
 
@@ -13324,10 +13353,16 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 pos_ += call.m;
                 stats_.tokens += call.m;
             } else {
+                struct EndCall {
+                    bool& last;
+                    ~EndCall() { last = false; }
+                } end_call{stage_last_call_};
+                stage_last_call_ = n_calls == 1 && opt_.stage_next && !opt_.stage_ring && opt_.qwen4_mtp;
                 try {
                     eval(tokens + call.at, call.m, false);
                 } catch (...) {
                     if (opt_.stage_next && opt_.qwen4_mtp) {
+                        if (stage_last_call_) staged_il_ = -1;
                         ring_il_ = -1;
                         if (up_) cudaStreamSynchronize(cs(up_));
                     }
@@ -13453,8 +13488,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 struct EndPack {
                     bool& last;
                     ~EndPack() { last = false; }
-                } end_pack{ring_last_call_};
-                ring_last_call_ = opt_.stage_next && !host && !n_co && p + 1 == n_packs && shared_ahead_;
+                } end_pack{stage_last_call_};
+                stage_last_call_ = opt_.stage_ring && opt_.stage_next && !host && !n_co && p + 1 == n_packs && shared_ahead_;
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
                 if (il < n_layer_ && pk.n > 1) {
                     layer_pack(il, pk, half(p));
