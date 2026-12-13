@@ -1479,3 +1479,12 @@ logit, split and batch graphs are separate. A low limit may slow down
 generation by forcing repeated recordings. Zero or unset leaves only
 the existing memory pressure checks. With `STRATA_POLY_QWEN4_TRACE=1`,
 look for `CUDA pass evicted` to check that the limit was reached.
+
+### Starting CPU experts earlier
+
+For Qwen4 MTP on one CUDA GPU, set `STRATA_POLY_QWEN4_EARLY_BELL=1`
+to send misses to the CPU before the GPU computes the shared expert.
+This requires a partial expert cache and layer graph replay with the
+CPU doorbell. The first call that establishes GPU routing, whole-model
+graphs, batch requests and deferred experts keep their usual order.
+With `STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 early bell`.

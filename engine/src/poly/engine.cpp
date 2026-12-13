@@ -9055,7 +9055,7 @@ bool Engine::card_moe(int n) {
 // the card, an expert's slot read from d_slots_ by its pick.  False, with nothing launched: this layer is routed
 // on the host, or its formats have no kernel for picks on the card.
 bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur,
-                      const void* const* resident) {
+                      const void* const* resident, [[maybe_unused]] bool early_shared) {
     if (L.card == 0) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
         !kernels::native_mmvq_ids_supported((int) L.d_type)) {
@@ -9094,6 +9094,13 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         }
         // Capture alone queues no work. run_direct() also sets recording_, but actually launches.
         if (!recording_ || direct_) bell_pending_ = true;
+        // The CPU can start its misses while the shared expert runs. Its
+        // output in fo_ must still be ready before the routed sum below.
+        if (early_shared) {
+            moe_shared(L, il, n);
+            if (il == first_moe_layer() && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+                std::fprintf(stderr, "Qwen4 early bell rows=%d capture=%d\n", n, int(recording_ && !direct_));
+        }
         table = d_zslots_ + (size_t) il * n_expert_;
     } else if (!all_cached()) {   // card_far_: the experts it lacks, from the mirror into the staging buffer first
         staged_il_ = -1;
@@ -11646,14 +11653,14 @@ void Engine::run(const int32_t* tokens, int n) {
     const bool halves = !defer_call && n > 1 && windowed_ && !card_routes() && halves_ && !paired;
     const bool like_alone = n > 1 && windowed_ && !halves && !paired && picks_like_alone();
     bool card_picks = false;   // the layer up() took last is routed on the card for moe()
-    const auto up = [&](int il, int m, size_t rec) {
+    const auto up = [&](int il, int m, size_t rec, bool early_shared = false) {
         Layer& L = layers_[(size_t) il];
         prefetch_layer(il, m);
         const size_t head = (size_t) head_key(il, m) * recs + rec;
         if (replay && replay_head(il, m)) replayed(L.heads, head, [&] { layer_head(L, il, m); });
         else layer_head(L, il, m);
         card_picks = false;
-        if (!L.moe || batched(L, m)) return;
+        if (!L.moe || batched(L, m) || early_shared) return;
         // the picks straight into the pinned memory moe() reads: a launch less than d_ids_ and copy2()
         card_picks = like_alone && picks_like_alone(L) && route_card(il, m, h_ids_, h_wts_);
         ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
@@ -11778,7 +11785,20 @@ void Engine::run(const int32_t* tokens, int n) {
     } bell_off{*this};
     const bool card = n < kStageRows && card_moe(n);
     int prev_il = -1, prev_pass = 0;
-    const auto on_card = [&](int il, int m, size_t rec) {
+    // PolyStrata 762a86dc. In Atomic a whole pass produces router scores
+    // inside moe_shared(), so only move the shared expert for layer replay.
+    bool early_shared = false;
+#ifdef STRATA_ARV_CUDA
+    if (card && bell_ && replay && !bell_defer_ && !opt_.batch && opt_.qwen4_mtp &&
+        opt_.qwen4_dflash.empty() && !opt_.qwen4_tree && opt_.expert_gpu < 0 && !like_alone) {
+        static const bool enabled = [] {
+            const char* v = std::getenv("STRATA_POLY_QWEN4_EARLY_BELL");
+            return v && !std::strcmp(v, "1");
+        }();
+        early_shared = enabled;
+    }
+#endif
+    const auto on_card = [&](int il, int m, size_t rec, bool early) {
         Layer& L = layers_[(size_t) il];
         if (!card) return false;
         if (bell_defer_) {
@@ -11786,8 +11806,14 @@ void Engine::run(const int32_t* tokens, int n) {
         } else if (replay && L.card == 1) {
             // A live resize can switch between all GPU and CPU misses. Only the
             // latter graph rings the host and reads the zero-filled slot table.
-            if (replayed(L.card_moe, 2 * rec + size_t(bell_), [&] { moe_card(L, il, m); }) && bell_)
-                bell_pending_ = true;
+            const auto routed = [&] {
+                if (!moe_card(L, il, m, false, -1, 0, false, nullptr, early) && early)
+                    throw std::logic_error("Qwen4 early bell lost GPU routing");
+            };
+            // A resized cache can change the route. Keep the early graph
+            // separate from both ordinary device and doorbell recordings.
+            const size_t key = early ? 2 * recs + rec : 2 * rec + size_t(bell_);
+            if (replayed(L.card_moe, key, routed) && bell_) bell_pending_ = true;
         } else if (!moe_card(L, il, m)) {
             return false;
         }
@@ -11926,7 +11952,8 @@ void Engine::run(const int32_t* tokens, int n) {
     } defer_guard{*this, pending};
     for (int il = lo_; il < hi_; il = next_layer(il)) {
         Layer& L = layers_[(size_t) il];
-        up(il, n, (size_t) n - 1);
+        const bool early = early_shared && L.moe && L.card == 1;
+        up(il, n, (size_t) n - 1, early);
         if (!L.moe) continue;
         if (batched(L, n)) {
             if (pending.active) {
@@ -11935,7 +11962,7 @@ void Engine::run(const int32_t* tokens, int n) {
                 pending.active = false;
             }
             moe_rows(L, il, n);
-        } else if (!on_card(il, n, (size_t) n - 1)) {
+        } else if (!on_card(il, n, (size_t) n - 1, early)) {
             struct Picks {
                 const int32_t*& ids;
                 ~Picks() { ids = nullptr; }
