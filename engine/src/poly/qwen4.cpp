@@ -8,6 +8,7 @@
 #include "mmq.hpp"
 #include "fattn.hpp"
 #include "qwen4_qsa_verify.hpp"
+#include "strata/poly/cold_budget.hpp"
 #endif
 #include "runtime.hpp"
 #include "strata/platform/memory.hpp"
@@ -163,7 +164,63 @@ void Qwen4::stage_exact_prompt(int layer, int pos, int n) {
 }
 #endif
 
+#ifdef STRATA_ARV_CUDA
+// Adapt PolyStrata 316008cc and the cold expert budget fix d72af680.
+// Keep the mmap target charged until unload, just like mapped experts.
+// The worker only reads the mapping and never locks its pages.
+void Qwen4::start_ple_warmer() {
+    const char* enable = std::getenv("STRATA_POLY_QWEN4_PLE_WARM");
+    if (!enable || std::strcmp(enable, "1") || opt_.ple_io != "mmap" || !table_ ||
+        !locked_.empty() || ple_reader_ || !host_budget_ || ple_warmer_.joinable()) return;
+    const auto v = host_budget_->view();
+    // The host planner already knows the mapped expert target. A private
+    // slot pool can still fault in later unless it was pinned at load.
+    const size_t pending = saturating_add_sz(v.bytes(HostUse::mapped_target),
+                                             opt_.lock_experts ? 0 : pool_bytes_);
+    if (v.admission_error() ||
+        !should_warm_ple_table(v.os.physical.value_or(0), ple_bytes_, pending, v.physical_floor) ||
+        !host_budget_->acquire(HostUse::mapped_target, ple_bytes_)) {
+        std::fprintf(stderr, "Qwen4 CUDA: PLE warm skipped by host budget\n");
+        return;
+    }
+    try {
+        ple_warmer_ = std::thread([this, pending, total = ple_bytes_, base = table_] {
+            constexpr size_t chunk = size_t(4) << 20;
+            volatile uint8_t sink = 0;
+            size_t at = 0;
+            while (at < total && !map_quit_.load(std::memory_order_relaxed)) {
+                if (at % (size_t(64) << 20) == 0) {
+                    const auto now = host_budget_->view();
+                    if (now.admission_error() ||
+                        !should_warm_ple_table(*now.os.physical, total - at, pending, now.physical_floor)) break;
+                }
+                const size_t end = at + std::min(chunk, total - at);
+                for (size_t i = at; i < end; i += 4096) sink = base[i];
+                sink = base[end - 1];
+                at = end;
+            }
+            (void) sink;
+            // Keep only pages actually visited in the mapped target.
+            ple_warm_charge_ = at;
+            host_budget_->release(HostUse::mapped_target, total - at);
+            std::fprintf(stderr, "Qwen4 CUDA: PLE warm bytes=%llu total=%llu\n",
+                         (unsigned long long) at, (unsigned long long) total);
+        });
+    } catch (const std::exception& e) {
+        host_budget_->release(HostUse::mapped_target, ple_bytes_);
+        std::fprintf(stderr, "Qwen4 CUDA: PLE warm skipped (%s)\n", e.what());
+    }
+}
+#endif
+
 Qwen4::~Qwen4() {
+#ifdef STRATA_ARV_CUDA
+    if (ple_warmer_.joinable()) {
+        map_quit_.store(true, std::memory_order_relaxed);
+        ple_warmer_.join();
+        host_budget_->release(HostUse::mapped_target, ple_warm_charge_);
+    }
+#endif
     drain_model_stream();
 #ifdef STRATA_GPU_METAL
     if (draft_bell_steps_)
@@ -519,6 +576,9 @@ void Qwen4::load_geometry() {
         throw std::runtime_error("unsupported Qwen4 PLE type " + type);
     const size_t payload = ple_gg_ ? Shards::tensor_payload(*ple_gg_, *t) : gg_->payload(*t);
     row_bytes_ = payload / t->shape[1];
+#ifdef STRATA_ARV_CUDA
+    ple_bytes_ = payload;
+#endif
     table_ = ple_gg_ ? ple_gg_->tensor_data(*t) : gg_->data(*t);
     if (ple_gg_)
         std::fprintf(stderr, "strata-poly: external Qwen4 PLE %s, %llu rows\n", type.c_str(),

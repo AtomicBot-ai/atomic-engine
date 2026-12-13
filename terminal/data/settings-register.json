@@ -37286,7 +37286,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 846,
+     "line": 906,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37426,6 +37426,36 @@
    "status": "research",
    "owner": "poly",
    "note": "Share Q8_1 packing for supported Qwen4 CUDA PLE key and value projections at up to eight rows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_PLE_WARM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 172,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:511"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Windows CUDA Qwen4. Read mapped PLE pages after loading when the host budget leaves room for cold experts and the system reserve.",
    "retire_after": "",
    "retired_in": ""
   },

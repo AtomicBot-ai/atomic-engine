@@ -12,6 +12,9 @@ namespace strata::poly {
 class Qwen4 final : public Qwen35 {
   public:
     ~Qwen4() override;
+#ifdef STRATA_ARV_CUDA
+    void start_ple_warmer();
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     static bool cuda_defaults(const Shards&, Options&);
     static void seed_profile(std::vector<int64_t>& counts, size_t layers);
@@ -190,6 +193,10 @@ class Qwen4 final : public Qwen35 {
 #endif
     std::vector<std::pair<void*, uint64_t>> locked_;
     size_t row_bytes_ = 0;
+#ifdef STRATA_ARV_CUDA
+    size_t ple_bytes_ = 0, ple_warm_charge_ = 0;
+    std::thread ple_warmer_;
+#endif
     void (*decode_)(const uint8_t*, float*) = nullptr;
     uint64_t mult_[3], vocab_[16], offset_[16];
     std::vector<float> host_;

@@ -3354,6 +3354,10 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
 #endif
             engine->qwen4_auto_cuda_ = Qwen4::cuda_defaults(file, configured);
             engine->load(configured);
+#ifdef STRATA_ARV_CUDA
+            // Only the single-card Qwen4 factory reaches this point.
+            static_cast<Qwen4*>(engine.get())->start_ple_warmer();
+#endif
             return engine;
         }
 #endif

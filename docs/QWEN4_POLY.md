@@ -508,6 +508,7 @@ a matching first reply does not guarantee a matching continuation.
 | `STRATA_QSA_V3` | After the dense prefix, use tensor cores on SM80 or later to verify one staged FP16 row at a time. The next proposal can change which keys are quantized. |
 | `STRATA_POLY_QWEN4_SHARED_FUSE` | Pack quantized shared expert inputs during verification. Apply the FP32 gate directly when routing and residuals leave it independent. |
 | `STRATA_POLY_QWEN4_GR_PACK` | Pack the 256 SiLU outputs directly for a quantized up projection in the Q5_K mixer during device QSA verification. |
+| `STRATA_POLY_QWEN4_PLE_WARM` | On Windows with one GPU, `--ple-io mmap` and `--host-budget-mib`, read PLE pages in the background. The budget must cover the table, CPU experts and at least 4 GiB of free RAM. |
 
 On Metal, `STRATA_METAL_GR_NORM_VEC4=1` reads four floats at a time in the
 gated residual normalization of the optimized one- and two-token path.
