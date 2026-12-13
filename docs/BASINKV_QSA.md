@@ -99,10 +99,11 @@ With Q8_0 the GPU prefix mirror is off by default.
 
 Keep `--no-draft` for host-managed QSA. On device-managed QSA, you can
 use the embedded Qwen4 draft for one sequence. Replace `--no-draft`
-with `--qwen4-mtp --window 2 --lookup 0`. The worker finishes attention
-for the first row before the next row can seal a block. Selective
-prefill can read the archive directly. Keep FP16 for deferred compression,
-larger draft windows and DFlash2.
+with `--qwen4-mtp --window 2 --lookup 0`. For two proposals, try
+`--window 3`. The worker limits the chain at QSA group boundaries
+and finishes attention for each row before the next can seal a block.
+Selective prefill can read the archive directly. Keep FP16 for deferred
+compression, window 4, automatic window selection and DFlash2.
 
 Check `hot=q8_0` and `hot_bytes` in the startup log.
 On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS and 512 resident rows,

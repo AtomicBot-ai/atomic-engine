@@ -3164,14 +3164,14 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
 #else
         if (basinkv_parse_hot_quant(o.basin_hot_quant) == BasinHotQuant::kQ8_0 && name != "qwen35moe") {
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
-            const bool pair = o.basin_index == "qsa" && o.draft && o.qwen4_mtp && o.window == 2 &&
+            const bool mtp = o.basin_index == "qsa" && o.draft && o.qwen4_mtp && o.window >= 2 && o.window <= 3 &&
                               o.draft_model.empty() && !o.qwen4_probe && !o.qwen4_tree;
             if (name != "qwen4exp" || (o.basin_index != "quest" && o.basin_index != "sphere" && o.basin_index != "qsa") ||
-                (o.graphs && o.basin_index != "qsa") || o.batch || ((o.draft || o.qwen4_mtp) && !pair) ||
+                (o.graphs && o.basin_index != "qsa") || o.batch || ((o.draft || o.qwen4_mtp) && !mtp) ||
                 !o.qwen4_dflash.empty())
                 throw std::invalid_argument("--basinkv-hot-quant q8_0 requires qwen35moe or single-sequence "
                                             "Qwen4 --no-draft with quest/sphere (--no-graphs) or QSA, "
-                                            "or QSA --qwen4-mtp --window 2");
+                                            "or QSA --qwen4-mtp --window 2 or 3");
 #else
             throw std::invalid_argument("--basinkv-hot-quant q8_0 requires qwen35moe");
 #endif

@@ -201,13 +201,15 @@ void Qwen4::load_geometry() {
     }
     const char* device = std::getenv("STRATA_BASINKV_DEVICE");
     const bool q8_qsa = qsa_hot_q8();
-    // A pair always takes the ordered qsa_row path. Wider windows and
-    // trees can use qsa_window or qsa_open_row, which write FP16 directly.
-    const bool q8_pair = q8_qsa && opt_.draft && opt_.qwen4_mtp && opt_.window == 2 &&
-                         opt_.draft_model.empty() && !opt_.qwen4_tree;
-    if (q8_qsa && (((opt_.draft || opt_.qwen4_mtp) && !q8_pair) || opt_.batch ||
+    // A four-row trial diverged on continuation. Keep the ordered
+    // qsa_row path limited to a pair or one additional proposal. The
+    // verification limit protects the four raw index keys and the open
+    // KV block. DFlash2 union and tree paths still write FP16 directly.
+    const bool q8_mtp = q8_qsa && opt_.draft && opt_.qwen4_mtp && opt_.window >= 2 && opt_.window <= 3 &&
+                        opt_.draft_model.empty() && !opt_.qwen4_tree;
+    if (q8_qsa && (((opt_.draft || opt_.qwen4_mtp) && !q8_mtp) || opt_.batch ||
                    !opt_.qwen4_dflash.empty() || opt_.qwen4_probe))
-        throw std::invalid_argument("Q8_0 QSA requires a single sequence with --no-draft or --qwen4-mtp --window 2");
+        throw std::invalid_argument("Q8_0 QSA requires a single sequence with --no-draft or --qwen4-mtp --window 2 or 3");
     if (q8_qsa && opt_.graphs && (!device || std::strcmp(device, "1")))
         throw std::invalid_argument("Q8_0 QSA graphs require STRATA_BASINKV_DEVICE=1");
     const bool use_device = opt_.qwen4_mtp || (!opt_.qwen4_dflash.empty() && opt_.basin_index == "qsa") ||
