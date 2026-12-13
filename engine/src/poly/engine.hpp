@@ -165,6 +165,7 @@ struct Options {
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
     bool draft_head_q4 = false;  ///< Use a separate Q4_0 projection for CUDA Qwen4 MTP or DFlash2 proposals.
     std::string draft_vocab_file; ///< Optional little-endian token IDs for the Qwen4 proposal projection.
+    float draft_cache_boost = 1.f; ///< Cache priority multiplier for the MTP draft layer only.
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
     std::string draft_model;      ///< a file of the same model to take that block from, when the model's has none;
@@ -291,7 +292,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA7000008;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000009;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1001,6 +1002,13 @@ protected:
     /// The layer's ExpertScales for rows of the experts ids[r] (on the card), or none.
     ExpertScales expert_scales(const Layer& L, const int32_t* ids = nullptr) const;
     void fill_expert_cache();
+    // Initial placement and subsequent cache growth must rank the same
+    // expert alike. With no profile, break zero-count ties in favor of MTP.
+    double cache_priority(int il, size_t i) const {
+        const double used = double((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+        if (!draft_ || il != n_layer_ || opt_.draft_cache_boost <= 1.f) return used;
+        return used > 0.0 ? used * opt_.draft_cache_boost : (prior_.empty() ? 1e-6 : 0.0);
+    }
     /// --expert-gpu: the second card takes the experts fill_expert_cache() left out (expert_card.cpp).
     void fill_expert_card();
     void ensure_stage();

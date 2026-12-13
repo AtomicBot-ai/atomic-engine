@@ -3642,7 +3642,7 @@ void Engine::fill_expert_cache() {
         slot_max_ = std::max(slot_max_, bytes);
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
-            const double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+            const double used = cache_priority(il, i);
             cands.push_back({il, e, bytes, used / (double) bytes});
             all += bytes;
         }
@@ -3904,6 +3904,12 @@ void Engine::fill_expert_cache() {
 #if !defined(STRATA_GPU_METAL)
     uploaded(at_il);
 #endif
+    if (draft_ && opt_.draft_cache_boost > 1.f && size_t(n_layer_) < layers_.size()) {
+        const auto& slots = layers_[size_t(n_layer_)].slot;
+        const auto count = std::count_if(slots.begin(), slots.end(), [](auto p) { return p != nullptr; });
+        std::fprintf(stderr, "strata-poly: draft cache boost=%g resident=%d/%d\n",
+                     opt_.draft_cache_boost, int(count), n_expert_);
+    }
     // STRATA_GPU_EXPERTS: which experts the cache holds, an FNV-style hash of its (layer, expert) pairs (FNV-1a's
     // constants, one 32-bit value a step).  Only there is the set fixed for the run; experts of several sizes are
     // taken past one that does not fit, so two runs can cache as many experts but not the same ones.  (N = 0: above.)
@@ -4478,7 +4484,7 @@ int Engine::grow_cache(size_t bytes, bool later) {
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * n_expert_ + e;
             if (L.slot[(size_t) e] || (!coming_.empty() && coming_[i])) continue;
-            const double used = (double) ((prior_.empty() ? 0 : prior_[i]) + use_[i]);
+            const double used = cache_priority(il, i);
             cands.push_back({il, e, used / (double) L.slot_bytes});
         }
     }
@@ -4852,7 +4858,8 @@ void Engine::follow(int written, int prompt_layer) {
         Pick* out = out_.data() + (size_t) L.trade * most;
         for (int e = 0; e < n_expert_; ++e) {
             const size_t i = (size_t) il * ne + (size_t) e;
-            const float r = recent_[i];
+            const float r = draft_ && il == n_layer_ && opt_.draft_cache_boost > 1.f
+                ? recent_[i] * opt_.draft_cache_boost : recent_[i];
             const int64_t p = prior_.empty() ? 0 : prior_[i];
             if (L.slot[(size_t) e]) put(out, {il, e, r, p}, less);
             else if (r >= kSwapMin && !coming_[i]) put(in, {il, e, r, p}, more);

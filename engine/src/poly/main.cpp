@@ -3003,6 +3003,8 @@ void usage() {
 #if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
                  "  --draft-vocab-file FILE  Qwen4 MTP or DFlash2 proposal IDs (little-endian int32, replaces --draft-vocab)\n"
 #endif
+                 "  --draft-cache-boost F  MTP draft layer priority in the GPU expert cache (1..16, default 1,\n"
+                 "                         STRATA_DRAFT_CACHE_BOOST). More draft slots leave fewer for the trunk.\n"
                  "  --draft-vocab N        the block guesses among the vocabulary's first N tokens (default:\n"
                  "                         131072 for DFlash2, CUDA BasinKV device MTP, Qwen3.6, Ornith and Tiel; 0 = all)\n"
                  "  --no-graphs            launch a token's kernels one by one (default: a layer's are recorded once\n"
@@ -3237,6 +3239,18 @@ int main(int argc, char** argv) {
     bool scripted = false;  // test-only proposal override
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
+    const auto set_draft_boost = [&](const char* value, const char* source) {
+        char* end = nullptr;
+        const float x = std::strtof(value, &end);
+        if (end == value || *end != '\0' || !std::isfinite(x) || x < 1.f || x > 16.f) {
+            std::fprintf(stderr, "strata-poly: %s%s: expected finite float in [1, 16]\n", source, value);
+            return false;
+        }
+        o.draft_cache_boost = x;
+        return true;
+    };
+    if (const char* v = std::getenv("STRATA_DRAFT_CACHE_BOOST"); v && *v)
+        if (!set_draft_boost(v, "STRATA_DRAFT_CACHE_BOOST=")) return 2;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> const char* {
@@ -3459,6 +3473,9 @@ int main(int argc, char** argv) {
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
         else if (a == "--check-batch-accept") scripted = true;
+        else if (a == "--draft-cache-boost") {
+            if (!set_draft_boost(val(), "--draft-cache-boost ")) return 2;
+        }
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
         else if (a == "--draft-head-q4") o.draft_head_q4 = true;

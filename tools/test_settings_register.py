@@ -42,6 +42,17 @@ class DirectPleSettings(unittest.TestCase):
         self.assertEqual(entry["backends"], ["cuda", "metal"])
 
 
+class DraftCacheSettings(unittest.TestCase):
+    def test_priority_is_numeric_on_the_shared_cli(self):
+        name = "STRATA_DRAFT_CACHE_BOOST"
+        sites = sr.scan_engine()[0][name]
+        entry = next(e for e in _register() if e["name"] == name)
+        self.assertEqual({s["parse"] for s in sites}, {"float"})
+        self.assertEqual(entry["parse"], "float")
+        self.assertEqual({s["backend"] for s in sites}, {"cuda-hip", "metal"})
+        self.assertEqual(set(entry["backends"]), {"cuda-hip", "metal"})
+
+
 class SettingsRegister(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

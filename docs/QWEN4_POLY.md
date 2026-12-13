@@ -514,6 +514,16 @@ On Metal, `STRATA_METAL_GR_NORM_VEC4=1` reads four floats at a time in the
 gated residual normalization of the optimized one- and two-token path.
 Unaligned buffers use the original kernel.
 
+#### MTP expert cache priority
+
+`--draft-cache-boost 2` doubles the priority of experts in the draft layer
+when choosing GPU cache entries. The default is 1. Values from 1 to 16
+are accepted. The option overrides `STRATA_DRAFT_CACHE_BOOST`.
+Without a profile, a boost above 1 gives unused draft experts priority
+over other unused experts. With a fixed slot count, each extra draft
+expert displaces a main model expert. Check both draft and verification
+speed. Changing which experts run on the CPU can change the output.
+
 #### Single requests with AD-IQ3_S and embedded MTP
 
 Both machines chose 2048 and loaded all 10496 experts. Each read the same

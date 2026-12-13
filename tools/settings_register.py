@@ -229,7 +229,7 @@ def _backend_of(path: str, flavours: set[str]) -> list[str]:
 
 
 _INT_RE = re.compile(r"\b(atoi|stoi|strtol|strtoll|strtoul|strtoull|atol|atoll|stoll|stoul|stoull)\b")
-_FLOAT_RE = re.compile(r"\b(atof|strtod|strtof|stof|stod)\b")
+_FLOAT_RE = re.compile(r"\b(atof|strtod|strtof|stof|stod|set_draft_boost)\b")
 _NUM = r"-?(?:0x[0-9a-fA-F]+|\d[\d.']*(?:e[+-]?\d+)?)[fFuUlL]*"
 
 
@@ -334,7 +334,11 @@ def scan_engine():
                     sets[name].append({"file": rel, "line": i + 1})
                     continue
                 kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
-                for backend in _backend_of(rel, states[i]):
+                backends = _backend_of(rel, states[i])
+                # The shared MTP priority parser is also compiled into the Metal CLI.
+                if name == "STRATA_DRAFT_CACHE_BOOST" and "metal" in states[i] and "metal" not in backends:
+                    backends.append("metal")
+                for backend in backends:
                     reads[name].append({
                         "file": rel, "line": i + 1,
                         "backend": backend,
