@@ -506,7 +506,7 @@ public:
 #ifdef STRATA_ARV_CUDA
         if (dense_tc_) release_dense_tc();
 #endif
-        if (stage_lent_ || stage_cut_ > 0) narrow_stage();
+        if (stage_lent_ || stage_cut_ > 0) narrow_stage(combine_stage_return());
         if (carry_lent_ || carry_cut_ > 0) carry_give();
         if (prompt_lends_) lend_prompt(allow_background);
     }
@@ -1224,7 +1224,8 @@ protected:
     void use_scratch(bool batch);
     void fill_now();
     void widen_stage();
-    void narrow_stage();
+    bool combine_stage_return() const;
+    void narrow_stage(bool combine = false);
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
     bool mind_card_vram(bool during_eval = false);

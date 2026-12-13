@@ -1531,6 +1531,17 @@ calls always keep the usual order.
 Check the pause before token two and total response time too. With
 `STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 post-token return`.
 
+### Returning both prompt buffers together
+
+For Qwen4 MTP on CUDA with lazy prompt VMM and asynchronous return,
+`STRATA_POLY_QWEN4_JOIN_RETURN=1` lets a multi-batch read return the
+extra staging space together with the prompt buffers. The worker checks
+the current memory budget before filling the cache. With late return
+enabled, the first token can be sent before either buffer shrinks.
+This can change expert placement and generated tokens. Leave it off
+for the usual separate returns. With `STRATA_POLY_QWEN4_TRACE=1`, look
+for `Qwen4 joined return` and the two byte counts.
+
 ### Using completed uploads during generation
 
 With asynchronous return enabled on CUDA Qwen4 MTP,

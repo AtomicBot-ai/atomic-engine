@@ -37646,6 +37646,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_JOIN_RETURN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4540,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1537"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Return staging and prompt memory together for CUDA Qwen4 MTP multi-batch reads with lazy VMM and asynchronous return.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_LATE_RETURN",
    "backends": [
     "cuda"

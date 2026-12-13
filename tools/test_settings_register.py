@@ -63,7 +63,8 @@ class Qwen4KernelSettings(unittest.TestCase):
     def test_qwen4_return_modes_cuda_opt_in(self):
         reads = sr.scan_engine()[0]
         entries = {e["name"]: e for e in _register()}
-        for name in ("STRATA_POLY_QWEN4_IDLE_RETURN", "STRATA_POLY_QWEN4_READY_RETURN"):
+        for name in ("STRATA_POLY_QWEN4_IDLE_RETURN", "STRATA_POLY_QWEN4_JOIN_RETURN",
+                     "STRATA_POLY_QWEN4_READY_RETURN"):
             with self.subTest(name=name):
                 self.assertEqual({s["backend"] for s in reads[name]}, {"cuda"})
                 entry = entries[name]

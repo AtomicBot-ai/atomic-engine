@@ -4424,7 +4424,7 @@ bool Engine::try_prompt_tail([[maybe_unused]] const int32_t* token) {
     if (!async_return_ || !lazy_prompt_ || !prompt_scratch_ || !prompt_lends_ || prompt_lent_ ||
         !prompt_cut_ || freeze_experts_ || n_swap_ <= 0 || !refill_.empty() || loan_ || split_ ||
         !mirror_of_.empty() || cold_lut_active() || card_far_ || opt_.expert_gpu >= 0 ||
-        stage_lent_ || stage_cut_ || carry_lent_ || carry_cut_ || dense_tc_) return false;
+        ((stage_lent_ || stage_cut_) && !combine_stage_return()) || carry_lent_ || carry_cut_ || dense_tc_) return false;
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_POLY_QWEN4_LATE_RETURN");
         return v && !std::strcmp(v, "1");
@@ -4529,9 +4529,24 @@ void Engine::widen_stage() {
     invalidate_stage();
 }
 
+// PolyStrata 69f80359c. A multi-call read may have borrowed two sets
+// of pages. Growing the cache after the first unmap fills refill_ and
+// prevents the second set from using the background upload worker.
+bool Engine::combine_stage_return() const {
+#ifdef STRATA_ARV_CUDA
+    if (!lazy_prompt_ || !async_return_ || !prompt_lends_ || prompt_lent_ || !exp_ || all_cached() ||
+        freeze_experts_ || split_ || n_swap_ <= 0 || carry_lent_ || carry_cut_ || loan_ ||
+        !mirror_of_.empty() || cold_lut_active() || card_far_ || opt_.expert_gpu >= 0) return false;
+    const char* v = std::getenv("STRATA_POLY_QWEN4_JOIN_RETURN");
+    return v && !std::strcmp(v, "1");
+#else
+    return false;
+#endif
+}
+
 // The read is done: the staging buffer goes back to stage_narrow_, and the expert cache takes back what it gave
 // up for it, the most used experts it lacks.
-void Engine::narrow_stage() {
+void Engine::narrow_stage(bool combine) {
     if (!stage_lent_ && stage_cut_ == 0) return;
     if (stage_lent_) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "the expert staging buffer");
@@ -4541,7 +4556,15 @@ void Engine::narrow_stage() {
         invalidate_stage();
         stage_lent_ = false;
     }
-    if (exp_ && stage_cut_ > 0) grow_cache(stage_cut_, RefillMode::Ordinary);
+    // Transfer the credit only after a successful unmap. lend_prompt()
+    // consumes it once and checks the current VRAM and upcoming KV needs.
+    if (combine) {
+        if (std::getenv("STRATA_POLY_QWEN4_TRACE"))
+            std::fprintf(stderr, "Qwen4 joined return stage=%zu prompt=%zu\n", stage_cut_, prompt_cut_);
+        prompt_cut_ += stage_cut_;
+    } else if (exp_ && stage_cut_ > 0) {
+        grow_cache(stage_cut_, RefillMode::Ordinary);
+    }
     stage_cut_ = 0;
 }
 
