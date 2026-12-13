@@ -378,6 +378,7 @@ public:
                (opt_.basin_hot_quant == "q8_0" || opt_.basin_hot_quant == "q8");
     }
 #ifdef STRATA_GPU_METAL
+    friend class PagedPrefixes;
     bool paged_prompt_pressure(size_t tokens, bool extends);
 #endif
     bool packed_sessions_enabled() const { return opt_.basin_packed_sessions; }

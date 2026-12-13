@@ -11,11 +11,13 @@ def require(ok, detail):
         raise RuntimeError(detail)
 
 
-def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=False, mtp=False, cancel=False):
+def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=False, mtp=False, cancel=False, prefix=False):
     cmd = [engine, "--model", model, "--serve", "--max-context", "1024", "--prompt-batch", "32",
            "--no-graphs", "--no-draft", "--kv", "fp16", "--threads", "4", "--expert-swaps", "0",
            "--basinkv-index", "quest", "--basinkv-resident", "256", "--basinkv-cap", "4",
            "--basinkv-paged", "--batch", "2", "--conversation-cache-mib", "0", "--stage-mib", "8"]
+    if prefix:
+        cmd += ["--shared-prefix-mib", "16"]
     if mtp:
         cmd.remove("--no-draft")
         cmd += ["--window", "2", "--batch-mtp"]
@@ -52,7 +54,8 @@ def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=
 
         def request(ids, count, slot=None):
             op = "GEN" if slot is None else f"BGEN {slot}"
-            return f"{op} {count} temperature=0 turn_at=-1 " + ",".join(map(str, ids))
+            hint = "prefix_at=259 " if prefix else ""
+            return f"{op} {count} temperature=0 turn_at=-1 {hint}" + ",".join(map(str, ids))
 
         def single(ids, count, reused):
             rows = reply("DONE", request(ids, count))
@@ -117,11 +120,13 @@ def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=
             else:
                 a = [(13 * i + i // 5 + 7) % 63 + 1 for i in range(259)]
                 b = [(11 * i + 2) % 60 + 1 for i in range(247)]
+                if prefix:
+                    a, b = a + [2, 4, 36, 37, 8, 11, 45], a + [59, 33, 12, 16, 14, 18, 6]
                 first = single(a, 32, 0)
                 follow = a + first + [2, 4, 36, 37, 8, 11, 45]
                 kept = len(a) + len(first) - 1
                 continuation = single(follow, 16, kept)
-                second = single(b, 23, 0)
+                second = single(b, 23, 259 if prefix else 0)
                 # Queue both admissions together. Only the first pick of each is untagged.
                 replies = reply("BADM", request(a, 32, 0) + "\n" + request(b, 23, 1))
                 require(replies[-1][1:] == ["0", "1"], replies)
@@ -129,6 +134,8 @@ def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=
                 require(replies[-1][1:] == ["1", "1"], replies)
                 replies += reply("BDONE")
                 replies += reply("BDONE")
+                if prefix:
+                    require([int(r[1]) for r in replies if r[0] == "RESUME"] == [259, 259], replies)
                 initial = [int(r[1]) for r in replies if r[0] == "T"]
                 require(len(initial) == 2, replies)
                 for slot, expected in enumerate((first, second)):
@@ -145,6 +152,8 @@ def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=
             trace = log.read_text(errors="replace")
             print(trace[-1800:])
     require(proc.returncode == 0 and "sequences=3" in trace, trace)
+    if prefix:
+        require("captured 259 tokens (CoW," in trace and trace.count("mounted 259 tokens (CoW)") >= 3, trace)
     if hot_q8:
         require("Qwen35 BasinKV: hot=q8_0 " in trace, trace)
     if graph:
@@ -161,6 +170,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--prefix", action="store_true", help="mount one paged prefix into two active slots")
     parser.add_argument("--cancel", action="store_true", help="cancel an active second slot and restart it")
     parser.add_argument("--pressure", action="store_true", help="test idle slot reclaim with the 1-layer fixture")
     parser.add_argument("--cuda", action="store_true", help="use independent static archives on CUDA")
@@ -172,9 +182,11 @@ if __name__ == "__main__":
         parser.error("--mtp needs --cuda with direct FP16 rows")
     if args.graph and not args.cuda:
         parser.error("--graph needs --cuda")
+    if args.prefix and (args.cuda or args.cancel or args.pressure):
+        parser.error("--prefix requires the paged Metal handoff scenario")
     if args.cancel and args.pressure:
         parser.error("select either --cancel or --pressure")
     if args.cuda and args.pressure:
         parser.error("--pressure requires paged Metal")
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda, args.graph, args.hot_q8, args.mtp, args.cancel)
+        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda, args.graph, args.hot_q8, args.mtp, args.cancel, args.prefix)

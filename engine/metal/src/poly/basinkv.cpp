@@ -3172,8 +3172,9 @@ bool BasinKvPool::restore_packed(size_t bytes, const PackedRead& get, void* main
     bck(gpu::stream_synchronize(ms), "packed snapshot before staging");
     BasinKvPool staged;
     if (impl_->S) {
-        // A restore replaces the entire backing store. Never detach other sequences or live prefixes.
-        if (impl_->S->pools.size() != 1 || !impl_->S->snaps.empty()) return false;
+        // The worker holds only weak references to its own prefix snapshots. A successful
+        // swap invalidates those references. Do not detach other sequences or external owners.
+        if (impl_->S->pools.size() != 1 || (!impl_->S->snaps.empty() && store().use_count() != 1)) return false;
         staged.init(c, BasinKvBlockStore::create(c, 1, 0, store()->capacity_blocks()));
         staged.set_seq_tag(seq_tag());
     } else {

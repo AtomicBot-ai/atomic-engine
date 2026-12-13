@@ -173,6 +173,22 @@ slots. If the next step still cannot fit, active answers end with
 `--no-draft`. This mode does not support batch MTP or simultaneous
 prompt reads.
 
+#### Shared text prefixes on paged Metal
+
+With `--serve --basinkv-paged`, add `--shared-prefix-mib N` to keep
+system and tool prefixes in memory. The worker needs a `prefix_at`
+boundary of at least 256 tokens with at least one token after it. It
+splits the prompt there to save the model state and resident rows.
+Compressed history stays in the pool and is shared until a write.
+The prefix budget includes the state, token IDs, index and page maps.
+
+Look for `captured` and `mounted` with `CoW` in the worker log. A later
+request can reuse a matching prefix in either slot. When the pool needs
+those blocks, the worker can discard a prefix and read the text again.
+A successful single-conversation `RESTORE` replaces the pool and clears
+its prefixes. A rejected file leaves them available. This mode does
+not support `--shared-prefix-dir` or manual pins.
+
 ### Server memory guard
 
 For a single discrete GPU, set `"memory_guard": true` in the Qwen4 Poly run
