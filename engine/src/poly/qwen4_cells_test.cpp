@@ -165,7 +165,8 @@ void deferred_attention(void*, const float*, const void*, const void*, const int
 
 // Compare every head against scalar FP64 attention or the general batch kernel. Odd KV rows are NaNs,
 // unused IDs point to them, and each query has a different causal list.
-static void check_prefill_g8(bool bits = false, bool verify_tc = false, int prompt_pos = -1) {
+static void check_prefill_g8(bool bits = false, bool verify_tc = false, int prompt_pos = -1,
+                             bool horizon_bits = false) {
     const bool prompt_tc = prompt_pos >= 0;
     const int n = prompt_tc ? 65 : verify_tc ? 5 : bits ? 40 : 17;
     constexpr int rows = 4112, cap = 2052;
@@ -228,8 +229,9 @@ static void check_prefill_g8(bool bits = false, bool verify_tc = false, int prom
         }
         check(cudaDeviceSynchronize());
         check(cudaFree(scratch));
-    } else if (!bits) {
-        strata::poly::q4_prefill_g8(nullptr, q, k, v, ids, steps, out, n);
+    } else if (!bits || horizon_bits) {
+        if (horizon_bits) check(cudaMemset(out, 0xff, n * 4096 * sizeof(float)));
+        strata::poly::q4_prefill_g8(nullptr, q, k, v, ids, steps, out, n, horizon_bits);
     } else {
         check(cudaMemset(out, 0xff, n * 4096 * sizeof(float)));
         strata::poly::deferred_attention(nullptr, q, k, v, ids, steps, out, nullptr, n, 0);
@@ -668,6 +670,15 @@ static void test_head2_pick(cudaStream_t st) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--horizon-g8-bits") {
+        try {
+            check_prefill_g8(true, false, -1, true);
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 1;
+        }
+    }
     if (argc == 2 && std::string(argv[1]) == "--qsa-prompt-tc") {
         check_prefill_g8(false, false, 0);
         check_prefill_g8(false, false, 1535);

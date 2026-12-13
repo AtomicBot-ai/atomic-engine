@@ -194,7 +194,7 @@ void q4_index_score(void* stream, float* query, float* index, float* scores, int
 void q4_cells(void* stream, const float* scores, int stride, const long long* live, int pos, int n,
               int* ids, int* steps, bool complete = false);
 void q4_prefill_g8(void* stream, const float* q, const void* keys, const void* vals,
-                   const int* ids, const int* steps, float* out, int n);
+                   const int* ids, const int* steps, float* out, int n, bool reference_order = false);
 void q4_mark_selected(void* stream, const int* ids, const int* steps, int n, int* rows);
 struct Q4PairPlan {
     unsigned long long ptr[64];

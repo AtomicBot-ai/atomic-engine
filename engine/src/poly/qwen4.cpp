@@ -2632,7 +2632,15 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
     const auto* vs = quantized ? b.v_scales : nullptr;
 #ifdef STRATA_ARV_CUDA
     if (use_g8) {
-        q4_prefill_g8(st_, q_, keys, vals, prefill_ids_, prefill_steps_, att_, n);
+        static const bool reference_order = [] {
+            const char* v = std::getenv("STRATA_QSA_G8_ORDER");
+            return v && !std::strcmp(v, "1");
+        }();
+        q4_prefill_g8(st_, q_, keys, vals, prefill_ids_, prefill_steps_, att_, n, reference_order);
+        if (reference_order && opt_.trace_events) {
+            static const int logged = std::fprintf(stderr, "QSA Horizon G8 reference order active rows=%d\n", n);
+            (void) logged;
+        }
         ck(cudaGetLastError(), "QSA G8 prefill");
         first_tile = n;
     }

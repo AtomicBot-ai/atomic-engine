@@ -912,6 +912,7 @@ static __global__ void mark_selected_rows(const int* ids, const int* steps, int*
 // Adapted from PolyStrata c297bf19c q4_qsa_attend_batch_kernel (MIT, see LICENSE).
 // Horizon already has the causal IDs for each query. Only their union was
 // staged, so never read padding, holes or another query's selection.
+template <bool ReferenceOrder>
 static __global__ void __launch_bounds__(256)
 prefill_g8(const float* q, const half* keys, const half* vals,
            const int* ids, const int* steps, float* out) {
@@ -938,11 +939,26 @@ prefill_g8(const float* q, const half* keys, const half* vals,
             const half* k = keys + (size_t(cells[c]) * 2 + kv) * 256 + lane * 8;
             const uint4 packed = *reinterpret_cast<const uint4*>(k);
             float dot[8] = {};
+            if constexpr (ReferenceOrder) {
+                // Use the eight-product expression of PolyStrata a5063ce43087
+                // before the XOR reduction. An explicit chain of fmaf calls
+                // can round a different product first.
+                float key[8];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float v = __half2float(reinterpret_cast<const half*>(&packed)[j]);
+                for (int j = 0; j < 8; ++j) key[j] = __half2float(reinterpret_cast<const half*>(&packed)[j]);
 #pragma unroll
-                for (int h = 0; h < 8; ++h) dot[h] = fmaf(v, query[h][j], dot[h]);
+                for (int h = 0; h < 8; ++h) {
+                    dot[h] += key[0] * query[h][0] + key[1] * query[h][1] + key[2] * query[h][2] +
+                              key[3] * query[h][3] + key[4] * query[h][4] + key[5] * query[h][5] +
+                              key[6] * query[h][6] + key[7] * query[h][7];
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v = __half2float(reinterpret_cast<const half*>(&packed)[j]);
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) dot[h] = fmaf(v, query[h][j], dot[h]);
+                }
             }
             // Transpose the eight warp reductions. Each exchange halves
             // the number of heads per lane and doubles the covered dimensions.
@@ -1002,9 +1018,14 @@ prefill_g8(const float* q, const half* keys, const half* vals,
 }
 
 void q4_prefill_g8(void* stream, const float* q, const void* keys, const void* vals,
-                   const int* ids, const int* steps, float* out, int n) {
-    prefill_g8<<<dim3(2, n), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        q, static_cast<const half*>(keys), static_cast<const half*>(vals), ids, steps, out);
+                   const int* ids, const int* steps, float* out, int n, bool reference_order) {
+    auto st = static_cast<cudaStream_t>(stream);
+    if (reference_order)
+        prefill_g8<true><<<dim3(2, n), 256, 0, st>>>(
+            q, static_cast<const half*>(keys), static_cast<const half*>(vals), ids, steps, out);
+    else
+        prefill_g8<false><<<dim3(2, n), 256, 0, st>>>(
+            q, static_cast<const half*>(keys), static_cast<const half*>(vals), ids, steps, out);
 }
 
 void q4_mark_selected(void* stream, const int* ids, const int* steps, int n, int* rows) {

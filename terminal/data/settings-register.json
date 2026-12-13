@@ -44809,6 +44809,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_G8_ORDER",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2636,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:549"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use the general QSA batch dot-product order in CUDA Horizon G8 selective prefill. Rounding can affect replies.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_ROWS",
    "backends": [
     "cuda-hip"

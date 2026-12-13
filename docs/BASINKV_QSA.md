@@ -543,8 +543,14 @@ with scalar FP64 attention and fills unused KV rows with NaNs.
 Run `poly_qwen4_cells_test --qsa-g8-bits` to check the eight-head
 kernel for deferred attention against its general CUDA batch kernel.
 It compares all FP32 output bits for 40 queries with FP16 keys and values
-and 256 dimensions per head. Horizon uses a different accumulation order.
-This check does not cover Horizon or decode.
+and 256 dimensions per head.
+
+Horizon keeps its original accumulation order by default. Set
+`STRATA_QSA_G8_ORDER=1` to use the general batch kernel's order for the
+eight products each lane sums before exchanging results. Run
+`poly_qwen4_cells_test --horizon-g8-bits` to compare this mode against
+the same general kernel. These tests cover FP16 staged rows on CUDA.
+They do not cover decode or guarantee identical replies on other builds.
 
 ### Reuse sealed INT8 blocks during selective prefill
 
