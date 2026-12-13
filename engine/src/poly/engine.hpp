@@ -292,7 +292,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA700000C;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA700000D;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1330,6 +1330,9 @@ protected:
                                              ///< serve VRAM resize lifted it (unfreeze_experts())
     int expert_cap_ = -1;                    ///< STRATA_GPU_EXPERTS: the expert cache holds this many, for the run
     void* blas_ = nullptr; ///< cuBLAS on st_
+#ifdef STRATA_ARV_CUDA
+    void* blas_ws_ = nullptr;  ///< shared by products on st_, released after blas_
+#endif
     void* ev_ = nullptr;   ///< marks the router's copy to the host: ev_row_'s first, or a window's row's own
     void* ev_row_[8] = {}; ///< one for each token a window can have
     std::vector<void*> dev_allocs_, host_allocs_;

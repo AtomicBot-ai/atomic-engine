@@ -1460,3 +1460,10 @@ by 50, rounded to the nearest integer with a minimum of eight. Look for
 `PCIe H2D probe` in the startup log. If either buffer is too small or
 unavailable, the usual limit stays in effect. An explicit limit, including
 zero, skips the probe. A different limit can change the generated tokens.
+
+### A fixed cuBLAS workspace
+
+On CUDA, `STRATA_POLY_CUBLAS_WORKSPACE=1` gives the engine's cuBLAS
+handle a 4 MiB buffer before sizing the expert cache. Prompt products
+that select the stream again also restore the buffer. This option leaves
+the GPU stack limit alone. Look for `cuBLAS workspace bound` at startup.

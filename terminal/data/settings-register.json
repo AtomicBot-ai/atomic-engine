@@ -36304,7 +36304,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6356,
+     "line": 6370,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -36513,6 +36513,36 @@
    "status": "research",
    "owner": "poly",
    "note": "with --layer-split auto: a,b,... gives each card's memory bandwidth in GB/s for the split plan, instead of the clock and bus width the card reports (HIP and Metal report none)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_CUBLAS_WORKSPACE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 5357,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1466"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Bind a 4 MiB workspace to the CUDA BLAS handle before sizing the expert cache.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -36983,7 +37013,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 5680,
+     "line": 5694,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37715,7 +37745,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6349,
+     "line": 6363,
      "backend": "cuda",
      "fn": "getenv"
     }

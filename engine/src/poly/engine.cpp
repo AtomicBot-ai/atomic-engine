@@ -1294,6 +1294,9 @@ Engine::~Engine() {
             if (e) cudaEventDestroy(e);
     for (void* g : graphs_) cudaGraphExecDestroy((cudaGraphExec_t) g);
     blas_destroy(blas_);
+#ifdef STRATA_ARV_CUDA
+    if (blas_ws_) cudaFree(blas_ws_);
+#endif
     if (swap_st_) cudaStreamDestroy(cs(swap_st_));
     if (up_) cudaStreamDestroy(cs(up_));
     if (rs_) cudaStreamDestroy(cs(rs_));
@@ -5131,6 +5134,9 @@ void Engine::follow(int written, int prompt_layer) {
 }
 
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+void blas_set_workspace(void* blas, void* ws, size_t bytes);
+static constexpr size_t kBlasWsBytes = size_t(4) << 20;
+
 // PolyStrata 69f80359c2ce. Use the idle, already budgeted staging buffers
 // after the load stream has finished and before any expert is staged.
 static constexpr size_t kSwapProbeBytes = size_t(16) << 20;
@@ -5346,6 +5352,14 @@ void Engine::load(const Options& o) {
     }
     ev_ = ev_row_[0];
     blas_ = blas_create(st_);
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    // Allocate before sizing the expert cache. The handle can outlive dev_allocs_.
+    if (const char* flag = std::getenv("STRATA_POLY_CUBLAS_WORKSPACE"); flag && !std::strcmp(flag, "1")) {
+        ck(cudaMalloc(&blas_ws_, kBlasWsBytes), "cuBLAS workspace");
+        blas_set_workspace(blas_, blas_ws_, kBlasWsBytes);
+        std::fprintf(stderr, "strata-poly: cuBLAS workspace bound bytes=%zu\n", kBlasWsBytes);
+    }
+#endif
     // The card maps VRAM onto reserved addresses a piece at a time: the attention caches grow with the sequence,
     // and the expert cache has what a short one leaves (cover()).  With --kv-whole the attention caches are one
     // allocation each (kv_alloc()) and the expert cache still gives VRAM to other programs and takes it back
@@ -6385,6 +6399,9 @@ void Engine::alloc() {
         }
         mmq_->give(need.floats ? (float*) w : nullptr, need.floats, need.halves ? w + floats_bytes : nullptr,
                    need.halves, blas_);
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        if (blas_ws_) mmq_->set_blas_workspace(blas_ws_, kBlasWsBytes);
+#endif
 #endif
         const size_t routed_rows = std::max(rr, size_t(card_rows()));
         d_ids_ = (int32_t*) dmalloc(routed_rows * sizeof(int32_t), "scratch");

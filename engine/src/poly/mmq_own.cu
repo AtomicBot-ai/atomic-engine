@@ -496,6 +496,11 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
         }
         if (cublasSetStream(c.blas, s) != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("strata-poly prompt product: the BLAS library took no stream");
+#if !defined(STRATA_MMQ_OWN_HIP)
+        // Selecting a stream resets the cuBLAS workspace even when the stream did not change.
+        if (blas_ws_ && cublasSetWorkspace(c.blas, blas_ws_, blas_ws_bytes_) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("strata-poly prompt product: cublasSetWorkspace failed");
+#endif
         const int64_t values = w_rows * w_cols;
         grow(c.dq, c.dq_halves, c.own_dq, (size_t) values, s, "memory for a matrix's halves");
         const __half* x = (const __half*) xq;

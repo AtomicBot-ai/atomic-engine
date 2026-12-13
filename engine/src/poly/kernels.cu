@@ -3559,6 +3559,12 @@ void* blas_create(void* stream) {
     return h;
 }
 
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+void blas_set_workspace(void* blas, void* ws, size_t bytes) {
+    blas_ck(cublasSetWorkspace((cublasHandle_t) blas, ws, bytes), "cublasSetWorkspace");
+}
+#endif
+
 void blas_destroy(void* blas) {
     if (blas) cublasDestroy((cublasHandle_t) blas);
 }
