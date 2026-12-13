@@ -118,15 +118,15 @@ You can also use `sphere` or `wht_int4`. Look for `Qwen35 BasinKV` or
 `Inkling 2 BasinKV` in the startup log. QSA and prefix pins are unavailable in this mode.
 Batch decoding requires the paged Qwen3.5 mode below.
 
-* Qwen3.5 reads longer prompts in chunks and combines the attention weights.
-  You can also use `--serve` for one conversation with packed `SAVE` and
-  `RESTORE`. Restore needs room for a second pool in unified memory. The
-  worker checks the archive before replacing the current conversation.
-  Use the same model, engine build and archive settings to reload it.
-* Inkling 2 supports `--tokens` only. The prompt must fit
-  `--basinkv-resident`. Generation can
-  continue beyond that window. Increase the window in multiples of 256
-  or use native KV for a longer prompt.
+Both models read longer prompts in chunks and combine the attention
+weights. Inkling 2 keeps the original positions for its relative bias.
+The `stage` value in the startup log is the size of the temporary buffer
+in rows. A prompt can span several buffers.
+
+Use `--serve` for one conversation with packed `SAVE` and `RESTORE`.
+Restore needs room for a second pool in unified memory. The worker checks
+the archive before replacing the current conversation. Use the same
+model, engine build and archive settings to reload it.
 
 #### Smaller resident cache on Metal Qwen3.5
 

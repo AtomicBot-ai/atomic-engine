@@ -2026,6 +2026,11 @@ void Inkling2::alloc_caches() {
         basin_ = basins_.at(bound()).get();
         if (count > 1)
             std::fprintf(stderr, "Inkling 2 BasinKV: static sequences=%d cold_bytes=%zu\n", count, bytes_per_seq * count);
+#else
+        require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
+        basin_ = std::make_unique<BasinKvPool>();
+        basin_->init(cfg);
+#endif
         // Share a fixed pair of buffers across layers and prompt batches. Preserve the recent
         // blocks above so learned relative positions remain exact during sparse decode.
         const auto align64 = [](int64_t n) { return (n + 63) & ~int64_t(63); };
@@ -2036,12 +2041,6 @@ void Inkling2::alloc_caches() {
         basin_ml_ = (float*) dmalloc((size_t) 2 * rows_ * n_head_ * sizeof(float), "BasinKV softmax");
         std::fprintf(stderr, "Inkling 2 BasinKV: layers=%d resident=%d stage=%d\n",
                      basin_layers, cfg.resident_tokens(), basin_stage_rows_);
-#else
-        require_host(HostUse::scratch, basinkv_estimate_footprint(cfg).host_pinned_bytes);
-        basin_ = std::make_unique<BasinKvPool>();
-        basin_->init(cfg);
-        std::fprintf(stderr, "Inkling 2 BasinKV: layers=%d resident=%d\n", basin_layers, cfg.resident_tokens());
-#endif
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
@@ -3103,7 +3102,6 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         }
     }
     if (layer >= 0 && !per_row && n > 1 && pos_ + n > basin_->resident_tokens()) {
-#ifdef STRATA_ARV_CUDA
         // A prompt can span both the host archive and the resident tail.
         const int64_t total_kv = pos_ + n;
         for (int64_t r0 = 0; r0 < total_kv; r0 += basin_stage_rows_) {
@@ -3121,9 +3119,6 @@ void Inkling2::layer_head(Layer& L, int il, int n) {
         }
         const int prime = std::min(64, basin_->config().sparse_blocks);
         if (prime) basin_->submit_lookahead_f32(layer, q_ + (size_t) (n - 1) * hq, st_, prime);
-#else
-        throw std::invalid_argument("Inkling 2 Metal BasinKV needs the prompt to fit --basinkv-resident");
-#endif
     } else
 #endif
 #ifdef STRATA_ARV_CUDA

@@ -53,12 +53,13 @@ protected:
     BasinKvPool* basin_ = nullptr;
     void copy_sequence_cache(int from, int to, int64_t pos) override;
     BasinKvPool* packed_session_pool() override { return basin_; }
+#else
+    std::unique_ptr<BasinKvPool> basin_;
+    BasinKvPool* packed_session_pool() override { return basin_.get(); }
+#endif
     uint16_t *basin_stage_k_ = nullptr, *basin_stage_v_ = nullptr;
     float* basin_ml_ = nullptr;
     int basin_stage_rows_ = 0;
-#else
-    std::unique_ptr<BasinKvPool> basin_;
-#endif
     void reset_archive() override { if (basin_) basin_->reset_all(st_); }
 #endif
     void assign_scratch() override;

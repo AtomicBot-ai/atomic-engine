@@ -1309,7 +1309,7 @@ inline void ink_kv_load(device const uchar* cache, long cell, int nkv, int dim, 
     }
 }
 
-template <int PER, int G, int FMT, bool HOT = false>   // a lane's values of a head: dim / 8; G = max query heads per GQA tile (1..4)
+template <int PER, int G, int FMT, bool HOT = false, bool CHUNK = false>   // a lane's values of a head: dim / 8; G = max query heads per GQA tile (1..4)
 kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[threadgroup(0)]],
                      uint3 grp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
@@ -1321,6 +1321,10 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     const long p = ink_pos(a, t);
     long lo = HOT ? 0L : (window > 0 ? max(0L, p - window + 1) : 0);
     long hi = HOT ? (a.p[11] ? *P<long>(a, 11) : a.pos) : p;
+    if (CHUNK) {
+        lo = a.n[6];
+        hi = min(p, long(a.n[7]) - 1);
+    }
     if (splits > 1) {
         const long span = (hi - lo + splits) / splits, first = lo + long(z) * span;
         hi = min(hi, first + span - 1);
@@ -1344,6 +1348,13 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
         l[hp] = 0;
         for (int c = 0; c < PER; ++c) acc[hp][c] = 0;
     }
+    // Seed one partial sum with previous chunks. Even a query before this chunk
+    // must carry its sum forward and apply the gate on the last chunk.
+    if (CHUNK && !a.n[10] && sg == 0 && slot == 0) {
+        m[0] = P<float>(a, 9)[2 * head0];
+        l[0] = P<float>(a, 9)[2 * head0 + 1];
+        for (int c = 0; c < PER; ++c) acc[0][c] = P<float>(a, 7)[head0 * dim + l8 * PER + c];
+    }
     device const uchar* keys = P<uchar>(a, 3);
     device const uchar* vals = P<uchar>(a, 4);
     device const float* rel = P<float>(a, 5);
@@ -1352,7 +1363,8 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
         const long j = j0 + slot;
         const bool valid = j <= hi;
         float k[PER], v[PER], rb[4];
-        const long cell = ring > 0 ? (valid ? j : hi) % ring : (valid ? j : hi);
+        const long cell = CHUNK ? (valid ? j : hi) - lo :
+                          ring > 0 ? (valid ? j : hi) % ring : (valid ? j : hi);
         ink_kv_load<PER, FMT>(keys, cell, nkv, dim, g, l8, k);
         ink_kv_load<PER, FMT>(vals, cell, nkv, dim, g, l8, v);
         long dist;
@@ -1416,7 +1428,7 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     const int hp = sg;   // SIMD group hp joins head hp's
     float top = -INFINITY;
     for (uint s = 0; s < groups; ++s) top = max(top, sh[(ulong(s) * nh_tile + hp) * stride]);
-    if (splits <= 1) top = max(top, 0.0f);   // the extra term of score 0
+    if (splits <= 1 && (!CHUNK || a.n[11])) top = max(top, 0.0f);   // the extra term of score 0
     float total = 0;
     for (uint s = 0; s < groups; ++s) {
         threadgroup float* o = sh + (ulong(s) * nh_tile + hp) * stride;
@@ -1439,7 +1451,11 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
         }
         return;
     }
-    total += exp(-top);
+    if (CHUNK && !a.n[11] && lane == 0) {
+        P<float>(a, 9)[2 * head] = top;
+        P<float>(a, 9)[2 * head + 1] = total;
+    }
+    if (!CHUNK || a.n[11]) total += exp(-top);
     device const float* gate = P<float>(a, 6);
     for (int d = lane; d < dim; d += 32) {
         float sum = 0;
@@ -1447,12 +1463,18 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
             threadgroup float* o = sh + (ulong(s) * nh_tile + hp) * stride;
             if (o[1] > 0) sum += o[2 + d] * exp(o[0] - top);
         }
+        if (CHUNK && !a.n[11]) {
+            P<float>(a, 7)[head * dim + d] = sum;
+            continue;
+        }
         float y = sum / total;
         if (gate) y *= sigm(gate[head * dim + d]);
         P<float>(a, 7)[head * dim + d] = y;
         if (a.p[10]) q8_put(P<uchar>(a, 10), int(head * dim) + d, y);
     }
 }
+template [[host_name("ink_attn_64_chunk")]] kernel decltype(ink_attn<8, 1, 0, false, true>) ink_attn<8, 1, 0, false, true>;
+template [[host_name("ink_attn_128_chunk")]] kernel decltype(ink_attn<16, 1, 0, false, true>) ink_attn<16, 1, 0, false, true>;
 #define INK_ATTN_GF(G, FMT) \
     template [[host_name("ink_attn_128_g_" #G "_" #FMT)]] kernel decltype(ink_attn<16, G, FMT, false>) ink_attn<16, G, FMT, false>; \
     template [[host_name("ink_attn_64_g_" #G "_" #FMT)]] kernel decltype(ink_attn<8, G, FMT, false>) ink_attn<8, G, FMT, false>;

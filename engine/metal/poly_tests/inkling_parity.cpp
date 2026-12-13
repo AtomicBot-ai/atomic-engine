@@ -136,6 +136,7 @@ struct AttnCase {
     int fmt = 0;          ///< 0 fp16, 1 fp8, 2 q8_0, 3 q4_0
     int hot = 0;
     int dim = 128;
+    int chunk = 0;
 };
 
 int attention(const AttnCase& c) {
@@ -271,7 +272,20 @@ int attention(const AttnCase& c) {
         a.room = 0;
     }
     if (c.rows == 1) a.q8 = Q8.as();
-    if (c.batch) {
+    std::optional<Buffer> ml;
+    if (c.chunk) {
+        ml.emplace(2 * size_t(c.rows) * nh * sizeof(float));
+        a.chunk_ml = ml->as();
+        for (int j = 0; j < cells; j += c.chunk) {
+            a.chunk_start = j;
+            a.chunk_end = std::min(cells, j + c.chunk);
+            a.chunk_first = j == 0;
+            a.chunk_last = a.chunk_end == cells;
+            a.keys = K.as<uint16_t>() + j * nkv * dim;
+            a.vals = V.as<uint16_t>() + j * nkv * dim;
+            ink_attend_chunk(a, nullptr);
+        }
+    } else if (c.batch) {
         strata::gpu::metal::set_optimize(true);
         ink_attend_batch(a, nullptr);
         strata::gpu::metal::set_optimize(false);
@@ -1055,6 +1069,11 @@ int attention_scoped_gate() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "controllers") == 0) return vector_controllers() != 0;
+    if (argc == 2 && std::strcmp(argv[1], "chunk") == 0) {
+        int bad = attention({"Inkling chunk 64", 13, 184, 0, 0, 128, false, false, 6, 0, 0, 64, 96});
+        bad += attention({"Inkling chunk 128", 17, 504, 0, 0, 512, false, false, 8, 0, 0, 128, 256});
+        return bad != 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "hot") == 0) {
         int bad = attention({"Inkling hot 64", 1, 518, 0, 0, 512, false, false, 6, 0, 64, 64});
         bad += attention({"Inkling hot split 128", 1, 1030, 0, 0, 1024, true, false, 8, 0, 256, 128});

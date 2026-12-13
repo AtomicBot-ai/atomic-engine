@@ -374,11 +374,8 @@ bool ink_attend_batch(const InkAttn& a, void* stream);
 /// change no bit (poly_ink_flash_test compares them); anything else, the size ink_flash_tokens() picks.  The other
 /// kernels ink_attend_batch() may take ignore it.  CUDA and HIP only (Metal has its own ink_attend_batch()).
 bool ink_attend_batch_rows(const InkAttn& a, void* stream, int tokens);
-#if !defined(STRATA_GPU_METAL)
-/// Chunked online-softmax attention over materialized FP16 KV rows [a.chunk_start, a.chunk_end) for BasinKV long
-/// prefill (any a.rows >= 1; uses ink_fast_kernel on Ampere+ when eligible and a warp-level fallback otherwise).
+/// Chunked online-softmax attention over materialized FP16 KV rows [a.chunk_start, a.chunk_end) for long prompts.
 void ink_attend_chunk(const InkAttn& a, void* stream);
-#endif
 /// The rows a block ink_flash_kernel takes for this call on the current card, by how its blocks fill the
 /// multiprocessors' last wave: 64, 48 or 32 (STRATA_INK_FLASH_TOKENS=64/48/32 fixes it).  0 where the call goes
 /// elsewhere: attend_batch(), Turing's kernel, LEAN (sm_80), STRATA_FAST_ATTN's kernel, HIP.

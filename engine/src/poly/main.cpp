@@ -2978,8 +2978,8 @@ void usage() {
                  "  --basinkv-pool-mib N    paged cold storage on qwen35moe (MiB, auto, or off by default)\n"
                  "  --basinkv-paged         same as --basinkv-pool-mib auto, enables optional --batch with no session files\n"
                  "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe only) for resident rows\n"
-                 "  --basinkv-index quest|sphere  qwen35moe (--tokens or --serve), Inkling 2 (--tokens only)\n"
-                 "                         --no-graphs --no-draft --kv fp16. Inkling 2 prompts must fit --basinkv-resident\n"
+                 "  --basinkv-index quest|sphere  qwen35moe or Inkling 2 (--tokens or --serve)\n"
+                 "                         --no-graphs --no-draft --kv fp16.\n"
                  "  --basinkv-resident N   hot rows (2048), --basinkv-cap N cold blocks per head (8)\n"
 #else
                  "  --basinkv / --no-basinkv  INT8 QSA by default for compatible CUDA Qwen4 text requests\n"

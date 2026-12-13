@@ -3175,8 +3175,8 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
 #ifdef STRATA_GPU_METAL
         if (o.basin_pool_mib && name != "qwen35moe")
             throw std::invalid_argument("--basinkv-pool-mib requires qwen35moe on Metal");
-        if (!native_archive || o.graphs || (inkling && o.basin_packed_sessions))
-            throw std::invalid_argument("Metal BasinKV requires --no-graphs --no-draft and qwen35moe or Inkling 2 (--tokens only)");
+        if (!native_archive || o.graphs)
+            throw std::invalid_argument("Metal BasinKV requires --no-graphs --no-draft and qwen35moe or Inkling 2");
 #endif
         if (native_archive) {
             if (o.batch && !archive_batch)
@@ -12557,14 +12557,6 @@ void Engine::ensure_host_residual(int rows) {
 }
 
 void Engine::prepare_host_request(int tokens) {
-#ifdef STRATA_GPU_METAL
-    // Inkling can decode beyond the resident window but has no Metal chunked prompt kernel.
-    if (opt_.basinkv && tokens > opt_.basin_resident) {
-        const MetaValue* arch = gg_->get("general.architecture");
-        if (arch && (arch->s == "inkling2_loop" || arch->s == "inkling2"))
-            throw std::invalid_argument("Inkling 2 Metal BasinKV needs the prompt to fit --basinkv-resident");
-    }
-#endif
     if (!host_budget_) return;
     const auto v = host_budget_->view();
     if (const char* reason = v.admission_error()) throw std::runtime_error(host_status("rejected", reason));
