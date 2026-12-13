@@ -685,6 +685,7 @@ struct Session {
         // to write.  A stretch with a picture in it goes in eval() calls, a picture whole, up to the checkpoint;
         // the text before and after that picture is read like a prompt without pictures.
         if (native_df && !between && !r.resume && !prefill_only) engine.dflash_prompt_end(n);
+        const bool allow_background = !prefill_only && max_new > 1;
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;
         std::vector<Engine::Mark> marks;
@@ -758,7 +759,8 @@ struct Session {
                     co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
                     co_read.clear();
                 }
-                if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
+                // The first token uses these logits. Only a later call can use a returned group.
+                if (last) engine.end_read(allow_background);
                 engine.eval(ids.data() + i, (int) m, last && !prefill_only);
             }
             kept.read(ids.data() + i, m);
@@ -794,7 +796,7 @@ struct Session {
                 break;
             }
         }
-        engine.end_read();
+        engine.end_read(allow_background && std::strcmp(r.finish, "cancel") != 0);
         if (native_df) engine.dflash_prompt_end(0);
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);

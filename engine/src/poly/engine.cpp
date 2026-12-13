@@ -4391,7 +4391,7 @@ void Engine::take_prompt(int needed) {
 
 // Between prompts, the expert cache has the VRAM of the buffers only a prompt's calls use (alloc()), the scratch's
 // layout for a prompt's batch among them: a call of a few tokens has its own.
-void Engine::lend_prompt() {
+void Engine::lend_prompt(bool allow_background) {
     if (two_scratch_ && prompt_scratch_) use_scratch(false);
     if (prompt_lent_ || !prompt_lends_ || freeze_experts_ || !exp_ || all_cached()) return;
     sync_st("a prompt's buffers");
@@ -4422,7 +4422,9 @@ void Engine::lend_prompt() {
         }
         if (!bytes) return;
     } else if (!pool_on_) budget_ += budget;
-    grow_cache(bytes, true, true);
+    if (async_return_ && !allow_background && std::getenv("STRATA_POLY_QWEN4_TRACE"))
+        std::fprintf(stderr, "Qwen4 async return skipped without further decode\n");
+    grow_cache(bytes, true, allow_background);
 }
 
 // A read of several calls copies each layer's experts that are not cached through the staging buffer, a round

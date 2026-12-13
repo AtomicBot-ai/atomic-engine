@@ -484,13 +484,14 @@ public:
               const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
     /// The prompt's reads are done: the expert cache takes back what Options::stage_read_mib lent the staging
     /// buffer.  window() and step() do it too, if the caller has not.
-    void end_read() {
+    /// Skip a bulk return if there will be no further decode call to use it.
+    void end_read(bool allow_background = true) {
 #ifdef STRATA_ARV_CUDA
         if (dense_tc_) release_dense_tc();
 #endif
         if (stage_lent_ || stage_cut_ > 0) narrow_stage();
         if (carry_lent_ || carry_cut_ > 0) carry_give();
-        if (prompt_lends_) lend_prompt();
+        if (prompt_lends_) lend_prompt(allow_background);
     }
 
     /// Whether the architecture reads pictures.
@@ -1189,7 +1190,7 @@ protected:
     size_t prompt_cut_ = 0;  ///< expert pages reclaimed for the current prompt, including VMM rounding
     void settle_prompt_placement();
     void take_prompt(int needed);
-    void lend_prompt();
+    void lend_prompt(bool allow_background);
     /// The scratch in two layouts (scratch_layouts()): one for a call of fewer than kStageRows tokens, which stays,
     /// and one for a prompt's batch, which is part of prompt_map_ and lent with it.  use_scratch(true) gives the
     /// buffers their places in the prompt's, use_scratch(false) in the other.  Recordings are made and replayed

@@ -1442,7 +1442,10 @@ a pinned expert mirror, a separate expert GPU or a cold lookup table.
 The worker starts with experts used often in the prompt or recent output.
 It reuses the two pinned upload buffers. The first decode call can start
 without waiting for a group. Later calls publish one complete group each,
-up to 64 experts or the configured swap limit if smaller. A new read or a
-cache resize waits for the entire transfer. With `STRATA_POLY_QWEN4_TRACE=1`,
+up to 64 experts or the configured swap limit if smaller. A prompt-only
+request or a request for one token keeps the usual incremental refill.
+Its first token uses the prompt logits and cannot use a returned group.
+A new read or a cache resize waits for any bulk transfer to finish.
+With `STRATA_POLY_QWEN4_TRACE=1`,
 look for `Qwen4 async return published` to see how many slots became usable.
 The option can change generated tokens through expert placement.
