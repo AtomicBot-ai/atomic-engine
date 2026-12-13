@@ -133,6 +133,15 @@ class Qwen4KernelSettings(unittest.TestCase):
                 self.assertEqual(register[name]["backends"], ["cuda"])
 
 
+class BatchMtpSettings(unittest.TestCase):
+    def test_share_snapshots(self):
+        name = "STRATA_POLY_MTP_SHARE_SNAPSHOTS"
+        entry = next(e for e in _register() if e["name"] == name)
+        self.assertEqual({s["backend"] for s in sr.scan_engine()[0][name]}, {"cuda", "metal"})
+        self.assertEqual(entry["backends"], ["cuda", "metal"])
+        self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
+
+
 class DirectPleSettings(unittest.TestCase):
     def test_row_cache_limit(self):
         name = "STRATA_PLE_CACHE_ROWS"

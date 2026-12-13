@@ -2913,6 +2913,14 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
             }
             engine.step_picks();
             engine.step(live.data(), feed.data(), (int) live.size(), guess.data());
+            if (scripted && !steps && engine.shared_mtp_snapshots()) {
+                try {
+                    engine.window(feed.data(), 1);
+                    return 1;
+                } catch (const std::logic_error& e) {
+                    if (std::string(e.what()).find("window: pending step") != 0) throw;
+                }
+            }
         } else {
             engine.step_picks();
             engine.step(live.data(), feed.data(), (int) live.size());
@@ -2949,6 +2957,20 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         std::fprintf(stderr, "check-batch: sequence %d: the first %zu of %lld tokens as on its own\n", j + 1, same,
                      wants[(size_t) j]);
         if (same < want[(size_t) j].size()) rc = 1;
+    }
+    if (scripted && engine.shared_mtp_snapshots()) {
+        engine.bind(0);
+        engine.reset();
+        const int lead = 0;
+        engine.window(ids.data(), 2);
+        try {
+            engine.step(&lead, ids.data(), 1);
+            return 1;
+        } catch (const std::logic_error& e) {
+            if (std::string(e.what()).find("step: pending window") != 0) throw;
+        }
+        engine.keep(1);
+        std::fprintf(stderr, "check-batch: shared snapshot exclusion in both directions\n");
     }
     if (scripted) return rc || !right || right == offered;
     if (stagger)   // the steps' time with the prompts read between them

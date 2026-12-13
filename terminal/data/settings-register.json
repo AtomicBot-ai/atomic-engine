@@ -36973,6 +36973,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_MTP_SHARE_SNAPSHOTS",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6277,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6277,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BATCHING.md:130"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Share recurrent rollback storage between solo and batched verification for eager Qwen3.5 MoE.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_MTP_TIMING",
    "backends": [
     "cuda-hip"
@@ -37170,7 +37207,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 6525,
+     "line": 6546,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37993,7 +38030,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 733,
+     "line": 746,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -38007,7 +38044,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1639"
+    "docs/QWEN4_POLY.md:1648"
    ],
    "status": "opt-in",
    "owner": "poly",

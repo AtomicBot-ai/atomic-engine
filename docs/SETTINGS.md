@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (421)
+## Switches you can turn on (422)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -293,6 +293,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_DF2_FUSED_TOPK` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_DF2_VOCAB` | number | NVIDIA, Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_MIXED_BATCH` | on / off | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
+| `STRATA_POLY_MTP_SHARE_SNAPSHOTS` | on / off | NVIDIA, Mac | [BATCHING.md](BATCHING.md) |
 | `STRATA_POLY_PASS_GRAPHS` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_PCIE_SWAPS` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_PIN_WORKERS` | text | NVIDIA and AMD | [BACKENDS.md](BACKENDS.md) |

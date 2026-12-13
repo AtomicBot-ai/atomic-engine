@@ -126,6 +126,14 @@ block guesses the token after its next one, all slots in one pass, and the step 
 guess together. Where the guess is what the model picks, the slot gets two tokens from that step; where it is not,
 the slot goes back to the state after its first token. The answers are the ones each request gets alone.
 
+For a single CUDA or Metal device with a `qwen35moe` model, use
+`STRATA_POLY_MTP_SHARE_SNAPSHOTS=1` with `--batch-mtp --no-graphs` and
+a window of at least two to share the memory used for rollback. The
+engine keeps enough room for the larger of the solo and batch snapshots.
+Finish a solo window with `keep()` before drafting or stepping a batch.
+Finish a batch with `keep_step()` before starting a solo window. The
+switch is off by default. It does not enable Qwen4 batch MTP.
+
 Measured with `--check-batch` (the same tokens as each prompt alone, a Python prompt of 47 tokens, 160 tokens
 written, 94 to 96% of the guesses right), tokens/s of all slots together:
 

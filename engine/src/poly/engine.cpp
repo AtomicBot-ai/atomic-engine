@@ -6269,11 +6269,30 @@ void Engine::alloc() {
     // DFlash stages one set of target taps for the entire window. A partial
     // recurrent replay would overwrite its first rows, so save every prefix.
     snap_places_ = snaps_spread() && opt_.qwen4_dflash.empty() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
-    if (snap_places_ > 0)
-        snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
-    // step() with guesses: every sequence's state after its first row
-    if (opt_.batch_mtp && opt_.batch > 0 && rec_n_ > 0)
-        step_snap_ = (float*) dmalloc(size_t(opt_.batch + 1) * rec_n_ * sizeof(float), "the recurrent state");
+    const int step_places = opt_.batch_mtp && opt_.batch > 0 && rec_n_ > 0 ? opt_.batch + 1 : 0;
+    bool share_snapshots = false;
+#if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
+    if (step_places && snap_places_ > 0 && draft_ && !block_guess_ && !split_ && !opt_.graphs &&
+        batch_heads() && rows_snaps()) {
+        const char* v = std::getenv("STRATA_POLY_MTP_SHARE_SNAPSHOTS");
+        const auto* arch = gg_->get("general.architecture");
+        share_snapshots = v && !std::strcmp(v, "1") && arch && arch->s == "qwen35moe";
+    }
+#endif
+    // PolyStrata #651. Solo verification indexes by prefix, batch verification
+    // by sequence ID (including the lead). Only one may have an open rollback.
+    if (share_snapshots) {
+        const size_t stride = rec_n_ * sizeof(float);
+        const int slots = std::max(snap_places_, step_places);
+        snap_ = step_snap_ = (float*) dmalloc(size_t(slots) * stride, "the recurrent state");
+        std::fprintf(stderr, "strata-poly: shared MTP snapshots slots=%d saved_bytes=%zu\n",
+                     slots, size_t(std::min(snap_places_, step_places)) * stride);
+    } else {
+        if (snap_places_ > 0)
+            snap_ = (float*) dmalloc(size_t(snap_places_) * rec_n_ * sizeof(float), "the recurrent state");
+        if (step_places)
+            step_snap_ = (float*) dmalloc(size_t(step_places) * rec_n_ * sizeof(float), "the recurrent state");
+    }
     if (opt_.batch_mtp && opt_.batch > 0 && draft_) {
         step_h_ = (float*) dmalloc(size_t(opt_.batch + 1) * n_embd_ * sizeof(float), "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
@@ -12340,6 +12359,7 @@ bool Engine::steps_guesses() const {
 int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
+    if (win_ > 0 && shared_mtp_snapshots()) throw std::logic_error("step: pending window, call keep() first");
     // step_picks() asks this step only: taken first, so a step that throws (KvFull below) leaves no ask for the next
     const bool picks = std::exchange(step_picks_, false) && d_picks_;
     ++step_no_;   // (step_replay()'s clock)
@@ -13021,6 +13041,7 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
 }
 
 void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses) {
+    if (win_ > 0 && shared_mtp_snapshots()) throw std::logic_error("draft_many: pending window, call keep() first");
     if (!steps_guesses() || !step_h_ || n < 1 || n > opt_.batch + 1)
         throw std::logic_error("draft_many: guesses need --batch-mtp and a draft block");
     if (!step_seqs_.empty()) throw std::logic_error("draft_many: the rows of the step before are not kept yet");
@@ -13949,6 +13970,8 @@ int Engine::verification_limit() const {
 }
 
 void Engine::window(const int32_t* tokens, int t) {
+    if (shared_mtp_snapshots() && !step_seqs_.empty())
+        throw std::logic_error("window: pending step, call keep_step() first");
     const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
     const bool want_fuse = !next_ && std::exchange(fuse_draft_, false);
     fused_draft_ready_ = false;
