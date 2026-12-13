@@ -3168,6 +3168,18 @@ __global__ void materialize_range_int8_q8_kernel(
         const auto* v = (cached ? mirror.v : cpu_v) + row * D;
         const float ks = (cached ? mirror.sk : cpu_sk)[row];
         const float vs = (cached ? mirror.sv : cpu_sv)[row];
+        // A warp owns a whole 256-element head. Its eight-code loads
+        // never cross a 32-code Q8 scale boundary or a sealed row.
+        if constexpr (Decode) {
+            if (blockDim.x == 32) {
+                const int lane = threadIdx.x;
+                reinterpret_cast<uint4*>(dst_k + dst_off)[lane] =
+                    qsa_expand(reinterpret_cast<const int2*>(k)[lane], ks);
+                reinterpret_cast<uint4*>(dst_v + dst_off)[lane] =
+                    qsa_expand(reinterpret_cast<const int2*>(v)[lane], vs);
+                return;
+            }
+        }
         for (int32_t d = threadIdx.x; d < D; d += blockDim.x) {
             dst_k[dst_off + d] = __float2half(static_cast<float>(k[d]) * ks);
             dst_v[dst_off + d] = __float2half(static_cast<float>(v[d]) * vs);
@@ -3178,6 +3190,17 @@ __global__ void materialize_range_int8_q8_kernel(
         const int64_t hot_row = static_cast<int64_t>(tail_slot) * B + off;
         const int64_t src_off = (hot_row * H_kv + h) * D;
         const int64_t sc_off  = (hot_row * H_kv + h) * nb_head;
+        if constexpr (Decode) {
+            if (blockDim.x == 32) {
+                const int lane = threadIdx.x;
+                const int64_t scale = sc_off + lane / 4;
+                reinterpret_cast<uint4*>(dst_k + dst_off)[lane] =
+                    qsa_expand(reinterpret_cast<const int2*>(hot_k_q8 + src_off)[lane], __half2float(hot_k_scale[scale]));
+                reinterpret_cast<uint4*>(dst_v + dst_off)[lane] =
+                    qsa_expand(reinterpret_cast<const int2*>(hot_v_q8 + src_off)[lane], __half2float(hot_v_scale[scale]));
+                return;
+            }
+        }
         for (int32_t d = threadIdx.x; d < D; d += blockDim.x) {
             dst_k[dst_off + d] = __float2half(static_cast<float>(hot_k_q8[src_off + d]) * __half2float(hot_k_scale[sc_off + (d >> 5)]));
             dst_v[dst_off + d] = __float2half(static_cast<float>(hot_v_q8[src_off + d]) * __half2float(hot_v_scale[sc_off + (d >> 5)]));
@@ -5292,12 +5315,24 @@ void BasinKvPool::qsa_row(int layer, const float* k, const float* v, int pos, co
             k, v, a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale, 0, pos, 1, H * D, live, B, W);
         qsa_seal_q8<<<H, 256, 0, ms>>>(a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale,
             a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv, 0, 0, B, H, M, B, D, pos, live, W);
-        if (rows || pos >= W * B)
-            materialize_range_int8_q8_kernel<true><<<dim3(rows ? 2051 : pos + 1, H), 128, 0, ms>>>(
+        if (rows || pos >= W * B) {
+            static const bool warp_q8 = [] {
+                const char* v = std::getenv("STRATA_BASINKV_Q8_WARP");
+                return v && !std::strcmp(v, "1");
+            }();
+            // The archive and hot slab are allocation bases. Only caller-owned
+            // staging buffers can start at an unaligned offset.
+            const bool packed = warp_q8 && D == 256 && !((uintptr_t(keys) | uintptr_t(values)) & 15u);
+            if (packed) {
+                static const int logged = std::fprintf(stderr, "BasinKV CUDA: Q8 warp gather active\n");
+                (void) logged;
+            }
+            materialize_range_int8_q8_kernel<true><<<dim3(rows ? 2051 : pos + 1, H), packed ? 32 : 128, 0, ms>>>(
                 a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv,
                 a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale,
                 reinterpret_cast<half*>(keys), reinterpret_cast<half*>(values), H, M, B, D,
                 0, 0, 0, 0, rows, pos + 1, live, W, impl_->mirror(layer));
+        }
         bck(cudaGetLastError(), "BasinKV Q8_0 QSA row");
         return;
     }
