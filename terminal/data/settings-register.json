@@ -45202,7 +45202,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_qsa_select.cuh",
-     "line": 386,
+     "line": 663,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45232,7 +45232,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_cells_test.cpp",
-     "line": 1018,
+     "line": 1055,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -45261,6 +45261,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_SELECT_V2_SCORE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_qsa_select.cuh",
+     "line": 628,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:569"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Opt into reduced precision for QSA prompt scores. Short, dense and tiled batches keep their current scorer.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_SELECT_V2_TOPK",
    "backends": [
     "cuda"
@@ -45268,7 +45298,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_cells_test.cpp",
-     "line": 1012,
+     "line": 1049,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -45490,7 +45520,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:569"
+    "docs/QWEN4_POLY.md:570"
    ],
    "status": "research",
    "owner": "poly",
@@ -45520,7 +45550,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:571"
+    "docs/QWEN4_POLY.md:572"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -45550,7 +45580,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:572"
+    "docs/QWEN4_POLY.md:573"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -45640,7 +45670,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:570"
+    "docs/QWEN4_POLY.md:571"
    ],
    "status": "research",
    "owner": "poly",

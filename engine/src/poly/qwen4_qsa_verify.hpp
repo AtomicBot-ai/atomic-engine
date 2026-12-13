@@ -5,6 +5,10 @@
 
 namespace strata::poly {
 
+// Optional reduced-precision scoring for selective prefill. False leaves scores untouched.
+bool q4_qsa_prompt_score(const float* query, const float* index, float* scores, int pools,
+                         int pos, int rows, void* stream);
+
 // Select complete four-token blocks for selective prefill. The caller owns scratch.
 bool q4_qsa_prompt_topk(const float* scores, int pools, int pos, int rows, int* ids, int* steps,
                         void* workspace, size_t bytes, void* stream);

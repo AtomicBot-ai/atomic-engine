@@ -931,6 +931,39 @@ static void check_live_topk() {
     std::puts("QSA live top-k: stable CPU order and metadata exact");
 }
 
+// Small integers are exact in both input formats and throughout the reduction.
+// Odd row and column counts cover partial tiles and masked future columns.
+static void check_prompt_score() {
+    using namespace strata::poly;
+    constexpr int n = 67, pos = 8178, stride = (pos + n) / 4 + 3;
+    float *q, *index, *ref, *out;
+    check(cudaMallocManaged(&q, n * 512 * sizeof(float)));
+    check(cudaMallocManaged(&index, (stride + 4) * 128 * sizeof(float)));
+    check(cudaMallocManaged(&ref, n * stride * sizeof(float)));
+    check(cudaMallocManaged(&out, n * stride * sizeof(float)));
+    unsigned state = 17;
+    auto sample = [&]() { return float(int((state = state * 1664525u + 1013904223u) >> 29) - 4); };
+    std::generate_n(q, n * 512, sample);
+    std::generate_n(index, (stride + 4) * 128, sample);
+    std::fill_n(ref, n * stride, -1.f);
+    std::fill_n(out, n * stride, -1.f);
+    if (q4_qsa_prompt_score(q, index, out, stride, pos, 16, nullptr) ||
+        q4_qsa_prompt_score(q, index, out, stride, 0, n, nullptr))
+        throw std::runtime_error("unexpected scoring for short or dense prompts");
+    q4_index_score_grouped(nullptr, q, index, ref, pos, n, stride);
+    if (!q4_qsa_prompt_score(q, index, out, stride, pos, n, nullptr))
+        throw std::runtime_error("prompt scoring inactive");
+    check(cudaDeviceSynchronize());
+    for (int j = 0; j < n * stride; ++j) {
+        if (out[j] != ref[j]) throw std::runtime_error("QSA prompt score mismatch at " + std::to_string(j));
+    }
+    std::printf("QSA prompt scores: %d+%d exact including masked suffix\n", pos, n);
+    check(cudaFree(q));
+    check(cudaFree(index));
+    check(cudaFree(ref));
+    check(cudaFree(out));
+}
+
 // Exercise dense-to-sparse and 1-, 2-, 8- and 17-part transitions.
 // Two rows of scratch force multiple tiles and reuse after the final merge.
 static void check_prompt_topk() {
@@ -1002,6 +1035,10 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--qsa-prompt-tc") {
         check_prefill_g8(false, false, 0);
         check_prefill_g8(false, false, 1535);
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-score-prompt") {
+        check_prompt_score();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-topk-prompt") {

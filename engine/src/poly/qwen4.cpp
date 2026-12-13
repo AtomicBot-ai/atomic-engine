@@ -2700,10 +2700,12 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
             if (!selective_logged_)
                 std::fprintf(stderr, "BasinKV tiled scores and selection active at pos=%d n=%d\n", pos, n);
         } else if (grouped_scores) {
-            q4_index_score_grouped(st_, gate_, idx.rows, selection_, pos, n, pools);
-            ck(cudaGetLastError(), "QSA grouped scores");
-            if (!selective_logged_)
-                std::fprintf(stderr, "BasinKV grouped scores active at pos=%d n=%d\n", pos, n);
+            if (!q4_qsa_prompt_score(gate_, idx.rows, selection_, pools, pos, n, st_)) {
+                q4_index_score_grouped(st_, gate_, idx.rows, selection_, pos, n, pools);
+                ck(cudaGetLastError(), "QSA grouped scores");
+                if (!selective_logged_)
+                    std::fprintf(stderr, "BasinKV grouped scores active at pos=%d n=%d\n", pos, n);
+            }
         } else if (archive) (basin_->deferred() ? deferred_q4_index_score : q4_index_score)(st_, gate_, idx.rows, selection_, pos, n, pools);
         else
 #endif
