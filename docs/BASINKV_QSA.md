@@ -94,8 +94,12 @@ Leave `STRATA_BASINKV_PREFILL_PREFIX_ROWS` unset or set it to zero.
   `--no-graphs`. The worker reads selected groups from the archive each
   step. It skips the FP16 group cache and prefix mirror.
 
-Keep `--no-draft` in both cases. Selective prefill can read the archive
-directly. Keep FP16 for deferred compression, MTP and DFlash2.
+Keep `--no-draft` for host-managed QSA. On device-managed QSA, you can
+use the embedded Qwen4 draft for one sequence. Replace `--no-draft`
+with `--qwen4-mtp --window 2 --lookup 0`. The worker finishes attention
+for the first row before the next row can seal a block. Selective
+prefill can read the archive directly. Keep FP16 for deferred compression,
+larger draft windows and DFlash2.
 
 Check `hot=q8_0` and `hot_bytes` in the startup log.
 On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS and 512 resident rows,

@@ -1127,7 +1127,7 @@ void test_q8_selected() {
 
 // Replay the same graph with a changing position. Reject the row that seals
 // a block, then the first row of the next block. Neither may leak into K/V.
-void test_qsa_retry(bool mirror = false, bool q8 = false) {
+void test_qsa_retry(bool mirror = false, bool q8 = false, bool pair = false) {
     BasinKvConfig cfg;
     cfg.n_layers = 1;
     cfg.n_head_q = 16;
@@ -1142,7 +1142,7 @@ void test_qsa_retry(bool mirror = false, bool q8 = false) {
     if (!live.is_using_uva()) throw std::runtime_error("QSA retry test requires UVA");
     if (mirror) live.enable_prefill_prefix(1024);
     constexpr int first = 2062, end = 2082, width = 512;
-    const size_t size = size_t(end + 1) * width;
+    const size_t size = size_t(end + (pair ? 2 : 1)) * width;
     std::vector<float> data(size);
     std::mt19937 rng(37);
     for (auto& x : data) x = std::uniform_real_distribution<float>(-2, 2)(rng);
@@ -1151,10 +1151,12 @@ void test_qsa_retry(bool mirror = false, bool q8 = false) {
     long long* pos = nullptr;
     uint16_t* out[4]{};
     check_cuda(cudaMalloc(&src, size * sizeof(float)), "source");
-    check_cuda(cudaMalloc(&ids, 2052 * sizeof(int)), "ids");
+    check_cuda(cudaMalloc(&ids, (pair ? 4104 : 2052) * sizeof(int)), "ids");
     check_cuda(cudaMalloc(&pos, sizeof(long long)), "position");
     for (auto& p : out) check_cuda(cudaMalloc(&p, size * 2), "output");
     check_cuda(cudaMemcpy(src, data.data(), size * sizeof(float), cudaMemcpyHostToDevice), "upload");
+    uint16_t* second[2]{};
+    if (pair) for (auto& v : second) check_cuda(cudaMalloc(&v, size * 2), "second row");
     cudaStream_t stream;
     check_cuda(cudaStreamCreate(&stream), "stream");
     for (auto p : {&ref, &live})
@@ -1164,6 +1166,7 @@ void test_qsa_retry(bool mirror = false, bool q8 = false) {
     cudaGraphExec_t exec;
     check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
     live.qsa_row(0, src, src + width, 0, pos, ids, out[0], out[1], stream);
+    if (pair) live.qsa_row(0, src + width, src + 2 * width, 1, pos, ids + 2052, second[0], second[1], stream);
     check_cuda(cudaStreamEndCapture(stream, &graph), "end capture");
     check_cuda(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
     std::vector<uint16_t> got(size), expected(size);
@@ -1177,29 +1180,40 @@ void test_qsa_retry(bool mirror = false, bool q8 = false) {
         check_cuda(cudaStreamSynchronize(stream), "publish prefix");
     }
     bool ok = true;
-    for (long long p = first; p < end; ++p) {
-        const int count = 2048 + (p + 1) % 4;
-        std::vector<int> rows(count);
-        for (int i = 0; i < count; ++i) rows[i] = int(p + 1) - count + i;
-        check_cuda(cudaMemcpy(ids, rows.data(), count * sizeof(int), cudaMemcpyHostToDevice), "rows");
+    // A rejected second row is overwritten as the next first row. Include
+    // rejection at the seal (2063), just after it (2064), and acceptance at 2079.
+    for (long long p = first; p < end; ) {
+        const bool accept = pair && p >= 2064 && p + 1 < end;
+        std::vector<int> rows(pair ? 4104 : 2052, -1);
+        for (int j = 0; j < (pair ? 2 : 1); ++j) {
+            const int count = 2048 + (p + j + 1) % 4;
+            for (int i = 0; i < count; ++i) rows[j * 2052 + i] = int(p + j + 1) - count + i;
+        }
+        check_cuda(cudaMemcpy(ids, rows.data(), rows.size() * sizeof(int), cudaMemcpyHostToDevice), "rows");
         check_cuda(cudaMemcpy(pos, &p, sizeof(p), cudaMemcpyHostToDevice), "position");
-        if (p % 16 == 15 || p % 16 == 0) {
+        if (!pair && (p % 16 == 15 || p % 16 == 0)) {
             check_cuda(cudaMemsetAsync(src, 0, 2 * width * sizeof(float), stream), "wrong proposal");
             check_cuda(cudaGraphLaunch(exec, stream), "propose");
         }
-        check_cuda(cudaMemcpyAsync(src, data.data() + p * width, 2 * width * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream), "accepted row");
+        check_cuda(cudaMemcpyAsync(src, data.data() + p * width, (pair ? 3 : 2) * width * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream), "accepted rows");
+        if (pair && !accept)
+            check_cuda(cudaMemsetAsync(src + 2 * width, 0, width * sizeof(float), stream), "wrong second V");
         check_cuda(cudaGraphLaunch(exec, stream), "accept");
-        if (q8) ref.append_qsa_token(0, src, src + width, int(p), stream);
-        else ref.append_decode_token_f32(0, src, src + width, int(p), stream);
-        ref.stage_selected_f16(0, ids, count, out[2], out[3], stream);
-        check_cuda(cudaStreamSynchronize(stream), "compare");
-        for (int i = 0; i < 2; ++i) {
-            const size_t at = size_t(rows.front()) * width, bytes = size_t(count) * width * 2;
-            check_cuda(cudaMemcpy(got.data(), out[i] + at, bytes, cudaMemcpyDeviceToHost), "actual");
-            check_cuda(cudaMemcpy(expected.data(), out[i+2] + at, bytes, cudaMemcpyDeviceToHost), "expected");
-            ok &= std::memcmp(got.data(), expected.data(), bytes) == 0;
+        for (int j = 0; j < (accept ? 2 : 1); ++j) {
+            const int count = 2048 + (p + j + 1) % 4;
+            if (q8) ref.append_qsa_token(0, src + j * width, src + (j + 1) * width, int(p + j), stream);
+            else ref.append_decode_token_f32(0, src, src + width, int(p), stream);
+            ref.stage_selected_f16(0, ids + j * 2052, count, out[2], out[3], stream);
+            check_cuda(cudaStreamSynchronize(stream), "compare");
+            for (int i = 0; i < 2; ++i) {
+                const size_t at = size_t(rows[j * 2052]) * width, bytes = size_t(count) * width * 2;
+                check_cuda(cudaMemcpy(got.data(), (j ? second[i] : out[i]) + at, bytes, cudaMemcpyDeviceToHost), "actual");
+                check_cuda(cudaMemcpy(expected.data(), out[i+2] + at, bytes, cudaMemcpyDeviceToHost), "expected");
+                ok &= std::memcmp(got.data(), expected.data(), bytes) == 0;
+            }
         }
+        p += accept ? 2 : 1;
     }
     if (mirror) {
         // Reuse the captured graph after replacing the prompt without
@@ -1229,6 +1243,7 @@ void test_qsa_retry(bool mirror = false, bool q8 = false) {
     cudaGraphDestroy(graph);
     cudaStreamDestroy(stream);
     for (auto p : out) cudaFree(p);
+    if (pair) for (auto v : second) cudaFree(v);
     cudaFree(src);
     cudaFree(ids);
     cudaFree(pos);
@@ -2530,6 +2545,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-mirror") {
         test_qsa_retry(true);
+        return g_failures ? 1 : 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-q8-pair") {
+        test_qsa_retry(false, true, true);
         return g_failures ? 1 : 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-q8-retry") {
