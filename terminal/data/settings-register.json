@@ -44819,7 +44819,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 2636,
+     "line": 2645,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45137,6 +45137,36 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "CUDA SM80+ Qwen4 tensor-core attention for one staged FP16 prompt slice. Rounding can change replies.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_V3_SELECTIVE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 2649,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BASINKV_QSA.md:555"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use CUDA SM80+ Tensor Cores for Horizon G8 selected FP16 rows. The explicit reference order takes precedence.",
    "retire_after": "",
    "retired_in": ""
   },

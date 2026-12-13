@@ -2645,7 +2645,19 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
             const char* v = std::getenv("STRATA_QSA_G8_ORDER");
             return v && !std::strcmp(v, "1");
         }();
-        q4_prefill_g8(st_, q_, keys, vals, prefill_ids_, prefill_steps_, att_, n, reference_order);
+        static const bool selected_tc = [] {
+            const char* v = std::getenv("STRATA_QSA_V3_SELECTIVE");
+            return v && !std::strcmp(v, "1");
+        }();
+        if (!reference_order && selected_tc &&
+            q4_qsa_selected_tc(q_, basin_stage_k_, basin_stage_v_, prefill_ids_, prefill_steps_, n, att_, st_)) {
+            if (opt_.trace_events) {
+                static const int logged = std::fprintf(stderr, "QSA v3 selective FP16 active rows=%d\n", n);
+                (void) logged;
+            }
+        } else {
+            q4_prefill_g8(st_, q_, keys, vals, prefill_ids_, prefill_steps_, att_, n, reference_order);
+        }
         if (reference_order && opt_.trace_events) {
             static const int logged = std::fprintf(stderr, "QSA Horizon G8 reference order active rows=%d\n", n);
             (void) logged;

@@ -552,6 +552,14 @@ eight products each lane sums before exchanging results. Run
 the same general kernel. These tests cover FP16 staged rows on CUDA.
 They do not cover decode or guarantee identical replies on other builds.
 
+On CUDA SM80 and newer, set `STRATA_QSA_V3_SELECTIVE=1` to try Tensor
+Cores for the same Horizon G8 batches. Each query gathers its selected
+FP16 keys and values. The worker keeps G8 when the kernel cannot run
+or when the reference order is requested. Look for
+`QSA v3 selective FP16 active` with `--trace-events`. Rounding can change
+replies. Run `poly_qwen4_cells_test --qsa-selective-tc` to check empty,
+partial and full selections against scalar FP64 attention.
+
 ### Reuse sealed INT8 blocks during selective prefill
 
 With FP16 hot rows the worker sizes a mirror of the sealed prefix after placing experts.

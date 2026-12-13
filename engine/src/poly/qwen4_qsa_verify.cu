@@ -496,9 +496,9 @@ bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* valu
 
 namespace {
 
-// PolyStrata 71ceb110f973 through 0903bdb96a62. Specialize the dense
-// causal path to one contiguous FP16 prefix, HD256 and G8. The upper
-// eight rows of the MMA tile are zero padding. No selected IDs or ring.
+// PolyStrata 71ceb110f973 through 0903bdb96a62. HD256 and G8 staged FP16.
+// Dense queries see a causal prefix. Horizon queries see only their own
+// selected IDs, even when other rows have staged a larger union.
 constexpr int TILE = 16, THREADS = 128, NWARP = THREADS / 32;
 constexpr int QROW = HD * 2, F16_ROW = QROW, VOFF = TILE * F16_ROW;
 constexpr int G = 8, OSTRIDE = HD + 16;
@@ -528,8 +528,10 @@ __device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, boo
 }
 #endif
 
+template <bool Selected>
 __global__ void __launch_bounds__(THREADS, 1)
-prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* values, int pos, float* out) {
+prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* values, int pos, float* out,
+                   const int* ids, const int* steps) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char smem_raw[];
     PromptSmem& S = *reinterpret_cast<PromptSmem*>(smem_raw);
@@ -538,7 +540,7 @@ prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* v
     const size_t offset = ((size_t) qi * n_kv + kvh) * G * HD;
     const float* q = queries + offset;
     float* attn = out + offset;
-    const int n = pos + qi + 1;
+    const int n = Selected ? steps[4 * qi + 3] : pos + qi + 1;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, lid = lane & 3;
 
@@ -572,11 +574,18 @@ prompt_fp16_kernel(const float* queries, const uint16_t* keys, const uint16_t* v
     unsigned char* stg = &S.stage[warp][0][0];
 
     auto issue_f16 = [&](int tile, const uint16_t* pool, unsigned char* dst) {
+        const int c = tile * TILE + (lane & (TILE - 1));
+        int cell = -1;
+        if constexpr (Selected) {
+            if (c < n) cell = __ldg(ids + size_t(qi) * 2052 + c);
+        }
 #pragma unroll
         for (int row = 0; row < TILE; ++row) {
             const int r = tile * TILE + row;
-            const size_t off = r < n ? (((size_t) r * n_kv + kvh) * HD + lane * 8) : 0;
-            cp_async_zfill(dst + swz16(row, F16_ROW, lane), pool + off, r < n);
+            const int idx = Selected ? __shfl_sync(0xffffffffu, cell, row) : r;
+            const bool valid = Selected ? idx >= 0 : r < n;
+            const size_t off = valid ? (((size_t) idx * n_kv + kvh) * HD + lane * 8) : 0;
+            cp_async_zfill(dst + swz16(row, F16_ROW, lane), pool + off, valid);
         }
     };
 
@@ -745,11 +754,25 @@ bool q4_qsa_prompt_tc(const float* q, const uint16_t* keys, const uint16_t* valu
         !q || !keys || !values || !out || !a16(q) || !a16(keys) || !a16(values) || !a16(out) ||
         !device_is_sm80(dev)) return false;
     static std::atomic<bool> done[64];
-    if (!opt_in_smem_once(dev, done, prompt_fp16_kernel, sizeof(PromptSmem))) return false;
-    prompt_fp16_kernel<<<dim3(rows, 2), THREADS, sizeof(PromptSmem), cs(stream)>>>(q, keys, values, (int) pos, out);
+    if (!opt_in_smem_once(dev, done, prompt_fp16_kernel<false>, sizeof(PromptSmem))) return false;
+    prompt_fp16_kernel<false><<<dim3(rows, 2), THREADS, sizeof(PromptSmem), cs(stream)>>>(
+        q, keys, values, (int) pos, out, nullptr, nullptr);
     checked_launch("QSA v3 prompt");
     static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 staged FP16 prompt active rows=%d\n", rows);
     (void) logged;
+    return true;
+}
+
+bool q4_qsa_selected_tc(const float* q, const uint16_t* keys, const uint16_t* values,
+                        const int* ids, const int* steps, int rows, float* out, void* stream) {
+    int dev = 0;
+    if (rows <= 0 || rows > INT32_MAX / 4 || !ids || !steps || !q || !keys || !values || !out ||
+        !a16(q) || !a16(keys) || !a16(values) || !a16(out) || !device_is_sm80(dev)) return false;
+    static std::atomic<bool> done[64];
+    if (!opt_in_smem_once(dev, done, prompt_fp16_kernel<true>, sizeof(PromptSmem))) return false;
+    prompt_fp16_kernel<true><<<dim3(rows, 2), THREADS, sizeof(PromptSmem), cs(stream)>>>(
+        q, keys, values, 0, out, ids, steps);
+    checked_launch("QSA v3 selective prompt");
     return true;
 }
 

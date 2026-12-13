@@ -140,6 +140,13 @@ class Qwen4KernelSettings(unittest.TestCase):
         self.assertEqual(entry["backends"], ["cuda"])
         self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
 
+    def test_qsa_v3_selective_is_cuda_opt_in(self):
+        name = "STRATA_QSA_V3_SELECTIVE"
+        entry = next(r for r in _register() if r["name"] == name)
+        self.assertEqual({s["backend"] for s in sr.scan_engine()[0][name]}, {"cuda"})
+        self.assertEqual(entry["backends"], ["cuda"])
+        self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
+
     def test_qsa_prompt_is_opt_in(self):
         entry = next(r for r in _register() if r["name"] == "STRATA_QSA_V3_PROMPT")
         self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))

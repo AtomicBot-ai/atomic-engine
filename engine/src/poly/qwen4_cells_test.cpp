@@ -166,7 +166,7 @@ void deferred_attention(void*, const float*, const void*, const void*, const int
 // Compare every head against scalar FP64 attention or the general batch kernel. Odd KV rows are NaNs,
 // unused IDs point to them, and each query has a different causal list.
 static void check_prefill_g8(bool bits = false, bool verify_tc = false, int prompt_pos = -1,
-                             bool horizon_bits = false) {
+                             bool horizon_bits = false, bool selected_tc = false) {
     const bool prompt_tc = prompt_pos >= 0;
     const int n = prompt_tc ? 65 : verify_tc ? 5 : bits ? 40 : 17;
     constexpr int rows = 4112, cap = 2052;
@@ -199,7 +199,21 @@ static void check_prefill_g8(bool bits = false, bool verify_tc = false, int prom
         int count = steps[4 * i + 3] = verify_tc ? verify_widths[i] : bits && i >= 10 ? 1 + int(rng() % cap) : widths[i % 10];
         for (int j = 0; j < count; ++j) ids[i * cap + j] = bits ? 2 * int(rng() % (rows / 2)) : 2 * (j + i % 4);
     }
-    if (prompt_tc) {
+    if (selected_tc) {
+        // Odd cells and unused IDs point to NaNs. Traverse non-contiguous
+        // rows in reverse order, including empty and partial final tiles.
+        steps[(n - 1) * 4 + 3] = 0;
+        for (int i = 0; i < n; ++i)
+            std::reverse(ids + i * cap, ids + i * cap + steps[4 * i + 3]);
+        check(cudaMemset(out, 0xff, n * 4096 * sizeof(float)));
+        using strata::poly::q4_qsa_selected_tc;
+        if (q4_qsa_selected_tc(q, k, v, nullptr, steps, n, out, nullptr) ||
+            q4_qsa_selected_tc(q, k, v, ids, nullptr, n, out, nullptr) ||
+            q4_qsa_selected_tc(q, k, v, ids, steps, 0, out, nullptr) ||
+            q4_qsa_selected_tc(q, k, v + 1, ids, steps, n, out, nullptr) ||
+            !q4_qsa_selected_tc(q, k, v, ids, steps, n, out, nullptr))
+            throw std::runtime_error("QSA v3 selective dispatch");
+    } else if (prompt_tc) {
         // Poison the entire suffix and mask future rows via the causal limit.
         for (int i = 0; i < rows * 512; ++i) {
             k[i] = i / 512 < prompt_pos + n ? sample() : 0x7e00;
@@ -270,7 +284,7 @@ static void check_prefill_g8(bool bits = false, bool verify_tc = false, int prom
         }
         for (int d = 0; d < 256; ++d) {
             double err = std::abs(out[base+d] - (sum > 0 ? acc[d] / sum : 0.));
-            if (!(sum == 0 ? err == 0 : err < (verify_tc || prompt_tc ? 5e-3 : 1e-5))) throw std::runtime_error("G8 differs from scalar attention");
+            if (!(sum == 0 ? err == 0 : err < (verify_tc || prompt_tc || selected_tc ? 5e-3 : 1e-5))) throw std::runtime_error("G8 differs from scalar attention");
             worst = std::max(worst, err);
         }
     }
@@ -678,6 +692,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "%s\n", e.what());
             return 1;
         }
+    }
+    if (argc == 2 && std::string(argv[1]) == "--qsa-selective-tc") {
+        check_prefill_g8(false, false, -1, false, true);
+        return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-prompt-tc") {
         check_prefill_g8(false, false, 0);
