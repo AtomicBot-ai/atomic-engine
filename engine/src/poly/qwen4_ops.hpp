@@ -55,6 +55,9 @@ struct Q4Args {
 };
 } // namespace strata::poly
 #ifdef STRATA_GPU_METAL
+#include <cstdlib>
+#include <cstdio>
+#include <cstring>
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/launch.hpp"
 namespace strata::poly {
@@ -114,9 +117,21 @@ inline void q4_run(void* stream, unsigned groups, Q4Args a) {
         return q4_dispatch(stream, groups, a, a.pos ? "q4_gate_5" : "q4_gate_4", 128, true);
     case Q4Op::ExpertDown:
         return q4_dispatch(stream, groups, a, a.pos ? "q4_down_6" : "q4_down_5", 128, true);
-    case Q4Op::HcNorm:
-        name = "q4_hc_norm";
+    case Q4Op::HcNorm: {
+        static const bool vec4 = [] {
+            const char* v = std::getenv("STRATA_METAL_GR_NORM_VEC4");
+            return v && !std::strcmp(v, "1");
+        }();
+        const auto address = uintptr_t(a.p[0]) | uintptr_t(a.p[1]) | uintptr_t(a.p[2]) | uintptr_t(a.p[3]);
+        if (vec4 && !(address & 15u)) {
+            static const int logged = std::fprintf(stderr, "Qwen4 Metal: GR norm vec4 active\n");
+            (void) logged;
+            name = "q4_hc_norm_vec4";
+        } else {
+            name = "q4_hc_norm";
+        }
         break;
+    }
     case Q4Op::HcDown:
         if (a.stride)
             return q4_dispatch(stream, groups / a.n, a, a.n == 2 ? "q4_down_pair_5" : "q4_hc_down_5", 128);

@@ -280,6 +280,25 @@ int attention(g::Stream s) {
     return bad;
 }
 
+int hc_norm_vec4(g::Stream s) {
+    int bad = 0;
+    for (int rows : {1, 2}) for (bool add : {false, true}) {
+        const int count = rows * 8192;
+        auto initial = values(count);
+        Buffer r(initial), ref(initial), weight(values(8192)), block(values(rows * 2048)),
+            gates(values(rows * 4)), out(count * 4), expected(count * 4);
+        Q4Args args{{ref.ptr, weight.ptr, expected.ptr, add ? block.ptr : nullptr, gates.ptr}, Q4Op::HcNorm, rows};
+        q4_dispatch(s, 4 * rows, args, "q4_hc_norm", 256);
+        args.p[0] = r.ptr;
+        args.p[2] = out.ptr;
+        q4_run(s, 4 * rows, args);
+        ck(g::stream_synchronize(s));
+        bad += compare(r.read(count), ref.read(count), "GR residual", 0);
+        bad += compare(out.read(count), expected.read(count), "GR norm vec4");
+    }
+    return bad;
+}
+
 int hc(g::Stream s, bool five = false) {
     const auto type = five ? GGML_TYPE_Q5_K : GGML_TYPE_Q8_0;
     Matrix down(256, 8192, type), inj(4, 8192, type), up(8192, 256, type);
@@ -362,6 +381,11 @@ int main(int argc, char** argv) {
     g::Stream s;
     ck(g::stream_create(&s));
     const std::string_view which = argc == 2 ? argv[1] : "all";
+    if (which == "gr-norm-vec4") {
+        const int bad = hc_norm_vec4(s);
+        ck(g::stream_destroy(s));
+        return bad != 0;
+    }
     if (which == "df-vocab") {
         check_df_vocab<Buffer>(s, [&] { ck(g::stream_synchronize(s)); });
         ck(g::stream_destroy(s));

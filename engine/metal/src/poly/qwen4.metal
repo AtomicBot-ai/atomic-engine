@@ -945,6 +945,37 @@ kernel void q4_hc_norm(constant Q4Args& a [[buffer(0)]], uint i [[thread_positio
     }
 }
 
+// PolyStrata 3d19c032f6f0, q4_gr_norm_vec4_kernel. Atomic has four
+// 2048-wide streams, FP32 outputs and an optional pending injection.
+kernel void q4_hc_norm_vec4(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
+                            uint b [[threadgroup_position_in_grid]]) {
+    threadgroup float part[8];
+    device float4* r = (device float4*)a.x + b * 512;
+    device const float4* weight = (device const float4*)a.y + (b % 4) * 512;
+    device float4* out = (device float4*)a.z + b * 512;
+    const float scale = a.w ? 2.f / (1.f + exp(-.25f * a.u[b])) : 0.f;
+    float4 v[2], ss = float4(0.f);
+    for (uint j = 0; j < 2; ++j) {
+        const uint d = j * 256 + i;
+        v[j] = r[d];
+        if (a.w) {
+            v[j] = fma(float4(scale), ((device const float4*)a.w)[b / 4 * 512 + d], v[j]);
+            r[d] = v[j];
+        }
+        ss = fma(v[j], v[j], ss);
+    }
+    const float sum = simd_sum((ss.x + ss.y) + (ss.z + ss.w));
+    if (!(i % 32)) part[i / 32] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.f;
+    for (uint j = 0; j < 8; ++j) total += part[j];
+    const float inv = rsqrt(total / 2048.f + 1.e-6f);
+    for (uint j = 0; j < 2; ++j) {
+        const uint d = j * 256 + i;
+        out[d] = v[j] * weight[d] * inv;
+    }
+}
+
 // Strata schedules the router and shared projections together. Poly's router
 // still picks the eight IDs. The shared SwiGLU feeds its down projection.
 struct Q4SharedArgs {
