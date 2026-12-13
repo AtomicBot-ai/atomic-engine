@@ -745,7 +745,8 @@ struct Session {
                 // the prompts co_read holds go in the same pass as this request's first read (Strata's BCO)
                 const bool with_co = !co_read.empty();
                 if (!engine.read(ids.data() + i, (int) m, marks.data(), (int) marks.size(), &turn,
-                                 with_co ? co_read.data() : nullptr, (int) co_read.size())) {
+                                 with_co ? co_read.data() : nullptr, (int) co_read.size(),
+                                 pictures_any ? 0 : n - r.resume)) {
                     co_read.clear();
                     kept.rewind();
                     r.finish = "cancel";
@@ -1420,7 +1421,7 @@ uint64_t session_binds(const Engine& engine) {
     }
     b.i64("kv", engine.kv_format());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    engine.bind_consensus(b);
+    engine.bind_routing(b);
     if (engine.renorm_tail_rank()) b.i64("tail_renorm", engine.renorm_tail_rank());
 #endif
     if (engine.basinkv_enabled())
@@ -3175,6 +3176,9 @@ void usage() {
                  "                         comes a few at a time; the weights stay the router's own: fewer\n"
                  "                         experts on the CPU, and the answers move (default 0 = off)\n"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                 "  --prefill-cache-bias F  CUDA Qwen3.5/Qwen4: favor cached experts in text prompt batches\n"
+                 "                         (0..16, default 0). Can change answers. Single request, one GPU.\n"
+                 "  --prefill-cache-bias-max N  unread tokens eligible for bias (32..1048576, default 256, 0 unlimited)\n"
                  "  --consensus-bias F     favor other rows' protected cold experts (trusted CUDA Qwen batches only)\n"
                  "  --tail-renorm          restore router weight after --tail-skip (CUDA Qwen, --no-draft)\n"
                  "  --cache-bias-from-rank K  CUDA Qwen: keep the first K choices unbiased (default 0)\n"
@@ -3454,6 +3458,29 @@ int main(int argc, char** argv) {
         else if (a == "--no-prompt-int8") o.prompt_int8 = 0;
         else if (a == "--skip-weight") o.skip_weight = (float) std::atof(val());
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        else if (a == "--prefill-cache-bias") {
+            const char* raw = val();
+            char* end = nullptr;
+            const float x = std::strtof(raw, &end);
+            if (end == raw || *end != '\0' || !std::isfinite(x) || x < 0.f || x > 16.f) {
+                std::fprintf(stderr, "strata-poly: --prefill-cache-bias %s: expected a finite number in [0, 16]\n", raw);
+                return 2;
+            }
+            o.prefill_cache_bias = x;
+        }
+        else if (a == "--prefill-cache-bias-max") {
+            const char* raw = val();
+            char* end = nullptr;
+            const long x = std::strtol(raw, &end, 10);
+            if (end == raw || *end != '\0' ||
+                (x != 0 && (x < 32 || x > 1048576))) {
+                std::fprintf(stderr,
+                             "strata-poly: --prefill-cache-bias-max %s: expected 0 (unlimited) or an integer in %d..%d\n",
+                             raw, 32, 1048576);
+                return 2;
+            }
+            o.prefill_cache_bias_max = (int) x;
+        }
         else if (a == "--consensus-bias") {
             const char* value = val();
             char* end = nullptr;

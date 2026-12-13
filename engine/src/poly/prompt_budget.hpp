@@ -5,6 +5,12 @@
 
 namespace strata::poly {
 
+// PolyStrata #636 and #650. Count the last input token even though it
+// runs separately for logits. A zero count means no request is active.
+inline constexpr bool prefill_bias_eligible(int64_t unread, int limit) {
+    return unread > 0 && (limit == 0 || unread <= limit);
+}
+
 // PolyStrata #587. A draft can expand a short read to four rows per token.
 // Keep an already bound layout stable for every sub-call of the same read.
 inline int mtp_prompt_capacity(int limit, int needed, int bound) {

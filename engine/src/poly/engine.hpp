@@ -190,6 +190,8 @@ struct Options {
                                   ///< AMD's RDNA3 / RDNA4 (gemm_iq_i8_turing()); -1: the default (Turing off, AMD on);
                                   ///< 1: --prompt-int8; 0: --no-prompt-int8, the halves and BLAS
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    float prefill_cache_bias = 0.f; ///< Qwen, prompt picks only. Weights use the original scores.
+    int prefill_cache_bias_max = 256; ///< unread request tokens, including the last row. Zero disables the cap.
     float consensus_bias = 0;     ///< CUDA batch: favor cold experts needed by another row
     bool tail_renorm = false;     ///< restore routed mass after tail-skip on CUDA Qwen
     int cache_bias_from_rank = 0;  ///< CUDA Qwen: protect the first K experts from cache bias
@@ -292,7 +294,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 0xA700000E;  // Atomic has its own layout.
+constexpr uint32_t kPolyEngineAbiRev = 0xA700000F;  // Atomic has its own layout.
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -419,7 +421,11 @@ public:
     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
     /// --kv as load() settled it, as a number: a session file is bound to it.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-    template<class Key> void bind_consensus(Key& key) const {
+    template<class Key> void bind_routing(Key& key) const {
+        if (opt_.prefill_cache_bias > 0.f) {
+            key.f64("prefill_cache_bias", opt_.prefill_cache_bias);
+            key.i64("prefill_cache_bias_max", opt_.prefill_cache_bias_max);
+        }
         if (opt_.consensus_bias > 0.f) {
             key.f64("consensus_bias", opt_.consensus_bias);
             key.f64("cache_bias", opt_.cache_bias);
@@ -481,7 +487,8 @@ public:
     };
     bool co_reads() const { return !opt_.basinkv && !next_ && !split_ && read_rows_ > rows_ && reads_by_layer(); }
     bool read(const int32_t* tokens, int n, const Mark* marks = nullptr, int n_marks = 0,
-              const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0);
+              const std::function<bool(int, int)>* turn = nullptr, const CoRead* co = nullptr, int n_co = 0,
+              int64_t unread = 0);
     /// If true the last prompt row has been evaluated on decode scratch.
     /// Call finish_prompt_tail() once the first token has been sent.
     bool try_prompt_tail(const int32_t* token);
@@ -1590,6 +1597,11 @@ protected:
     std::vector<uint8_t*> h_marks_;   ///< pinned: read()'s checkpoints' states after the first (mark_buffers())
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had
+    int64_t prefill_unread_ = 0; ///< request size before splitting into reads, zero outside text prefill
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    float* h_prefill_bias_ = nullptr;
+    float* d_prefill_bias_ = nullptr;
+#endif
     bool in_read_ = false;            ///< true while Engine::read() / read_groups() holds staged mark pointers
     bool host_pages_dropped_ = false; ///< latch preventing repeated drop_pages() spam when kept_ is empty
     uint64_t host_min_free_bytes_ = uint64_t(2560) << 20;   ///< target free host RAM headroom for F2 shrink / mark_buffers

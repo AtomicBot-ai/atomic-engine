@@ -1507,3 +1507,23 @@ to fill returned slots after a one-token answer, a prefill-only call
 or a cancelled read. The usual swap limit still applies. A different
 CPU/GPU split can change the next answer. With
 `STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 hot refill`.
+
+### Favoring cached experts on short follow-ups
+
+On one CUDA GPU, `--prefill-cache-bias F` adds a bonus from 0 to 16 to
+the scores of experts already in VRAM when selecting experts for a batch
+of new text. The weights of the selected experts use their original scores.
+This is an approximation. It can change the answer and is off by default.
+
+`--prefill-cache-bias-max N` limits the bonus to requests with at most
+N unread tokens. The default is 256. Set N to 32 through 1048576, or 0
+for no limit. The count includes the last input token even though the
+engine processes it separately. The bonus does not apply to that single
+row, generated tokens or draft verification. It also turns off speculative
+expert uploads for affected batches, so only selected experts are staged.
+
+This path supports single text requests on Qwen4 and Qwen3.5 MoE.
+Batch serving, DFlash2, probe and tree modes are excluded. Session files
+saved with the bonus require the same bonus and limit when restored.
+With `STRATA_TRACE_EVENTS=1`, look for `Qwen prefill bias` and compare
+`htod_bytes` on identical histories. Check the generated text as well.

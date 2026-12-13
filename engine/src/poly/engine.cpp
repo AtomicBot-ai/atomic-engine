@@ -3291,6 +3291,14 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
     const bool qwen4_bias = name == "qwen4exp" && !o.draft && !o.qwen4_mtp && !o.batch_mtp &&
                             !o.qwen4_probe && o.qwen4_dflash.empty() && o.draft_model.empty();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (!(o.prefill_cache_bias >= 0.f && o.prefill_cache_bias <= 16.f))
+        throw std::invalid_argument("--prefill-cache-bias requires a finite number in 0..16");
+    if (o.prefill_cache_bias_max && (o.prefill_cache_bias_max < 32 || o.prefill_cache_bias_max > 1048576))
+        throw std::invalid_argument("--prefill-cache-bias-max requires 0 or 32..1048576");
+    if (o.prefill_cache_bias > 0.f && ((!qwen35 && name != "qwen4exp") || o.batch || !o.layer_split.empty() ||
+                                     !o.qwen4_dflash.empty() || o.qwen4_probe || o.qwen4_tree || o.skip_weight != 0.f))
+        throw std::invalid_argument("--prefill-cache-bias needs single-GPU, single-request Qwen3.5 or Qwen4 "
+                                    "without DFlash2, probe, tree or --skip-weight");
     if (!(o.consensus_bias >= 0.f && o.consensus_bias <= 16.f))
         throw std::runtime_error("--consensus-bias must be finite and in 0..16");
     if (o.consensus_bias > 0.f && (o.cache_bias_from_rank <= 0 || o.batch < 2 || o.batch >= kCpuRows ||
@@ -6464,6 +6472,13 @@ void Engine::alloc() {
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
         if (blas_ws_) mmq_->set_blas_workspace(blas_ws_, kBlasWsBytes);
 #endif
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+        if (opt_.prefill_cache_bias > 0.f) {
+            const size_t bytes = sizeof(float) * n_expert_;
+            h_prefill_bias_ = (float*) hmalloc(bytes, "pinned memory");
+            d_prefill_bias_ = (float*) dmalloc(bytes, "scratch");
+        }
 #endif
         const size_t routed_rows = std::max(rr, size_t(card_rows()));
         d_ids_ = (int32_t*) dmalloc(routed_rows * sizeof(int32_t), "scratch");
@@ -10499,7 +10514,15 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     const int rr = n * n_used_;
     const size_t cap = (size_t) rows_ * n_used_;
-    const bool ahead = opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
+    // PolyStrata a4fc612c9 / #650. Charge the whole unread suffix, even
+    // when a checkpoint or a batch boundary made this call smaller.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    const bool pbias = d_prefill_bias_ && !block_pass_ && !in_step_ && !all_cached() &&
+                       prefill_bias_eligible(prefill_unread_, opt_.prefill_cache_bias_max);
+#else
+    constexpr bool pbias = false;
+#endif
+    const bool ahead = !pbias && opt_.stage_ahead > 0 && (n >= opt_.stage_ahead || shared_ahead_);
 #ifdef STRATA_ARV_CUDA
     // Halving a routed round changes its MMQ launch shape. Use it only
     // when all three products keep their reduction order across splits.
@@ -10552,7 +10575,22 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     router_scores(L, n);
     // Routed on the card, a batch hands the host its picks: the host took longer to route a batch of 1,024 tokens
     // than the card took for its experts.
-    const bool on_card = route_card(il, n, d_ids_, d_wts_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    if (pbias) {
+        // Atomic can move slots at a call boundary. Sample only this layer
+        // after swaps settle. The router event below joins the copy before
+        // the pinned row is reused. Gate 4 normalizes the unmodified logits.
+        for (int e = 0; e < n_expert_; ++e)
+            h_prefill_bias_[e] = L.slot[(size_t) e] ? opt_.prefill_cache_bias : 0.f;
+        h2d(d_prefill_bias_, h_prefill_bias_, sizeof(float) * n_expert_);
+        route_rows(rl_, n_expert_, n_used_, n, kGateSoftmaxLogitAdd, 1.f, d_prefill_bias_, nullptr,
+                   true, 0.f, d_ids_, d_wts_, st_);
+        if (il == first_moe_layer() && opt_.trace_events)
+            std::fprintf(stderr, "Qwen prefill bias=%.4g unread=%lld rows=%d\n",
+                         opt_.prefill_cache_bias, (long long) prefill_unread_, n);
+    }
+#endif
+    const bool on_card = pbias || route_card(il, n, d_ids_, d_wts_);
     if (on_card) {
         copy2(d_ids_, h_ids_, rr, d_wts_, w, rr, st_);
         if (spare) copy2(xn_, h_x_, n * n_embd_, nullptr, nullptr, 0, st_);
@@ -13088,8 +13126,13 @@ void Engine::prepare_host_request(int tokens) {
 // A checkpoint inside the read (a mark) is taken a layer at a time: when a layer has run the tokens before it,
 // the layer's state is what save_state() would find there, and it is copied before the next call changes it.
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
-                  const std::function<bool(int, int)>* turn, const CoRead* co, int n_co) {
+                  const std::function<bool(int, int)>* turn, const CoRead* co, int n_co, int64_t unread) {
     if (loan_) publish_return(true);
+    struct PrefillScope {
+        int64_t& count;
+        int64_t previous;
+        ~PrefillScope() { count = previous; }
+    } scope{prefill_unread_, std::exchange(prefill_unread_, n_co ? int64_t(0) : unread)};
     struct InReadGuard {
         bool& flag;
         bool prev;

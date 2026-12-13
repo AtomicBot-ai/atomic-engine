@@ -4,6 +4,14 @@
 using strata::poly::plan_prompt_rows;
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--prefill-bias") {
+        using strata::poly::prefill_bias_eligible;
+        if (prefill_bias_eligible(0, 0) || prefill_bias_eligible(-1, 256)) return 14;
+        if (!prefill_bias_eligible(65, 65) || prefill_bias_eligible(65, 64)) return 15;
+        if (!prefill_bias_eligible(256, 256) || prefill_bias_eligible(257, 256)) return 16;
+        if (!prefill_bias_eligible(INT64_MAX, 0) || prefill_bias_eligible(INT64_MAX, 1048576)) return 17;
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mtp-capacity") {
         using strata::poly::mtp_prompt_capacity;
         if (mtp_prompt_capacity(1536, 64, 0) != 256 || mtp_prompt_capacity(1536, 65, 0) != 512) return 8;
