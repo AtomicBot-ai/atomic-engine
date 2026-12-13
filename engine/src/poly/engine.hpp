@@ -1728,7 +1728,8 @@ protected:
     size_t ring_stride_ = 0, ring_for_ = 0;       ///< stage_ring: a half's bytes, for the stage_bytes_ they were made for
     int ring_half_ = 0;                           ///< stage_ring: the experts a half holds (0: too few for it)
     unsigned ring_seq_ = 0;                       ///< stage_ring: the rounds so far, the half of the next is its parity
-    bool stage_last_call_ = false;               ///< eligible single MTP call or final ring pack
+    bool stage_last_call_ = false;                ///< eligible single MTP call or final GPU pack
+    bool stage_first_pack_ = false;               ///< first GPU pack can consume a whole-buffer upload
     bool ring_staging_ = false;                   ///< stage_ring: stage() is filling a half for the ring
     int ring_il_ = -1;                            ///< stage_ring: the layer whose experts the two halves hold, or -1: the last call
                                                   ///< copied them all ahead and nothing else, so the next call of it finds them

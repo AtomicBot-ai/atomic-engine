@@ -10826,13 +10826,14 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (ring_mine || first_ready) ring_base = ring_held_base_;
     if (first_ready && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
         std::fprintf(stderr, "stage-next reuse: layer=%d experts=%d\n", il, ring_n);
-    const bool single_next = stage_last_call_ && !opt_.stage_ring && opt_.qwen4_mtp &&
-                             in_read_ && !shared_ahead_ && !recording_ && !windowed_;
+    const bool whole_next = !opt_.stage_ring && opt_.qwen4_mtp && in_read_ && !recording_ && !windowed_;
+    const bool single_next = whole_next && stage_last_call_ && !shared_ahead_;
+    const bool consume_next = single_next || (whole_next && stage_first_pack_);
     const bool mine = !ring && !metal_ring && ahead && staged_il_ == il &&
-                      (staged_ == L.ahead || (!single_next && (freeze_experts_ || 2 * route_ms_ < ahead_ms_)));
+                      (staged_ == L.ahead || (!consume_next && (freeze_experts_ || 2 * route_ms_ < ahead_ms_)));
     // A changed plan replaces the upload on up_ in order. With no replacement
     // even an unused group must finish before the first routed overwrite.
-    const bool wait_next = single_next && staged_il_ == il && (mine || !n_ahead);
+    const bool wait_next = consume_next && staged_il_ == il && (mine || !n_ahead);
     const bool early = n_ahead > 0 && !mine;
     int n_early = 0;   // the ring's rounds copied already
     if (early && ring) {
@@ -11481,10 +11482,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
         staged_il_ = il;
     }
-    // PolyStrata #538, one MTP call only. The next batched layer consumes
-    // this buffer in the same eval, before a turn callback or a VMM resize.
+    // PolyStrata #538. Only the last pack may give up this buffer.
+    // The first pack of the next layer waits on ev_ahead_ before use.
     // stage() gathers into the existing pins when there is no RAM mirror.
-    if (single_next && ahead && il + 1 < hi_ && up_ && ev_free_ && ev_ahead_) {
+    if (whole_next && stage_last_call_ && ahead && il + 1 < hi_ && up_ && ev_free_ && ev_ahead_) {
         Layer& next = layers_[(size_t) il + 1];
         if (next.moe && batched(next, n)) {
             plan_ahead(next, il + 1);   // capped by the current stage_bytes_
@@ -11496,7 +11497,8 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 staged_ = next.ahead;
                 staged_il_ = il + 1;
                 if (std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
-                    std::fprintf(stderr, "stage-next: layer=%d experts=%d\n", il + 1, count);
+                    std::fprintf(stderr, "stage-next: layer=%d experts=%d packs=%d\n", il + 1, count,
+                                 shared_ahead_ ? 2 : 1);
             }
         }
     }
@@ -13671,6 +13673,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     std::vector<int64_t> before;
     if (promote && pinned) before = use_;
     shared_ahead_ = all >= opt_.stage_ahead;   // (co-reads of fewer tokens: one pack, its own experts)
+    // Each pack must use moe_rows() for the same layer. A short scalar
+    // tail or host spill can otherwise reuse the buffer outside its fence.
+    const bool pair_next = opt_.stage_next && !opt_.stage_ring && opt_.qwen4_mtp && shared_ahead_ &&
+                           !n_co && n_packs == 2 && packs_[0].m >= kStageRows && packs_[1].m >= kStageRows;
     try {
         for (int k = 0; k < turns; ++k) {
             const int il = lo_ + k;
@@ -13680,6 +13686,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 if (host) ck(cudaStreamSynchronize(cs(rs_)), "read");
                 sync_read_streams();
                 if (opt_.stage_next) ring_il_ = -1;
+                if (pair_next) staged_il_ = -1;
                 shared_ahead_ = false;
                 rebind.now(false);
                 r_ = r0;
@@ -13692,10 +13699,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             for (int p = 0; p < n_packs; ++p) {
                 const Pack& pk = packs_[(size_t) p];
                 struct EndPack {
+                    bool& first;
                     bool& last;
-                    ~EndPack() { last = false; }
-                } end_pack{stage_last_call_};
-                stage_last_call_ = opt_.stage_ring && opt_.stage_next && !host && !n_co && p + 1 == n_packs && shared_ahead_;
+                    ~EndPack() { first = last = false; }
+                } end_pack{stage_first_pack_, stage_last_call_};
+                stage_first_pack_ = pair_next && p == 0;
+                stage_last_call_ = p + 1 == n_packs && (pair_next ||
+                    (opt_.stage_ring && opt_.stage_next && !host && !n_co && shared_ahead_));
                 if (host) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
                 if (il < n_layer_ && pk.n > 1) {
                     layer_pack(il, pk, half(p));
@@ -13777,6 +13787,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (host) cudaStreamSynchronize(cs(rs_));
         if (opt_.stage_next) {
             ring_il_ = -1;
+            if (pair_next) staged_il_ = -1;
             if (up_) cudaStreamSynchronize(cs(up_));
         }
         shared_ahead_ = false;
