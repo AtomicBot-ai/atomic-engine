@@ -253,7 +253,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                             src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
   if(NOT STRATA_ENABLE_HIP)
     target_sources(strata-poly PRIVATE src/poly/qwen4.cpp src/poly/qwen4_ops.cu src/poly/qwen4_gdn_prompt.cu
-                                      src/poly/basinkv.cpp src/poly/basinkv.cu)
+                                      src/poly/qwen4_qsa_verify.cu src/poly/basinkv.cpp src/poly/basinkv.cu)
     target_compile_definitions(strata-poly PRIVATE STRATA_ARV_CUDA)
     target_compile_definitions(strata-poly PRIVATE STRATA_POLY_QWEN4)
     # The shared kernels retain the selected geometry. Only Poly's Qwen4
@@ -272,7 +272,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     if(STRATA_GEOMETRY STREQUAL "q4_lite")
       add_executable(poly_qwen4_kv_nvfp4_test EXCLUDE_FROM_ALL src/poly/qwen4_kv_nvfp4_test.cu)
       target_link_libraries(poly_qwen4_kv_nvfp4_test PRIVATE CUDA::cudart)
-      add_executable(poly_qwen4_cells_test EXCLUDE_FROM_ALL src/poly/qwen4_cells_test.cpp src/poly/qwen4_ops.cu)
+      add_executable(poly_qwen4_cells_test EXCLUDE_FROM_ALL src/poly/qwen4_cells_test.cpp src/poly/qwen4_ops.cu
+                     src/poly/qwen4_qsa_verify.cu)
       target_compile_definitions(poly_qwen4_cells_test PRIVATE STRATA_ARV_CUDA STRATA_Q4_CELLS_TEST)
       target_include_directories(poly_qwen4_cells_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
       target_link_libraries(poly_qwen4_cells_test PRIVATE strata_kernels CUDA::cudart)

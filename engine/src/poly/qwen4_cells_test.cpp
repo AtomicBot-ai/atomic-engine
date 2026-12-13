@@ -1,5 +1,6 @@
 // Compare the CUDA selector with Qwen4's chronological, stable pool rule.
 #include "qwen4_ops.hpp"
+#include "qwen4_qsa_verify.hpp"
 #include "qwen4_df_vocab_test.hpp"
 #include "draft_head_q4.hpp"
 #include "strata/poly/kernels.hpp"
@@ -164,9 +165,10 @@ void deferred_attention(void*, const float*, const void*, const void*, const int
 
 // Compare every head against scalar FP64 attention or the general batch kernel. Odd KV rows are NaNs,
 // unused IDs point to them, and each query has a different causal list.
-static void check_prefill_g8(bool bits = false) {
-    const int n = bits ? 40 : 17;
+static void check_prefill_g8(bool bits = false, bool verify_tc = false) {
+    const int n = verify_tc ? 5 : bits ? 40 : 17;
     constexpr int rows = 4112, cap = 2052;
+    constexpr int verify_widths[] = {0, 1, 129, 2048, 2051};
     constexpr int widths[] = {1, 3, 63, 64, 65, 2048, 2049, 2050, 2051, 2052};
     float *q, *out;
     uint16_t *k, *v;
@@ -192,10 +194,23 @@ static void check_prefill_g8(bool bits = false) {
     std::fill_n(ids, n * cap, 1);
     std::fill_n(steps, n * 4, 0);
     for (int i = 0; i < n; ++i) {
-        int count = steps[4 * i + 3] = bits && i >= 10 ? 1 + int(rng() % cap) : widths[i % 10];
+        int count = steps[4 * i + 3] = verify_tc ? verify_widths[i] : bits && i >= 10 ? 1 + int(rng() % cap) : widths[i % 10];
         for (int j = 0; j < count; ++j) ids[i * cap + j] = bits ? 2 * int(rng() % (rows / 2)) : 2 * (j + i % 4);
     }
-    if (!bits) {
+    if (verify_tc) {
+        constexpr size_t floats = 17 * 16 * 258;
+        float* scratch;
+        check(cudaMalloc(&scratch, floats * sizeof(float)));
+        for (int i = 0; i < n; ++i) {
+            auto run = [&](size_t capacity) {
+                return strata::poly::q4_qsa_verify_tc(q + i * 4096, k, v, ids + i * cap, steps + 4 * i,
+                                                      out + i * 4096, scratch, capacity, nullptr);
+            };
+            if (run(floats - 1) || !run(floats)) throw std::runtime_error("QSA v3 dispatch");
+        }
+        check(cudaDeviceSynchronize());
+        check(cudaFree(scratch));
+    } else if (!bits) {
         strata::poly::q4_prefill_g8(nullptr, q, k, v, ids, steps, out, n);
     } else {
         check(cudaMemset(out, 0xff, n * 4096 * sizeof(float)));
@@ -234,8 +249,8 @@ static void check_prefill_g8(bool bits = false) {
             for (int d = 0; d < 256; ++d) acc[d] += v[off+d] == 0xbc00 ? -w : w;
         }
         for (int d = 0; d < 256; ++d) {
-            double err = std::abs(out[base+d] - acc[d] / sum);
-            if (!(err < 1e-5)) throw std::runtime_error("G8 differs from scalar attention");
+            double err = std::abs(out[base+d] - (sum > 0 ? acc[d] / sum : 0.));
+            if (!(sum == 0 ? err == 0 : err < (verify_tc ? 5e-3 : 1e-5))) throw std::runtime_error("G8 differs from scalar attention");
             worst = std::max(worst, err);
         }
     }
@@ -635,6 +650,10 @@ static void test_head2_pick(cudaStream_t st) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--qsa-verify-tc") {
+        check_prefill_g8(false, true);
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--df-vocab") {
         struct Buffer {
             void* ptr;

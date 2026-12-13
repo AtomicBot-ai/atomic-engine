@@ -7,6 +7,7 @@
 #ifdef STRATA_ARV_CUDA
 #include "mmq.hpp"
 #include "fattn.hpp"
+#include "qwen4_qsa_verify.hpp"
 #endif
 #include "runtime.hpp"
 #include "strata/platform/memory.hpp"
@@ -2526,6 +2527,13 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                     if (batch_prefix && i < m - 2) continue;
                     const int count = batch_prefix && i == m - 2 ? m - 1 : 1;
                     const int first = i + 1 - count, row = at + first;
+                    // BasinKV has already converted the selected rows to FP16.
+                    // Keep the per-proposal ordering across INT8 block seals.
+                    if (count == 1 && head_dim_ == 256 && n_head_ == 16 && n_kv_ == 2 &&
+                        q4_qsa_verify_tc(q_ + row * 4096, basin_stage_k_, basin_stage_v_,
+                                         cells_ + first * 2052, steps_ + first * 4, att_ + row * 4096,
+                                         score_, size_t(chunk_) * n_head_ * opt_.max_context, st_))
+                        continue;
                     q4_cuda::qsa_decode_attn_batch(q_ + row * 4096, kv, cells_ + first * 2052, steps_ + first * 4,
                                                   2052, shape, score_, att_ + row * 4096, count, st_);
                 }

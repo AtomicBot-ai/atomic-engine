@@ -1,0 +1,497 @@
+// FP16 verification from PolyStrata 71ceb110f973, adapted for Atomic's
+// per-row staging and device step records. The next proposal can seal a
+// block and change its earlier keys, so each row must finish before it.
+// Portions of the warp-specialized prompt attention and compact verify attention kernels are adapted from
+// Basalt / Infernix (NInfer) under the Apache-2.0 license.
+
+#include "qwen4_qsa_verify.hpp"
+#include "strata/kernels/pdl.hpp"
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace strata::poly {
+namespace {
+
+using strata::kernels::launch_pdl;
+using strata::kernels::pdl_trigger;
+using strata::kernels::pdl_wait;
+
+inline cudaStream_t cs(void* s) { return (cudaStream_t) s; }
+
+void checked_launch(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+}
+
+bool device_is_sm80(int& dev_out) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    dev_out = dev;
+    static std::atomic<int> sm_cache[64];
+    int major = sm_cache[dev].load(std::memory_order_relaxed);
+    if (major == 0) {
+        int attr = 0;
+        if (cudaDeviceGetAttribute(&attr, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        major = attr > 0 ? attr : -1;
+        sm_cache[dev].store(major, std::memory_order_relaxed);
+    }
+    return major >= 8;
+}
+
+bool a16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
+
+constexpr int HD = 256;
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+__device__ __forceinline__ float neg_inf() { return -__int_as_float(0x7f800000); }
+
+__device__ __forceinline__ float ex2_ftz(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+    return y;
+}
+
+__device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
+    const __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned smem_addr(const void* p) {
+    return (unsigned) __cvta_generic_to_shared(p);
+}
+__device__ __forceinline__ void mma16816_2(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldsm_x4(uint32_t* r, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void ldsm_x4_t(uint32_t* r, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
+    const unsigned s = smem_addr(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+__device__ __forceinline__ void v_wait(int pending) {
+    switch (pending) {
+        case 0: cp_async_wait<0>(); break;
+        case 1: cp_async_wait<1>(); break;
+        case 2: cp_async_wait<2>(); break;
+        case 3: cp_async_wait<3>(); break;
+        case 4: cp_async_wait<4>(); break;
+        case 5: cp_async_wait<5>(); break;
+        case 6: cp_async_wait<6>(); break;
+        default: cp_async_wait<7>(); break;
+    }
+}
+#endif
+constexpr int DEC_THREADS = 256;
+constexpr int DEC_WARPS = DEC_THREADS / 32;
+struct DecV3Args {
+    const float* q;
+    const uint16_t* k_f16;
+    const uint16_t* v_f16;
+    const int32_t* sel_ids;
+    const int32_t* sel_count;
+    int sel_cap;
+    int n_head;
+    int n_kv;
+    int G;
+    int n_chunks;
+    long long stride;
+    float scale;
+    float* scratch;
+    float* out;
+};
+__global__ void __launch_bounds__(DEC_THREADS)
+qsa_merge_v2_kernel(DecV3Args a, int span_cells) {
+    extern __shared__ __align__(16) float msm[];
+    float* s_w = msm;
+    float* s_l = msm + a.n_chunks;
+    __shared__ float s_red[DEC_WARPS];
+    pdl_trigger();
+    pdl_wait();
+    const int h = blockIdx.x, qi = blockIdx.y, d = threadIdx.x;
+    const int G = a.G;
+    const float* part_acc = a.scratch + (size_t) qi * (size_t) a.stride;
+    const float* part_m = part_acc + (size_t) a.n_chunks * a.n_head * HD;
+    const float* part_l = part_m + (size_t) a.n_chunks * a.n_head;
+    const int n_ids = a.sel_count[qi];
+    const int nc = (n_ids > 0) ? min(a.n_chunks, (n_ids + span_cells - 1) / span_cells) : 0;
+    const int kvh = h / G, hl = h % G;
+
+    const float NEG = neg_inf();
+    float mx = NEG;
+    for (int c = d; c < nc; c += DEC_THREADS) {
+        const int slot = kvh * a.n_chunks + c;
+        const float m = part_m[slot * G + hl];
+        const float l = part_l[slot * G + hl];
+        s_w[c] = m;
+        s_l[c] = l;
+        if (l > 0.0f) mx = fmaxf(mx, m);
+    }
+
+    constexpr int PRE = 36;
+    const float* pa = part_acc + ((size_t) (kvh * a.n_chunks) * G + hl) * HD + d;
+    const size_t cs = (size_t) G * HD;
+    float xp[PRE];
+#pragma unroll
+    for (int j = 0; j < PRE; ++j) xp[j] = (j < nc) ? pa[(size_t) j * cs] : 0.0f;
+
+    mx = warp_max(mx);
+    if ((d & 31) == 0) s_red[d >> 5] = mx;
+    __syncthreads();
+    float M = s_red[0];
+#pragma unroll
+    for (int w = 1; w < DEC_WARPS; ++w) M = fmaxf(M, s_red[w]);
+
+    for (int c = d; c < nc; c += DEC_THREADS) {
+        if (s_l[c] > 0.0f && M > NEG && s_w[c] > NEG) {
+            s_w[c] = ex2_ftz(s_w[c] - M);
+        } else {
+            s_w[c] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    float L = 0.0f, acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < PRE; ++j) {
+        if (j >= nc) break;
+        const float w = s_w[j];
+        if (w == 0.0f) continue;
+        L = fmaf(s_l[j], w, L);
+        acc = fmaf(xp[j], w, acc);
+    }
+    for (int c = PRE; c < nc; ++c) {
+        const float w = s_w[c];
+        if (w == 0.0f) continue;
+        L = fmaf(s_l[c], w, L);
+        acc = fmaf(pa[(size_t) c * cs], w, acc);
+    }
+
+    const float o = L > 0.0f ? acc / L : 0.0f;
+    const size_t out_idx = ((size_t) qi * a.n_head + h) * HD + d;
+    a.out[out_idx] = o;
+}
+
+constexpr int VT = 32;
+constexpr int VSPAN = 128;
+constexpr int VTPS = VSPAN / VT;
+constexpr int VROW = HD + 8;   // 264 halves = 528 B (16-byte aligned, bank-conflict-free for ldsm_x4)
+
+template <int STG>
+struct VSmem {   // FP16: staged directly into bank-free VROW tiles (zero expand)
+    alignas(16) __half k_tile[STG][VT][VROW];
+    alignas(16) __half v_tile[STG][VT][VROW];
+    long long row[VSPAN];
+};
+
+template <int RP>
+struct VCombine {
+    float acc[RP][8][HD];
+    float m[RP][8];
+    float l[RP][8];
+};
+template <int RP, int NW, int STG>
+__global__ void __launch_bounds__(32 * NW)
+verify_attn_kernel(DecV3Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(NW >= 2 * RP && sizeof(VCombine<RP>) <= sizeof(VSmem<STG>) && STG <= 4,
+                  "verify_attn: shape");
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    VSmem<STG>& sm = *reinterpret_cast<VSmem<STG>*>(smem_raw);
+    constexpr int NT = 32 * NW;
+    pdl_trigger();
+    pdl_wait();
+
+    const int span = blockIdx.x, kvh = blockIdx.y, z = blockIdx.z;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const int n_kv = a.n_kv;
+
+    // Sparse QSA rows each have independent sel_ids[z], so each CTA serves row z (nr = 1).
+    const int row = z;
+    const int n_ids = a.sel_count[row];
+    const int e0 = span * VSPAN;
+    if (e0 >= n_ids) return;
+
+    const int ntiles = min(VTPS, (n_ids - e0 + VT - 1) / VT);
+    const int32_t* ids = a.sel_ids + (size_t) row * a.sel_cap;
+    const int g = warp >> 1, w = warp & 1;   // g == 0 warps (w=0,1) run MMA; helper warps assist stage/expand
+    const bool live = (g == 0);
+
+    // Load 8 query heads into B operand registers (dims x 8 heads, FP16).
+    uint32_t qf[HD / 16][2];
+    if (live) {
+        const float* q = a.q + ((size_t) row * a.n_head + (size_t) kvh * 8 + gid) * HD + 2 * lid;
+#pragma unroll
+        for (int k = 0; k < HD / 16; ++k) {
+            const float2 x0 = *reinterpret_cast<const float2*>(q + 16 * k);
+            const float2 x1 = *reinterpret_cast<const float2*>(q + 16 * k + 8);
+            qf[k][0] = pack_h2(x0.x, x0.y);
+            qf[k][1] = pack_h2(x1.x, x1.y);
+        }
+    }
+
+    for (int j = t; j < ntiles * VT; j += NT) {
+        const int e = e0 + j;
+        long long r = -1;
+        if (e < n_ids) {
+            const int cell = ids[e];
+            if (cell >= 0) r = cell;
+        }
+        sm.row[j] = r;
+    }
+
+    auto stage = [&](int i, bool key) {
+        const long long* rr = sm.row + i * VT;
+        __half(*dst)[VROW] = key ? sm.k_tile[i % STG] : sm.v_tile[i % STG];
+        const uint16_t* src = key ? a.k_f16 : a.v_f16;
+        for (int j = t; j < VT * (HD / 8); j += NT) {
+            const int c = j / (HD / 8), o = j % (HD / 8);
+            const long long r = rr[c];
+            if (r >= 0) {
+                const size_t off = ((size_t) r * n_kv + kvh) * HD + o * 8;
+                cp_async16(&dst[c][o * 8], src + off);
+            } else {
+                *reinterpret_cast<uint4*>(&dst[c][o * 8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+
+    const float scale_log2 = a.scale * 1.4426950408889634f;
+    const float NEG = neg_inf();
+    float acc[HD / 16][4];
+#pragma unroll
+    for (int n_i = 0; n_i < HD / 16; ++n_i) acc[n_i][0] = acc[n_i][1] = acc[n_i][2] = acc[n_i][3] = 0.0f;
+    float m_run[2] = {NEG, NEG}, l_run[2] = {0.0f, 0.0f};
+
+    __syncthreads();
+    const int pro = min(STG, ntiles);
+    for (int j = 0; j < pro; ++j) {
+        stage(j, true);
+        cp_async_commit();
+        stage(j, false);
+        cp_async_commit();
+    }
+
+#pragma unroll 1
+    for (int i = 0; i < ntiles; ++i) {
+        const int issued = 2 * min(ntiles, STG + i);
+        const bool more = (i + STG) < ntiles;
+        v_wait(issued - (2 * i + 1));
+        __syncthreads();
+        const __half(*k_src)[VROW] = sm.k_tile[i % STG];
+
+        uint32_t pb[2] = {0u, 0u};
+        float al[2] = {1.0f, 1.0f};
+        if (live) {
+            float sq[4][4] = {};
+#pragma unroll
+            for (int k = 0; k < HD / 16; ++k) {
+                uint32_t af[4];
+                ldsm_x4(af, smem_addr(&k_src[w * 16 + (lane & 7) + ((lane >> 3) & 1) * 8][k * 16 + (lane >> 4) * 8]));
+                mma16816_2(sq[k & 3], af, qf[k][0], qf[k][1]);
+            }
+            float sc[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) sc[j] = (sq[0][j] + sq[1][j]) + (sq[2][j] + sq[3][j]);
+
+            const int eb = e0 + i * VT + w * 16 + gid;
+            const bool v0 = eb < n_ids && sm.row[i * VT + w * 16 + gid] >= 0;
+            const bool v1 = eb + 8 < n_ids && sm.row[i * VT + w * 16 + gid + 8] >= 0;
+            const float x0 = v0 ? sc[0] * scale_log2 : NEG;
+            const float x1 = v0 ? sc[1] * scale_log2 : NEG;
+            const float x2 = v1 ? sc[2] * scale_log2 : NEG;
+            const float x3 = v1 ? sc[3] * scale_log2 : NEG;
+            float mx0 = fmaxf(x0, x2), mx1 = fmaxf(x1, x3);
+#pragma unroll
+            for (int o_s = 4; o_s <= 16; o_s <<= 1) {
+                mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, o_s));
+                mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o_s));
+            }
+            const float mn0 = fmaxf(m_run[0], mx0), mn1 = fmaxf(m_run[1], mx1);
+            const float b0 = mn0 == NEG ? 0.0f : mn0;
+            const float b1 = mn1 == NEG ? 0.0f : mn1;
+            al[0] = (m_run[0] == NEG || mn0 == NEG) ? (mn0 == NEG ? 1.0f : 0.0f) : ex2_ftz(m_run[0] - mn0);
+            al[1] = (m_run[1] == NEG || mn1 == NEG) ? (mn1 == NEG ? 1.0f : 0.0f) : ex2_ftz(m_run[1] - mn1);
+            m_run[0] = mn0;
+            m_run[1] = mn1;
+            const float p0 = v0 ? ex2_ftz(x0 - b0) : 0.0f;
+            const float p1 = v0 ? ex2_ftz(x1 - b1) : 0.0f;
+            const float p2 = v1 ? ex2_ftz(x2 - b0) : 0.0f;
+            const float p3 = v1 ? ex2_ftz(x3 - b1) : 0.0f;
+            l_run[0] = fmaf(l_run[0], al[0], p0 + p2);
+            l_run[1] = fmaf(l_run[1], al[1], p1 + p3);
+
+            const uint32_t pk0 = pack_h2(p0, p1), pk1 = pack_h2(p2, p3);
+            const int src = lid * 8 + gid / 2;
+            const unsigned sel = (gid & 1) ? 0x7632u : 0x5410u;
+            pb[0] = __byte_perm(__shfl_sync(0xffffffffu, pk0, src), __shfl_sync(0xffffffffu, pk0, src + 4), sel);
+            pb[1] = __byte_perm(__shfl_sync(0xffffffffu, pk1, src), __shfl_sync(0xffffffffu, pk1, src + 4), sel);
+        }
+
+        v_wait(issued - (2 * i + 2));
+        __syncthreads();   // k_tile[i % STG] fully consumed, v_tile[i % STG] ready
+        if (more) {
+            stage(i + STG, true);
+            cp_async_commit();
+        }
+        const __half(*v_src)[VROW] = sm.v_tile[i % STG];
+
+        if (live) {
+#pragma unroll
+            for (int n_i = 0; n_i < HD / 16; ++n_i) {
+                acc[n_i][0] *= al[0];
+                acc[n_i][1] *= al[1];
+                acc[n_i][2] *= al[0];
+                acc[n_i][3] *= al[1];
+                uint32_t af[4];
+                ldsm_x4_t(af, smem_addr(&v_src[w * 16 + (lane & 7) + (lane >> 4) * 8]
+                                              [n_i * 16 + ((lane >> 3) & 1) * 8]));
+                mma16816_2(acc[n_i], af, pb[0], pb[1]);
+            }
+        }
+
+        __syncthreads();   // v_tile[i % STG] fully consumed before staging i + STG
+        if (more) {
+            stage(i + STG, false);
+            cp_async_commit();
+        }
+    }
+    cp_async_wait<0>();
+
+    if (live) {
+#pragma unroll
+        for (int o_s = 4; o_s <= 16; o_s <<= 1) {
+            l_run[0] += __shfl_xor_sync(0xffffffffu, l_run[0], o_s);
+            l_run[1] += __shfl_xor_sync(0xffffffffu, l_run[1], o_s);
+        }
+    }
+
+    VCombine<RP>& cb = *reinterpret_cast<VCombine<RP>*>(smem_raw);
+    __syncthreads();
+    if (live && w == 1) {
+#pragma unroll
+        for (int n_i = 0; n_i < HD / 16; ++n_i) {
+            cb.acc[0][2 * lid][16 * n_i + gid] = acc[n_i][0];
+            cb.acc[0][2 * lid + 1][16 * n_i + gid] = acc[n_i][1];
+            cb.acc[0][2 * lid][16 * n_i + gid + 8] = acc[n_i][2];
+            cb.acc[0][2 * lid + 1][16 * n_i + gid + 8] = acc[n_i][3];
+        }
+        if (gid == 0) {
+            cb.m[0][2 * lid] = m_run[0];
+            cb.m[0][2 * lid + 1] = m_run[1];
+            cb.l[0][2 * lid] = l_run[0];
+            cb.l[0][2 * lid + 1] = l_run[1];
+        }
+    }
+    __syncthreads();
+    if (!live || w != 0) return;
+
+    float w0[2], w1[2], mc[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float m1 = cb.m[0][2 * lid + j], l1 = cb.l[0][2 * lid + j];
+        mc[j] = fmaxf(m_run[j], m1);
+        w0[j] = (l_run[j] > 0.0f && mc[j] > NEG) ? ex2_ftz(m_run[j] - mc[j]) : 0.0f;
+        w1[j] = (l1 > 0.0f && mc[j] > NEG) ? ex2_ftz(m1 - mc[j]) : 0.0f;
+        l_run[j] = fmaf(l1, w1[j], l_run[j] * w0[j]);
+    }
+
+    float* part_acc = a.scratch + (size_t) row * (size_t) a.stride;
+    float* part_m = part_acc + (size_t) a.n_chunks * a.n_head * HD;
+    float* part_l = part_m + (size_t) a.n_chunks * a.n_head;
+    const int slot = kvh * a.n_chunks + span;
+    float* pa = part_acc + (size_t) slot * 8 * HD;
+#pragma unroll
+    for (int n_i = 0; n_i < HD / 16; ++n_i) {
+        pa[(2 * lid) * HD + 16 * n_i + gid] = fmaf(cb.acc[0][2 * lid][16 * n_i + gid], w1[0], acc[n_i][0] * w0[0]);
+        pa[(2 * lid + 1) * HD + 16 * n_i + gid] =
+            fmaf(cb.acc[0][2 * lid + 1][16 * n_i + gid], w1[1], acc[n_i][1] * w0[1]);
+        pa[(2 * lid) * HD + 16 * n_i + gid + 8] =
+            fmaf(cb.acc[0][2 * lid][16 * n_i + gid + 8], w1[0], acc[n_i][2] * w0[0]);
+        pa[(2 * lid + 1) * HD + 16 * n_i + gid + 8] =
+            fmaf(cb.acc[0][2 * lid + 1][16 * n_i + gid + 8], w1[1], acc[n_i][3] * w0[1]);
+    }
+    if (gid == 0) {
+        part_m[slot * 8 + 2 * lid] = mc[0];
+        part_m[slot * 8 + 2 * lid + 1] = mc[1];
+        part_l[slot * 8 + 2 * lid] = l_run[0];
+        part_l[slot * 8 + 2 * lid + 1] = l_run[1];
+    }
+#endif
+}
+
+// ---- Dynamic shared memory opt-in helpers ----
+
+template <typename Fn>
+bool opt_in_smem_once(int dev, std::atomic<bool> (&done)[64], Fn kernel, size_t bytes, bool prefer_smem = true) {
+    if (done[dev].load(std::memory_order_acquire)) return true;
+    if (bytes > 48 * 1024) {
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+    }
+    if (prefer_smem) {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaGetLastError();
+    }
+    done[dev].store(true, std::memory_order_release);
+    return true;
+}
+
+
+}  // namespace
+
+bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* values,
+                      const int* ids, const int* steps, float* out, float* scratch,
+                      size_t scratch_floats, void* stream) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_QSA_V3");
+        return v && !std::strcmp(v, "1");
+    }();
+    constexpr int cap = 2052, spans = (cap + VSPAN - 1) / VSPAN;
+    constexpr int heads = 16, kv_heads = 2, stages = 2, warps = 8;
+    constexpr size_t stride = spans * heads * (HD + 2);
+    int dev = 0;
+    if (!enabled || !q || !keys || !values || !ids || !steps || !out || !scratch ||
+        scratch_floats < stride || !a16(q) || !a16(keys) || !a16(values) || !device_is_sm80(dev))
+        return false;
+    static std::atomic<bool> done[64];
+    constexpr size_t bytes = sizeof(VSmem<stages>);
+    if (!opt_in_smem_once(dev, done, verify_attn_kernel<1, warps, stages>, bytes)) return false;
+    DecV3Args a{q, keys, values, ids, steps + 3, cap, heads, kv_heads, 8, spans, stride, 1.f / 16, scratch, out};
+    launch_pdl(verify_attn_kernel<1, warps, stages>, dim3(spans, kv_heads), dim3(32 * warps), bytes, cs(stream), a);
+    launch_pdl(qsa_merge_v2_kernel, dim3(heads), dim3(DEC_THREADS), 2 * spans * sizeof(float), cs(stream), a, VSPAN);
+    checked_launch("QSA v3 verify");
+    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 verify FP16 active\n");
+    (void) logged;
+    return true;
+}
+
+}  // namespace strata::poly
