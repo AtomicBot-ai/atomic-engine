@@ -193,6 +193,28 @@ are on. In that case the next layer waits for the upload at its first
 use. Reads with intermediate rows in RAM keep regular staging.
 The option is off by default and requests no extra VRAM.
 
+### Automatic MTP width with a Q8_0 hot cache
+
+For one CUDA Qwen4 request with device QSA, add these worker options.
+
+```text
+--basinkv --basinkv-index qsa --basinkv-hot-quant q8_0 --qwen4-mtp --window auto --lookup 0
+```
+
+The existing MTP controller times each width and can use one row for
+the current token plus at most one proposal. A numeric window of 4 stays
+disabled with Q8_0 because rejected proposals must leave the previous
+keys intact. To check the active limit, look for
+`BasinKV MTP window=auto max=2`. Set `STRATA_POLY_QWEN4_TRACE=1` to see
+how often each width ran. Leave `STRATA_POLY_QWEN4_FORCE_WINDOW` unset
+for automatic selection.
+
+A fixed window of 3 remains experimental. On a Legion RTX 4070 Laptop
+with Qwen4 35B AD-IQ2_XS and 2,500 fixed experts, forcing that width
+changed the second token of a continuation after 2,063 saved tokens.
+The automatic limit of 2 matched single-token decoding for all 16
+tokens both before and after restoring that session.
+
 ### Optional MTP proposal weights on CUDA
 
 For a single request with embedded Qwen4 MTP, you can choose the tokens

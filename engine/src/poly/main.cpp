@@ -2996,7 +2996,7 @@ void usage() {
                  "                         count when they turn out right (1 = no guesses; default 8, of which\n"
                  "                         the block guesses 3, and 4 for GLM 5.3 Flash)\n"
                  "                         CUDA Qwen4 BasinKV device MTP defaults to auto (numeric limits 2..4)\n"
-                 "                         auto times MTP widths 1..4 or times DFlash2 widths 2..4 per emitted token\n"
+                 "                         auto times MTP widths 1..4 (1..2 with Q8_0 QSA) or DFlash2 widths 2..4\n"
                  "                         DFlash2 auto4/auto8 selects draft and verify widths by confidence and cost.\n"
                  "                         tree8 adds experimental UBTree to auto8 on resident CUDA.\n"
                  "                         Above 4 requires CUDA device BasinKV QSA. Numeric widths stay fixed.\n"
@@ -3772,6 +3772,14 @@ int main(int argc, char** argv) {
         o.draft = false;
         lookup = 0;
     }
+    // Limit adaptive Q8_0 QSA (#653) to one proposal. Mixing widths up to
+    // three diverged from scalar decode on a sparse continuation.
+    // Narrow only an explicit automatic MTP request before allocating the
+    // window. A numeric 4 must still reach the normal rejection path.
+    const bool q8_auto = auto_window && o.qwen4_mtp && o.qwen4_dflash.empty() &&
+                         o.basinkv && o.basin_index == "qsa" &&
+                         (o.basin_hot_quant == "q8_0" || o.basin_hot_quant == "q8");
+    if (q8_auto) o.window = 2;
     std::unique_ptr<Engine> loaded;
     try {
         check_options_abi(o, "main");
@@ -3885,7 +3893,8 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("probe requires a Qwen4 verifier without MTP");
         }
         ss.basin_pairs = engine.basinkv_enabled() && engine.qwen4_mtp_enabled();
-        if (auto_window && !ss.native_df && (!ss.basin_pairs || !engine.draft_card_picks() || engine.max_window() != 4)) {
+        if (auto_window && !ss.native_df &&
+            (!ss.basin_pairs || !engine.draft_card_picks() || engine.max_window() != (q8_auto ? 2 : 4))) {
             std::fprintf(stderr, "--window auto requires native DFlash2 or CUDA Qwen4 device BasinKV with MTP\n");
             return 2;
         }
