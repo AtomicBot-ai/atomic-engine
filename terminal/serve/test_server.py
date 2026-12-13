@@ -3509,6 +3509,37 @@ class MalformedToolLoopStop(unittest.TestCase):
                 done, reason, _ = self.run_script(script)
                 self.assertEqual((done["finish"], reason), ("stop", None))
 
+    def test_consecutive_malformed_openers(self):
+        run = (self.HEADER + "\n") * 7
+        done, reason, _ = self.run_script(run + self.HEADER + "more")
+        self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+        self.assertEqual(done["completion_tokens"], len(run + self.HEADER))
+        for text in (run, run + self.HEADER[:-1], run + "<tool_call>unknown>",
+                     run + "example " + run, "Example " + run * 2,
+                     json.dumps({"literal": run * 2}), "<xml>" + run * 2 + "</xml>"):
+            with self.subTest(text=text):
+                done, reason, _ = self.run_script(text)
+                self.assertEqual((done["finish"], reason), ("stop", None))
+        script = (run + "<tool_call>\n<function=bash>\n<parameter=command>\n" + run * 2
+                  + "ok\n</parameter>\n</function>\n</tool_call>")
+        _, reason, events = self.run_script(script)
+        self.assertIsNone(reason)
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"command": run * 2 + "ok"}])
+
+    def test_split_unknown_opener_ends_command_check(self):
+        from serve.server_parts.base import MalformedToolLoopGuard
+        for split in range(1, len("<tool_call>unknown>")):
+            with self.subTest(split=split):
+                guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
+                ids = []
+                unknown = "<tool_call>unknown>"
+                for piece in (self.HEADER, unknown[:split], unknown[split:], "echo hello && " * 30):
+                    if not guard.active:
+                        break
+                    ids.extend(piece.encode())
+                    self.assertFalse(guard.feed(piece, ids))
+                self.assertFalse(guard.active)
+
     def test_nested_text_in_real_call(self):
         prefix = self.HEADER + ("</think>" + self.HEADER) * 3 + "</think>"
         value = self.HEADER + ("</reasoning>" + self.HEADER) * 5 + "</invoke>" * 8

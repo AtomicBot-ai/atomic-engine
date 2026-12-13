@@ -206,26 +206,32 @@ class MalformedToolLoopGuard:
         self.active = True
         self.nested = ""
         self.pairs = 0
+        self.openers = 1  # feed() consumes the first malformed opener
         self.want_header = False
 
     def nested_loop(self, text: str) -> bool:
-        # #634: count alternating broken openers only in parsed text. Wait
-        # for the tool name and stray '>' so a real call cannot be the
-        # fourth opener. Keep at most one incomplete tag between events.
+        # #634: accept either consecutive broken openers or alternating
+        # pairs in parsed text. A lone '<' could start either form.
+        # Wait for the declared name and stray '>' before counting it.
         rest = (self.nested + text).lstrip()
         while rest:
-            if self.want_header:
+            repeated = self.openers > 1 or (not self.pairs and not self.want_header and rest.startswith("<t"))
+            if self.want_header or repeated:
                 m = self._header.match(rest)
-                if not m:
-                    if "<tool_call>".startswith(rest) or self._partial.fullmatch(rest):
-                        break
-                    self.nested = None
+                if not m and ("<tool_call>".startswith(rest) or self._partial.fullmatch(rest)):
+                    break
+                if not m or m[1] not in self.names:
+                    # '<' can belong to an earlier fragment. An invalid
+                    # opener must also end the command repetition check.
+                    self.active = False
                     return False
-                if m[1] not in self.names:
-                    self.nested = None
-                    return False
-                self.pairs += 1
                 rest = rest[m.end():].lstrip()
+                if repeated:
+                    self.openers += 1
+                    if self.openers >= 8:
+                        return True
+                    continue
+                self.pairs += 1
             else:
                 tags = ("</think>", "</reasoning>", "</thought>")
                 tag = next((t for t in tags if rest.startswith(t)), None)
@@ -263,14 +269,16 @@ class MalformedToolLoopGuard:
 
         if self.nested is not None and self.nested_loop(text):
             return True
-        if self.pairs and self.nested is None:
-            # Text interrupted the pairs. Do not start a command scan mid-answer.
+        if not self.active:
+            return False
+        if (self.pairs or self.openers > 1) and self.nested is None:
+            # Text interrupted the run. Do not start a command scan mid-answer.
             self.active = False
             return False
         possible_tag = self.closers.pending or "<" in text
         if self.closers.active and self.closers.feed(text):
             return True
-        if self.nested is not None and (self.want_header or self.pairs):
+        if self.nested is not None and (self.nested or self.want_header or self.pairs or self.openers > 1):
             return False
         if (possible_tag and not self.closers.active) or any(c in text for c in ('`', '"', "'", "{", "[")):
             self.active = False
