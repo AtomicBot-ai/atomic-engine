@@ -208,6 +208,9 @@ class MalformedToolLoopGuard:
         self.pairs = 0
         self.openers = 1  # feed() consumes the first malformed opener
         self.want_header = False
+        self.json_offset = 0
+        self.json_quoted = self.json_escape = False
+        self.json_bad = None
 
     def nested_loop(self, text: str) -> bool:
         # #634: accept either consecutive broken openers or alternating
@@ -245,26 +248,46 @@ class MalformedToolLoopGuard:
         self.nested = rest
         return self.pairs >= 4
 
-    # Match the entire prefix from the opening brace. In particular a
-    # quoted value, even one containing JSON and escaped quotes, cannot
-    # begin with a raw closing tag at either of these value positions.
-    _broken_json = re.compile(
-        r'\s*\{\s*"name"\s*:\s*"([\w.:-]{1,40})"\s*,\s*"arguments"\s*:\s*'
-        r'(?:\{\s*"[\w.:-]{1,64}"\s*:\s*)?'
-        r'(?:</(?:invoke|think|thought|reasoning|function|parameter)>\s*){8}'
+    _json_head = re.compile(
+        r'\s*\{\s*"name"\s*:\s*"([\w.:-]{1,40})"\s*,\s*"(?:arguments|parameters)"\s*:'
     )
+    _json_tags = re.compile(r'(?:</(?:invoke|think|thought|reasoning|function|parameter)>\s*){8}')
+
+    def broken_json_loop(self, buf: str) -> bool:
+        # OutputParser appends to this buffer until </tool_call>. Inspect
+        # each new character once, even for long, nested write arguments.
+        if not self.json_offset:
+            match = self._json_head.match(buf, 0, 512)
+            if not match:
+                self.active = len(buf) < 512
+                return False
+            if match[1] not in self.names:
+                self.active = False
+                return False
+            self.json_offset = match.end()
+        if self.json_bad is None:
+            for i in range(self.json_offset, len(buf)):
+                c = buf[i]
+                if self.json_escape:
+                    self.json_escape = False
+                elif self.json_quoted and c == "\\":
+                    self.json_escape = True
+                elif c == '"':
+                    self.json_quoted = not self.json_quoted
+                elif c == "<" and not self.json_quoted:
+                    # An unquoted '<' cannot occur anywhere in valid JSON.
+                    self.json_bad = i
+                    break
+            self.json_offset = len(buf)
+        if self.json_bad is None:
+            return False
+        end = self.json_bad + 512
+        self.active = len(buf) < end
+        return bool(self._json_tags.match(buf, self.json_bad, end))
 
     def observe(self, state, events, ids, buf="") -> bool:
         if state == "json" and self.start is None and not events:
-            # OutputParser holds the incomplete JSON wrapper. Bound work
-            # even if a large write call never closes.
-            if len(buf) > 512:
-                self.active = False
-                return False
-            if ">" not in buf:
-                return False
-            match = self._broken_json.match(buf)
-            return bool(match and match[1] in self.names)
+            return self.broken_json_loop(buf)
         if state == "reasoning" and self.start is None:
             return False
         if state != "content" or any(e.kind in ("tool_start", "tool_call") for e in events):

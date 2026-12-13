@@ -3554,6 +3554,26 @@ class MalformedToolLoopStop(unittest.TestCase):
             done, reason, _ = self.run_script(text, **flags)
             self.assertEqual((done["finish"], reason), ("stop", None))
 
+    def test_unquoted_closers_after_nested_values(self):
+        tags = "</invoke>" * 8
+        value = json.dumps('quoted " ' + tags + ' row\\' + "abcd" * 140)
+        for key in ("arguments", "parameters"):
+            prefix = '<tool_call>{"name":"bash","' + key + '":{"command":' + value + ',"nested":[1,{"next":'
+            done, reason, events = self.run_script(prefix + tags + "tail")
+            self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+            self.assertEqual(done["completion_tokens"], len(prefix + tags))
+            self.assertFalse(any(ev.kind in ("tool_call", "tool_start") for ev in events))
+
+    def test_json_tag_data_split_after_escape(self):
+        from serve.server_parts.base import MalformedToolLoopGuard
+        value = 'a\\"' + "</invoke>" * 10 + '\\'
+        body = json.dumps({"name": "bash", "arguments": {"values": [value, {"data": value}]}})
+        for size in (1, 7, len(body)):
+            guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
+            for i in range(0, len(body), size):
+                self.assertFalse(guard.observe("json", [], [], body[:i + size]))
+            self.assertIsNone(guard.json_bad)
+
     def test_invalid_json_tags_and_tail_in_one_piece(self):
         from serve.server_parts.base import MalformedToolLoopGuard
         guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
