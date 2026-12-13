@@ -4135,8 +4135,11 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
                                  uint32_t* seq) {
     __shared__ int jobs;
     if (threadIdx.x == 0) {
+        // A graph can still launch more layers while the host drains an
+        // aborted request. Use the no-work path without publishing a ring.
+        const int active_rows = bell_peek(&bell->abort) ? 0 : rows;
         int j = 0;
-        for (int t = 0; t < rows && j < kBellJobs; ++t) {
+        for (int t = 0; t < active_rows && j < kBellJobs; ++t) {
             for (int u = 0; u < n_used && j < kBellJobs; ++u) {
                 const int k = t * n_used + u;
                 const int e = ids[k];
@@ -4164,7 +4167,8 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
         bell->n = jobs;
         bell->rows = rows;
         __threadfence_system();
-        const uint32_t s = ++seq[0];
+        uint32_t s = ++seq[0];
+        if (s == 0) s = ++seq[0];   // zero means no work to bell_add
         bell_poke(&bell->ring, s);
         __threadfence_system();
         seq[1] = s;
@@ -4213,8 +4217,10 @@ __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, co
     __shared__ float w_all[kBellJobs];
     __shared__ uint8_t is_def[kBellJobs];
     if (threadIdx.x == 0) {
+        // As in bell_ring_kernel, leave both host slots untouched on abort.
+        const int active_rows = bell_peek(&bell->abort) ? 0 : rows;
         int total_m = 0;
-        for (int t = 0; t < rows && total_m < kBellJobs; ++t) {
+        for (int t = 0; t < active_rows && total_m < kBellJobs; ++t) {
             for (int u = 0; u < n_used && total_m < kBellJobs; ++u) {
                 const int k = t * n_used + u;
                 const int e = ids[k];

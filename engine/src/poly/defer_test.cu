@@ -257,12 +257,13 @@ bool serve_legacy(DeferRig& g, int round, int* answered) {
 
 int main(int argc, char** argv) {
     const bool sentinel_only = argc == 2 && std::strcmp(argv[1], "--sentinel") == 0;
+    const bool abort_only = argc == 2 && std::strcmp(argv[1], "--bell-abort") == 0;
     const bool full_slot = argc == 2 && std::strcmp(argv[1], "--bell-capacity") == 0;
     const bool tail_only = argc == 2 && std::strcmp(argv[1], "--tail-renorm") == 0;
 #if defined(STRATA_USE_HIP)
     if (tail_only) return 77;
 #endif
-    if (argc != 1 && !sentinel_only && !full_slot && !tail_only) return 2;
+    if (argc != 1 && !sentinel_only && !abort_only && !full_slot && !tail_only) return 2;
     int devices = 0;
     const cudaError_t de = cudaGetDeviceCount(&devices);
 #if defined(STRATA_USE_HIP)
@@ -301,6 +302,45 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&g.def_acc, 8 * kEmbd * sizeof(float)));
     ck(cudaStreamCreateWithFlags(&g.st, cudaStreamNonBlocking));
     ck(cudaEventCreateWithFlags(&g.done, cudaEventDisableTiming));
+
+    if (abort_only) {
+        constexpr int rows = 3, width = 32;
+        ck(cudaMemsetAsync(g.slots, 0, kExperts * sizeof(void*), g.st));
+        ck(cudaMemsetAsync(g.ids, 0, rows * kUsed * sizeof(int32_t), g.st));
+        ck(cudaMemsetAsync(g.w, 0, rows * kUsed * sizeof(float), g.st));
+        ck(cudaMemsetAsync(g.x, 0, rows * width * sizeof(float), g.st));
+        for (bool deferred : {false, true}) {
+            // Stale output flags must be cleared without advancing the ring.
+            // seq[2] belongs to the preceding layer until unwind clears it.
+            uint32_t seq[] = {UINT32_MAX, 23, 24, 25};
+            ck(cudaMemcpyAsync(g.seq, seq, sizeof(seq), cudaMemcpyHostToDevice, g.st));
+            g.bell->ring = UINT32_MAX;
+            g.bell->layer = g.bell->dslot[1].layer = -1;
+            g.bell->abort = 1;
+            const auto launch = [&] {
+                if (deferred)
+                    bell_ring_defer(g.slots, g.ids, g.w, kExperts, kUsed, kUsed, 4, 7, g.x, g.hx_def[0],
+                                    g.hx_def[1], width, g.bell, g.seq, g.st, rows);
+                else
+                    bell_ring(g.slots, g.ids, g.w, kExperts, kUsed, kUsed, 7, g.x, g.hx_legacy, width,
+                              g.bell, g.seq, g.st, rows);
+                ck(cudaMemcpyAsync(seq, g.seq, sizeof(seq), cudaMemcpyDeviceToHost, g.st));
+                ck(cudaStreamSynchronize(g.st));
+            };
+            launch();
+            expect(g.bell->ring == UINT32_MAX && seq[0] == UINT32_MAX && !seq[1] && seq[2] == 24 &&
+                       seq[3] == (deferred ? 0u : 25u) && g.bell->layer == -1 && g.bell->dslot[1].layer == -1,
+                   deferred ? "abort leaves deferred slots alone" : "abort suppresses ordinary ring");
+            ck(cudaMemsetAsync(g.seq + 1, 0, 3 * sizeof(uint32_t), g.st));
+            g.bell->abort = 0;
+            launch();
+            expect(g.bell->ring == 1 && seq[0] == 1 && seq[1] == 1 &&
+                       (deferred ? g.bell->dslot[1].layer : g.bell->layer) == 7,
+                   deferred ? "deferred restart skips zero" : "ordinary restart skips zero");
+        }
+        std::printf("%d checks, %d failed\n", checks, failed);
+        return failed ? 1 : 0;
+    }
 
 #if !defined(STRATA_USE_HIP)
     if (tail_only) {
