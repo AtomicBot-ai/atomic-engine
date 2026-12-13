@@ -62,6 +62,56 @@ static int vector_gemv(g::Stream stream) {
     }
     return fails;
 }
+static int wide_route(g::Stream stream) {
+    constexpr int rows = 4;
+    int bad = 0, compared = 0;
+    float worst = 0;
+    for (int experts : {63, 64, 129, 256, 257, 384, 512}) {
+        const int used = experts == 129 ? 1 : experts == 512 ? 32 : 8;
+        const int count = used * rows;
+        std::vector<float> logits(experts * rows), bias(experts), scales(experts);
+        for (int i = 0; i < experts; ++i) {
+            logits[i] = std::sin(i * .719) * 4;
+            logits[experts + i] = 2;
+            logits[2 * experts + i] = -INFINITY;
+            logits[3 * experts + i] = i == experts - 1 ? 3 : i == 34 ? 1 : -INFINITY;
+            bias[i] = float(i % 11) * .001f;
+            scales[i] = .7f + .01f * (i % 7);
+        }
+        Dev lg(logits.size()*4), b(experts*4), scale(experts*4), ids(count*4), weights(count*4);
+        lg.put(logits.data(), logits.size()*4);
+        b.put(bias.data(), experts*4);
+        scale.put(scales.data(), experts*4);
+        for (int gate = 0; gate <= 4; ++gate) {
+            std::vector<int32_t> pick(count), ref_ids(count);
+            std::vector<float> ref;
+            for (bool wide : {false,true}) {
+                g::metal::set_optimize(wide);
+                p::route_rows(lg.f(), experts, used, rows, gate, .75f, gate ? b.f() : nullptr,
+                              scale.f(), gate != 3, 1.5f, static_cast<int32_t*>(ids.ptr), weights.f(), stream);
+                ck(g::stream_synchronize(stream));
+                ck(g::memcpy_sync(pick.data(),ids.ptr,count*4,g::kDeviceToHost));
+                auto w = weights.read(count);
+                if (!wide) { ref = w; ref_ids = pick; continue; }
+                for (int i = 0; i < count; ++i) {
+                    const auto first = pick.begin() + i - i % used;
+                    const float err = std::abs(w[i] - ref[i]);
+                    worst = std::max(worst, err);
+                    ++compared;
+                    if (pick[i] != ref_ids[i] || pick[i] < 0 || pick[i] >= experts ||
+                        std::find(first, pick.begin()+i, pick[i]) != pick.begin()+i ||
+                        !std::isfinite(w[i]) || !(err <= 2e-6f)) {
+                        if (bad++ < 4) std::printf("experts=%d gate=%d i=%d id=%d/%d weight=%g/%g\n",
+                                                   experts,gate,i,pick[i],ref_ids[i],w[i],ref[i]);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("Metal route: %d mismatches in %d picks, max weight error %.9g\n",bad,compared,worst);
+    return bad;
+}
+
 static int vector_likeliest(g::Stream stream) {
     constexpr int rows = 4;
     int bad = 0;
@@ -102,6 +152,12 @@ static int vector_likeliest(g::Stream stream) {
 int main(int argc, char** argv) {
     int fails = 0;
     g::Stream stream; ck(g::stream_create(&stream));
+    if (argc == 2 && !std::strcmp(argv[1], "--route-256")) {
+        if (setenv("STRATA_METAL_ROUTE_256","1",1)) return 1;
+        fails=wide_route(stream);
+        ck(g::stream_destroy(stream));
+        return fails ? 1 : 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--likeliest")) {
         if (setenv("STRATA_METAL_LIKELIEST_V4","1",1)) return 1;
         g::metal::set_optimize(true);

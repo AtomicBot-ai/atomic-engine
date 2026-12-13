@@ -261,6 +261,146 @@ kernel void poly_route(constant RouteArgs& a [[buffer(0)]], uint row [[threadgro
     a.weights[ulong(row)*a.used+lane]=mine;
 }
 
+// Parallel 8-SG (256 threads/row) MoE router for experts in [64, 512] (unpruned): PER=1 (<=256) or PER=2 (257..512).
+// Lowest expert ID wins ties. Gate 0 reduces in a different order than poly_route.
+template<int PER>
+kernel void poly_route_256_t(constant RouteArgs& a [[buffer(0)]], uint row [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_mx[8], s_sum[8], s_best[8], s_pw[8];
+    threadgroup int s_id[8];
+
+    float p[PER], pick[PER];
+    float mx = -INFINITY;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < PER; ++k) {
+        const int e = int(tid) + 256 * k;
+        p[k] = e < a.experts ? a.logits[ulong(row) * ulong(a.experts) + ulong(e)] * a.in_scale : -INFINITY;
+        mx = max(mx, p[k]);
+    }
+    if (a.gate == 0) {
+        mx = simd_max(mx);
+        if (lane == 0u) s_mx[sg] = mx;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mx = max(max(max(s_mx[0], s_mx[1]), max(s_mx[2], s_mx[3])),
+                 max(max(s_mx[4], s_mx[5]), max(s_mx[6], s_mx[7])));
+        float sum = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const int e = int(tid) + 256 * k;
+            p[k] = e < a.experts ? exp(p[k] - mx) : 0.0f;
+            sum += p[k];
+        }
+        sum = simd_sum(sum);
+        if (lane == 0u) s_sum[sg] = sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sum = ((s_sum[0] + s_sum[1]) + (s_sum[2] + s_sum[3])) +
+              ((s_sum[4] + s_sum[5]) + (s_sum[6] + s_sum[7]));
+        const float inv = 1.0f / sum;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) p[k] *= inv;
+    } else if (a.gate == 3) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const int e = int(tid) + 256 * k;
+            pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
+            p[k] = e < a.experts ? 1.0f / (1.0f + exp(-p[k])) : -INFINITY;
+        }
+    } else if (a.gate == 4) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const int e = int(tid) + 256 * k;
+            pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
+        }
+    } else {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const float x = p[k];
+            p[k] = a.gate == 1 ? 1.0f / (1.0f + exp(-x)) : sqrt(x > 20.0f ? x : log(1.0f + exp(x)));
+        }
+    }
+    if (a.gate != 3 && a.gate != 4) {
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            const int e = int(tid) + 256 * k;
+            pick[k] = e < a.experts ? p[k] + (a.bias ? a.bias[e] : 0.0f) : -INFINITY;
+        }
+    }
+    // As in poly_route, invalid scores rank below usable ones but above padding.
+#pragma clang loop unroll(full)
+    for (int k = 0; k < PER; ++k) {
+        const int e = int(tid) + 256 * k;
+        if (e < a.experts && (!isfinite(p[k]) || !(pick[k] > -INFINITY))) {
+            pick[k] = -FLT_MAX;
+            p[k] = a.gate == 4 ? -INFINITY : 0.0f;
+        }
+    }
+    float sum = 0.0f, mine = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < a.used; ++j) {
+        float best = -INFINITY, bp = 0.0f;
+        int at = a.experts;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            if (pick[k] > best) {
+                best = pick[k];
+                at = int(tid) + 256 * k;
+                bp = p[k];
+            }
+        }
+        for (int o = 16; o; o >>= 1) {
+            const float b = simd_shuffle_xor(best, o);
+            const int id = simd_shuffle_xor(at, o);
+            const float wv = simd_shuffle_xor(bp, o);
+            if (b > best || (b == best && id < at)) { best = b; at = id; bp = wv; }
+        }
+        if (lane == 0u) { s_best[sg] = best; s_id[sg] = at; s_pw[sg] = bp; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float g_best = s_best[0], g_pw = s_pw[0];
+        int g_at = s_id[0];
+        for (uint s = 1u; s < 8u; ++s) {
+            if (s_best[s] > g_best || (s_best[s] == g_best && s_id[s] < g_at)) {
+                g_best = s_best[s]; g_at = s_id[s]; g_pw = s_pw[s];
+            }
+        }
+        if (g_at >= a.experts) {
+            g_at = a.experts;
+            g_pw = 0.0f;
+        }
+#pragma clang loop unroll(full)
+        for (int k = 0; k < PER; ++k) {
+            if (int(tid) + 256 * k == g_at) pick[k] = -INFINITY;
+        }
+        sum += g_pw;
+        if (int(tid) == j) { mine = g_pw; my_id = g_at; }
+        if (j + 1 < a.used) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg != 0u) return;
+    if (a.gate == 4) {
+        const bool ok = int(lane) < a.used && my_id >= 0 && my_id < a.experts && isfinite(mine);
+        float mx_c = ok ? mine : -INFINITY;
+        mx_c = simd_max(mx_c);
+        const float wc = (ok && isfinite(mx_c)) ? exp(mine - mx_c) : 0.0f;
+        const float sum_c = simd_sum(wc);
+        mine = wc;
+        sum = sum_c;
+    }
+    if (int(lane) >= a.used) return;
+    if (my_id < 0 || my_id >= a.experts) {
+        a.ids[ulong(row) * ulong(a.used) + lane] = 0;
+        a.weights[ulong(row) * ulong(a.used) + lane] = 0.0f;
+        return;
+    }
+    if (a.norm) mine /= max(sum, 6.103515625e-5f);
+    if (a.escale) mine *= a.escale[my_id];
+    if (a.w_scale != 0.0f) mine *= a.w_scale;
+    a.ids[ulong(row) * ulong(a.used) + lane] = my_id;
+    a.weights[ulong(row) * ulong(a.used) + lane] = mine;
+}
+template [[host_name("poly_route_256_1")]] kernel decltype(poly_route_256_t<1>) poly_route_256_t<1>;
+template [[host_name("poly_route_256_2")]] kernel decltype(poly_route_256_t<2>) poly_route_256_t<2>;
+
 struct ScaledArgs { device const float* x[32]; device float* acc[32]; float w[32]; int count,n; };
 kernel void poly_scaled(constant ScaledArgs& a [[buffer(0)]],uint i [[thread_position_in_grid]]) {
     if(i>=uint(a.n)) return;

@@ -205,6 +205,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_PROMPT_EXPERTS` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_Q568_K1` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_ROUTED_K1` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_ROUTE_256` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGERS` | number | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGE_RING` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_STAGE_SORT` | on / off | Mac | [MAC.md](MAC.md) |

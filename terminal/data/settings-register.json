@@ -23451,7 +23451,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/basic.cpp",
-     "line": 379,
+     "line": 385,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23683,7 +23683,7 @@
    "reads": [
     {
      "file": "engine/metal/src/poly/basic.cpp",
-     "line": 305,
+     "line": 336,
      "backend": "metal",
      "fn": "getenv"
     }
@@ -23697,7 +23697,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MAC.md:468"
+    "docs/MAC.md:497"
    ],
    "status": "opt-in",
    "owner": "kernels/metal",
@@ -24684,6 +24684,36 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Use the tiled Metal path for large Q4_K, IQ2_XS, IQ2_S and IQ3_XXS routed expert products with Metal optimization on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_METAL_ROUTE_256",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/basic.cpp",
+     "line": 236,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:507"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Parallel top-k selection for the shared Metal router. Excludes model-specific routers.",
    "retire_after": "",
    "retired_in": ""
   },

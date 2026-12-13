@@ -232,7 +232,13 @@ void route_rows(const float* logits, int experts, int used, int rows, int gate, 
                                           gpu::metal::Access::W, gpu::metal::Access::W};
     const size_t sizes[5] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
                              4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows)};
-    launch("poly_route",a,stream,{uint32_t(rows),1,1},32,{refs,5,true,nullptr,modes,sizes});
+    static const bool wide = [] {
+        const char* v = std::getenv("STRATA_METAL_ROUTE_256");
+        return v && std::string_view(v) == "1";
+    }();
+    const bool parallel = wide && experts >= 64 && gpu::metal::optimize();
+    const char* name = parallel ? (experts <= 256 ? "poly_route_256_1" : "poly_route_256_2") : "poly_route";
+    launch(name,a,stream,{uint32_t(rows),1,1},parallel ? 256 : 32,{refs,5,true,nullptr,modes,sizes});
 }
 void* blas_create(void* stream) { return new void*(stream); }
 void blas_destroy(void* blas) { delete static_cast<void**>(blas); }
