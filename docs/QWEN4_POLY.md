@@ -1522,6 +1522,20 @@ calls always keep the usual order.
 Check the pause before token two and total response time too. With
 `STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 post-token return`.
 
+### Using completed uploads during generation
+
+With asynchronous return enabled on CUDA Qwen4 MTP,
+`STRATA_POLY_QWEN4_READY_RETURN=1` lets the next decode step use all
+groups that have finished copying. If none are ready, generation
+continues with the current placement. The first step still uses the
+prompt placement. A new read or a cache resize waits for all uploads.
+
+This can change which experts run on the CPU and which tokens are
+generated, even on repeated requests. Leave it off for comparisons
+that need a fixed publication order. With `STRATA_POLY_QWEN4_TRACE=1`,
+`Qwen4 return ready_only=1` reports the first groups and the wait
+for any remaining transfers at a read or resize.
+
 ### Refilling the cache between requests
 
 With the late return path above, `STRATA_POLY_QWEN4_IDLE_RETURN=1`

@@ -1177,8 +1177,8 @@ struct Engine::Swap {
     bool wait_freed = false;
 };
 
-// PolyStrata 69f80359c. Preserve Atomic's fixed publication boundaries
-// instead of letting the time of a CUDA event decide a greedy token.
+// PolyStrata 69f80359c. Atomic waits for one batch by default so that
+// the time of a CUDA event cannot decide a greedy token.
 struct Engine::LoanReturn {
     struct Entry {
         Refill target;
@@ -1186,7 +1186,7 @@ struct Engine::LoanReturn {
     };
     std::vector<Entry> entries;
     size_t batch = 0, submitted = 0, landed = 0, published = 0;
-    bool first = true;
+    bool first = true, ready_only = false;
 };
 
 Engine::Engine() = default;
@@ -2786,16 +2786,26 @@ size_t Engine::trim_card_kv(int64_t end) {
     return freed;
 }
 
-// The first decode runs with the prompt's placement. Each subsequent
-// call admits one completed group. A read or a mapping change drains all.
+// The first decode keeps the prompt placement. On subsequent decode
+// boundaries the optional upstream policy publishes every completed group.
+// A new read or a mapping change must still drain the entire queue.
 void Engine::publish_return(bool drain) {
     std::unique_lock<std::mutex> lk(swap_m_);
     auto& q = *loan_;
     if (!drain && std::exchange(q.first, false)) return;
     const size_t total = q.entries.size();
-    const size_t end = drain ? total : std::min(total, q.published + q.batch);
-    swap_cv_.wait(lk, [&] { return q.landed >= end || !swap_error_.empty(); });
+    // follow_loop advances landed under this mutex only after synchronizing
+    // the last pin event of a group. Submitted slots can still be in flight.
+    const size_t end = drain ? total : q.ready_only ? q.landed : std::min(total, q.published + q.batch);
+    const bool trace = std::getenv("STRATA_POLY_QWEN4_TRACE") != nullptr;
+    const auto start = trace ? Clock::now() : Clock::time_point{};
+    if (q.landed < end)
+        swap_cv_.wait(lk, [&] { return q.landed >= end || !swap_error_.empty(); });
     if (!swap_error_.empty()) throw std::runtime_error("expert return: " + swap_error_);
+    if (trace && (drain || !q.published))
+        std::fprintf(stderr, "Qwen4 return ready_only=%d drain=%d from=%zu to=%zu wait_ms=%.3f\n",
+                     int(q.ready_only), int(drain), q.published, end, ms_since(start));
+    if (end == q.published) return;
     for (; q.published < end; ++q.published) {
         const auto& r = q.entries[q.published].target;
         layers_[(size_t) r.il].slot[(size_t) r.e] = r.slot;
@@ -4716,6 +4726,10 @@ int Engine::grow_cache(size_t bytes, RefillMode mode) {
         sync_st("expert return");
         auto q = std::make_unique<LoanReturn>();
         q->batch = std::min(64, n_swap_);
+#ifdef STRATA_ARV_CUDA
+        const char* ready = std::getenv("STRATA_POLY_QWEN4_READY_RETURN");
+        q->ready_only = ready && !std::strcmp(ready, "1");
+#endif
         q->entries.reserve(taken.size());
         for (const Cand& c : taken) {
             const size_t i = size_t(c.il) * n_expert_ + c.e;

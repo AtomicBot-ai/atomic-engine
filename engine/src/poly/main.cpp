@@ -689,8 +689,12 @@ struct Session {
         // PolyStrata 69f80359c also queues uploads after a one-token
         // reply. Do this only after streaming that token. Keep the usual
         // bounded queue on cancellation, EOS or a failed tail admission.
+#ifdef STRATA_ARV_CUDA
         const char* idle = max_new == 1 ? std::getenv("STRATA_POLY_QWEN4_IDLE_RETURN") : nullptr;
         const bool idle_return = idle && !std::strcmp(idle, "1") && !prefill_only;
+#else
+        constexpr bool idle_return = false;
+#endif
         bool late_return = false;
         const bool pictures_any = !pictures.at.empty();
         std::vector<std::pair<int64_t, uint8_t*>> due;

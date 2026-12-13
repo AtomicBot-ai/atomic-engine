@@ -37616,6 +37616,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_IDLE_RETURN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 693,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1541"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Queue a CUDA Qwen4 refill after streaming a one-token reply with late return enabled. The next request waits for unfinished copies.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_LATE_RETURN",
    "backends": [
     "cuda"
@@ -37885,6 +37915,36 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Use 1 for smaller Qwen4 MTP prompt remaps or 2 to also defer initial mapping and refill only reclaimed pages. Requires a movable expert cache and QSA.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_QWEN4_READY_RETURN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 4730,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1528"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Publish completed CUDA Qwen4 expert uploads at decode boundaries without waiting for another group. Placement may change the output.",
    "retire_after": "",
    "retired_in": ""
   },
