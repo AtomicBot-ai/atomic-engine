@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -98,8 +99,22 @@ void check_unused_combined_size() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && !std::strcmp(argv[1], "--qwen4-phases")) {
+            for (size_t n : {32, 65, 256, 1024, 1536}) {
+                const size_t hidden = n * 8192, value = n * 2048, layer = n * 24640;
+                auto layout = poly_scratch::qwen4_phases(layer, hidden, value);
+                require(layout.total == layer, "Qwen4 phase did not fit");
+                check_family(std::array<size_t, 1>{2 * hidden}, layout.a, layout.total);
+                check_family(std::array<size_t, 2>{value, hidden}, layout.b, layout.total);
+            }
+            require(poly_scratch::qwen4_phases(1, 65, 1).total == 192, "aligned join");
+            require(poly_scratch::qwen4_phases(0, 1, 65).total == 192, "aligned PLE");
+            expect_overflow([] { (void) poly_scratch::qwen4_phases(0, std::numeric_limits<size_t>::max(), 1); });
+            std::puts("PASS Qwen4 phase bounds");
+            return 0;
+        }
         check_tiel_and_random_layouts();
         check_empty_and_overflow();
         check_unused_combined_size();

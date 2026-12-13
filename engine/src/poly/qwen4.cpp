@@ -1,4 +1,5 @@
 #include "qwen4.hpp"
+#include "q35_scratch_arena.hpp"
 #include "dflash_budget.hpp"
 #include "dflash_rank.hpp"
 #include "draft_vocab.hpp"
@@ -726,9 +727,39 @@ void Qwen4::shift_rows(ptrdiff_t by) {
     inject_ += 4 * by;
 }
 
+bool Qwen4::share_prompt_scratch() const {
+#ifdef STRATA_ARV_CUDA
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_PROMPT_SHARE");
+        return v && !std::strcmp(v, "1");
+    }();
+    return enabled && buf_rows_ >= kStageRows && opt_.qwen4_mtp && draft_ && opt_.basinkv &&
+           opt_.basin_index == "qsa" && !opt_.batch && !opt_.qwen4_tree && !opt_.qwen4_probe &&
+           opt_.qwen4_dflash.empty() && !split_;
+#else
+    return false;
+#endif
+}
+
 void Qwen4::assign_scratch() {
+    const size_t base = scratch_at_;
     Qwen35::assign_scratch();
     const size_t n = buf_rows_;
+    // PolyStrata eb5ff835a. On st_ the PLE convolution finishes before
+    // this layer starts GDN or attention. project_draft consumes joined_
+    // before starting draft attention. Neither may overwrite the prefetched
+    // embedding, stream mixing buffers, or persistent recurrent state.
+    const bool shared = share_prompt_scratch();
+    if (shared) {
+        const auto layout = poly_scratch::qwen4_phases(scratch_at_ - base, n * H, n * E);
+        float* arena = scratch_ ? scratch_ + base : nullptr;
+        joined_ = arena;
+        value_buf_ = arena;
+        gated_ = arena ? arena + layout.b[1] : nullptr;
+        scratch_at_ = poly_scratch::plus(base, layout.total);
+        if (arena && opt_.trace_events)
+            std::fprintf(stderr, "Qwen4 shared scratch rows=%zu phase_bytes=%zu\n", n, layout.total * sizeof(float));
+    }
 #if defined(STRATA_GPU_METAL)
     metal_tail_ = fbuf(2 * n);
     if (metal_ple_table_) metal_ple_ctx_ = reinterpret_cast<int32_t*>(fbuf(3 * n));
@@ -736,15 +767,17 @@ void Qwen4::assign_scratch() {
         score_ = fbuf(size_t(chunk_) * 16 * opt_.max_context);
 #endif
     selection_ = opt_.basinkv && opt_.basin_index != "qsa" ? nullptr : fbuf(n * ((opt_.max_context + 3) / 4));
-    if (draft_)
+    if (draft_ && !shared)
         joined_ = fbuf(n * 2 * H);
     norm_ = fbuf(n * H);
     gate_ = fbuf(n * H);
     low_ = fbuf(n * 256);
     inject_ = fbuf(n * 4);
     emb_ = fbuf(n * E);
-    value_buf_ = fbuf(n * E);
-    gated_ = fbuf(n * H);
+    if (!shared) {
+        value_buf_ = fbuf(n * E);
+        gated_ = fbuf(n * H);
+    }
 }
 
 size_t Qwen4::recurrent_floats() const {
@@ -1366,6 +1399,9 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
                 lin_pair(b.wqkv, b.wz, xn_, proj_, z_, n, xq_);
             lin_pair(b.alpha, b.beta, xn_, alpha_, beta_, n, xq_);
             void* packed = fuse_quant_ && b.wo.type == q8 ? q8_ : nullptr;
+            // A short final call can still use the prompt layout. In
+            // that layout the PLE output overlaps the recurrent inputs.
+            float* const gdn_out = share_prompt_scratch() ? Qwen35::gated_ : gated_;
             if (pair) {
                 Qwen4GdnPair slots{};
                 for (int row = 0; row < 2; ++row) {
@@ -1373,7 +1409,7 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
                     slots.state[row] = seq_state(rows_of_[row].seq, b.s);
                 }
                 qwen4_gdn_decode_two_seqs(proj_, slots, fp(b.conv), qkv_, alpha_, beta_, fp(b.dt), fp(b.a),
-                                          z_, fp(b.o_norm), gated_, rms_eps_, st_, packed);
+                                          z_, fp(b.o_norm), gdn_out, rms_eps_, st_, packed);
 #ifdef STRATA_ARV_CUDA
                 if (batch_gdn_trace_ && il == 0)
                     std::fprintf(stderr, "Qwen4 fused GDN: seq=%d pos=%lld seq=%d pos=%lld\n",
@@ -1382,12 +1418,12 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
 #endif
             } else {
                 qwen4_gdn_decode(proj_, b.past, fp(b.conv), qkv_, alpha_, beta_, fp(b.dt), fp(b.a), b.s,
-                                 z_, fp(b.o_norm), gated_, n, rms_eps_, st_,
+                                 z_, fp(b.o_norm), gdn_out, n, rms_eps_, st_,
                                  snap_bits_ ? snap_at_ + (b.past - state_) : nullptr,
                                  snap_bits_ ? snap_at_ + (b.s - state_) : nullptr,
                                  packed, rec_n_, 0, tree_shape_ ? at_ + 1 : nullptr);
             }
-            lin(b.wo, gated_, ao_, n, packed);
+            lin(b.wo, gdn_out, ao_, n, packed);
         } else
 #endif
         if (b.gdn)

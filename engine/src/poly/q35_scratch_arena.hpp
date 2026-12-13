@@ -45,4 +45,12 @@ Plan<A, B> plan(const std::array<size_t, A>& a, const std::array<size_t, B>& b) 
     return result;
 }
 
+// PLE needs both its value and gated output. The draft join needs
+// two hidden vectors. Each phase can reuse the complete layer workspace.
+inline Plan<1, 2> qwen4_phases(size_t layer, size_t hidden, size_t value) {
+    auto layout = plan(std::array<size_t, 1>{plus(hidden, hidden)}, std::array<size_t, 2>{value, hidden});
+    layout.total = std::max(layout.total, aligned(layer));
+    return layout;
+}
+
 } // namespace poly_scratch

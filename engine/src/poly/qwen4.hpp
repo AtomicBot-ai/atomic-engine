@@ -128,6 +128,7 @@ class Qwen4 final : public Qwen35 {
     std::vector<Index> index_;
     float* selection_;
     void shift_rows(ptrdiff_t) override;
+    bool share_prompt_scratch() const;
     void assign_scratch() override;
     void layer_head(Layer&, int, int) override;
     void layer_tail(Layer&, int, int) override;

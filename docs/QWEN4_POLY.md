@@ -1632,3 +1632,13 @@ mapped file pages after a request. Each group stops at a CPU expert
 kept in the mapping. Locked experts keep the regular path. The limit
 on host memory and the pressure checks stay in effect. With
 `--trace-events`, look for `trim runs` and `pages_ms` in standard error.
+
+### Sharing temporary memory during prompt processing
+
+On one CUDA GPU with Qwen4 MTP and BasinKV QSA, set
+`STRATA_POLY_QWEN4_PROMPT_SHARE=1` to reuse the layer workspace for
+the PLE convolution and the draft input projection. The embedding and
+recurrent state stay separate. This can leave more experts on the GPU
+during prompt processing. A change in placement can change the answer.
+Batch serving, tree drafting, probes and DFlash2 keep separate buffers.
+Use `--trace-events` and look for `Qwen4 shared scratch` in standard error.

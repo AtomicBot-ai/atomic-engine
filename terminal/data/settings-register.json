@@ -37919,6 +37919,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_PROMPT_SHARE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 733,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1639"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Reuse CUDA Qwen4 prompt scratch for PLE and the embedded MTP projection with BasinKV QSA.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_PROMPT_VMM",
    "backends": [
     "cuda"
