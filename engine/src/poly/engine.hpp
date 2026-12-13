@@ -1037,6 +1037,7 @@ protected:
     bool moe_card(Layer& L, int il, int n, bool defer_active = false, int prev_il = -1, int prev_pass = 0,
                   bool defer_cur = false, const void* const* resident = nullptr);
     virtual bool paired_products(const Layer&, int, int, const void* const*) { return false; }
+    void activate_cached(int rows, float limit, const ExpertScales& scales);
     void card_products(const Layer&, int, int, const void* const*);
     virtual bool joined_draft(const int32_t*, int) { return false; }
     void replay_resident_draft(const std::function<void()>& work, int rows, bool chained);

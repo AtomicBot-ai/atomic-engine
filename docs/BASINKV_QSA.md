@@ -306,6 +306,12 @@ quantized projection. It requires the CUDA QFUSE path.
 stores for linear GDN rollback snapshots of two or three rows.
 Trees keep their existing writes. Both switches are off by default.
 
+For Qwen4 MTP on CUDA, `STRATA_POLY_QWEN4_EXPERT_Q8=1` packs
+the SwiGLU result in the same launch for up to 32 routed expert rows
+of width 512. This applies to the GPU work on cached experts. Look for
+`expert SwiGLU Q8_1 active` in the log. Experts already using the
+grouped kernel keep that path.
+
 For dense CUDA attention with 256 values per head on Ampere or newer,
 `STRATA_POLY_FDEC_XOR=1` selects the two-tile FP16 and Q8_0 decode kernel
 when the scratch buffer and shared memory fit. Set `STRATA_FDEC=1` too
@@ -316,11 +322,11 @@ Sparse QSA uses its own kernel. Changing the dense kernel can change
 generated tokens through rounding.
 
 With device-managed BasinKV, `--window 2` checks one MTP proposal per
-round. Experimental limits of 3 and 4 allow chained proposals. The worker
-can choose fewer rows based on confidence, timing and the current QSA
+round. For chained proposals use 3 with Q8_0 or 3 and 4 with FP16.
+The worker can choose fewer rows based on confidence, timing and the current QSA
 group boundary. Set `STRATA_POLY_QWEN4_TRACE=1` to see the actual counts.
 
-The default `--window auto` reserves the same maximum width as
+With FP16 the default `--window auto` reserves the same maximum width as
 `--window 4`. It times real greedy decode rounds on CUDA Qwen4 with
 device-managed BasinKV and embedded MTP. Width 1 skips
 drafting. Widths 2 through 4 propose up to three tokens. The full model

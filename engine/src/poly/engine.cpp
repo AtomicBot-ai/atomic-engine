@@ -7850,6 +7850,36 @@ void Engine::pool_read(const Layer& L, PoolRead& r) {
            read_file(p + L.gu2(), L.exp_down + r.e * L.d_bytes, L.d_bytes);
 }
 
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+// The cache-hit path passes indices in scales.e, the device router in
+// scales.ids. Neither path uses the FP32 intermediate after quantization.
+static bool pack_qwen4_experts(const Options& opt, const float* gu, void* q8, int width, int rows,
+                               float limit, void* stream, const ExpertScales& scales) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_EXPERT_Q8");
+        return v && !std::strcmp(v, "1");
+    }();
+    if (!enabled || !opt.qwen4_mtp || width != 512 || rows < 1 || rows > 32) return false;
+    qwen4_expert_swiglu_q8(gu, q8, width, rows, limit, stream, scales);
+    static thread_local bool reported = false;
+    if (!reported) {
+        std::fprintf(stderr, "Qwen4 CUDA: expert SwiGLU Q8_1 active rows=%d\n", rows);
+        reported = true;
+    }
+    return true;
+}
+#endif
+
+void Engine::activate_cached(int m, float limit, const ExpertScales& es) {
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    if (!(situ_beta_ > 0) && !gelu_ && pack_qwen4_experts(opt_, g_, q8_, n_ff_exp_, m, limit, st_, es)) return;
+#endif
+    if (situ_beta_ > 0) situ_rows(g_, h_, n_ff_exp_, m, situ_beta_, situ_lb_, st_, nullptr, &es);
+    else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
+    else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
+    kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
+}
+
 // The routed experts of tokens that come a few at a time.  moe_router() is on its way, with ev_ behind it.  True
 // when experts were computed on the CPU: their sum waits in h_cpu_ for moe_add().  `first` is run once, by the
 // thread that hands the cached experts to the card and ahead of them.
@@ -8123,10 +8153,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first, [[
                 }
                 ExpertScales es = expert_scales(L);
                 for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[i0 + j].e;
-                if (situ_beta_ > 0) situ_rows(g_, h_, n_ff_exp_, m, situ_beta_, situ_lb_, st_, nullptr, &es);
-                else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
-                else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
-                kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
+                activate_cached(m, limit, es);
                 if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_)))
                     for (int j = 0; j < m; ++j)
                         kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1,
@@ -8530,10 +8557,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             }
             ExpertScales es = expert_scales(L);
             for (int j = 0; j < m && (es.gate || es.up); ++j) es.e[j] = cached[(size_t) (i0 + j)].e;
-            if (situ_beta_ > 0) situ_rows(g_, h_, n_ff_exp_, m, situ_beta_, situ_lb_, st_, nullptr, &es);
-            else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, m, st_, &es);
-            else swiglu_clamp_rows(g_, h_, n_ff_exp_, m, limit, st_, &es);
-            kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_, m, st_);
+            activate_cached(m, limit, es);
             if (!(m > 1 && kernels::native_mmvq_slots((int) L.d_type, down, m, n_ff_exp_, n_embd_, st_)))
                 for (int j = 0; j < m; ++j)
                     kernels::native_mmvq((int) L.d_type, down.w[j], down.x[j], down.y[j], n_ff_exp_, n_embd_, 1, st_);
@@ -8842,14 +8866,19 @@ void Engine::card_products(const Layer& L, int il, int n, const void* const* tab
         kernels::native_mmvq_ids((int) L.u_type, up, rr, n_embd_, n_ff_exp_, st_);
     }
     const ExpertScales es = expert_scales(L, d_ids_);
+    bool packed = false;
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    if (!(situ_beta_ > 0) && !gelu_)
+        packed = pack_qwen4_experts(opt_, g_, q8_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_, es);
+#endif
     // SiTU's rows come out quantized too (situ_rows()), the bytes native_quantize_q8_1() gives them
     if (situ_beta_ > 0) situ_rows(g_, h_, n_ff_exp_, rr, situ_beta_, situ_lb_, st_, q8_, &es);
     else if (gelu_) geglu_rows(g_, h_, n_ff_exp_, rr, st_, &es);
-    else swiglu_clamp_rows(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_, &es);
+    else if (!packed) swiglu_clamp_rows(g_, h_, n_ff_exp_, rr, clamp_exp_[(size_t) il], st_, &es);
     // the down product's scales on the weights; a family that sums the experts later multiplies them there
     moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
     if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
-    if (!(situ_beta_ > 0)) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
+    if (!packed && !(situ_beta_ > 0)) kernels::native_quantize_q8_1(h_, q8_, n_ff_exp_ * rr, 1, st_);   // the rows back to back, as one vector
     const kernels::MmvqIds down{table, d_ids_, L.gu2(), q8_, kernels::native_q8_1_bytes(n_ff_exp_), 1, d_,
                                 (size_t) n_embd_, lane_slots_, grp, grp != nullptr};
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);

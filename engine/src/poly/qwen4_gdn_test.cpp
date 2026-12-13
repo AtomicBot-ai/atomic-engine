@@ -47,6 +47,42 @@ int main(int argc, char** argv) {
     fill(original->state);
     fill(original->z);
     fill(original->norm);
+    if (argc == 2 && !std::strcmp(argv[1], "--expert-q8")) {
+        using namespace strata::poly;
+        cudaStream_t stream;
+        check(cudaStreamCreate(&stream));
+        constexpr int width = 512, rows = 24;
+        const size_t bytes = strata::kernels::native_q8_1_bytes(width * rows);
+        void *packed, *plain;
+        int32_t* ids;
+        check(cudaMallocManaged(&packed, bytes));
+        check(cudaMallocManaged(&plain, bytes));
+        check(cudaMallocManaged(&ids, rows * sizeof(int32_t)));
+        ExpertScales scales{};
+        for (int i = 0; i < rows; ++i) scales.e[i] = ids[i] = (i * 7) % 17;
+        for (int mode : {0, 1, 2}) {
+            if (mode) {
+                scales.gate = original->alpha;
+                scales.up = original->beta;
+            }
+            if (mode == 2) scales.ids = ids;
+            qwen4_expert_swiglu_q8(original->proj, packed, width, rows, 0.1f, stream, scales);
+            swiglu_clamp_rows(original->proj, actual->out, width, rows, 0.1f, stream, &scales);
+            strata::kernels::native_quantize_q8_1(actual->out, plain, width * rows, 1, stream);
+            check(cudaStreamSynchronize(stream));
+            if (std::memcmp(packed, plain, bytes)) {
+                std::fprintf(stderr, "expert Q8_1 differs for scale mode %d\n", mode);
+                return 1;
+            }
+        }
+        check(cudaStreamDestroy(stream));
+        check(cudaFree(ids));
+        check(cudaFree(plain));
+        check(cudaFree(packed));
+        for (auto p : {original, expected, actual}) check(cudaFree(p));
+        std::puts("SwiGLU Q8_1: 24 rows x 512 match with no scales, inline and device IDs");
+        return 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--tree")) {
         using namespace strata::poly;
         const int parent[8] = {-1, 0, 0, 1, 2, 3, 4, 5};

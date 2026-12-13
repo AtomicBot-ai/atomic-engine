@@ -639,6 +639,9 @@ void qwen4_stream_q8(float* residual, const float* scale, const float* add, cons
                      float* norm, void* packed, int rows, void* stream);
 void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream);
 void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream);
+// Consecutive expert rows hold gate then up. Width must be a multiple of 32.
+void qwen4_expert_swiglu_q8(const float* gate_up, void* packed, int width, int rows, float limit,
+                            void* stream, const ExpertScales& scales);
 void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count, void* stream);
 #endif
 /// The rows of several sequences in one call, each with a recurrent state of its own: sequence k has rows

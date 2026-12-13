@@ -5695,6 +5695,18 @@ __global__ void q4_swiglu_pack(const float* gate, const float* up, float limit, 
     pack_activation(packed, i, g / (1.f + expf(-g)) * u);
 }
 
+// PolyStrata 316008cc: keep the row scales and clamp order of
+// swiglu_clamp_rows_kernel, then pack the down projection input in place.
+__global__ void q4_expert_swiglu_pack(const float* gu, void* packed, int width, float limit, ExpertScales scales) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const float* row = gu + size_t(blockIdx.y) * 2 * width;
+    const float2 sc = row_scales(scales, blockIdx.y);
+    const float g = fminf(row[i] * sc.x, limit);
+    const float u = fminf(fmaxf(row[width + i] * sc.y, -limit), limit);
+    pack_activation(packed, blockIdx.y * width + i, g / (1.0f + expf(-g)) * u);
+}
+
 __global__ void q4_gate_pack(const float* att, const float* gate, void* packed) {
     int i = blockIdx.x * 128 + threadIdx.x;
     pack_activation(packed, i, att[i] * sigmoid(gate[i / 256 * 512 + i % 256]));
@@ -5776,6 +5788,14 @@ void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed
 
 void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream) {
     q4_swiglu_pack<<<count / 128, 128, 0, cs(stream)>>>(gate, up, limit, packed);
+}
+
+void qwen4_expert_swiglu_q8(const float* gate_up, void* packed, int width, int rows, float limit,
+                            void* stream, const ExpertScales& scales) {
+    if (width <= 0 || width % 32 || rows < 1 || rows > 32)
+        throw std::invalid_argument("Qwen4 expert Q8_1 needs whole warps and 1 to 32 rows");
+    q4_expert_swiglu_pack<<<dim3(grid(width, 256), rows), 256, 0, cs(stream)>>>(
+        gate_up, packed, width, limit, scales);
 }
 
 void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count, void* stream) {
