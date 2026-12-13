@@ -1982,6 +1982,16 @@ int Qwen4::head_key(int il, int n) const {
 }
 
 #ifdef STRATA_ARV_CUDA
+// A single causal QSA piece needs no softmax statistics for a later merge.
+// Keep the original reduction order unless explicitly requested.
+static bool qsa_prompt_flash() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_BASINKV_QSA_FLASH");
+        return v && !std::strcmp(v, "1");
+    }();
+    return enabled;
+}
+
 // PolyStrata c297bf19c, adapted to the inherited Qwen35 scratch layout.
 void Qwen4::basin_prefill(int layer, int64_t pos, int n, const float* q, float* out) {
     const int64_t total = pos + n;
@@ -1995,6 +2005,15 @@ void Qwen4::basin_prefill(int layer, int64_t pos, int n, const float* q, float* 
         const int m = (int) std::min<int64_t>(total - r0, basin_stage_rows_);
         const bool first_piece = (r0 == 0);
         basin_->materialize_range_f16(layer, (int32_t) r0, m, basin_stage_k_, basin_stage_v_, st_);
+
+        if (first_piece && m == total && n >= kStageRows && fattn_ && opt_.basin_index == "qsa" &&
+            qsa_prompt_flash() &&
+            fattn_f16(q, basin_stage_k_, basin_stage_v_, pos, n, out, head_dim_, n_head_, n_kv_,
+                      1.f / std::sqrt(float(head_dim_)), score_, size_t(chunk_) * n_head_ * opt_.max_context, st_)) {
+            static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA staged FP16 flash prompt active\n");
+            (void) logged;
+            return;
+        }
 
         const int t0 = (int) std::clamp<int64_t>(r0 - pos, 0, n);
         const int t1 = (int) std::clamp<int64_t>(r0 + m - pos, 0, n);
@@ -2096,8 +2115,12 @@ void Qwen4::basin_attention(int il, int pos, int n) {
             kq = {basin_->hot_k_q8(layer), basin_->hot_k_scale(layer), stride};
             vq = {basin_->hot_v_q8(layer), basin_->hot_v_scale(layer), stride};
         }
-        // Only FP16 rows can use the native dense prompt kernel.
-        if (kq.codes || n < kStageRows || !fattn_ ||
+        if (kq.codes && qsa && n >= kStageRows && fattn_ && qsa_prompt_flash() &&
+            fattn_q8(q_, kq, vq, pos, n, att_, head_dim_, n_head_, n_kv_,
+                     1.f / std::sqrt(float(head_dim_)), score_, scores, st_)) {
+            static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA hot Q8 flash prompt active\n");
+            (void) logged;
+        } else if (kq.codes || n < kStageRows || !fattn_ ||
             !fattn_f16(q_, keys, values, pos, n, att_, head_dim_, n_head_, n_kv_,
                         1.f / std::sqrt(float(head_dim_)), score_, scores, st_))
             attn_piece(q_, keys, values, kq, vq, end, n, false, att_, nullptr, fdec_ && end >= fdec_from_);
