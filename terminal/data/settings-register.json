@@ -37637,7 +37637,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1541"
+    "docs/QWEN4_POLY.md:1561"
    ],
    "status": "opt-in",
    "owner": "poly",
@@ -37956,7 +37956,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 4730,
+     "line": 4753,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37970,7 +37970,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1528"
+    "docs/QWEN4_POLY.md:1548"
    ],
    "status": "opt-in",
    "owner": "poly",
