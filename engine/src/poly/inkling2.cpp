@@ -3664,6 +3664,28 @@ void Inkling2::output_rows(int first, int rows, float* h) {
     rms_norm(mixf_ + at, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
 }
 
+#if defined(STRATA_GPU_METAL)
+// PolyStrata 8f5251751854. Preserve h for draft consumers.
+const void* Inkling2::output_rows_q8(int first, int rows, float* h, void* xq_out) {
+    static const bool fused_out = [] {
+        const char* v = std::getenv("STRATA_METAL_FUSED_OUT_HEAD");
+        return v && !std::strcmp(v, "1");
+    }();
+    if (fused_out && opt_.metal_optimize && rows == 1 && xq_out && (n_embd_ % 32) == 0 && n_embd_ <= 4096 &&
+        output_.type != kTypeF32 && output_.type != kTypeBF16) {
+        const size_t at = (size_t) first * n_embd_;
+        float* mixed[1] = {mixf_ + at};
+        ink_mix_norm(streams_of((n_layer_ - 1) / blk_ + 1, at), fp(out_query_), 1, mixed, n_embd_, 1,
+                     fp(out_norm_), h, rms_eps_, st_, xq_out, false);
+        static const int logged = std::fprintf(stderr, "Metal: Inkling 2 fused Q8 output head active\n");
+        (void) logged;
+        return xq_out;
+    }
+    output_rows(first, rows, h);
+    return nullptr;
+}
+#endif
+
 // The scores' soft cap, and the output matrix's rows past the vocabulary out of every pick.
 void Inkling2::finish_logits(float* logits, int rows) {
     if (softcap_ > 0.f || n_unpadded_ < n_vocab_)

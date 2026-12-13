@@ -13379,10 +13379,15 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             ? static_cast<const Likeliest*>(gpu::host_view(d_picks_)) : nullptr;
 #endif
         const auto tail = [&] {
-            output_rows(n - m, m, h);
+            const void* out_q8 = nullptr;
+#if defined(STRATA_GPU_METAL)
+            if (want_logits && m == 1) out_q8 = output_rows_q8(n - 1, 1, h, xq_);
+            else
+#endif
+                output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
-            lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1);
+            lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1, out_q8);
             finish_logits(logits_, 1);
             if (picks) {   // the lowest id of the largest score, as most_likely() picks it
                 likeliest(logits_, n_vocab_, d_picks_, st_);

@@ -4,6 +4,7 @@
 // loop controllers' gates.
 #include "test_utils.hpp"
 #include "inkling2_kernels.hpp"
+#include "strata/poly/kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -92,6 +93,22 @@ void norm_ref(const float* x, const float* w, float* y, int n, float eps) {
     for (int i = 0; i < n; ++i) ss += x[i] * x[i];
     const float inv = 1 / std::sqrt(float(ss) / n + eps);
     for (int i = 0; i < n; ++i) y[i] = x[i] * inv * (w ? w[i] : 1.f);
+}
+
+int output_head(int n) {
+    const size_t bytes = kernels::native_q8_1_bytes(n);
+    Buffer A(values(n, 1.f)), B(values(n, 2.f)), C(values(n, 3.f)), Q(values(n, .05f)), W(values(n, .9f));
+    Buffer M(n * 4), N(n * 4), Ref(n * 4), Q8(bytes), Ref8(bytes);
+    InkStates states;
+    states.p[0] = A.as(), states.p[1] = B.as(), states.p[2] = C.as(), states.n = 3;
+    float* mixed[] = {M.as()};
+    ink_mix(states, Q.as(), 1, mixed, n, 1, nullptr);
+    rms_norm(M.as(), W.as(), Ref.as(), n, 1, 1e-6f, nullptr);
+    kernels::native_quantize_q8_1(Ref.as(), Ref8.as(), n, 1, nullptr);
+    ink_mix_norm(states, Q.as(), 1, mixed, n, 1, W.as(), N.as(), 1e-6f, nullptr, Q8.as(), false);
+    const bool exact = N.read(n) == Ref.read(n) && Q8.read<uint8_t>(bytes) == Ref8.read<uint8_t>(bytes);
+    std::printf("Inkling output width %d: %s\n", n, exact ? "exact" : "mismatch");
+    return !exact;
 }
 
 int mixes() {
@@ -1068,6 +1085,8 @@ int attention_scoped_gate() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "output-head") == 0)
+        return (output_head(256) + output_head(2304) + output_head(4096)) != 0;
     if (argc == 2 && std::strcmp(argv[1], "controllers") == 0) return vector_controllers() != 0;
     if (argc == 2 && std::strcmp(argv[1], "chunk") == 0) {
         int bad = attention({"Inkling chunk 64", 13, 184, 0, 0, 128, false, false, 6, 0, 0, 64, 96});

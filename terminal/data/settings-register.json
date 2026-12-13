@@ -22997,6 +22997,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_FUSED_OUT_HEAD",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/inkling2.cpp",
+     "line": 3671,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MAC.md:495"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Pack the normalized Inkling 2 row for the quantized output head in the same Metal dispatch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_GDN_FUSE",
    "backends": [
     "metal"

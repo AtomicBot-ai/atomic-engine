@@ -302,7 +302,7 @@ int most_likely(const float* logits, int n);
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
 #if defined(STRATA_GPU_METAL)
-constexpr uint32_t kPolyEngineAbiRev = 0xA7000011;  // Metal Options::prefill_prefetch
+constexpr uint32_t kPolyEngineAbiRev = 0xA7000012;  // Metal output_rows_q8
 #else
 constexpr uint32_t kPolyEngineAbiRev = 0xA7000010;  // Atomic has its own layout.
 #endif
@@ -825,6 +825,13 @@ protected:
     virtual void prefetch_layer(int il, int n) { (void) il; (void) n; }
     /// The model's output for `rows` tokens from row `first` of the call, normed: what the output matrix takes.
     virtual void output_rows(int first, int rows, float* h) = 0;
+#if defined(STRATA_GPU_METAL)
+    virtual const void* output_rows_q8(int first, int rows, float* h, void* xq_out) {
+        (void) xq_out;
+        output_rows(first, rows, h);
+        return nullptr;
+    }
+#endif
     /// A token's experts and their weights from its scores at layer il's router.  `token` is the token the row is
     /// for, or -1 where it has none (a picture's row, the draft block).  tmp: 2 * n_expert_ floats of scratch.  A
     /// prompt batch's tokens are routed by several threads at once: it changes nothing of the engine's.
