@@ -31,10 +31,14 @@ bool refresh_prefill_bias(float* row, size_t count, const Slots& slots, float bo
 // PolyStrata #587. A draft can expand a short read to four rows per token.
 // Keep an already bound layout stable for every sub-call of the same read.
 // Atomic Qwen4::project_draft splits the four streams into calls of at
-// most n rows. A single-token fast path uses four, within the 256 floor.
-inline int mtp_prompt_capacity(int limit, int needed, int bound, bool split_projection = false) {
+// most n rows. A single-token fast path uses four, within either floor.
+// Mode 4 uses a 64-row multiple for shorter follow-ups. This is above
+// the prompt threshold (32). MMQ accounts for tile padding separately.
+inline int mtp_prompt_capacity(int limit, int needed, int bound, int mode = 1) {
     if (needed <= 0 || needed >= limit) return limit;
-    const auto rounded = ((int64_t(needed) * (split_projection ? 1 : 4) + 255) / 256) * 256;
+    const int quantum = mode == 4 ? 64 : 256;
+    const int64_t rows = int64_t(needed) * (mode >= 3 ? 1 : 4);
+    const auto rounded = ((rows + quantum - 1) / quantum) * quantum;
     return int(std::min<int64_t>(limit, std::max<int64_t>(bound, rounded)));
 }
 

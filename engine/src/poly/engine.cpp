@@ -4339,7 +4339,7 @@ void Engine::settle_prompt_placement() {
 void Engine::take_prompt(int needed) {
     if (loan_) publish_return(true);
     const int cap = size_prompt_ ? mtp_prompt_capacity(rows_, needed, prompt_lent_ ? 0 : prompt_cap_rows_,
-                                                        split_prompt_projection_) : rows_;
+                                                        prompt_vmm_mode_) : rows_;
     const bool rebind = size_prompt_ && cap != prompt_cap_rows_;
     if (!prompt_lent_ && !work_lent_ && !rebind) {
         if (two_scratch_ && !prompt_scratch_) use_scratch(true);
@@ -6502,14 +6502,13 @@ void Engine::alloc() {
         const size_t total = layout.total;
 #ifdef STRATA_ARV_CUDA
         const char* sized = std::getenv("STRATA_POLY_QWEN4_PROMPT_VMM");
-        const bool split_projection = sized && !std::strcmp(sized, "3");
-        const bool lazy = split_projection || (sized && !std::strcmp(sized, "2"));
-        size_prompt_ = sized && (lazy || !std::strcmp(sized, "1")) && two_scratch_ && rows_ > 256 &&
+        const int mode = sized && sized[0] >= '1' && sized[0] <= '4' && !sized[1] ? sized[0] - '0' : 0;
+        size_prompt_ = mode && two_scratch_ && rows_ > 256 &&
                        opt_.qwen4_mtp && draft_ && opt_.basinkv && opt_.basin_index == "qsa" &&
                        !opt_.batch && !pool_on_ && !freeze_experts_ && opt_.gpu_experts &&
                        !opt_.lock_experts && opt_.qwen4_dflash.empty() && !opt_.qwen4_tree;
-        lazy_prompt_ = size_prompt_ && lazy;
-        split_prompt_projection_ = lazy_prompt_ && split_projection;
+        prompt_vmm_mode_ = size_prompt_ ? mode : 0;
+        lazy_prompt_ = prompt_vmm_mode_ >= 2;
         const char* async_return = std::getenv("STRATA_POLY_ASYNC_RETURN");
         async_return_ = size_prompt_ && async_return && !std::strcmp(async_return, "1");
 #endif
@@ -13597,7 +13596,14 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     settle_swaps();
     if (groups) return read_groups(marks, n_marks, turn, n);
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row, r_bytes = r_row * sizeof(float);
-    const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
+    // A checkpoint can split a short read even when no batch is full.
+    // Match shared_scratch(): the two halves use the bound capacity.
+    // With only one allocated half, all packs fit at their token offsets.
+    const int stride = size_prompt_ ? buf_rows_ : rows_;
+    const bool packed_residual = size_prompt_ && read_rows_ <= rows_;
+    const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * stride * e_row;
+    if (size_prompt_ && opt_.trace_events)
+        std::fprintf(stderr, "Qwen4 VMM read packs=%d stride=%d packed=%d\n", n_packs, stride, int(packed_residual));
     float* const r0 = r_;
     const int64_t pos0 = pos_;
     struct EndRead {
@@ -13613,7 +13619,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                          h_res_.rows, h_res_.bytes, int(h_res_.pinned), int(bool(host_budget_)));
     }
     const auto home = [&](int p) { return h_res_.ptr + (size_t) packs_[(size_t) p].at * r_row; };
-    const auto half = [&](int p) { return r0 + (size_t) (host ? p % 2 : p) * part; };
+    const auto half = [&](int p) {
+        if (packed_residual) return r0 + (size_t) packs_[(size_t) p].at * r_row;
+        return r0 + (size_t) (host ? p % 2 : p) * part;
+    };
     // pack p's rows back into its half of r_, behind whatever the stream has there of the half's last pack
     const auto fetch = [&](int p) {
         ck(cudaMemcpyAsync(half(p), home(p), (size_t) packs_[(size_t) p].m * r_bytes, cudaMemcpyHostToDevice,

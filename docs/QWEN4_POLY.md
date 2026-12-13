@@ -1469,7 +1469,12 @@ the four streams in separate calls. The same 256-row rounding, batch limit
 and minimum capacity during a read apply. This can leave more experts on
 the GPU for short prompts. A full batch takes the same space as in mode 2.
 
-All three modes require CUDA virtual memory, a movable GPU expert cache and
+With `STRATA_POLY_QWEN4_PROMPT_VMM=4` the worker follows mode 3 but
+rounds up to 64 rows. A continuation with 64 rows to process before
+the final token can map a smaller buffer. The worker keeps that capacity
+until the read ends, even when it splits the input into smaller calls.
+
+All four modes require CUDA virtual memory, a movable GPU expert cache and
 a prompt batch above 256. Leave the VRAM pool, locked experts, tree drafting and
 multi-sequence mode off. The worker checks device and desktop headroom
 before returning pages to the expert cache. Changes in expert placement

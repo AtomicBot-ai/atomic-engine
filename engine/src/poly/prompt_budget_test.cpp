@@ -79,16 +79,31 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--mtp-short-read") {
+        using strata::poly::mtp_prompt_capacity;
+        for (int n : {1, 31, 32, 63, 64}) {
+            if (mtp_prompt_capacity(1536, n, 0, 4) != 64) return 39;
+        }
+        if (mtp_prompt_capacity(1536, 65, 0, 4) != 128 ||
+            mtp_prompt_capacity(1536, 64, 192, 4) != 192 ||
+            mtp_prompt_capacity(1536, 257, 0, 4) != 320) return 40;
+        if (mtp_prompt_capacity(700, 699, 0, 4) != 700 ||
+            mtp_prompt_capacity(1536, 0, 0, 4) != 1536 ||
+            mtp_prompt_capacity(INT32_MAX, INT32_MAX - 1, 0, 4) != INT32_MAX) return 41;
+        for (int mode : {1, 2, 3})
+            if (mtp_prompt_capacity(1536, 64, 0, mode) != 256) return 42;
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--mtp-split-projection") {
         using strata::poly::mtp_prompt_capacity;
         for (int n : {1, 64, 65, 255, 256}) {
-            if (mtp_prompt_capacity(1536, n, 0, true) != 256) return 28;
+            if (mtp_prompt_capacity(1536, n, 0, 3) != 256) return 28;
         }
-        if (mtp_prompt_capacity(1536, 257, 0, true) != 512 ||
-            mtp_prompt_capacity(1536, 65, 1024, true) != 1024) return 29;
-        if (mtp_prompt_capacity(700, 513, 0, true) != 700 ||
-            mtp_prompt_capacity(INT32_MAX, INT32_MAX - 1, 0, true) != INT32_MAX) return 30;
-        if (mtp_prompt_capacity(1536, 255, 0, false) != 1024) return 31;
+        if (mtp_prompt_capacity(1536, 257, 0, 3) != 512 ||
+            mtp_prompt_capacity(1536, 65, 1024, 3) != 1024) return 29;
+        if (mtp_prompt_capacity(700, 513, 0, 3) != 700 ||
+            mtp_prompt_capacity(INT32_MAX, INT32_MAX - 1, 0, 3) != INT32_MAX) return 30;
+        if (mtp_prompt_capacity(1536, 255, 0, 2) != 1024) return 31;
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--mtp-capacity") {
