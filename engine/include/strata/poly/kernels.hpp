@@ -638,6 +638,8 @@ void qwen4_gdn_decode_two_seqs(const float* proj, Qwen4GdnPair slots, const floa
 void qwen4_stream_q8(float* residual, const float* scale, const float* add, const float* inject,
                      float* norm, void* packed, int rows, void* stream);
 void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream);
+// The shared expert has one FP32 gate per 2048-element row.
+void qwen4_shared_gate(const float* weight, const float* input, float* output, int rows, void* stream);
 void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream);
 // Consecutive expert rows hold gate then up. Width must be a multiple of 32.
 void qwen4_expert_swiglu_q8(const float* gate_up, void* packed, int width, int rows, float limit,

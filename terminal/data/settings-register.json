@@ -37461,6 +37461,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_QWEN4_SHARED_FUSE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen35.cpp",
+     "line": 1868,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:509"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "CUDA Qwen4. Pack the shared expert activation and apply its FP32 gate in short verification windows.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_QWEN4_SPIN",
    "backends": [
     "metal"

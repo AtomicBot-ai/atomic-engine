@@ -5688,6 +5688,20 @@ __global__ void q4_mix_pack(const float* norm, const float* gate, float* out, vo
     pack_activation(packed, i, .25f * sum);
 }
 
+// Adapt PolyStrata q4_shexp_gate_mul to the CUDA gemv_f32 reduction.
+// One block per row computes the same dot product as the scalar gate and
+// applies its sigmoid directly to the shared expert's down projection.
+__global__ void q4_shared_gate_kernel(const float* weight, const float* input, float* output) {
+    __shared__ float part[32];
+    const int base = blockIdx.x * 2048;
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x)
+        sum += weight[i] * input[base + i];
+    const float gate = sigmoid(block_sum(sum, part));
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x)
+        output[base + i] *= gate;
+}
+
 __global__ void q4_swiglu_pack(const float* gate, const float* up, float limit, void* packed) {
     int i = blockIdx.x * 128 + threadIdx.x;
     float g = fminf(gate[i], limit);
@@ -5784,6 +5798,10 @@ void qwen4_stream_q8(float* residual, const float* scale, const float* add, cons
 
 void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream) {
     q4_mix_pack<<<16 * rows, 128, 0, cs(stream)>>>(norm, gate, out, packed);
+}
+
+void qwen4_shared_gate(const float* weight, const float* input, float* output, int rows, void* stream) {
+    q4_shared_gate_kernel<<<rows, sum_threads(2048), 0, cs(stream)>>>(weight, input, output);
 }
 
 void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream) {

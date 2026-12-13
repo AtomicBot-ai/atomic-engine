@@ -506,6 +506,7 @@ a matching first reply does not guarantee a matching continuation.
 | `STRATA_BASINKV_QSA_FLASH` | Use flash attention for dense QSA prompts in resident Q8_0 or a single staged FP16 slice. Requires `STRATA_FATTN` support. |
 | `STRATA_BASINKV_Q8_WARP` | Unpack a 256-element key or value head with one warp in device QSA decode. |
 | `STRATA_QSA_V3` | After the dense prefix, use tensor cores on SM80 or later to verify one staged FP16 row at a time. The next proposal can change which keys are quantized. |
+| `STRATA_POLY_QWEN4_SHARED_FUSE` | Pack quantized shared expert inputs during verification. Apply the FP32 gate directly when routing and residuals leave it independent. |
 
 On Metal, `STRATA_METAL_GR_NORM_VEC4=1` reads four floats at a time in the
 gated residual normalization of the optimized one- and two-token path.

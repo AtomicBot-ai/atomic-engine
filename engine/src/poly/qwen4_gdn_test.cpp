@@ -119,6 +119,41 @@ int main(int argc, char** argv) {
     fill(original->state);
     fill(original->z);
     fill(original->norm);
+    if (argc == 2 && !std::strcmp(argv[1], "--shared-fuse")) {
+        using namespace strata::poly;
+        cudaStream_t stream;
+        check(cudaStreamCreate(&stream));
+        constexpr int width = 2048;
+        void *plain, *packed;
+        const size_t bytes = strata::kernels::native_q8_1_bytes(8 * width);
+        check(cudaMallocManaged(&plain, bytes));
+        check(cudaMallocManaged(&packed, bytes));
+        for (int n : {1, 2, 3, 8}) {
+            const int count = n * width;
+            std::memcpy(expected->out, original->z, count * sizeof(float));
+            std::memcpy(actual->out, original->z, count * sizeof(float));
+            gemv_f32(original->conv, original->proj, expected->alpha, width, 1, 1, n, stream);
+            mul_sigmoid(expected->out, expected->alpha, width, n, 1, true, stream);
+            qwen4_shared_gate(original->conv, original->proj, actual->out, n, stream);
+            check(cudaStreamSynchronize(stream));
+            if (std::memcmp(expected->out, actual->out, count * sizeof(float)))
+                throw std::runtime_error("shared gate mismatch");
+            for (float limit : {0.1f, INFINITY}) {
+                swiglu_clamp(original->proj, original->z, expected->out, count, limit, stream);
+                strata::kernels::native_quantize_q8_1(expected->out, plain, count, 1, stream);
+                qwen4_swiglu_q8(original->proj, original->z, limit, packed, count, stream);
+                check(cudaStreamSynchronize(stream));
+                if (std::memcmp(packed, plain, strata::kernels::native_q8_1_bytes(count)))
+                    throw std::runtime_error("shared Q8_1 packing mismatch");
+            }
+            std::printf("shared Q8_1 and gate exact n=%d\n", n);
+        }
+        check(cudaStreamDestroy(stream));
+        check(cudaFree(plain));
+        check(cudaFree(packed));
+        for (auto p : {actual, expected, original}) check(cudaFree(p));
+        return 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "--expert-q8")) {
         using namespace strata::poly;
         cudaStream_t stream;

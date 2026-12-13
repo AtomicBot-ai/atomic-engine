@@ -1862,7 +1862,21 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
 void Qwen35::shared_with_router(const Layer& L, int il, int n, bool route, bool defer_gate, [[maybe_unused]] bool pack_shared) {
     lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    if (pack_shared && L.sh_down.type == uint32_t(quant::Type::Q8_0)) {
+    // Qwen4 verification uses native MMVQ for short quantized projections.
+    // The Q8_1 input has the same layout for Q6_K and Q8_0 weights.
+    static const bool shared_fuse = [] {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_SHARED_FUSE");
+        return v && !std::strcmp(v, "1");
+    }();
+    const bool fuse = shared_fuse && pack_shared && n <= 8 && n_embd_ == 2048 && !rows_of_;
+    const bool pack_down = fuse && n_ff_shexp_ % 128 == 0 &&
+                           kernels::native_mmvq_supported(int(L.sh_down.type));
+    if (pack_down) {
+        static const int logged = std::fprintf(stderr,
+            "Qwen4 CUDA: shared packing active down=%u width=%d\n", L.sh_down.type, n_ff_shexp_);
+        (void) logged;
+    }
+    if (pack_down || (pack_shared && L.sh_down.type == uint32_t(quant::Type::Q8_0))) {
         qwen4_swiglu_q8(g_, u_, clamp_shexp_[(size_t) il], q8_, n * n_ff_shexp_, st_);
         lin(L.sh_down, h_, fo_, n, q8_);
     } else
@@ -1872,6 +1886,17 @@ void Qwen35::shared_with_router(const Layer& L, int il, int n, bool route, bool 
         lin(L.sh_down, h_, fo_, n);
     }
     const Dev& gate = blocks_[(size_t) il].sh_gate_inp;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    // Whole-pass replay can still need sg_ in the residual kernel.
+    if (fuse && !route && !defer_gate && gate.type == uint32_t(quant::Type::F32) && gate.scale == 1.f) {
+        qwen4_shared_gate(fp(gate), xn_, fo_, n, st_);
+        static const int logged = std::fprintf(stderr,
+            "Qwen4 CUDA: shared gate active down=%u width=%d packed=%d\n",
+            L.sh_down.type, n_ff_shexp_, int(pack_down));
+        (void) logged;
+        return;
+    }
+#endif
     if (route) lin_pair(L.gate_inp, gate, xn_, rl_, sg_, n, xq_);
     else lin(gate, xn_, sg_, n);
     if (!defer_gate) mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
