@@ -11,7 +11,7 @@ A number or a word is set like any environment variable, for example `STRATA_KVA
 (`terminal/strata-<model>.json`), which the server passes to the engine. The Strata project's Terminal writes it there with
 `strata launch --set NAME=value`.
 
-## Switches you can turn on (401)
+## Switches you can turn on (421)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -284,21 +284,36 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PIPELINE_DEBUG` | on / off | NVIDIA and AMD, Intel Arc | [MULTI_GPU.md](MULTI_GPU.md) |
 | `STRATA_PIPE_ADAPT_EVERY` | text | NVIDIA and AMD | [BATCHING.md](BATCHING.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_PIPE_BYIELD_NODRAIN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
+| `STRATA_PLE_CACHE_ROWS` | number | NVIDIA, Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_POLY_ASYNC_RETURN` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_CUBLAS_WORKSPACE` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_DECODE_SHARE` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_DF2_FUSED_TOPK` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_DF2_VOCAB` | number | NVIDIA, Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_MIXED_BATCH` | on / off | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
+| `STRATA_POLY_PASS_GRAPHS` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_PCIE_SWAPS` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_PIN_WORKERS` | text | NVIDIA and AMD | [BACKENDS.md](BACKENDS.md) |
 | `STRATA_POLY_POOL_SPIN_1MS` | on / off | NVIDIA and AMD | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_PREFILL_MASK` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_PREFILL_MAX_CHUNK` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_PREFILL_MIN_CHUNK` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_PREFILL_SLICE_MS` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_QWEN4_BATCH_PLE` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_EARLY_BELL` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_HOT_REFILL` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_IDLE_RETURN` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_JOIN_RETURN` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_LATE_RETURN` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_METAL_PIECES` | on / off | Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_PROMPT_MMA` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_PROMPT_SHARE` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_PROMPT_VMM` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_READY_RETURN` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_QWEN4_SPIN` | on / off | Mac | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_QWEN4_TRIM_RUNS` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_STAGE_RING` | on / off | NVIDIA and AMD | [inkling.md](models/inkling.md) |
 | `STRATA_POLY_STREAM_STAGE` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_VRAM_BOUNDARY_GROW` | on / off | NVIDIA | [BASINKV_QSA.md](BASINKV_QSA.md) |
