@@ -318,7 +318,7 @@ void Qwen35::alloc_caches() {
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (opt_.basinkv && !hyper_connections()) {
         BasinKvConfig cfg;
-        for (int il = 0; il < n_layer_; ++il) {
+        for (int il = 0; il < n_layer_ + int(draft_); ++il) {
             Block& b = blocks_[(size_t) il];
             if (!b.gdn) b.archive_layer = cfg.n_layers++;
         }
@@ -365,6 +365,17 @@ void Qwen35::alloc_caches() {
 #endif
             archives_.push_back(std::move(pool));
         }
+#ifdef STRATA_ARV_CUDA
+        if (opt_.batch_mtp && draft_) {
+            // The draft layer processes committed tokens only.
+            step_archive_layers_ = cfg.n_layers - 1;
+            step_archive_stride_ = size_t(n_head_) * head_dim_;
+            if (step_archive_layers_ < 1 || blocks_[n_layer_].archive_layer != step_archive_layers_)
+                throw std::invalid_argument("BasinKV batch MTP requires a final attention draft block");
+            step_archive_q_ = (float*) dmalloc(size_t(slots) * step_archive_layers_ * step_archive_stride_ *
+                                               sizeof(float), "BasinKV pending proposal queries");
+        }
+#endif
         archive_ = archives_.at(bound()).get();
         // --kv-resident is mutually exclusive. Use its first staging pair for materialized FP16 rows.
         archive_rows_ = std::min(opt_.max_context, std::max(4096, rows_));
@@ -952,6 +963,7 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
                    nullptr, axes, sections_, at ? at + 1 : nullptr);
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) {
+        if (draft_ && &B == &blocks_[n_layer_]) archive_->pad_zeros_to(B.archive_layer, int32_t(pos), st_);
         if (at && !direct_) archive_->append_decode_token_graph_f32(B.archive_layer, k_, v_, at, st_);
         else if (n == 1) archive_->append_decode_token_f32(B.archive_layer, k_, v_, (int32_t) pos, st_);
         else archive_->append_prefill_chunk_f32(B.archive_layer, k_, v_, (int32_t) pos, n, st_);
@@ -1625,10 +1637,30 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
                        rms_eps_, st_, nullptr, nullptr, sections_, ai + 1);
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
         if (archive_) {
-            if (m != 1 || B.archive_layer < 0) throw std::logic_error("Qwen35 BasinKV needs one row per slot");
+            if ((m != 1 && (!opt_.batch_mtp || recording_)) || B.archive_layer < 0)
+                throw std::logic_error("Qwen35 BasinKV needs direct batch MTP for two rows");
             auto& pool = *archives_.at(r.seq);
             const int layer = B.archive_layer;
 #ifdef STRATA_ARV_CUDA
+            if (draft_ && il == n_layer_) pool.pad_zeros_to(layer, int32_t(r.pos), st_);
+            if (m == 2) {
+                if (!step_archive_q_ || layer >= step_archive_layers_)
+                    throw std::logic_error("BasinKV proposal outside a trunk layer");
+                // Row one must see the selection produced by row zero.
+                // append_decode_token_f32 waits for that gather on this stream.
+                for (int j = i; j < i + 2; ++j) {
+                    const int pos = int(r.pos) + (j - i);
+                    const auto* qi = q_ + j * hq;
+                    pool.append_decode_token_f32(layer, k_ + j * kv, v_ + j * kv, pos, st_);
+                    const int end = pool.effective_pos(pos);
+                    attn_piece(qi, pool.hot_k(layer), pool.hot_v(layer), {}, {}, end, 1, false,
+                               att_ + j * hq, nullptr, fdec_ && end >= fdec_from_);
+                    if (j == i) pool.submit_lookahead_f32(layer, qi, st_);
+                    else ck(cudaMemcpyAsync(proposal_query(r.seq, layer), qi, hq * sizeof(float),
+                                            cudaMemcpyDeviceToDevice, cs(st_)), "save proposal query");
+                }
+                continue;
+            }
             if (recording_ && !direct_) {
                 const auto* qi = q_ + i * hq;
                 auto* out = att_ + i * hq;

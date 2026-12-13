@@ -11,11 +11,14 @@ def require(ok, detail):
         raise RuntimeError(detail)
 
 
-def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=False):
+def check(engine, model, folder, pressure=False, cuda=False, graph=None, hot_q8=False, mtp=False):
     cmd = [engine, "--model", model, "--serve", "--max-context", "1024", "--prompt-batch", "32",
            "--no-graphs", "--no-draft", "--kv", "fp16", "--threads", "4", "--expert-swaps", "0",
            "--basinkv-index", "quest", "--basinkv-resident", "256", "--basinkv-cap", "4",
            "--basinkv-paged", "--batch", "2", "--conversation-cache-mib", "0", "--stage-mib", "8"]
+    if mtp:
+        cmd.remove("--no-draft")
+        cmd += ["--window", "2", "--batch-mtp"]
     if hot_q8:
         cmd += ["--basinkv-hot-quant", "q8_0"]
     if cuda:
@@ -134,10 +137,13 @@ if __name__ == "__main__":
     parser.add_argument("--cuda", action="store_true", help="use independent static archives on CUDA")
     parser.add_argument("--graph", choices=("replay", "fallback"), help="CUDA batch graph or forced direct fallback")
     parser.add_argument("--hot-q8", action="store_true", help="use Qwen35 Q8_0 resident rows")
+    parser.add_argument("--mtp", action="store_true", help="CUDA Qwen35 draft fixture, two-row verification")
     args = parser.parse_args()
+    if args.mtp and (not args.cuda or args.graph or args.hot_q8):
+        parser.error("--mtp needs --cuda with direct FP16 rows")
     if args.graph and not args.cuda:
         parser.error("--graph needs --cuda")
     if args.cuda and args.pressure:
         parser.error("--pressure requires paged Metal")
     with tempfile.TemporaryDirectory() as tmp:
-        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda, args.graph, args.hot_q8)
+        check(args.engine, args.model, Path(tmp), args.pressure, args.cuda, args.graph, args.hot_q8, args.mtp)

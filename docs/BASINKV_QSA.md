@@ -51,7 +51,19 @@ archives. Look for `static sequences=3` and the total `cold_bytes` in the
 startup log. The host budget includes all three archives. Each also needs
 device memory for the resident rows and the index. Inkling 2 keeps its
 sliding windows and convolution state per sequence. This mode disables
-session files, batch MTP and simultaneous prompt reads.
+session files and simultaneous prompt reads.
+
+For a Qwen3.5 MoE model with an embedded draft block, you can replace
+`--no-draft` with `--batch-mtp --window 2` in the direct CUDA batch mode.
+Keep Quest, INT8, FP16 resident rows and `--no-graphs`. Each slot checks
+one proposal at a time. Near a block boundary it takes single steps to
+avoid replacing retained rows with a compressed copy on rejection.
+Only batched requests use proposals. A plain `GEN` takes single steps.
+
+For a deterministic rollback check use `--tokens` with `--check-batch 2`
+and `--check-batch-accept` in place of `--serve`. The check supplies both
+correct and incorrect proposals. Its acceptance count does not measure
+draft accuracy.
 
 To try CUDA graphs for these batches, replace `--no-graphs` with
 `--basinkv-batch-graphs`. This requires mapped host memory for replay.

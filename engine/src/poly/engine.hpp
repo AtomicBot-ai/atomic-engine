@@ -1508,6 +1508,15 @@ protected:
     bool windowed_ = false;      ///< the call under way is a window's
     // step() with guesses: a place for every sequence's state after its first row, and what keep_step() settles
     float* step_snap_ = nullptr;
+#ifdef STRATA_ARV_CUDA
+    // One uncommitted second query per sequence and full attention layer.
+    float* step_archive_q_ = nullptr;
+    size_t step_archive_stride_ = 0;
+    int step_archive_layers_ = 0;
+    float* proposal_query(int seq, int layer) const {
+        return step_archive_q_ + (size_t(seq) * step_archive_layers_ + layer) * step_archive_stride_;
+    }
+#endif
     float* step_h_ = nullptr;           ///< draft_many() and keep_step(): the rows' model outputs, gathered
     Likeliest* h_guesses_ = nullptr;    ///< draft_many()'s guesses, pinned
     Likeliest *d_picks_ = nullptr, *h_picks_ = nullptr;   ///< step_picks()'s, on the card and pinned

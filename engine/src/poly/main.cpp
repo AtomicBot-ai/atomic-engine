@@ -544,7 +544,9 @@ struct Session {
         : engine(e), eos(std::move(eos_ids)), flags(f),
           ram_policy(std::make_shared<strata::core::HostRamPressurePolicy>(min_free_mib_to_bytes(f.min_free_mib))),
           kept(e, with_floor(f, ram_policy)),
-          most(lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
+          // Only the batch scheduler can settle deferred archive queries.
+          most(e.basinkv_enabled() && e.steps_guesses() ? 1 :
+               lookup > 0 || e.drafts() ? std::min<int>(e.max_window(), strata::spec::DraftPolicy::kMaxT) : 1),
           look(lookup > 0 && most > 1),
           repeats(std::max(lookup, 3), 64, (size_t) e.max_context() + 4096, e.native_dflash(), extensions && look), policy(most) {}
 
@@ -2758,7 +2760,7 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
 // sequences differ in all but the model: sequence j's prompt is the first n >> 3 (K - 1 - j) tokens of --tokens' n
 // (at least 16), it is read once the others have taken j * max_new / (2K) steps, and it writes max_new - j * max_new
 // / K tokens, so that the last steps are the first sequence's alone.  Returns 1 when a token differs.
-int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger) {
+int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long long max_new, bool stagger, bool scripted) {
     const auto read = [&](const std::vector<int32_t>& p) {
         engine.reset();
         for (size_t i = 0; i < p.size(); i += (size_t) engine.max_rows()) {
@@ -2833,6 +2835,13 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                 if ((long long) got[(size_t) live[i] - 1].size() >= wants[(size_t) live[i] - 1])
                     guess[i] = -1;   // no token wanted after
                 if (guess[i] >= 0 && (int) ++rows > engine.step_rows_alone()) guess[i] = -1;   // as the batch loop
+                if (scripted && guess[i] >= 0) {
+                    // Test only. Alternate accepted and rejected rows, out of phase across slots.
+                    // The model must still verify every proposal and reproduce the reference.
+                    const int j = live[i] - 1;
+                    const int32_t expected = want[j].at(got[j].size());
+                    guess[i] = (steps + j) % 2 ? (expected + 1) % engine.n_vocab() : expected;
+                }
                 offered += guess[i] >= 0;
             }
             engine.step_picks();
@@ -2861,7 +2870,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
     }
     for (int j = 0; j < k; ++j) got[(size_t) j].resize((size_t) wants[(size_t) j]);
     const double step_ms = ms_since(t1);
-    if (guessing)
+    if (scripted)
+        std::fprintf(stderr, "check-batch: scripted verification, %lld accepted, %lld rejected\n", right, offered - right);
+    else if (guessing)
         std::fprintf(stderr, "check-batch: --batch-mtp: %lld steps, %lld of %lld guesses right\n", steps, right,
                      offered);
     int rc = 0;
@@ -2872,6 +2883,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                      wants[(size_t) j]);
         if (same < want[(size_t) j].size()) rc = 1;
     }
+    if (scripted) return rc || !right || right == offered;
     if (stagger)   // the steps' time with the prompts read between them
         std::fprintf(stderr, "check-batch: %d prompts read in %.0f ms, %lld steps of %lld tokens in all in %.0f ms\n",
                      k, read_ms, steps, tokens, step_ms);
@@ -2979,6 +2991,7 @@ void usage() {
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
                  "                        qwen35moe and Inkling 2 support --serve --batch N --no-graphs without session files\n"
                  "  --basinkv-hot-quant FORMAT  fp16 (default) or q8_0 (qwen35moe or single-sequence Qwen4 quest/sphere/QSA)\n"
+                 "                        CUDA qwen35moe Quest INT8 / FP16 accepts --batch-mtp --window 2 --no-graphs\n"
                  "  --basinkv-batch-graphs  opt into CUDA graph replay for these batches instead of --no-graphs\n"
 #endif
                  "                        Qwen4 quest/sphere require --no-graphs. Inkling 2 and qwen35moe use FP16 and optional UVA graphs\n"
@@ -3067,6 +3080,8 @@ void usage() {
                  "                         then together, compared token by token (takes --kv-whole and\n"
                  "                         --cpu-share 0 and freezes the experts' split, so the expert cache stays as\n"
                  "                         it is)\n"
+                 "  --check-batch-accept   --check-batch and --batch-mtp only. Supply known right and wrong proposals\n"
+                 "                         to test rollback. Does not measure draft accuracy or speed.\n"
                  "  --check-stagger        with --check-batch: prompts of different lengths (the first n >> 3 (K-1-j)\n"
                  "                         tokens), read while the others write, and answers of different lengths\n"
                  "  --eos-ids ID,ID,...    tokens that end a reply (default: the GGUF's eos, eot and eom)\n"
@@ -3183,6 +3198,7 @@ int main(int argc, char** argv) {
     bool lookup_set = false, auto_window = false, budget_df = false;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool stagger = false;   // --check-stagger
+    bool scripted = false;  // test-only proposal override
     std::string images, pinned, pin_dir;
     std::vector<int32_t> ids, eos, follow;
     for (int i = 1; i < argc; ++i) {
@@ -3406,6 +3422,7 @@ int main(int argc, char** argv) {
         else if (a == "--batch-mtp") o.batch_mtp = true;
         else if (a == "--check-batch") check = std::atoi(val());
         else if (a == "--check-stagger") stagger = true;
+        else if (a == "--check-batch-accept") scripted = true;
         else if (a == "--draft-vocab") o.draft_vocab = std::atoi(val());
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
         else if (a == "--draft-head-q4") o.draft_head_q4 = true;
@@ -3500,6 +3517,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (const char* v = std::getenv("STRATA_BATCH_MTP"); v && std::string(v) == "1") o.batch_mtp = true;
+    if (scripted && (!check || !o.batch_mtp || want_serve)) {
+        std::fprintf(stderr, "--check-batch-accept requires --check-batch with --batch-mtp and --tokens\n");
+        return 2;
+    }
     // --check-batch: K sequences growing together would take VRAM from the expert cache that the single runs had,
     // and an expert moved to the CPU rounds differently (issue 55).  Their attention rows get VRAM at load instead.
     // The cache moves between prompts too, --expert-swaps 0 or not: it takes a prompt's buffers between reads
@@ -3540,6 +3561,9 @@ int main(int argc, char** argv) {
                             o.layer_split.empty() && o.draft_model.empty();
 #ifdef STRATA_GPU_METAL
     const bool unsupported_check = check && !o.basin_pool_mib;
+#elif defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    const bool unsupported_check = check && !(o.batch_mtp && o.draft && !o.graphs && o.window == 2 &&
+                                              o.basin_index == "quest");
 #else
     const bool unsupported_check = check != 0;
 #endif
@@ -3785,7 +3809,7 @@ int main(int argc, char** argv) {
                          engine.sequences() - 1);
             rc = 2;
         } else if (check > 0) {
-            rc = check_batch(engine, ids, check, max_new, stagger);
+            rc = check_batch(engine, ids, check, max_new, stagger, scripted);
         } else {
             Pictures pictures;
             if (!images.empty()) {

@@ -3148,6 +3148,14 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
 #else
     constexpr bool archive_batch = false;
 #endif
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    const bool archive_mtp = archive_batch && name == "qwen35moe" && o.batch > 0 && o.batch_mtp &&
+                             o.draft && o.window == 2 && !o.graphs && !o.basin_batch_graphs &&
+                             o.basin_index == "quest" && o.basin_quant == "int8" &&
+                             basinkv_parse_hot_quant(o.basin_hot_quant) == BasinHotQuant::kF16;
+#else
+    constexpr bool archive_mtp = false;
+#endif
     if (o.basin_batch_graphs && (!archive_batch || !o.batch || !o.graphs || !o.basin_packed_sessions))
         throw std::invalid_argument("--basinkv-batch-graphs requires CUDA --serve --batch with native BasinKV and graphs");
     if (o.basinkv) {
@@ -3173,8 +3181,8 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
         if (native_archive) {
             if (o.batch && !archive_batch)
                 throw std::invalid_argument("native BasinKV --batch needs --no-graphs with CUDA Inkling 2 or Qwen3.5, or paged Metal Qwen3.5");
-            if ((o.basin_index != "quest" && o.basin_index != "sphere") || o.draft ||
-                !o.draft_model.empty() || o.batch_mtp || o.kv_resident || o.dump || o.qwen4_mtp ||
+            if ((o.basin_index != "quest" && o.basin_index != "sphere") || ((o.draft || o.batch_mtp) && !archive_mtp) ||
+                !o.draft_model.empty() || o.kv_resident || o.dump || o.qwen4_mtp ||
                 o.qwen4_probe || !o.qwen4_dflash.empty() || !o.layer_split.empty() ||
                 (o.kv_format != KvFmt::kAuto && o.kv_format != KvFmt::kFp16))
                 throw std::invalid_argument(name + " BasinKV requires quest or sphere, "
@@ -3184,8 +3192,8 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
             throw std::runtime_error("--basinkv needs Qwen4, default KV and either --no-draft or QSA");
 #endif
     }
-    if (o.basin_packed_sessions && (!o.basinkv || o.basin_index == "qsa" || (o.graphs && !native_archive) || o.draft ||
-                                   (o.batch && !archive_batch) || o.batch_mtp || o.qwen4_mtp || o.qwen4_probe || o.dump ||
+    if (o.basin_packed_sessions && (!o.basinkv || o.basin_index == "qsa" || (o.graphs && !native_archive) || ((o.draft || o.batch_mtp) && !archive_mtp) ||
+                                   (o.batch && !archive_batch) || o.qwen4_mtp || o.qwen4_probe || o.dump ||
                                    !o.layer_split.empty() || !o.qwen4_dflash.empty() || !o.draft_model.empty()))
         throw std::invalid_argument("native BasinKV sessions require one sequence with --no-draft");
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
@@ -3349,6 +3357,8 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
             configured.kv_format = KvFmt::kFp16;
             configured.auto_adaptive_vram = false;   // Lending is specific to Qwen4.
             engine->load(configured);
+            if (archive_mtp && !engine->steps_guesses())
+                throw std::invalid_argument("Qwen35 BasinKV --batch-mtp requires a compatible draft block");
         } else {
             engine->load(o);
         }
@@ -11572,6 +11582,13 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
             throw std::logic_error("step: no such sequence, or one twice");
         const int64_t s_pos = (seqs[i] == bound_) ? pos_ : seqs_[(size_t) seqs[i]].pos;
         const int m = guesses && guesses[i] >= 0 ? 2 : 1;
+#ifdef STRATA_ARV_CUDA
+        if (step_archive_q_ && m == 2) {
+            const int block = packed_session_pool()->config().block_size;
+            if (s_pos % block >= block - 2)
+                throw std::invalid_argument("BasinKV proposal would seal or rotate an archive block");
+        }
+#endif
         if (s_pos + m > opt_.max_context)
             throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     }
@@ -12145,6 +12162,19 @@ void Engine::keep_step(const int* kept) {
             ck(cudaMemcpyAsync(state_, step_snap_ + (size_t) step_seqs_[i] * rec_n_, rec_n_ * sizeof(float),
                                cudaMemcpyDeviceToDevice, cs(st_)),
                "keep_step");
+#ifdef STRATA_ARV_CUDA
+        if (step_archive_q_ && m == 2) {
+            auto* pool = packed_session_pool();
+            if (k == 1) {
+                pool->truncate_all(int32_t(pos_ + 1), st_);
+            } else {
+                // A rejected query must never evict a block. An accepted one
+                // advances the selection clock exactly as an ordinary step.
+                for (int layer = 0; layer < step_archive_layers_; ++layer)
+                    pool->submit_lookahead_f32(layer, proposal_query(step_seqs_[i], layer), st_);
+            }
+        }
+#endif
         // the output the next token pairs with
         if (draft_) copy2(hn_ + (size_t) k * e, hn_, n_embd_, nullptr, nullptr, 0, st_);
         pos_ += k;
@@ -12229,6 +12259,14 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
         guesses[i] = -1;
         hold(seqs[i]);
         if (pos_ + 2 > opt_.max_context) continue;
+#ifdef STRATA_ARV_CUDA
+        // A proposal cannot seal or rotate a block. Truncating a sealed
+        // block would reconstruct the accepted prefix from lossy INT8.
+        if (step_archive_q_) {
+            const int block = packed_session_pool()->config().block_size;
+            if (pos_ % block >= block - 2) continue;
+        }
+#endif
         cover(pos_ + 1);
         ck(cudaMemcpyAsync(step_h_ + rows.size() * e, hn_, e * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
            "draft");
