@@ -39,6 +39,53 @@ namespace strata::poly {
 namespace {
 constexpr auto q8 = uint32_t(quant::Type::Q8_0);
 #ifdef STRATA_ARV_CUDA
+// PolyStrata 316008cc / #557. These projections consume the same
+// normalized Q8_1 rows and write disjoint parts of the attention arena.
+template<int N>
+bool q4_mixed_decode(const Dev* const (&weights)[N], float* const (&outputs)[N],
+                     const void* xq, int n, void* stream) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_LIN_MIXED");
+        return v && !std::strcmp(v, "1");
+    }();
+    if (!enabled || !xq || n < 1 || n > 2) return false;
+    static_assert(N >= 2 && N <= 8);
+    const int width = weights[0]->n_in;
+    const bool b6 = n > 1 && kernels::native_mmvq_b6_rows() > 0;
+    kernels::NativeMmvqMany m{};
+    int types[N];
+    bool same = true;
+    for (int i = 0; i < N; ++i) {
+        const auto& w = *weights[i];
+        if (!w.p || w.scale != 1.f || w.n_in != width || !outputs[i]) return false;
+        // Keep the large B6 products on their dedicated multi-row kernel.
+        const int t = int(w.type);
+        using T = quant::Type;
+        if (b6 && w.n_out >= 1024 && (t == int(T::Q4_K) || t == int(T::Q5_K) ||
+                                     t == int(T::Q6_K) || t == int(T::IQ4_XS))) return false;
+        types[i] = t;
+        same = same && t == types[0];
+        m.w[i] = w.p;
+        m.x_q8_1[i] = xq;
+        m.y[i] = outputs[i];
+        m.n_out[i] = w.n_out;
+    }
+    m.count = N;
+    if (n == 1 && same && kernels::native_mmvq_many_fits(types[0], m, width)) {
+        kernels::native_mmvq_many(types[0], m, width, stream);
+    } else if (n == 1) {
+        if (!kernels::native_mmvq_mixed(types, m, width, stream)) return false;
+    } else {
+        if (!kernels::native_mmvq_mixed_rows(types, m, width, n, stream)) return false;
+    }
+    static thread_local bool logged[3]{};
+    if (!logged[n]) {
+        std::fprintf(stderr, "Qwen4 CUDA: mixed projections=%d rows=%d\n", N, n);
+        logged[n] = true;
+    }
+    return true;
+}
+
 constexpr int horizon_capacity = 1024;
 bool device_qsa_default(const Options& o) {
     if (!o.basinkv || o.basin_index != "qsa") return false;
@@ -1198,7 +1245,15 @@ void Qwen4::layer_head(Layer& l, int il, int n) {
         const bool pair = rows_of_ && n == 2 && opt_.batch;
         if (b.gdn && (pair || (!rows_of_ && ((n <= 2 && snap_bits_ <= 1) ||
             (n >= 3 && verify_rows(n) && snap_bits_ == (1u << (n - 1)) - 1))))) {
-            lin_pair(b.wqkv, b.wz, xn_, proj_, z_, n, xq_);
+#ifdef STRATA_ARV_CUDA
+            const Dev* weights[] = {&b.wqkv, &b.wz};
+            float* outputs[] = {proj_, z_};
+            // For equal formats lin_pair already handles two input rows.
+            const bool mixed = basin_decode_ && (n == 1 || b.wqkv.type != b.wz.type) &&
+                               q4_mixed_decode(weights, outputs, xq_, n, st_);
+            if (!mixed)
+#endif
+                lin_pair(b.wqkv, b.wz, xn_, proj_, z_, n, xq_);
             lin_pair(b.alpha, b.beta, xn_, alpha_, beta_, n, xq_);
             void* packed = fuse_quant_ && b.wo.type == q8 ? q8_ : nullptr;
             if (pair) {
@@ -1961,10 +2016,13 @@ void Qwen4::basin_prefill(int layer, int64_t pos, int n, const float* q, float* 
 void Qwen4::basin_attention(int il, int pos, int n) {
     const int layer = basin_layers_.at(il);
     auto& b = blocks_[il];
-    lin(b.wq, xn_, qg_, n, xq_);
+    const Dev* weights[] = {&b.wq, &b.wk, &b.wv};
+    float* outputs[] = {qg_, kraw_, v_};
+    const bool mixed = basin_decode_ && q4_mixed_decode(weights, outputs, xq_, n, st_);
+    if (!mixed) lin(b.wq, xn_, qg_, n, xq_);
     head_norm_rope(qg_, 2 * head_dim_, fp(b.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, pos, n,
                    rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
-    lin_pair(b.wk, b.wv, xn_, kraw_, v_, n, xq_);
+    if (!mixed) lin_pair(b.wk, b.wv, xn_, kraw_, v_, n, xq_);
     head_norm_rope(kraw_, head_dim_, fp(b.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, pos, n,
                    rms_eps_, st_, nullptr, nullptr, sections_, nullptr);
     if (basin_decode_) {
