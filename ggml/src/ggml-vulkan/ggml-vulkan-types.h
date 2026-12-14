@@ -759,6 +759,9 @@ struct vk_device_struct {
     bool multi_add;
     bool shader_int64;
     bool buffer_device_address;
+#ifdef ATOMIC_ANDROID_QWEN4
+    PFN_vkGetBufferDeviceAddress pfn_vkGetBufferDeviceAddress{};
+#endif
     bool vulkan_memory_model;
     bool shader_clock;
 
