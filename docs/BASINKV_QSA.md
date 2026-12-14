@@ -295,6 +295,17 @@ again with those buffers in place. It keeps the smaller reading and the
 same reserve. This option is off by default. It skips fixed expert counts,
 an already claimed pool and split models.
 
+Use `STRATA_POLY_WDDM_STAGE_PINS=2` when the expert weights exceed the
+space left after the VRAM reserve. This mode also prepares two swap buffers
+when you set `--expert-swaps` above zero and there is room for a slot.
+The swap worker reuses these buffers. Automatic swap counts keep the
+usual allocation time. Mode 2 skips VRAM pools and separate expert GPUs.
+
+With Qwen4 AD-IQ2_XS on an RTX 5090 Laptop GPU, a 14 GiB reserve and
+`--expert-swaps 16`, mode 2 pinned 128 MiB for uploads and 2,185,792 bytes
+for swaps before placement. The free VRAM reading stayed the same.
+Both runs held 6,195 experts and produced the same 28 tokens.
+
 With `--vram-reserve-mib 2048`, ordinary cache growth still targets
 2048 MiB free. The engine can keep experts down to 1024 MiB free and
 reuse released prompt buffers within that limit. The eviction threshold

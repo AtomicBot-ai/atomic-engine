@@ -3759,19 +3759,25 @@ void Engine::fill_expert_cache() {
     }
 
 #if defined(_WIN32) && defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
-    // PolyStrata becd21d0f4ec: account for WDDM mappings before sizing the
-    // expert cache. When even the entire card cannot fit the experts, load()
-    // will need both pinned staging buffers. Allocate them once via the host
-    // budget and sample actual free memory instead of extrapolating a probe.
+    // PolyStrata becd21d0f4ec. Measure the actual WDDM charge of required
+    // host buffers before placing experts. Mode 2 also handles a partial
+    // cache caused by the reserve, and an explicitly enabled swap stream.
     if (!split_ && !pool_claimed_ && expert_cap_ < 0 && mmq_ && chunk_bytes_ &&
-        !h_stage_[0] && !h_stage_[1] && all > total_b && free_b > reserve) {
+        !h_stage_[0] && !h_stage_[1] && free_b > reserve && all > free_b - reserve) {
         const char* pins = std::getenv("STRATA_POLY_WDDM_STAGE_PINS");
-        if (pins && !std::strcmp(pins, "1")) {
+        const bool extended = pins && !std::strcmp(pins, "2") && !pool_on_ && opt_.expert_gpu < 0;
+        if (extended || (pins && !std::strcmp(pins, "1") && all > total_b)) {
             stage_pins();
+            size_t swap_bytes = 0;
+            if (extended && opt_.expert_swaps > 0 && !swap_ && !swap_pin_[0] && slot_max_ &&
+                free_b - reserve >= slot_max_) {
+                for (auto& pin : swap_pin_) pin = (uint8_t*) hmalloc(slot_max_, "pinned memory");
+                swap_bytes = kSwapPins * slot_max_;
+            }
             size_t after = 0, total = 0;
             ck(cudaMemGetInfo(&after, &total), "cudaMemGetInfo after stage pins");
-            std::fprintf(stderr, "strata-poly: WDDM stage pins bytes=%zu free_before=%zu free_after=%zu reserve=%zu\n",
-                         2 * chunk_bytes_, free_b, after, reserve);
+            std::fprintf(stderr, "strata-poly: WDDM stage pins bytes=%zu free_before=%zu free_after=%zu reserve=%zu "
+                                 "swap_bytes=%zu\n", 2 * chunk_bytes_, free_b, after, reserve, swap_bytes);
             free_b = std::min(free_b, after);
             if (free_b <= reserve) return short_of(0, 0);
         }
@@ -4108,7 +4114,7 @@ void Engine::start_swaps() {
         ck(cudaEventCreateWithFlags(&swap_[(size_t) n_swap_].freed, cudaEventDisableTiming), "cudaEventCreate");
     }
     for (int b = 0; b < kSwapPins; ++b) {
-        swap_pin_[b] = (uint8_t*) hmalloc(slot_max_, "pinned memory");
+        if (!swap_pin_[b]) swap_pin_[b] = (uint8_t*) hmalloc(slot_max_, "pinned memory");
         cudaEvent_t ev = nullptr;
         ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
         swap_pin_ev_[b] = ev;
@@ -5802,7 +5808,8 @@ void Engine::load(const Options& o) {
         // These allocations follow the expert pool. The OS snapshot already includes alloc() and stage_pins().
         const int swaps = opt_.expert_swaps < 0 ? default_swaps() : opt_.expert_swaps;
         size_t pending = h_state_ ? 0 : std::max<size_t>(256, card_state_bytes());
-        if (!swap_ && cached_ && swaps)
+        // Early WDDM pins are already charged by hmalloc and included in the OS snapshot.
+        if (!swap_ && !swap_pin_[0] && cached_ && swaps)
             pending = saturating_add_sz(pending, saturating_mul_sz(kSwapPins, std::max<size_t>(256, slot_max_)));
         if (!ahead_dev_) pending = saturating_add_sz(pending, 128 * size_t(n_expert_) * sizeof(float));
         // Leave space for the first long read and one checkpoint at request admission.

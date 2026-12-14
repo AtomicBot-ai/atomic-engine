@@ -39338,12 +39338,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 3745,
+     "line": 3767,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -39356,7 +39356,7 @@
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Windows CUDA only. Pin the two required host upload buffers before sizing an automatic partial expert cache.",
+   "note": "Windows CUDA. 1 prepares upload buffers when experts exceed the card. 2 accounts for the reserve and includes swap buffers for explicit positive swap counts outside VRAM pools.",
    "retire_after": "",
    "retired_in": ""
   },
