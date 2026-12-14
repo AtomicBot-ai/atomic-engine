@@ -109,7 +109,20 @@
              if (missing_files <= 8 && md_there) dead.push_back("MISSING " + p);
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1238,6 +1238,8 @@
+@@ -16,6 +16,11 @@
+ # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
+ # be read back to the exact source line
+ if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
++  if(CMAKE_CXX_COMPILER_LAUNCHER STREQUAL "sccache")
++    # Keep debug information in each cached object. /DEBUG still creates the final linker PDB.
++    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Z7>)
++  else()
++    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
++  endif()
+   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+ endif()
+@@ -1238,6 +1243,8 @@
      else()
        set_source_files_properties(src/ds4/ds4_lane_parity.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
      endif()
