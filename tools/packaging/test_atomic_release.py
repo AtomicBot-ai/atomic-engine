@@ -54,6 +54,11 @@ class AtomicReleaseTests(unittest.TestCase):
                     "sha256": release.engine.sha256(path),
                 }
             )
+        profile = self.src / "data" / "expert-profile-ds4.bin"
+        profile.parent.mkdir()
+        profile.write_bytes(bytes(40 * 384 * 4))
+        files.append({"path": "data/" + profile.name, "bytes": profile.stat().st_size,
+                      "sha256": release.engine.sha256(profile)})
         release.write_json(
             self.src / "engine-component.json",
             {
@@ -94,6 +99,21 @@ class AtomicReleaseTests(unittest.TestCase):
             (self.root / "moved" / path.name).read_bytes(), path.read_bytes()
         )
 
+    def test_cuda13_requires_maya_profile_in_archive(self):
+        for platform in ("windows", "linux"):
+            with self.subTest(platform=platform):
+                self.src = self.root / platform
+                self.src.mkdir()
+                target = platform + "-x86_64-cuda13"
+                self.component(target)
+                manifest = self.src / "engine-component.json"
+                data = json.loads(manifest.read_text())
+                profile = data["files"].pop()
+                (self.src / profile["path"]).unlink()
+                release.write_json(manifest, data)
+                with self.assertRaisesRegex(ValueError, "expert profile"):
+                    release.verify(self.src, target)
+
     def test_refuse_wrong_matrix_and_extra_files(self):
         self.component("linux-x86_64-cuda13")
         with self.assertRaises(ValueError):
@@ -105,7 +125,7 @@ class AtomicReleaseTests(unittest.TestCase):
     def test_atomic_catalog_and_legacy_executable(self):
         self.assertEqual(release.TARGETS, {"macos-arm64-metal", "linux-x86_64-cuda13", "windows-x86_64-cuda13"})
         target = "windows-x86_64-cuda13"
-        self.assertEqual(release.programs(target), ["strata-poly.exe"])
+        self.assertEqual(release.programs(target), ["strata-poly.exe", "maya-ds4.exe"])
         self.component(target)
         manifest = self.src / "engine-component.json"
         data = json.loads(manifest.read_text())

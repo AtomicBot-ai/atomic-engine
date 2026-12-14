@@ -1,0 +1,120 @@
+--- a/src/ds4/ds4_main.cpp
++++ b/src/ds4/ds4_main.cpp
+@@ -865,6 +865,7 @@
+     const bool mixed = m.pool_front();
+     // (serve/mixed_gpus.py runs a request with pictures or log-probabilities on the AMD GPU alone, whose INFO lines
+     //  these are - one that reaches this engine anyway is refused below)
++    std::printf("INFO dspark=%d\n", m.has_drafter() ? 1 : 0);
+     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
+     std::printf("INFO logprobs=%d\n", maya::ds4::kTopLogprobs);   // (GEN logprobs=<k>: LP lines, k at most this)
+     std::printf("INFO logit_bias=1\n");   // (GEN logit_bias=<id>:<bias>,...: added to the logits of every pick)
+@@ -4124,7 +4124,9 @@
+
+ }  // namespace
+
++int atomic_decode_image();
+ int main(int argc, char** argv) {
++    if (argc == 2 && std::string(argv[1]) == "--atomic-decode-image") return atomic_decode_image();
+     maya::platform::env_aliases();   // (MAYA_* settings under their older names too)
+ #if defined(__linux__)
+     // the kernel's NUMA balancing (kernel.numa_balancing=1) scans memory whose policy migrates on fault: every thread
+--- a/src/ds4/ds4_model.cu
++++ b/src/ds4/ds4_model.cu
+@@ -392,6 +392,10 @@
+
+ struct Pack {
+     std::string dir, model_dir;
++    std::string weight_path(const std::string& path) const {
++        return (!path.empty() && path[0] == '/') || (path.size() > 2 && path[1] == ':')
++            ? path : model_dir + "/" + path;
++    }
+     std::unordered_map<std::string, std::string> kv;
+     std::vector<std::string> files;
+     std::vector<os::fd_t> fds;
+@@ -453,7 +457,7 @@
+             if (s[0] == 'f') {   // file <i> <name>
+                 char name[4096];
+                 int i = 0;
+-                if (std::sscanf(s, "file %d %4095s", &i, name) == 2) {
++                if (std::sscanf(s, "file %d %4095[^\r\n]", &i, name) == 2) {
+                     if ((int) files.size() <= i) files.resize((size_t) i + 1);
+                     files[(size_t) i] = name;
+                 }
+@@ -478,7 +482,7 @@
+         }
+         std::fclose(f);
+         for (const std::string& fn : files) {
+-            const std::string p = model_dir + "/" + fn;
++            const std::string p = weight_path(fn);
+             const os::fd_t fd = os::open_ro(p);
+             if (fd == os::kBadFd) {
+                 err = p + ": cannot open";
+@@ -490,11 +494,11 @@
+         if (gguf)
+             for (size_t i = 0; i < fds.size(); ++i) {
+                 if (map((int) i) == nullptr) {
+-                    err = model_dir + "/" + files[i] + ": cannot map";
++                    err = weight_path(files[i]) + ": cannot map";
+                     return false;
+                 }
+-                dfds.push_back(os::open_direct(model_dir + "/" + files[i]));
+-                pfds.push_back(os::open_par(model_dir + "/" + files[i]));
++                dfds.push_back(os::open_direct(weight_path(files[i])));
++                pfds.push_back(os::open_par(weight_path(files[i])));
+             }
+         // the Engram tables
+         std::FILE* e = std::fopen((d + "/engram.bin").c_str(), "rb");
+@@ -5171,7 +5175,7 @@
+             if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
+             eg_cache.init((size_t) ((mb << 20) / row), row);
+             std::vector<std::string> paths;
+-            for (const std::string& fn : pk.files) paths.push_back(pk.model_dir + "/" + fn);
++            for (const std::string& fn : pk.files) paths.push_back(pk.weight_path(fn));
+             // Windows: the Engram tables' files that hold nothing else are unmapped and read unbuffered - an SSD's
+             // queue kept by the reader threads instead of the page cache's (whose reads of one file from many threads
+             // went ~255K rows a second here); unbuffered reads of a mapped file take a slow path, so only unmapped
+@@ -9169,7 +9173,7 @@
+         for (size_t i = 0; i < pk.files.size(); ++i) {
+             f.buf.push_back(i < pk.pfds.size() && pk.pfds[i] != os::kBadFd ? pk.pfds[i] : pk.fds[i]);
+             f.direct.push_back(i < pk.dfds.size() ? pk.dfds[i] : os::kBadFd);
+-            f.paths.push_back(pk.model_dir + "/" + pk.files[i]);
++            f.paths.push_back(pk.weight_path(pk.files[i]));
+             direct = direct || f.direct.back() != os::kBadFd;
+         }
+         auto made = std::make_unique<ExpertStore>();
+--- a/src/ds4/ds4_packinfo.cpp
++++ b/src/ds4/ds4_packinfo.cpp
+@@ -99,7 +99,7 @@
+             const int i = std::atoi(w[1].c_str());
+             if (i < 0) continue;
+             if ((int) d.files.size() <= i) d.files.resize((size_t) i + 1);
+-            d.files[(size_t) i] = w[2];
++            d.files[(size_t) i] = line.substr(line.find(' ', 5) + 1);
+         } else if (w.size() >= 6 && w[0] == "t") {
+             Tensor x;
+             x.dtype = w[2];
+@@ -428,10 +428,10 @@
+             dead.push_back("file " + std::to_string(i) + ": no name in tensors.txt");
+             continue;
+         }
+-        const std::string p = md + "/" + d.files[i];
++        const auto& file = d.files[i]; const std::string p = file[0] == '/' || (file.size() > 2 && file[1] == ':') ? file : md + "/" + file;
+         std::error_code e2;
+-        const bool there = fs::is_regular_file(p, e2);
+-        const uint64_t sz = there ? fs::file_size(p, e2) : 0;
++        const bool there = fs::is_regular_file(fs::u8path(p), e2);
++        const uint64_t sz = there ? fs::file_size(fs::u8path(p), e2) : 0;
+         if (!there || e2) {
+             ++missing_files;
+             if (missing_files <= 8 && md_there) dead.push_back("MISSING " + p);
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1238,6 +1238,8 @@
+     else()
+       set_source_files_properties(src/ds4/ds4_lane_parity.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+     endif()
++    target_sources(maya-ds4 PRIVATE "${ATOMIC_MAYA_DIR}/decode.cpp")
++    target_include_directories(maya-ds4 PRIVATE "${ATOMIC_MAYA_DIR}/../../engine/third_party/stb")
+     target_include_directories(maya-ds4 PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+     # the commit and the release `maya-ds4 --version` and --verbose name, written at every build (cmake/build_id.cmake:
+     # git's commit, a source archive's BUILD_ID file, or -DMAYA_BUILD_ID=...; the release from VERSION)

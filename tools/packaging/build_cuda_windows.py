@@ -200,6 +200,13 @@ def main(argv: list[str]) -> int:
         cmd = [py, str(PACKAGING / "package_engine.py"), "--src", str(stage), "--backend", "cuda", "--version", version, "--out", str(out),
                *[x for a in archs for x in ("--arch", "sm_%d" % a)], "--arch", "compute_%d" % archs[-1], "--min-driver", "nvidia=" + mindriver,
                "--variant", variant, "--platform", "windows-x86_64", "--build-id", "%s+cuda%s" % (commit[:12], cu)]
+        if variant == "cuda13" and os.environ.get("ATOMIC_MAYA") == "1":
+            # The worker is probed before package_engine copies the redistributable DLLs.
+            maya_env = dict(env, PATH=str(cuda / "bin" / "x64") + os.pathsep + env["PATH"])
+            run([py, str(REPO / "tools/maya/build.py"), str(build / "maya"), str(stage),
+                 ";".join(map(str, archs)), jobs], maya_env)
+            cmd.extend(["--include", "maya-ds4.exe", "--include", "data/expert-profile-ds4.bin",
+                        "--include", "licenses/*"])
         if only_poly:
             cmd.extend(["--entrypoint", "strata-poly.exe"])
         else:
@@ -212,6 +219,15 @@ def main(argv: list[str]) -> int:
     folder = out / ("%s-windows-x86_64-cuda-%s" % (version, variant))
     run([sys.executable, str(PACKAGING / "package_engine.py"), "--verify", str(folder)], env)
     run([sys.executable, str(PACKAGING / "binary_deps.py"), str(folder)], env)
+    if variant == "cuda13" and os.environ.get("ATOMIC_MAYA") == "1":
+        # Launch from the packaged directory without a developer CUDA installation on PATH.
+        import base64
+        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+        output = subprocess.check_output(
+            [str(folder.resolve() / "maya-ds4.exe"), "--atomic-decode-image"], input=png,
+            cwd=folder, env=dict(env, PATH=str(Path(os.environ["SystemRoot"]) / "System32")), timeout=30)
+        if output != bytes.fromhex("01000000 01000000 ff0000"):
+            fail("packaged Maya PNG decoder failed")
     print("built: %s" % folder)
     return 0
 

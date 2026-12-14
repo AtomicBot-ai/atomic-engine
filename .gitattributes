@@ -46,3 +46,6 @@ engine/third_party/strata-llama/** text eol=lf
 # the image gate's recorded data (merges with their ranks, expected token ids, table hashes) is read byte for byte by the test programs
 # (terminal/tools/test_te_tokenizer.py: a CR at a line end made every merge unknown on a Windows checkout); never convert its line endings
 terminal/tools/image/gate/data/** -text
+
+# The Windows build applies this patch to an LF checkout of Project Maya.
+tools/maya/atomic.patch text eol=lf

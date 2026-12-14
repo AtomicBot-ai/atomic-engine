@@ -31,7 +31,10 @@ def write_json(path, data):
 
 def programs(target):
     require(target in TARGETS, f"Unsupported Atomic target: {target}")
-    return ["strata-poly.exe" if target.startswith("windows") else "strata-poly"]
+    if target.startswith("macos"):
+        return ["strata-poly"]
+    suffix = ".exe" if target.startswith("windows") else ""
+    return [name + suffix for name in ("strata-poly", "maya-ds4")]
 
 
 def check_arch(path, platform):
@@ -102,6 +105,9 @@ def verify(folder, target):
             )
     if target in ("windows-x86_64-cuda13", "linux-x86_64-cuda13"):
         check_poly_cuda_kernels(component.exe)
+        profile = "data/expert-profile-ds4.bin"
+        require(profile in listed and (folder / profile).stat().st_size == 40 * 384 * 4,
+                "Missing or malformed Maya expert profile")
     missing = binary_deps.uncovered(folder)
     require(not missing, f"Unbundled runtime libraries: {missing}")
     if component.backend == "metal":
