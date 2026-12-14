@@ -427,3 +427,23 @@ no arithmetic.
 - `src/poly/main.cpp` — `--kv int8` / `--kv int8k` parsing and the help text.
 - `src/poly/kv_int8_test.cpp` (new) — the kernel unit test.
 - `CMakeLists.txt` — the `poly_kv_int8_test` target and its `add_test`.
+
+## Experimental NVFP4 KV for Qwen4 on CUDA
+
+For a single Qwen4 Poly session on one NVIDIA GPU (SM80 or newer), use
+`--family qwen4-poly --kv nvfp4 --mtp off` in setup. The alias `fp4` also works.
+With `strata-poly` directly, add `--kv nvfp4 --no-basinkv --no-draft --window 1`.
+This mode keeps the whole cache on the GPU. It does not support batch mode, a layer
+split, MTP, DFlash2 or streaming KV from RAM. Use the same KV format to restore a
+saved session.
+
+Each attention layer stores 576 bytes of keys and values per token, down from
+2,048 with FP16. The QSA index and recurrent state are unchanged. Each group of
+16 values shares one scale. Rounding can change the answer.
+
+In one run on an RTX 5090 Laptop GPU with Qwen4-35B-A3B AD-IQ2_XS and 10,240
+resident expert slots, a 2,071-token session took 165,461,572 bytes with NVFP4
+and 195,946,692 bytes with FP16. Restoring the NVFP4 session reproduced all 24
+tokens of the first continuation. On the second continuation, the two formats
+agreed on the first 16 of 24 tokens. NVFP4 generated 132.4 tokens/s there and
+FP16 generated 160.6 tokens/s. Choose this option for a smaller cache.

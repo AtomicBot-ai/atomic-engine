@@ -1412,9 +1412,25 @@ def qwen4_fast_setup(parser, a, backend):
         a.host = "127.0.0.1"
 
 
-def qwen4_poly_args(mtp, ple_io, *, cuda=False):
+def qwen4_poly_cache(kv, draft, gpu, cuda):
+    """Native G16 cannot share the archive or an embedded draft."""
+    if kv != "nvfp4":
+        return kv, draft
+    if not cuda or not poly_kv_card(kv, gpu, False) or draft is True:
+        warn("Skipping --kv nvfp4. Qwen4 Poly needs one CUDA SM80+ card with --mtp off. "
+             "Keeping the default cache.")
+        return None, draft
+    warn("Experimental NVFP4 KV can change answers. Using native KV with drafting off.")
+    return kv, False
+
+
+def qwen4_poly_args(mtp, ple_io, *, cuda=False, kv=None):
     # Let the CUDA worker choose KV, lookup and the window after probing the model.
     args = ([] if cuda else ["--kv", "fp16", "--lookup", "0"]) + ["--ple-io", ple_io]
+    if kv == "nvfp4":
+        if not cuda or mtp is not False:
+            raise ValueError("NVFP4 needs CUDA with drafting off")
+        args += ["--no-basinkv", "--lookup", "0"]
     if mtp is False:
         args += ["--window", "1"]
     elif mtp:
@@ -8769,6 +8785,9 @@ def choices_from_config(cfg_path: Path) -> dict:
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None}
     family = next((f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])), "qwen")
+    # The shorter qwen4- tag also matches the Poly worker's config.
+    if family == "qwen4" and tag.startswith(FAMILIES["qwen4-poly"]["tag"]):
+        family = "qwen4-poly"
     model = (tag[len(FAMILIES[family]["tag"]):] if tag.startswith(FAMILIES[family]["tag"]) else tag).upper()
     sizes = FAMILIES[family].get("models", MODELS)     # a family's own sizes, where it has them
     # Some published quant names are lowercase (MiniCPM-V's mix_q3gud_im).
@@ -8783,7 +8802,8 @@ def choices_from_config(cfg_path: Path) -> dict:
     esp_path = esp.rsplit(":", 1)[0] if esp else None
     return {"family": family, "model": model if model in sizes else None,
             "context": int(val("--max-context")) if val("--max-context") else None,
-            "kv": val("--kv") if val("--kv") in ("int8", "q4_0") else None,
+            "kv": "nvfp4" if family == "qwen4-poly" and val("--kv") in ("nvfp4", "fp4") else
+                  val("--kv") if val("--kv") in ("int8", "q4_0") else None,
             "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none",
             "esp": ("on" if Path(esp_path).name == ESP_VECTOR.name else esp_path) if esp_path else "off",
             "host": cfg.get("host"), "api_key": cfg.get("api_key"), "port": cfg.get("port"), "gpu": cfg.get("gpu"),
@@ -10400,13 +10420,13 @@ def poly_verdict(d, ram, vram_gb, hip, windows=False) -> str:
 # --kv for a model of strata-poly (docs/Q8_KV.md): the formats its architecture's attention caches have beside
 # fp16, the default.  The other engine's own are STRATA_KV.
 POLY_KV = {"q8_0": ("qwen36", "ornith", "ornith122", "tiel", "minicpmv", "kolibri", "flint", "lfm25", "inkling"),
-           "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
+           "nvfp4": ("qwen4-poly",), "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
 FP8_KV_MIN_ARCH = 80   # --kv fp8 needs an NVIDIA card from Ampere on (docs/models/inkling.md); it is not on AMD
 
 
 def poly_kv_card(kv, gpu, hip) -> bool:
-    """Whether this card can hold the attention caches as `kv`: all but fp8 can anywhere strata-poly runs them."""
-    if kv != "fp8":
+    """FP8 and unrotated G16 need an Ampere or newer CUDA card."""
+    if kv not in ("fp8", "nvfp4"):
         return True
     try:
         return not hip and int(gpu["arch"]) >= FP8_KV_MIN_ARCH
@@ -10426,7 +10446,8 @@ def poly_saved_kv(paths) -> str | None:
             args = json.loads(p.read_text(encoding="utf-8-sig")).get("args")
         except (OSError, ValueError, AttributeError):
             continue
-        return flag_value(args, "--kv") if isinstance(args, list) else None
+        kv = flag_value(args, "--kv") if isinstance(args, list) else None
+        return "nvfp4" if kv == "fp4" else kv
     return None
 
 
@@ -11264,7 +11285,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     # the attention caches' format (issue 183): --kv when this model has that one, else what its run config had;
     # --kv fp16 goes back to the default
     kv = a.kv or poly_saved_kv([cfg_path, earlier])
-    if family not in POLY_KV.get(kv, ()) or not poly_kv_card(kv, gpu, hip):
+    if family not in POLY_KV.get(kv, ()) or (kv != "nvfp4" and not poly_kv_card(kv, gpu, hip)):
         kv = None
     conv = poly_saved_conv([cfg_path, earlier])
     if conv is None:
@@ -11283,7 +11304,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
 
     draft_choice = poly_draft_on(a, [cfg_path, earlier])
     if family == "qwen4-poly":
-        draft_choice = qwen4_poly_draft(draft_choice, a.mtp, sys.platform != "darwin" and not hip)
+        cuda = sys.platform != "darwin" and not hip
+        draft_choice = qwen4_poly_draft(draft_choice, a.mtp, cuda)
+        kv, draft_choice = qwen4_poly_cache(kv, draft_choice, gpu, cuda)
     eff_parallel = (a.parallel if a.parallel >= 2 else 1) if a.parallel is not None else (
         1 if fam.get("one_request") is True else poly_saved_parallel([cfg_path, earlier]))
     # Inkling 2's DSpark drafter runs on one NVIDIA card or a Mac, one sequence at a time: skip it automatically on AMD
@@ -11469,7 +11492,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     step(7, "writing the start script")
     args = ["--model", str(gguf), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if family == "qwen4-poly":
-        args += qwen4_poly_args(draft_choice, a.ple_io, cuda=sys.platform != "darwin" and not hip)
+        args += qwen4_poly_args(draft_choice, a.ple_io, cuda=cuda, kv=kv)
         if getattr(a, "qwen4_cuda_fast", False):
             args.append("--qwen4-cuda-fast")
     if draft:
@@ -13369,12 +13392,13 @@ def main() -> int:
     ap.add_argument("--rope-scale", type=float,
                     help="the extension factor, finite and >= 1 (default: the final context over the trained "
                          "262144, at least 1 - 1.5 for 384K, 2 for 512K, 1 inside the trained range)")
-    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8"],
+    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8", "nvfp4", "fp4"],
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8). "
                          "For a model of strata-poly (docs/Q8_KV.md): q8_0 (half the KV cache's VRAM: Qwen3.6, Ornith, "
                          "Tiel Coder, MiniCPM-V, Kolibri, Flint, LFM2.5, Inkling 2 Mini), fp8 (Inkling 2 Mini on an NVIDIA card from "
-                         "Ampere on), int8 or int8k (Gemma 4), fp16 (the default)")
+                         "Ampere on), int8 or int8k (Gemma 4), nvfp4 (alias fp4, experimental Qwen4 Poly on "
+                         "one CUDA SM80+ card with --mtp off), fp16 (the default)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (on by default where the model can; yes = the best reader for this card: the CPU "
                          "under 24 GB of VRAM, the GPU from 24 GB, any make; gpu / cpu = that reader; no = text only)")
@@ -13539,6 +13563,8 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.kv == "fp4":
+        a.kv = "nvfp4"
     qwen4_fast_setup(ap, a, "cuda")
     a._custom_gguf_shards = None                      # set by --custom-gguf; None means "not using your own file"
     if a.output == "jsonl":
