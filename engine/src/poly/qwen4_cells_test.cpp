@@ -762,7 +762,7 @@ static void check_routes() {
 
 // Q6_K rows with unit scale and integral weights in [-8,7] are exactly representable in Q4_0.
 // Exercise a partial final warp, a non-contiguous vocabulary and the original source head.
-static void check_draft_head_q4(bool dflash = false, bool fused = false) {
+static void check_draft_head_q4(bool dflash = false, bool fused = false, bool pdl = false) {
     using namespace strata::poly;
     constexpr int width = 2048;
     const int full = fused ? 1031 : 53, rows = fused ? 1025 : 35;
@@ -797,6 +797,44 @@ static void check_draft_head_q4(bool dflash = false, bool fused = false) {
     check(cudaMemcpy(head, src.data(), src.size(), cudaMemcpyHostToDevice));
     check(cudaMemcpy(map, ids.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice));
     check(cudaMemcpy(input, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    cudaStream_t stream = nullptr;
+    if (pdl) {
+        if (!strata::kernels::pdl_supported()) throw std::runtime_error("draft head PDL unavailable");
+        check(cudaStreamCreate(&stream));
+    }
+    const auto project = [&](int size, int n, int groups, float* top, const int32_t* remap) {
+        cudaGraph_t graph = nullptr;
+        if (pdl) {
+            check(cudaDeviceSynchronize());
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            strata::kernels::pdl_scope() = true;
+        }
+        q4_draft_head_columns(packed, input, scratch, out, size, n, 0.5f, stream, groups);
+        if (groups) q4_run(stream, n, {{out, top, remap}, Q4Op::DfTop, groups * 16, 1, 1});
+        if (!pdl) return;
+        strata::kernels::pdl_scope() = false;
+        check(cudaStreamEndCapture(stream, &graph));
+#if CUDART_VERSION >= 12030
+        size_t count = 3;
+        cudaGraphNode_t from[3], to[3];
+        cudaGraphEdgeData edges[3]{};
+#if CUDART_VERSION >= 13000
+        check(cudaGraphGetEdges(graph, from, to, edges, &count));
+#else
+        check(cudaGraphGetEdges_v2(graph, from, to, edges, &count));
+#endif
+        if (count != (groups ? 2u : 1u)) throw std::runtime_error("unexpected draft head edge count");
+        for (size_t j = 0; j < count; ++j)
+            if (edges[j].type != cudaGraphDependencyTypeProgrammatic)
+                throw std::runtime_error("missing draft head PDL edge");
+#endif
+        cudaGraphExec_t exec;
+        check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        check(cudaGraphLaunch(exec, stream));
+        check(cudaStreamSynchronize(stream));
+        check(cudaGraphExecDestroy(exec));
+        check(cudaGraphDestroy(graph));
+    };
     for (bool sparse : {false, true}) {
         const int size = fused && !sparse ? 16 : rows;
         q4_draft_head_pack(head, 14, width, full, sparse ? map : nullptr, size, packed, nullptr);
@@ -806,8 +844,7 @@ static void check_draft_head_q4(bool dflash = false, bool fused = false) {
                 // across three unequal tiles. Merge with the production kernel.
                 const int groups = sparse ? 3 : 1;
                 float* top = out + columns * groups * 32;
-                q4_draft_head_columns(packed, input, scratch, out, size, n, 0.5f, nullptr, groups);
-                q4_run(nullptr, n, {{out, top, sparse ? map : nullptr}, Q4Op::DfTop, groups * 16, 1, 1});
+                project(size, n, groups, top, sparse ? map : nullptr);
                 check(cudaMemcpy(got.data(), top, n * 32 * sizeof(float), cudaMemcpyDeviceToHost));
                 for (int c = 0; c < n; ++c) {
                     const auto id = [&](int r) { return sparse ? ids[r] : r; };
@@ -825,7 +862,7 @@ static void check_draft_head_q4(bool dflash = false, bool fused = false) {
             }
             if (dflash) {
                 check(cudaMemset(out, 0xff, got.size() * sizeof(float)));
-                q4_draft_head_columns(packed, input, scratch, out, rows, n, 0.5f, nullptr);
+                project(rows, n, 0, nullptr, nullptr);
             } else {
                 q4_draft_head_step(packed, input, scratch, out, rows, 0.5f, nullptr);
             }
@@ -843,6 +880,7 @@ static void check_draft_head_q4(bool dflash = false, bool fused = false) {
     std::vector<uint8_t> after(src.size());
     check(cudaMemcpy(after.data(), head, src.size(), cudaMemcpyDeviceToHost));
     if (after != src) throw std::runtime_error("Q4_0 packing modified the verifier");
+    if (stream) check(cudaStreamDestroy(stream));
     for (void* p : {head, packed, scratch, (void*) input, (void*) out, (void*) map}) check(cudaFree(p));
     if (fused) {
         std::puts("DFlash2 Q4_0 fused: 896 exact score and token pairs, verifier unchanged");
@@ -1220,6 +1258,11 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--head2") {
         test_head2_pick(nullptr);
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--df-q4-pdl") {
+        check_draft_head_q4(true, false, true);
+        check_draft_head_q4(true, true, true);
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--df-fused") {

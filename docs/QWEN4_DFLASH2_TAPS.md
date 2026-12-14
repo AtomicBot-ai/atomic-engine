@@ -293,6 +293,12 @@ after verification as usual. Check the `DF2_EARLY` line at exit for
 the window count and the numbers of retained and discarded rows.
 Tree mode and profiling keep the ordinary commit path.
 
+The proposal graph also supports early launches with `--draft-head-q4`.
+Keep `STRATA_DF_PDL=1` for `poly_qwen4_cells_test --df-q4-pdl`.
+It checks the graph dependencies and compares scores for one to seven
+proposals, including tied scores with fused top-16 selection. Embedded
+MTP keeps its original single-column launch.
+
 Set STRATA_DF2_PROFILE=1 for diagnostic timings on CUDA. This disables
 proposal graph replay and synchronizes commit timing. Leave it unset for
 throughput comparisons. DF2_MS lines report the stage, row count and

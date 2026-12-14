@@ -15,6 +15,7 @@
 
 #include "draft_head_q4.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/pdl.hpp"
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -254,8 +255,13 @@ __global__ void dhq4_pack_kernel(const uint8_t* __restrict__ src, uint32_t src_t
 
 // Quantizes x[ncols][n_in] into planar int8 xq, float xd, and precomputed int32 xsum_neg8 = -8 * sum(xq_block).
 // Grid: dim3((nb + 7) / 8, ncols), Block: 256 (8 warps, 1 warp per 32-element block).
+template<bool Pdl = false>
 __global__ void __launch_bounds__(256) dhq4_quant_act_kernel(const float* x, int n_in, int8_t* xq, float* xd,
                                                              int32_t* xsum_neg8) {
+    if constexpr (Pdl) {
+        kernels::pdl_trigger();
+        kernels::pdl_wait();
+    }
     const int nb = n_in >> 5;
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int col = blockIdx.y;
@@ -292,6 +298,7 @@ __device__ __forceinline__ int dhq4_dp4a_block(const uint4 w, const int32_t (&x)
 
 // Specialized fast single-column GEMV for n_in == 2048 (embedded MTP): entire quantized x fits in lane registers
 // (20 regs/lane), 8 warps/CTA, 4 pipelined rows per warp per iteration.
+template<bool Pdl = false>
 __global__ void __launch_bounds__(256) dhq4_gemv_k2048_c1_kernel(const uint4* __restrict__ codes_u4,
                                                                  const uint16_t* __restrict__ scales,
                                                                  const int32_t* xq_i32, const float* xd,
@@ -315,7 +322,12 @@ __global__ void __launch_bounds__(256) dhq4_gemv_k2048_c1_kernel(const uint4* __
         h1[u] = dhq4_ldg(scales + (size_t) r * kNb + 32 + lane);
     }
 
-
+    // Only the immutable packed head is safe to prefetch. Quantized
+    // activations, scales and sums belong to the preceding graph node.
+    if constexpr (Pdl) {
+        kernels::pdl_trigger();
+        kernels::pdl_wait();
+    }
     int32_t x0[8], x1[8];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -344,10 +356,14 @@ __global__ void __launch_bounds__(256) dhq4_gemv_k2048_c1_kernel(const uint4* __
 // Specialize the upstream multi-column kernel to one 2048-element tile.
 // A warp loads two blocks per lane and reuses them across the entire window.
 // Keep the two-block FMA order identical to the single-column MTP projection.
-template<int NC, bool Fused>
+template<int NC, bool Fused, bool Pdl = false>
 __global__ void __launch_bounds__(256) dhq4_gemv_columns(const uint4* codes, const uint16_t* scales,
                                                         const int32_t* xq, const float* xd, const int32_t* xs,
                                                         int rows, float scale, float* y) {
+    if constexpr (Pdl) {
+        kernels::pdl_trigger();
+        kernels::pdl_wait();
+    }
     constexpr int nb = 64;
     __shared__ int32_t words[NC][8][nb];
     __shared__ float delta[NC][nb];
@@ -520,7 +536,9 @@ void q4_draft_head_columns(const void* weights, const float* x, void* scratch, f
                            int rows, int columns, float scale, void* stream, int fused_groups) {
     if (fused_groups < 0 || fused_groups > 256 || columns < 1 || columns > 7 || rows < 1 || rows > 248320)
         throw std::invalid_argument("invalid Qwen4 DFlash2 head dimensions");
-    if (!fused_groups && columns == 1) return q4_draft_head_step(weights, x, scratch, logits, rows, scale, stream);
+    const bool pdl = kernels::pdl_scope();
+    if (!pdl && !fused_groups && columns == 1)
+        return q4_draft_head_step(weights, x, scratch, logits, rows, scale, stream);
     constexpr int width = 2048, blocks = width / 32;
     const auto* codes = static_cast<const uint4*>(weights);
     const auto* scales = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(weights) +
@@ -529,12 +547,25 @@ void q4_draft_head_columns(const void* weights, const float* x, void* scratch, f
     auto* xd = reinterpret_cast<float*>(xq + columns * width);
     auto* xs = reinterpret_cast<int32_t*>(xd + columns * blocks);
     const auto st = dhq4_cs(stream);
-    dhq4_quant_act_kernel<<<dim3(blocks / 8, columns), 256, 0, st>>>(x, width, xq, xd, xs);
+    if (pdl)
+        kernels::launch_pdl(dhq4_quant_act_kernel<true>, dim3(blocks / 8, columns), dim3(256), 0, st, x, width, xq, xd, xs);
+    else
+        dhq4_quant_act_kernel<<<dim3(blocks / 8, columns), 256, 0, st>>>(x, width, xq, xd, xs);
     dhq4_launched("q4_draft_head_quant_act");
     const auto launch = [&](auto nc) {
         constexpr int count = decltype(nc)::value;
         const auto* words = reinterpret_cast<const int32_t*>(xq);
-        if (fused_groups)
+        if (pdl) {
+            if (fused_groups)
+                kernels::launch_pdl(dhq4_gemv_columns<count, true, true>, dim3(fused_groups), dim3(256), 0, st,
+                                    codes, scales, words, xd, xs, rows, scale, logits);
+            else if constexpr (count == 1)
+                kernels::launch_pdl(dhq4_gemv_k2048_c1_kernel<true>, dim3((rows + 31) / 32), dim3(256), 0, st,
+                                    codes, scales, words, xd, xs, int64_t(rows), scale, logits);
+            else
+                kernels::launch_pdl(dhq4_gemv_columns<count, false, true>, dim3((rows + 31) / 32), dim3(256), 0, st,
+                                    codes, scales, words, xd, xs, rows, scale, logits);
+        } else if (fused_groups)
             dhq4_gemv_columns<count, true><<<fused_groups, 256, 0, st>>>(codes, scales, words, xd, xs, rows, scale, logits);
         else if constexpr (count > 1)
             dhq4_gemv_columns<count, false><<<(rows + 31) / 32, 256, 0, st>>>(codes, scales, words, xd, xs, rows, scale, logits);
