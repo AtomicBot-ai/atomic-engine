@@ -199,7 +199,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(strata_poly_mmq PUBLIC ggml-base hip::host)
   else()
     target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_NVFP4=1)
-    target_link_libraries(strata_poly_mmq PUBLIC ggml-base ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_poly_mmq PUBLIC ggml-base strata_kernels ${_strata_gpu_runtime_target})
   endif()
 
   else()

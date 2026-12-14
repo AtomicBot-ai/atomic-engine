@@ -4,6 +4,9 @@
 // (fattn_mma.cuh, change 2).  A build without llama.cpp (STRATA_POLY_OWN) has the same kernel cut down to this
 // launch, from fattn_mma_d256.cuh.  Both builds compile this file with --use_fast_math, as llama.cpp's kernels are.
 #include "fattn.hpp"
+#if !defined(GGML_USE_HIP)
+#include "strata/kernels/pdl.hpp"
+#endif
 
 #if !defined(GGML_USE_HIP) && !defined(STRATA_POLY_OWN)
 #include "fattn_mma.cuh"
@@ -648,10 +651,11 @@ namespace {
 // PolyStrata 289781b27, adapted from Basalt gqa_attn.cu (Apache-2.0 / MIT).
 // Keep the same NTL=2 reduction for a single token and its verification
 // window. A change of tile or split size can change the accepted token.
-bool fdec_xor_is_on() {
-    static const bool enabled = [] {
+int fdec_xor_mode() {
+    static const int enabled = [] {
         const char* s = std::getenv("STRATA_POLY_FDEC_XOR");
-        return s && s[0] == '1' && !s[1];
+        if (s && s[0] == '2' && !s[1]) return 2;
+        return s && s[0] == '1' && !s[1] ? 1 : 0;
     }();
     return enabled;
 }
@@ -701,12 +705,18 @@ __device__ __forceinline__ uint4 xor_decode_q8_8(uint2 raw, uint16_t sc_bits) {
 }
 
 
-template <bool F16, int Group>
+template <bool F16, int Group, bool Pdl>
 __global__ void __launch_bounds__(128, 2)
 fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const void* vc, const uint16_t* vs_ptr,
                 long long pos, const long long* at, int first, int tokens, int total_tokens, bool whole, int n_head,
                 int kv_heads, float scale_log2, float* part, float* ml, size_t rs, int keys) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // PolyStrata 289781b27edb. No live position, Q or KV reads before
+    // the predecessor finishes. Keep these pointers free of __restrict__.
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
     constexpr int NTL = 2, R = kDecRows;
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     auto& sm = *reinterpret_cast<FdecXorDynSmem*>(dyn_smem);
@@ -933,10 +943,14 @@ fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const vo
 #endif
 }
 
-template <int Group>
+template <int Group, bool Pdl>
 __global__ void fdec_xor_merge_kernel(const float* part, const float* ml, float* out, long long pos,
                                       const long long* at, int first, int total_tokens, bool whole, int n_head,
                                       int kv_heads, float* ml_out, int keys) {
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
     const int h = blockIdx.x, tok = blockIdx.y, d = threadIdx.x, grp = h / Group;
     const long long base_pos = at ? *at : pos;
     const long long p = whole ? (base_pos + total_tokens - 1) : (base_pos + first + tok);
@@ -966,7 +980,7 @@ __global__ void fdec_xor_merge_kernel(const float* part, const float* ml, float*
     out[out_row * kD + d] = sum > 0.0f ? acc / sum : 0.0f;
 }
 
-template <bool F16, int Group>
+template <bool F16, int Group, bool Pdl>
 bool ensure_fdec_xor_attr() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -976,7 +990,7 @@ bool ensure_fdec_xor_attr() {
     constexpr int bytes = sizeof(FdecXorDynSmem);
     int optin = 0;
     if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-        optin < bytes || cudaFuncSetAttribute(fdec_xor_kernel<F16, Group>,
+        optin < bytes || cudaFuncSetAttribute(fdec_xor_kernel<F16, Group, Pdl>,
                                              cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
         cudaGetLastError();
         return false;
@@ -997,13 +1011,25 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
     float* ml = scratch + (size_t) splits * kv_heads * kDecRows * kD;
     const cudaStream_t s = (cudaStream_t) stream;
     constexpr int kDecTokens = kDecRows / Group;
-    if (fdec_xor_is_on() && ensure_fdec_xor_attr<F16, Group>()) {
+    const int mode = fdec_xor_mode();
+    const bool pdl = mode == 2 && strata::kernels::pdl_scope() && ensure_fdec_xor_attr<F16, Group, true>();
+    if (pdl || (mode && ensure_fdec_xor_attr<F16, Group, false>())) {
         for (int first = 0; first < n; first += kDecTokens) {
             const int c = std::min(kDecTokens, n - first);
-            fdec_xor_kernel<F16, Group><<<dim3(splits, kv_heads), 128, sizeof(FdecXorDynSmem), s>>>(
+            if (pdl) {
+                strata::kernels::launch_pdl(fdec_xor_kernel<F16, Group, true>, dim3(splits, kv_heads), dim3(128),
+                    sizeof(FdecXorDynSmem), s, q, kc, ks, vc, vs, (long long) pos, at, first, c, n, whole,
+                    n_head, kv_heads, scale * 1.4426950408889634f, scratch, ml, rs, keys);
+                strata::kernels::launch_pdl(fdec_xor_merge_kernel<Group, true>, dim3(n_head, c), dim3(kD), 0, s,
+                    scratch, ml, out, (long long) pos, at, first, n, whole, n_head, kv_heads, ml_out, keys);
+                static const int logged = std::fprintf(stderr, "strata-poly: FDEC XOR PDL dispatch G=%d\n", Group);
+                (void) logged;
+                continue;
+            }
+            fdec_xor_kernel<F16, Group, false><<<dim3(splits, kv_heads), 128, sizeof(FdecXorDynSmem), s>>>(
                 q, kc, ks, vc, vs, pos, at, first, c, n, whole, n_head, kv_heads,
                 scale * 1.4426950408889634f, scratch, ml, rs, keys);
-            fdec_xor_merge_kernel<Group><<<dim3(n_head, c), kD, 0, s>>>(
+            fdec_xor_merge_kernel<Group, false><<<dim3(n_head, c), kD, 0, s>>>(
                 scratch, ml, out, pos, at, first, n, whole, n_head, kv_heads, ml_out, keys);
         }
         ck("decode attention xor");

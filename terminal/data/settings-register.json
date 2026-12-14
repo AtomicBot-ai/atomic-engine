@@ -37194,12 +37194,12 @@
    "reads": [
     {
      "file": "engine/src/poly/fattn.cu",
-     "line": 653,
+     "line": 656,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -37208,11 +37208,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/BASINKV_QSA.md:323"
+    "docs/BASINKV_QSA.md:372",
+    "docs/BASINKV_QSA.md:375"
    ],
    "status": "research",
    "owner": "poly",
-   "note": "CUDA HD256 decode attention with XOR shared memory layout for FP16 and Q8_0.",
+   "note": "HD256 CUDA attention for FP16 and Q8_0. Use 1 for the XOR layout or 2 to also request PDL in eligible graphs.",
    "retire_after": "",
    "retired_in": ""
   },

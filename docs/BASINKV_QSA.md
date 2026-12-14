@@ -372,6 +372,11 @@ For dense CUDA attention with 256 values per head on Ampere or newer,
 `STRATA_POLY_FDEC_XOR=1` selects the two-tile FP16 and Q8_0 decode kernel
 when the scratch buffer and shared memory fit. Set `STRATA_FDEC=1` too
 to use it below 4096 tokens. Look for `FDEC XOR NTL=2` in the log.
+Set `STRATA_POLY_FDEC_XOR=2` to try programmatic dependent launch (PDL)
+when recording a supported CUDA graph on SM90 or later with CUDA 12.3+.
+The next kernel can start early and waits for its input before reading it.
+This needs the engine's PDL support (`STRATA_DF_PDL=1`). Other launches
+use the usual scheduling. Look for `FDEC XOR PDL dispatch` during capture.
 The format in that line describes the input to attention. With a Q8_0
 resident window the staged archive still feeds FP16 to this kernel.
 Sparse QSA uses its own kernel. Changing the dense kernel can change
