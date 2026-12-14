@@ -23244,7 +23244,7 @@
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Read mapped Qwen4 token embeddings on Metal for prompt and decode. Single sequence with native KV, GPU PLE and drafting off.",
+   "note": "Read mapped Qwen4 token embeddings on optimized Metal with one sequence, native KV and GPU PLE off. Use no draft or MTP window 2. MTP keeps speculative windows and prompt tails of 2 to 31 tokens on CPU.",
    "retire_after": "",
    "retired_in": ""
   },

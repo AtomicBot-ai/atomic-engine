@@ -703,8 +703,8 @@ void Qwen4::setup_metal_token_table() {
     metal_gpu_embed_ = decode && std::strcmp(decode, "1") == 0;
     const char* enable = std::getenv("STRATA_METAL_PREFILL_EMBED");
     if (!metal_gpu_embed_ && (!enable || std::strcmp(enable, "1") != 0)) return;
-    if (metal_gpu_embed_ && (draft_ || opt_.basinkv || opt_.qwen4_mtp))
-        throw std::invalid_argument("STRATA_METAL_GPU_EMBED needs --no-draft and native KV");
+    if (metal_gpu_embed_ && (opt_.basinkv || (draft_ && (!opt_.qwen4_mtp || opt_.window != 2))))
+        throw std::invalid_argument("STRATA_METAL_GPU_EMBED needs native KV and either no draft or MTP window 2");
     if (!opt_.metal_optimize || opt_.batch || !opt_.qwen4_dflash.empty())
         throw std::runtime_error("Metal token lookup requires --metal-optimize, one sequence without DFlash");
     // Adjacent tensors in one GGUF can share a page. Do not register it twice.
@@ -1237,6 +1237,9 @@ void Qwen4::gather_row(int32_t token, const float* prev, float* out, bool parall
 bool Qwen4::metal_embed_tokens(const int32_t* tokens, int n) {
     if (!metal_token_table_ || (!metal_gpu_embed_ && (n < kStageRows || !in_read_))) return false;
     if (metal_gpu_embed_ && size_t(n) > metal_token_capacity_) return false;
+    // Keep speculative windows and short multi-row prompt tails on CPU.
+    // The latter changed a continuation token in the indexed MTP path.
+    if (draft_ && (windowed_ || (n > 1 && n < kStageRows))) return false;
     auto* ids = static_cast<int32_t*>(gpu::host_view(metal_token_ids_));
     if (!ids || size_t(n) > buf_rows_) throw std::runtime_error("invalid Qwen4 Metal token staging");
     for (int i = 0; i < n; ++i) {

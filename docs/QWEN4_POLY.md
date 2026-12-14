@@ -427,13 +427,16 @@ include scratch space, recurrent state and the expert cache.
   43-token prompt. The model produced the same 32 tokens as CPU lookup
   and the same 16-token continuation before and after restoring 74 tokens.
   The first run included warm-up, so it cannot establish a speedup.
-* For Metal generation without a draft, `STRATA_METAL_GPU_EMBED=1` extends
-  the mapped lookup to single tokens and short continuations. Use
-  `--metal-optimize --no-draft --window 1` with native KV, a single sequence
-  and GPU PLE off. Leave this option off with MTP. A previous test with MTP
-  changed a continuation token. The single-sequence test on a 48 GiB M4 Max
-  with Qwen4 AD-IQ2_XS and 8,192 resident experts matched CPU lookup on
-  70 generated tokens, including a continuation repeated after RESTORE.
+* `STRATA_METAL_GPU_EMBED=1` lets Metal read mapped token embeddings for
+  prompts and single tokens. Use `--metal-optimize` with native KV, one
+  sequence, GPU PLE off and either `--no-draft --window 1` or
+  `--qwen4-mtp --window 2`. With MTP the CPU still looks up speculative
+  windows and prompt tails of 2 to 31 tokens. Moving a three-token tail to
+  the GPU changed the third token of a continuation, even after RESTORE.
+  On a 48 GiB M4 Max with Qwen4 AD-IQ2_XS, each mode matched CPU lookup
+  on 70 generated tokens, including a continuation repeated after RESTORE.
+  The MTP run reused all 74 saved tokens. The number of accepted draft
+  tokens varied, so these runs do not establish a speedup.
 * On Metal, `STRATA_METAL_GPU_PLE=1` lets the GPU read the mapped table directly
   during optimized single-sequence runs. Use `--ple-io mmap --metal-optimize`
   without DFlash. Leave it off on small Macs. The table must fit in one Metal
