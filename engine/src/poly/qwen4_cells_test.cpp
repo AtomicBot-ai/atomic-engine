@@ -893,6 +893,55 @@ static int check_selected_ids(const float* row, const int* ids, int last, bool c
     return k;
 }
 
+// Compare both planes, including untouched rows. Replay at a lower offset
+// to model a rejected suffix without overwriting the next cached row.
+static void check_kv_f16() {
+    using namespace strata::poly;
+    constexpr int width = 512, cap = 17, rows = 3;
+    float *k, *v;
+    uint16_t *keys, *vals;
+    long long* live;
+    check(cudaMallocManaged(&live, sizeof(long long)));
+    check(cudaMallocManaged(&keys, cap * width * sizeof(uint16_t)));
+    check(cudaMallocManaged(&vals, cap * width * sizeof(uint16_t)));
+    check(cudaMallocManaged(&k, rows * width * sizeof(float)));
+    check(cudaMallocManaged(&v, rows * width * sizeof(float)));
+    std::vector<uint16_t> ref_k(cap * width, 0x7bff), ref_v(cap * width, 0xfbff);
+    std::copy(ref_k.begin(), ref_k.end(), keys);
+    std::copy(ref_v.begin(), ref_v.end(), vals);
+    cudaStream_t st;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamCreate(&st));
+    check(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    q4_kv_append_f16(keys, vals, k, v, width, 0, rows, st, live);
+    check(cudaStreamEndCapture(st, &graph));
+    check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    for (int p : {1, 4, 7, 6, 14}) {
+        *live = p;
+        for (int i = 0; i < width * rows; ++i) {
+            k[i] = float(i - 731 + p) / 137.f;
+            v[i] = float(p * 41 - i) / 93.f;
+            ref_k[p * width + i] = __half_as_ushort(__float2half(k[i]));
+            ref_v[p * width + i] = __half_as_ushort(__float2half(v[i]));
+        }
+        if (p == 1) q4_kv_append_f16(keys, vals, k, v, width, p, rows, st);
+        else check(cudaGraphLaunch(exec, st));
+        check(cudaStreamSynchronize(st));
+        if (!std::equal(ref_k.begin(), ref_k.end(), keys) || !std::equal(ref_v.begin(), ref_v.end(), vals))
+            throw std::runtime_error("FP16 KV append changed cache bytes");
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaGraphDestroy(graph));
+    check(cudaStreamDestroy(st));
+    check(cudaFree(v));
+    check(cudaFree(k));
+    check(cudaFree(vals));
+    check(cudaFree(keys));
+    check(cudaFree(live));
+    std::puts("FP16 KV: contiguous, replay and rollback exact");
+}
+
 static void check_live_topk() {
     constexpr int max_stride = 33799, cap = 2052;
     float* scores;
@@ -1043,6 +1092,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-topk-prompt") {
         check_prompt_topk();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--kv-f16") {
+        check_kv_f16();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-topk-live") {

@@ -3,6 +3,10 @@
 #include "qwen35.hpp"
 #ifdef STRATA_ARV_CUDA
 #include "qwen4_gdn_prompt.hpp"
+#ifdef STRATA_POLY_QWEN4
+#include "qwen4.hpp"
+#include "qwen4_ops.hpp"
+#endif
 #endif
 
 #include "q35_scratch_arena.hpp"
@@ -988,6 +992,10 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
             store_q8(k_, B.k_codes, B.k_scales, n_kv_ * head_dim_, pos, n, st_, kv_rs_);
             store_q8(v_, B.v_codes, B.v_scales, n_kv_ * head_dim_, pos, n, st_, kv_rs_);
         }
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+    } else if (q4_batch_kv_f16_enabled() && dynamic_cast<Qwen4*>(this)) {
+        q4_kv_append_f16(B.keys, B.vals, k_, v_, kv_stride, pos, n, st_, at);
+#endif
     } else if (at) {
         store_f16_at(k_, B.keys, n_kv_ * head_dim_, at, n, 0, st_);
         store_f16_at(v_, B.vals, n_kv_ * head_dim_, at, n, 0, st_);

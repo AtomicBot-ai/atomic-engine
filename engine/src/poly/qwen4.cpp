@@ -159,8 +159,12 @@ void Qwen4::q4_run(void* stream, unsigned groups, Q4Args args) {
 }
 
 void Qwen4::stage_exact_prompt(int layer, int pos, int n) {
-    store_f16(k_, basin_stage_k_, n_kv_ * head_dim_, pos, n, st_);
-    store_f16(v_, basin_stage_v_, n_kv_ * head_dim_, pos, n, st_);
+    if (q4_batch_kv_f16_enabled()) {
+        q4_kv_append_f16(basin_stage_k_, basin_stage_v_, k_, v_, n_kv_ * head_dim_, pos, n, st_);
+    } else {
+        store_f16(k_, basin_stage_k_, n_kv_ * head_dim_, pos, n, st_);
+        store_f16(v_, basin_stage_v_, n_kv_ * head_dim_, pos, n, st_);
+    }
     basin_->stage_prompt(layer, pos, n, basin_stage_k_, basin_stage_v_, st_);
 }
 #endif

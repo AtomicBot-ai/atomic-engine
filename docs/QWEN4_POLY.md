@@ -1740,3 +1740,11 @@ The option supports Q8_0, Q4_K, Q5_K and Q6_K output weights and up to 16
 rows at a time. If the copy would use the VRAM reserve, the engine skips
 it. Look for `bit-plane greedy picks active` in the log. Sampling, requests
 for scores and draft proposals still use their usual paths.
+
+### Writing keys and values together on CUDA
+
+Set `STRATA_POLY_BATCH_KV_F16=1` to write the keys and values for a group of
+tokens in one CUDA launch. This works with the native FP16 cache and the
+temporary FP16 buffer used while BasinKV reads an exact prompt. It preserves
+the cache layout. Separate writes remain the default. The switch leaves
+the per-sequence INT8 stores in batch serving unchanged.

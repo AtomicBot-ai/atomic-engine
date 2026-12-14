@@ -474,6 +474,41 @@ void q4_plan_pair(void* stream, Q4PairPlan* plan, const void* const* slots, cons
 #include <cub/block/block_scan.cuh>
 #include <math_constants.h>
 namespace strata::poly {
+// PolyStrata 97f5f2cd9c4f, adapted from Strata 744b5d74b. Qwen4 in
+// Atomic has no FP16 host ring. Its per-sequence pools use BasinKV.
+bool q4_batch_kv_f16_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_BATCH_KV_F16");
+        return v && !std::strcmp(v, "1");
+    }();
+    return on;
+}
+
+static __global__ void append_kv_f16(half* keys, half* vals, const float* k, const float* v,
+                                      int width, int64_t pos, const long long* live, int offset) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= width) return;
+    const int t = offset + blockIdx.y;
+    const size_t src = size_t(t) * width + d;
+    const size_t dst = size_t(live ? *live : pos) * width + src;
+    keys[dst] = __float2half(k[src]);
+    vals[dst] = __float2half(v[src]);
+}
+
+void q4_kv_append_f16(uint16_t* keys, uint16_t* vals, const float* k, const float* v,
+                      int width, int64_t pos, int rows, void* stream, const long long* live) {
+    constexpr int chunk = 32768;
+    for (int first = 0; first < rows; first += chunk) {
+        const dim3 grid((width + 255) / 256, std::min(chunk, rows - first));
+        append_kv_f16<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            reinterpret_cast<half*>(keys), reinterpret_cast<half*>(vals), k, v, width, pos, live, first);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+    }
+    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: paired FP16 KV append active\n");
+    (void) logged;
+}
+
 static __global__ void identity_pages(int* pages, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) pages[i] = i;

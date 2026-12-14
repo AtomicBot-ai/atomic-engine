@@ -36736,6 +36736,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BATCH_KV_F16",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_ops.cu",
+     "line": 481,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1746"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Write Qwen4 FP16 keys and values together in a single CUDA launch.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_BELL",
    "backends": [
     "cuda-hip"
@@ -45412,13 +45442,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_cells_test.cpp",
-     "line": 1055,
+     "line": 1108,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4_ops.cu",
-     "line": 786,
+     "line": 822,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -45478,13 +45508,13 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_cells_test.cpp",
-     "line": 1049,
+     "line": 1102,
      "backend": "cuda",
      "fn": "getenv"
     },
     {
      "file": "engine/src/poly/qwen4_ops.cu",
-     "line": 1367,
+     "line": 1402,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -57092,7 +57122,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_ops.cu",
-     "line": 456,
+     "line": 457,
      "backend": "cuda",
      "fn": "getenv"
     }

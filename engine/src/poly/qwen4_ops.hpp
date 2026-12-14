@@ -198,6 +198,11 @@ void q4_cells(void* stream, const float* scores, int stride, const long long* li
 void q4_prefill_g8(void* stream, const float* q, const void* keys, const void* vals,
                    const int* ids, const int* steps, float* out, int n, bool reference_order = false);
 void q4_mark_selected(void* stream, const int* ids, const int* steps, int n, int* rows);
+// Single-sequence Qwen4 FP16 cache or prompt staging. The recorded
+// projection reads its row at replay time from the first position word.
+bool q4_batch_kv_f16_enabled();
+void q4_kv_append_f16(uint16_t* keys, uint16_t* vals, const float* k, const float* v,
+                      int width, int64_t pos, int rows, void* stream, const long long* live = nullptr);
 struct Q4PairPlan {
     unsigned long long ptr[64];
     int count, start[65], dst[64], token[64];
