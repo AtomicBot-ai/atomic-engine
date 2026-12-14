@@ -9,6 +9,10 @@
 #include "draft_vocab.hpp"
 #include "expert_layout.hpp"
 #include "prompt_budget.hpp"
+#include "prompt_int8.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#include "strata/kernels/iq_kernels.hpp"
+#endif
 #include "stage_copy.hpp"
 
 #include "deepseek4.hpp"
@@ -3348,8 +3352,15 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
     if (o.cache_bias > 0.f && !qwen35 && !inkling && !qwen4_bias)
         throw std::runtime_error("--cache-bias needs qwen35moe, Inkling 2 or Qwen4 with --no-draft; this is a '" + name +
                                  "' model");
-    if ((!o.attn_requant.empty() || o.loop_bf16 || o.prompt_int8 >= 0 || o.loopcd_hidden != 0.f) && !inkling)
-        throw std::runtime_error("--attn-requant, --loop-bf16, --loopcd-hidden and --prompt-int8 / --no-prompt-int8 are Inkling 2's; this is a '" + name + "' model");
+    if ((!o.attn_requant.empty() || o.loop_bf16 || o.loopcd_hidden != 0.f) && !inkling)
+        throw std::runtime_error("--attn-requant, --loop-bf16 and --loopcd-hidden require Inkling 2");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    constexpr bool cuda_prompt = true;
+#else
+    constexpr bool cuda_prompt = false;
+#endif
+    if (o.prompt_int8 >= 0 && !prompt_int8_model(name, cuda_prompt))
+        throw std::runtime_error("--prompt-int8 / --no-prompt-int8 unavailable for " + name + " on this backend");
     if (!std::isfinite(o.loopcd_hidden) || o.loopcd_hidden < 0.f || o.loopcd_hidden > 1.f)
         throw std::runtime_error("--loopcd-hidden must be between 0 and 1");
     if (o.expert_gpu >= 0 && (!inkling || !o.layer_split.empty()))
@@ -5401,6 +5412,25 @@ void Engine::load(const Options& o) {
         opt_.kv_format = arch && arch->s == "qwen35moe" && heads && heads->u > 0 &&
                          key && key->u > 0 && key->u % 32 == 0 && value && value->u == key->u
                              ? KvFmt::kQ8_0 : KvFmt::kFp16;
+    }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    // The CUDA switch is process-wide. Set it on every load so a later
+    // model without an opt-in does not inherit Turing INT8 from this one.
+    kernels::gemm_iq_i8_turing(opt_.prompt_int8 == 1);
+    if (opt_.prompt_int8 == 1) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        ck(cudaGetDevice(&dev), "prompt INT8 device");
+        ck(cudaGetDeviceProperties(&prop, dev), "prompt INT8 properties");
+        if (prop.major == 7 && prop.minor == 5) {
+            const std::string name(prop.name);
+            if (name.find("GTX 16") != std::string::npos || name.find("MX450") != std::string::npos ||
+                name.find("MX550") != std::string::npos)
+                std::fprintf(stderr, "strata-poly: --prompt-int8 may be slower on %s without tensor cores\n", prop.name);
+        }
+        expert_tiles_ = prompt_int8_tiles(opt_.prompt_int8, prop.major, prop.minor, std::getenv("STRATA_PF_I8MMA"),
+                                        std::getenv("STRATA_POLY_EXPERT_TILES"));
     }
 #endif
     load_geometry();
