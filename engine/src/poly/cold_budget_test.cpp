@@ -2,6 +2,7 @@
 #include "host_budget.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -20,6 +21,15 @@ int failed = 0;
 
 constexpr size_t MiB = size_t(1) << 20;
 constexpr size_t GiB = size_t(1) << 30;
+
+void test_direct_ple_cache() {
+    constexpr size_t chunk = 2048, width = 272;
+    constexpr size_t base = chunk * width + 8 * MiB;
+    CHECK(direct_ple_scratch_bytes(0, chunk, width) == base);
+    CHECK(direct_ple_scratch_bytes(65536, chunk, width) == base + 65536 * width);
+    CHECK(direct_ple_scratch_bytes(65544, chunk, width) == base + 65544 * width + 33);
+    CHECK(direct_ple_scratch_bytes(SIZE_MAX, chunk, width) == SIZE_MAX);
+}
 
 void test_bounded_pinned_coexistence_no_quarter_split() {
     // 20 GiB free on Windows with 0 cached_file_bytes -> safe_avail = 17 GiB; asked 4096 MiB -> 4096 MiB budget.
@@ -185,6 +195,34 @@ void test_plan_pool_classes_no_wrap_or_hang() {
     CHECK(p3.pool_alloc_bytes == p3.pool_total_slots * size_t(4096));
 }
 
+void test_mixed_uncached_pool() {
+    std::vector<PoolClassPlan> plan;
+    size_t slots = 0, bytes = 0;
+    // The tiny Metal fixture has four Q8_0 and four Q4_0 experts. First-fit gave 4 + 1.
+    plan_uncached_pool(MiB, {{208896, 4}, {110592, 4}}, 32, plan, slots, bytes);
+    CHECK(plan[0].slots == 3 && plan[1].slots == 3 && slots == 6);
+    CHECK(plan[1].first_slot == 3 && plan[1].byte_offset == 3 * 208896);
+    CHECK(bytes == 958464);
+    plan_uncached_pool(MiB, {{110592, 4}, {208896, 4}}, 32, plan, slots, bytes);
+    CHECK(plan[0].slots == 3 && plan[1].slots == 3 && bytes == 958464);
+    // No floor may overrun a tiny cap. The large class can fall back to mapped reads.
+    plan_uncached_pool(MiB, {{2 * MiB, 8}, {MiB, 4}}, 32, plan, slots, bytes);
+    CHECK(!plan[0].slots && plan[1].slots == 1 && bytes == MiB);
+    plan_uncached_pool(MiB, {{MiB, 0}, {2 * MiB, 0}}, 32, plan, slots, bytes);
+    CHECK(!slots && !bytes);
+    // #650: many size classes and a budget below the old 64-per-class minimum.
+    std::vector<PoolClassSpec> classes;
+    for (size_t i = 0; i < 32; ++i) classes.push_back({(1400 + 4 * i) * 1024, 200});
+    plan_uncached_pool(128 * MiB, classes, 32, plan, slots, bytes);
+    CHECK(bytes <= 128 * MiB && slots >= 64);
+    for (const auto& z : plan) CHECK(z.slots >= 2 && z.slots <= 200 && z.prot_max <= z.slots);
+    plan_uncached_pool(0, classes, 32, plan, slots, bytes);
+    CHECK(!bytes && !slots);
+    const size_t max = std::numeric_limits<size_t>::max();
+    plan_uncached_pool(max, {{max, 2}, {max, 3}}, 32, plan, slots, bytes);
+    CHECK(bytes == max && slots == 1);
+}
+
 void test_host_budget() {
     CHECK(fitting_slots(64, 800, 3 * MiB, 8 * MiB) == 2);
     CHECK(fitting_slots(64, 800, 3 * MiB, MiB) == 0);
@@ -221,9 +259,58 @@ void test_host_budget() {
     CHECK(shared.acquire(HostUse::conversations, 3 * GiB));
 }
 
+void test_should_warm_ple_table() {
+    // Qwen4 shared PLE shard (~10.73 GiB = 11.52 GB).
+    const size_t ple = 10990 * MiB;
+
+    // 32 GB PC (~20.5 GiB free) + UD-Q4_K_XL without --cold-q2-lut (10.5..12.9 GiB pending cold experts):
+    // must SKIP PLE warmer so cold routed experts are not starved or paged out.
+    CHECK(!should_warm_ple_table(20500 * MiB, ple, 12900 * MiB));
+    CHECK(!should_warm_ple_table(20500 * MiB, ple, 10500 * MiB));
+
+    // 32 GB PC + UD-Q4_K_XL WITH --cold-q2-lut: Q2 LUT already allocated in RAM, so pending = 0.
+    // On 16 GB GPU (~16 GiB left after ~4.8 GiB Q2 LUT): 16 GiB > 10.73 + 4 = 14.73 GiB -> WARM.
+    CHECK(should_warm_ple_table(16000 * MiB, ple, 0));
+    // On 8 GB GPU (~12.7 GiB left after ~7.8 GiB Q2 LUT): 12.7 GiB <= 14.73 GiB -> SKIP safely.
+    CHECK(!should_warm_ple_table(12700 * MiB, ple, 0));
+
+    // 32 GB PC (~21 GiB free) + UD-IQ2_XS (8 GB GPU: ~5.4 GiB pending; 12-16 GB GPU: 0..1 GiB pending) -> WARM.
+    CHECK(should_warm_ple_table(21000 * MiB, ple, 5400 * MiB));
+    CHECK(should_warm_ple_table(21000 * MiB, ple, 0));
+    // Under heavy concurrent RAM use (~17 GiB free) on 8 GB GPU: 17 <= 10.73 + 5.4 + 4 -> SKIP.
+    CHECK(!should_warm_ple_table(17000 * MiB, ple, 5400 * MiB));
+
+    // 64 GB PC (~48 GiB free) + any tier (even 17.5 GiB pending cold experts) -> WARM.
+    CHECK(should_warm_ple_table(48 * GiB, ple, 17500 * MiB));
+    CHECK(should_warm_ple_table(48 * GiB, ple, 0));
+
+    // Exact boundary (strict > headroom), zero inputs, and SIZE_MAX saturation safety.
+    CHECK(!should_warm_ple_table(ple + 4 * GiB, ple, 0));
+    CHECK(should_warm_ple_table(ple + 4 * GiB + 1, ple, 0));
+    CHECK(!should_warm_ple_table(0, ple, 0));
+    CHECK(!should_warm_ple_table(64 * GiB, 0, 0));
+    CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max(), ple, std::numeric_limits<size_t>::max() - 1024));
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--mixed-uncached") == 0) {
+        test_mixed_uncached_pool();
+        return failed ? 1 : 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--ple-cache") == 0) {
+        test_direct_ple_cache();
+        return failed ? 1 : 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--ple-warm") == 0) {
+        test_should_warm_ple_table();
+        return failed ? 1 : 0;
+    }
+    if (argc != 1) return 2;
+    test_direct_ple_cache();
+    test_should_warm_ple_table();
+    test_mixed_uncached_pool();
     test_host_budget();
     test_bounded_pinned_coexistence_no_quarter_split();
     test_clamping_against_tighter_safe_avail_phys();

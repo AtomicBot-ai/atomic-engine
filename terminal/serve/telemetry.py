@@ -75,6 +75,13 @@ class _Nvml:
         except (AttributeError, OSError):
             return None
 
+    def _ulonglong(self, fn, *args):
+        v = ctypes.c_ulonglong()
+        try:
+            return v.value if getattr(self.lib, fn)(self.dev, *args, ctypes.byref(v)) == 0 else None
+        except (AttributeError, OSError):
+            return None
+
     def name(self):
         buf = ctypes.create_string_buffer(96)
         try:
@@ -90,6 +97,7 @@ class _Nvml:
         try:
             if self.lib.nvmlDeviceGetUtilizationRates(self.dev, ctypes.byref(u)) == 0:
                 out["util"] = u.gpu
+                out["mem_util"] = u.memory
         except (AttributeError, OSError):
             pass
         m = self.Mem()
@@ -111,6 +119,9 @@ class _Nvml:
         out["pcie_width_max"] = self._uint("nvmlDeviceGetMaxPcieLinkWidth")
         out["pcie_rx_mb"] = self._pcie_mb(1)                                             # NVML_PCIE_UTIL_RX_BYTES
         out["pcie_tx_mb"] = self._pcie_mb(0)
+        out["sm_clock_mhz"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(1))     # NVML_CLOCK_SM
+        out["mem_clock_mhz"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(2))    # NVML_CLOCK_MEM
+        out["throttle_reasons"] = self._ulonglong("nvmlDeviceGetCurrentClocksThrottleReasons")
         return out
 
     def _pcie_mb(self, counter):
@@ -1675,6 +1686,109 @@ class _CpuRamFallback:
             return None, None
 
 
+_DARWIN_LIBC = None
+
+
+def _darwin_libc():
+    global _DARWIN_LIBC
+    if _DARWIN_LIBC is None:
+        _DARWIN_LIBC = ctypes.CDLL("/usr/lib/libSystem.dylib")
+    return _DARWIN_LIBC
+
+
+def read_swap(ps=None, *, platform=None, meminfo="/proc/meminfo", lib=None) -> tuple[int | None, int | None]:
+    """(swap_used_bytes, swap_total_bytes), or (None, None) when unavailable.
+
+    Uses `psutil.swap_memory()` when `ps` is provided; without `psutil`, falls back to macOS `vm.swapusage`
+    (struct xsw_usage via sysctlbyname) or Linux `/proc/meminfo` (SwapTotal / SwapFree)."""
+    if ps is not None:
+        try:
+            sm = ps.swap_memory()
+            used, total = int(sm.used), int(sm.total)
+            if used < 0 or total < 0:
+                return None, None
+            return used, total
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            return None, None
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        try:
+            libc = lib or _darwin_libc()
+            buf = ctypes.create_string_buffer(32)
+            size = ctypes.c_size_t(len(buf))
+            if libc.sysctlbyname(b"vm.swapusage", buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+                return None, None
+            if size.value < 24:
+                return None, None
+            if size.value >= 32:
+                total, _avail, used, _pagesize, _encrypted = struct.unpack("<QQQII", buf.raw[:32])
+            else:
+                total, _avail, used = struct.unpack_from("<QQQ", buf.raw, 0)
+            return int(used), int(total)
+        except (OSError, AttributeError, ValueError, TypeError, struct.error):
+            return None, None
+    if plat.startswith("linux"):
+        total_kb = free_kb = None
+        try:
+            with open(meminfo, encoding="ascii", errors="replace") as fh:
+                for line in fh:
+                    k, _, v = line.partition(":")
+                    if k == "SwapTotal":
+                        parts = v.split()
+                        if parts:
+                            total_kb = int(parts[0])
+                    elif k == "SwapFree":
+                        parts = v.split()
+                        if parts:
+                            free_kb = int(parts[0])
+                    if total_kb is not None and free_kb is not None:
+                        break
+        except (OSError, ValueError):
+            return None, None
+        if total_kb is None or free_kb is None or total_kb < 0 or free_kb < 0:
+            return None, None
+        return max(0, total_kb - free_kb) * 1024, total_kb * 1024
+    return None, None
+
+
+def read_memory_pressure(*, platform=None, psi_path="/proc/pressure/memory", lib=None) -> str | None:
+    """OS memory pressure level: "normal", "warn", "critical", or None when unavailable.
+
+    On macOS: `kern.memorystatus_vm_pressure_level` (1 -> normal, 2 -> warn, 4 -> critical).
+    On Linux: `/proc/pressure/memory` (`some avg10`: >= 25.0 -> critical, >= 5.0 -> warn, else normal)."""
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        try:
+            libc = lib or _darwin_libc()
+            lvl = ctypes.c_uint32(0)
+            size = ctypes.c_size_t(ctypes.sizeof(lvl))
+            if libc.sysctlbyname(b"kern.memorystatus_vm_pressure_level", ctypes.byref(lvl),
+                                 ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+                return None
+            if size.value < ctypes.sizeof(lvl):
+                return None
+            return {1: "normal", 2: "warn", 4: "critical"}.get(lvl.value)
+        except (OSError, AttributeError, ValueError, TypeError):
+            return None
+    if plat.startswith("linux"):
+        try:
+            with open(psi_path, encoding="ascii", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("some "):
+                        m = re.search(r"\bavg10=([0-9]+(?:\.[0-9]+)?)\b", line)
+                        if m:
+                            avg10 = float(m.group(1))
+                            if avg10 >= 25.0:
+                                return "critical"
+                            if avg10 >= 5.0:
+                                return "warn"
+                            return "normal"
+        except (OSError, ValueError):
+            return None
+        return None
+    return None
+
+
 class Cgroup:
     """What a container may use, where that is less than the machine has.  Inside a container /proc and psutil
     describe the host: a pod with 25 CPUs and 120 GB of a 208-thread, 1 TB machine reads 208 and 1 TB, and the CPU
@@ -1754,7 +1868,7 @@ class Telemetry:
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
-        PCIe traffic), mean (load) or hottest (temperature), the PCIe link fields stay card 0's, gpu_pcie_bottleneck names the
+        PCIe traffic), mean (load) or hottest (temperature), PCIe, clocks and throttle reasons stay card 0's. gpu_pcie_bottleneck names the
         card with the slowest link (pcie_bottleneck), and "gpus" has each card's own, its link and its power limit included.  `amd`: the
         AMD backend's cards, numbered as HIP numbers them, read from sysfs (#301)."""
         self.extra = extra
@@ -1836,8 +1950,10 @@ class Telemetry:
                 for k in ("mem_used", "mem_total", "power", "power_limit", "pcie_rx_mb", "pcie_tx_mb"):
                     v = vals(k)
                     g[k] = sum(v) if v else None
-                u = vals("util")
-                g["util"] = sum(u) / len(u) if u else None
+                for k in ("util", "mem_util"):
+                    u = vals(k)
+                    if u or k == "util":
+                        g[k] = sum(u) / len(u) if u else None
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
@@ -1845,6 +1961,8 @@ class Telemetry:
                 s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),
                               "mem_total": r.get("mem_total"), "temp": r.get("temp"), "power": r.get("power"),
                               "power_limit": r.get("power_limit"),
+                              **{k: r[k] for k in ("mem_util", "sm_clock_mhz", "mem_clock_mhz", "throttle_reasons")
+                                 if k in r},
                               "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
                               "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
                               "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
@@ -1869,6 +1987,14 @@ class Telemetry:
             used = cg.ram_used()
             if used is not None:
                 s["ram_used"], s["ram_total"] = used, cg.mem
+        try:
+            s["swap_used"], s["swap_total"] = read_swap(getattr(self, "ps", None))
+        except Exception:  # noqa: BLE001 - swap telemetry must never kill the sampler loop
+            s["swap_used"], s["swap_total"] = None, None
+        try:
+            s["memory_pressure"] = read_memory_pressure()
+        except Exception:  # noqa: BLE001 - memory pressure telemetry must never kill the sampler loop
+            s["memory_pressure"] = None
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
         if self.extra:
             try:

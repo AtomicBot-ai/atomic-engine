@@ -4,10 +4,14 @@
 #include "quantized.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstdio>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -128,6 +132,34 @@ static void gemv(const void* w, const float* x, float* y, int ni, int no, int gr
     const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[3] = {(kind ? 2ULL : 4ULL) * size_t(ni) * size_t(no),
                              4ULL * size_t(ni) * size_t(rows) * size_t(no / group), 4ULL * size_t(no) * size_t(rows)};
+    static const bool fast_gemv = [] {
+        const char* v = std::getenv("STRATA_METAL_FAST_GEMV");
+        return v && std::string_view(v) == "1";
+    }();
+    static const bool sg_gemv = [] {
+        const char* v = std::getenv("STRATA_METAL_GEMV_SG");
+        return v && std::string_view(v) == "1";
+    }();
+    if (sg_gemv && !fast_gemv && group == no && rows <= 8 && ni >= 128 && ni % 4 == 0 &&
+        no >= (ni < 512 ? 256 : 512) && gpu::metal::optimize()) {
+        a.count = uint64_t(rows);
+        const char* name = rows == 1 ? "poly_gemv_v4_sg_1" : rows == 2 ? "poly_gemv_v4_sg_r2" :
+                           rows <= 4 ? "poly_gemv_v4_sg_r4" : "poly_gemv_v4_sg_r8";
+        launch(name, a, stream, {(uint32_t(no) + 3u) / 4u, 1, 1}, 128,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
+    if (fast_gemv && ni >= 256 && ni % 4 == 0 &&
+        !(reinterpret_cast<uintptr_t>(w) & (kind ? 7u : 15u)) && !(reinterpret_cast<uintptr_t>(x) & 15u)) {
+        static const bool announced = [] {
+            std::fprintf(stderr, "strata-poly: Metal vector GEMV active\n");
+            return true;
+        }();
+        (void) announced;
+        launch("poly_gemv_v4", a, stream, {uint32_t((uint32_t(no) + 3) / 4), uint32_t(rows), 1}, 128,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
     launch("poly_gemv", a, stream, {uint32_t(no), uint32_t(rows), 1}, ni < 128 ? 32 : sum_threads(ni),
            {a.p, 3, true, nullptr, modes, sizes});
 }
@@ -190,21 +222,36 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
 void route_rows(const float* logits, int experts, int used, int rows, int gate, float in_scale,
                 const float* bias, const float* escale, bool norm, float w_scale, int32_t* ids, float* weights, void* stream) {
     if (rows <= 0) return;
-    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > 3)
+    if (experts < 1 || experts > 512 || used < 1 || used > 32 || used > experts || gate < 0 || gate > kGateSoftmaxLogitAdd)
         throw std::invalid_argument("invalid Metal expert routing shape");
+    // The host can consume pinned picks between a Metal signal and wait.
+    auto map_ptr = [](const void* ptr) -> void* {
+        if (!ptr) return nullptr;
+        void* mapped = nullptr;
+        const auto rc = gpu::host_device_pointer_raw(&mapped, const_cast<void*>(ptr));
+        if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
+        return mapped;
+    };
     struct Args {
         const void* logits; const void* bias; const void* escale; void* ids; void* weights;
         int experts, used, rows, gate;
         float in_scale, w_scale;
         int norm;
-    } a{logits,bias,escale,ids,weights,experts,used,rows,gate,in_scale,w_scale,norm};
+    } a{map_ptr(logits), map_ptr(bias), map_ptr(escale), map_ptr(ids), map_ptr(weights),
+        experts, used, rows, gate, in_scale, w_scale, norm};
     static_assert(sizeof(Args) == 72);
-    const void* refs[]={logits,bias,escale,ids,weights};
+    const void* refs[]={a.logits,a.bias,a.escale,a.ids,a.weights};
     const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
                                           gpu::metal::Access::W, gpu::metal::Access::W};
     const size_t sizes[5] = {4ULL * size_t(experts) * size_t(rows), 4ULL * size_t(experts), 4ULL * size_t(experts),
                              4ULL * size_t(used) * size_t(rows), 4ULL * size_t(used) * size_t(rows)};
-    launch("poly_route",a,stream,{uint32_t(rows),1,1},32,{refs,5,true,nullptr,modes,sizes});
+    static const bool wide = [] {
+        const char* v = std::getenv("STRATA_METAL_ROUTE_256");
+        return v && std::string_view(v) == "1";
+    }();
+    const bool parallel = wide && experts >= 64 && gpu::metal::optimize();
+    const char* name = parallel ? (experts <= 256 ? "poly_route_256_1" : "poly_route_256_2") : "poly_route";
+    launch(name,a,stream,{uint32_t(rows),1,1},parallel ? 256 : 32,{refs,5,true,nullptr,modes,sizes});
 }
 void* blas_create(void* stream) { return new void*(stream); }
 void blas_destroy(void* blas) { delete static_cast<void**>(blas); }
@@ -298,6 +345,23 @@ void expert_weights(float* w,const float* scale,const int32_t* ids,int rows,void
     expert_rows(nullptr,w,1,rows,sc,1,0,s);
 }
 void moe_sum(const float* x,const float* w,float* acc,int n,int used,int rows,void* s) {
+    static const bool vectorize = [] {
+        const char* value = std::getenv("STRATA_METAL_MOE_SUM_V4");
+        return value && std::string_view(value) == "1";
+    }();
+    if (vectorize && n > 0 && rows > 0 && used > 0 && (n & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(acc)) & 15u) == 0) {
+        BasicArgs a{{x, w, acc}};
+        a.n = n / 4; a.stride = used; a.count = uint64_t(a.n) * rows;
+        using A = gpu::metal::Access;
+        const A modes[] = {A::R, A::R, A::RW};
+        const size_t out_bytes = sizeof(float) * size_t(n) * rows;
+        const size_t sizes[] = {out_bytes * used, sizeof(float) * size_t(rows) * used, out_bytes};
+        constexpr uint32_t threads = 64;
+        launch("poly_moe_sum_v4", a, s, {uint32_t((a.count + threads - 1) / threads), 1, 1}, threads,
+               {a.p, 3, true, nullptr, modes, sizes});
+        return;
+    }
     BasicArgs a{{x,w,acc}}; a.n=n; a.stride=used; a.count=uint64_t(n)*rows; a.kind=7; element(a,s);
 }
 void mul_sigmoid(float* acc,const float* g,int n,int rows,int stride,bool one,void* s) {
@@ -329,11 +393,19 @@ void add_scaled(const ScaledRows& rows,int count,int n,void* s) {
     }
     launch("poly_scaled",a,s,{uint32_t((n+255)/256),1,1},256,{refs.data(),refs.size(),true,nullptr,modes.data(),sizes.data()});
 }
+static const char* likeliest_kernel() {
+    static const bool vectorized = [] {
+        const char* v = std::getenv("STRATA_METAL_LIKELIEST_V4");
+        return v && std::string_view(v) == "1";
+    }();
+    return vectorized && gpu::metal::optimize() ? "poly_likeliest_v4" : "poly_likeliest";
+}
+
 void likeliest(const float* logits,int n,Likeliest* out,void* s) {
     BasicArgs a{{logits,out}}; a.n=n;
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {4ULL*size_t(n), 8ULL};
-    launch("poly_likeliest",a,s,{1,1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),{a.p,2,true,nullptr,modes,sizes});
+    launch(likeliest_kernel(),a,s,{1,1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),{a.p,2,true,nullptr,modes,sizes});
 }
 // a batch step's or window's few rows in one launch (one TG per row)
 void likeliest_rows(const float* logits,int n,int rows,Likeliest* out,void* s) {
@@ -341,7 +413,7 @@ void likeliest_rows(const float* logits,int n,int rows,Likeliest* out,void* s) {
     BasicArgs a{{logits,out}}; a.n=n;
     const gpu::metal::Access modes[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sizes[2] = {4ULL*size_t(n)*size_t(rows), 8ULL*size_t(rows)};
-    launch("poly_likeliest",a,s,{uint32_t(rows),1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),
+    launch(likeliest_kernel(),a,s,{uint32_t(rows),1,1},uint32_t(std::clamp((n+31)/32*32,32,1024)),
            {a.p,2,true,nullptr,modes,sizes});
 }
 } // namespace strata::poly

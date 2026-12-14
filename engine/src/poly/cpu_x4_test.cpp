@@ -2,6 +2,7 @@
 // products they stand in for: random weight rows with real scales against activation rows quantized by the layer's own
 // quantizer, several row lengths.  Exit 0 = pass (a type this CPU has no four-row kernel for is skipped), 1 = a value
 // differs or a four-row kernel has a type this test does not know how to fill.
+// Also checks batched cold-expert projection against the same routes applied one at a time.
 #include "cpu_experts.hpp"
 
 #include "strata/quant/act.hpp"
@@ -31,7 +32,9 @@ bool fill(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937& rng) {
         uint8_t* b = w.data() + (size_t) i * ti->bytes;
         auto put = [&](size_t at) { const uint16_t h = scale_half(rng); std::memcpy(b + at, &h, 2); };
         switch (t) {
-            case Q::Type::Q4_0: case Q::Type::Q8_0: case Q::Type::IQ4_XS: case Q::Type::IQ3_XXS: put(0); break;
+            case Q::Type::Q4_0: case Q::Type::Q8_0: case Q::Type::IQ4_XS: case Q::Type::IQ3_XXS:
+            case Q::Type::IQ3_S: case Q::Type::IQ2_XXS: case Q::Type::IQ2_XS: case Q::Type::IQ2_S:
+            case Q::Type::IQ4_NL: case Q::Type::Q2_0: put(0); break;
             case Q::Type::Q4_K: case Q::Type::Q5_K: put(0); put(2); break;
             case Q::Type::Q6_K: put(208); break;
             case Q::Type::MXFP4: b[0] = (uint8_t) (118 + rng() % 18); break;
@@ -41,13 +44,86 @@ bool fill(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937& rng) {
     return true;
 }
 
+bool cold_tiles() {
+    using strata::poly::CpuExpert;
+    constexpr int width = 256, hidden = 320, tokens = 10, count = 3;
+    constexpr auto gate = Q::Type::IQ3_S, up = Q::Type::Q2_0, down = Q::Type::IQ4_NL;
+    std::mt19937 rng(0xc01du);
+    auto weights = [&](Q::Type type, int m, int k) {
+        std::vector<uint8_t> w(m * Q::row_bytes((int) type, k));
+        fill(type, w, m * k / Q::type_info((int) type)->blck, rng);
+        return w;
+    };
+    std::vector<uint8_t> g[count], u[count], d[count];
+    for (int j = 0; j < count; ++j) {
+        g[j] = weights(gate, hidden, width);
+        u[j] = weights(up, hidden, width);
+        d[j] = weights(down, width, hidden);
+    }
+    const auto fmt = Q::tmac_format_for(up, false);
+    auto pack = [&](Q::Type type, const std::vector<uint8_t>& raw, int m, int k, std::vector<uint8_t>& packed) {
+        packed.resize(Q::tmac_packed_bytes(m, k, fmt));
+        return Q::tmac_pack_matrix(type, raw.data(), Q::row_bytes((int) type, k), m, k, fmt, packed.data());
+    };
+    std::vector<uint8_t> gp, upack, dp;
+    if (!pack(gate, g[1], hidden, width, gp) || !pack(up, u[1], hidden, width, upack) ||
+        !pack(down, d[1], width, hidden, dp)) {
+        std::fprintf(stderr, "cpu_x4_test: failed to pack LUT weights\n");
+        return false;
+    }
+
+    std::vector<float> x(tokens * width), out(tokens * width), expected(tokens * width);
+    for (auto& v : x) v = (int(rng() % 129u) - 64) / 64.f;
+    strata::poly::Workers pool(3);
+    for (bool mixed : {false, true}) {
+        std::vector<CpuExpert> routes;
+        // Nine uses per expert cross the eight-use tile boundary; the omitted token still has an output row.
+        for (int t = 0; t < tokens; ++t) {
+            if (t == 3) continue;
+            for (int r = 0; r < count; ++r) {
+                const int j = (t + r) % count;
+                CpuExpert e{g[j].data(), u[j].data(), d[j].data(), r == 1 ? -0.5f : 0.75f, t, 0.5f, 0.25f};
+                if (mixed && j == 1) {
+                    e.tmac_gate = gp.data();
+                    e.tmac_up = upack.data();
+                    e.tmac_down = dp.data();
+                    e.tmac_gu_fmt = e.tmac_u_fmt = e.tmac_d_fmt = fmt;
+                }
+                routes.push_back(e);
+            }
+        }
+        for (int mode = 0; mode < 4; ++mode) {
+            const auto project = [&](const CpuExpert* e, int n, int rows, const float* in, float* dst) {
+                cpu_experts(pool, e, n, rows, (int) gate, (int) up, (int) down, width, hidden, in, 2.f, mode == 1,
+                            dst, nullptr, nullptr, nullptr, mode >= 2 ? 1.5f : 0.f, mode == 3 ? 0.75f : 0.f);
+            };
+            project(routes.data(), (int) routes.size(), tokens, x.data(), out.data());
+            for (float& v : expected) v = 0.f;
+            for (auto e : routes) {
+                const int t = e.row;
+                const float weight = e.weight;
+                e.row = 0;
+                e.weight = 1.f;
+                float one[width];
+                project(&e, 1, 1, x.data() + t * width, one);
+                for (int q = 0; q < width; ++q) expected[t * width + q] += weight * one[q];
+            }
+            if (std::memcmp(out.data(), expected.data(), out.size() * sizeof(float)) != 0) {
+                std::fprintf(stderr, "cpu_x4_test: cold tile route mismatch (mixed=%d, activation=%d)\n", mixed, mode);
+                return false;
+            }
+        }
+    }
+    std::puts("cpu_x4_test: cold and mixed LUT route order and activation parity passed");
+    return true;
+}
 }  // namespace
 
 int main() {
     const Q::Type types[] = {Q::Type::Q4_0, Q::Type::Q8_0, Q::Type::MXFP4, Q::Type::Q4_K, Q::Type::Q5_K,
                              Q::Type::Q6_K, Q::Type::IQ4_XS, Q::Type::IQ3_XXS, Q::Type::IQ4_NL, Q::Type::Q3_K,
                              Q::Type::Q2_K, Q::Type::IQ2_S, Q::Type::IQ3_S, Q::Type::NVFP4};
-    int failed = 0, checked = 0;
+    int failed = !cold_tiles(), checked = 0;
     for (const Q::Type t : types) {
         const strata::poly::CpuDotX4 k = strata::poly::cpu_dot_x4((int) t);
         const Q::TypeInfo* ti = Q::type_info((int) t);
@@ -83,5 +159,65 @@ int main() {
                     differ, values);
     }
     std::printf("cpu_x4_test: %d types with a four-row kernel, %s\n", checked, failed ? "FAIL" : "PASS");
+
+    // End-to-end cpu_experts() multi-row bit-exactness (tests dot_rows + dot_x4 + multirow_down together).
+    // Expert 0 used by all 4 rows (m=4), Expert 1 by 3 rows (m=3), Expert 2 by 2 rows (m=2), Expert 3 by 1 row (m=1).
+    {
+        strata::poly::Workers workers(2);
+        const int n_embd = 512, n_ff = 256, n_rows = 4, n_exp = 4;
+        for (const Q::Type t : {Q::Type::IQ2_XXS, Q::Type::IQ2_XS, Q::Type::IQ2_S, Q::Type::IQ3_XXS, Q::Type::IQ3_S}) {
+            const Q::TypeInfo* ti = Q::type_info((int) t);
+            const size_t gu_row = Q::row_bytes((int) t, n_embd);
+            const size_t d_row = Q::row_bytes((int) t, n_ff);
+            const size_t gu_bytes = (size_t) n_ff * gu_row;
+            const size_t d_bytes = (size_t) n_embd * d_row;
+            std::mt19937 rng(0xC0DEu + (uint32_t) t);
+            std::normal_distribution<float> nd(0.f, 0.5f);
+            std::vector<uint8_t> wg((size_t) n_exp * gu_bytes), wu((size_t) n_exp * gu_bytes), wd((size_t) n_exp * d_bytes);
+            fill(t, wg, n_exp * n_ff * (n_embd / ti->blck), rng);
+            fill(t, wu, n_exp * n_ff * (n_embd / ti->blck), rng);
+            fill(t, wd, n_exp * n_embd * (n_ff / ti->blck), rng);
+            std::vector<float> x((size_t) n_rows * n_embd);
+            for (float& v : x) v = nd(rng);
+
+            // Row 0: e0,e1,e2,e3; Row 1: e0,e1,e2; Row 2: e0,e1; Row 3: e0 (gives m=4,3,2,1 runs).
+            std::vector<strata::poly::CpuExpert> batch;
+            const float wts[4] = {0.4f, 0.3f, 0.2f, 0.1f};
+            for (int r = 0; r < n_rows; ++r) {
+                for (int e = 0; e < n_exp - r; ++e) {
+                    strata::poly::CpuExpert ce{};
+                    ce.gate = wg.data() + (size_t) e * gu_bytes;
+                    ce.up = wu.data() + (size_t) e * gu_bytes;
+                    ce.down = wd.data() + (size_t) e * d_bytes;
+                    ce.weight = wts[e];
+                    ce.row = r;
+                    batch.push_back(ce);
+                }
+            }
+            std::vector<float> out_batch((size_t) n_rows * n_embd, 0.f);
+            strata::poly::cpu_experts(workers, batch.data(), (int) batch.size(), n_rows, (int) t, (int) t, (int) t,
+                                      n_embd, n_ff, x.data(), 10.f, false, out_batch.data());
+
+            int differ = 0;
+            for (int r = 0; r < n_rows; ++r) {
+                std::vector<strata::poly::CpuExpert> solo;
+                for (const auto& ce : batch) {
+                    if (ce.row == r) {
+                        auto c = ce;
+                        c.row = 0;
+                        solo.push_back(c);
+                    }
+                }
+                std::vector<float> out_solo((size_t) n_embd, 0.f);
+                strata::poly::cpu_experts(workers, solo.data(), (int) solo.size(), 1, (int) t, (int) t, (int) t,
+                                          n_embd, n_ff, x.data() + (size_t) r * n_embd, 10.f, false, out_solo.data());
+                for (int j = 0; j < n_embd; ++j)
+                    differ += std::memcmp(&out_batch[(size_t) r * n_embd + j], &out_solo[(size_t) j], sizeof(float)) != 0;
+            }
+            failed += differ != 0;
+            std::printf("cpu_x4_test: %-8s cpu_experts(rows=4, m=1..4) vs solo: %d of %d floats differ\n", ti->name,
+                        differ, n_rows * n_embd);
+        }
+    }
     return failed ? 1 : 0;
 }

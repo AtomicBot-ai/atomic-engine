@@ -1,6 +1,6 @@
 // metal/poly_tests/mv_bench.cpp - one token's quantized products (poly_mul) on the shapes of a decode step: the experts
 // of a token (8 of them, by expert ids) and a dense projection, for every type poly_mul has.  Not a test: run by hand.
-//   poly_mv_bench [reps (at least; enough for 20 ms a column), default 200 [types "8,22,19,..." [shapes inkling|qwen|sweep|dense|prompt|many,
+//   poly_mv_bench [reps (at least; enough for 20 ms a column), default 200 [types "8,22,19,..." [shapes inkling|qwen|qwen-experts|sweep|dense|prompt|many,
 //                 default inkling and qwen [rounds, default 5]]]]
 // inkling: Inkling 2 Mini (2,304 wide, experts of 2,304 x 1,152 with their gate and up in one call, downs of 1,152);
 // qwen: Qwen3.6-35B-A3B (2,048 wide, experts of 2,048 x 512).  Each call reads other experts or another copy of the
@@ -52,6 +52,7 @@ int main(int argc,char** argv){
     const Shape qwen[]={{"qwen","experts gate|up",2048,1024,8,128},{"qwen","experts down",512,2048,8,128},
                         {"qwen","dense 2048->4096",2048,4096,0,32}};
     std::vector<Shape> shapes;
+    if(only=="qwen-experts")shapes={qwen[0],qwen[1]};
     if(only=="sweep")shapes={ink[0],ink[1],ink[2],qwen[1]};
     if(only=="dense")shapes={ink[2],ink[3],qwen[2]};
     // a short prompt's launches (lin() takes up to 8 tokens a launch below 32): LFM2.5's dense matrices on 8 tokens and

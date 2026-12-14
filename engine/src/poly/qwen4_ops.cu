@@ -1,10 +1,21 @@
 #include "qwen4_ops.hpp"
 #include "dflash_rank.hpp"
+#if !defined(STRATA_USE_HIP)
+#include "strata/kernels/pdl.hpp"
+#endif
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cuda_fp16.h>
 #include <cstring>
 #include <cstdlib>
+#include <cstdio>
+#include <algorithm>
+#include <atomic>
+#include <stdexcept>
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+#include "draft_head_q4.cuh"
+#include "draft_head2.cuh"
+#endif
 namespace strata::poly::q4_device {
 #if !defined(STRATA_USE_HIP)
 #define Q4_CUDA_RANK
@@ -149,7 +160,12 @@ __global__ void score_tile(Q4Args a, bool compact = false) {
 
 // Eight scores per block. Match the shared kernel's 64,32,...,1 tree
 // including separate product rounding, so near ties keep the same candidates.
+template<bool Pdl = false>
 __global__ void df_score_warps(Q4Args a) {
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
     if (a.pos < 0) a.pos = reinterpret_cast<const int*>(a.v)[0];
     const unsigned row = blockIdx.x * 8 + threadIdx.x / 32;
     const unsigned lane = threadIdx.x % 32, head = row / a.stride, j = row % a.stride;
@@ -169,7 +185,12 @@ __global__ void df_score_warps(Q4Args a) {
 // Each block handles up to 64 valid positions. Empty blocks contribute zero. Keep
 // the local maximum and denominator to merge without exponent overflow.
 // Only proposal arithmetic changes. Target verification uses its own kernels.
+template<bool Pdl = false>
 __global__ void df_value_parts(Q4Args a) {
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
     const int pos = a.pos < 0 ? reinterpret_cast<const int*>(a.v)[0] : a.pos;
     const unsigned h = blockIdx.x / 32, part = blockIdx.x % 32, i = threadIdx.x;
     const int end = pos + int(h / 16);
@@ -208,7 +229,12 @@ __global__ void df_value_parts(Q4Args a) {
     out[i] = v;
 }
 
+template<bool Pdl = false>
 __global__ void df_value_merge(Q4Args a) {
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
     const unsigned h = blockIdx.x, i = threadIdx.x;
     const float* parts = a.w + h * 32 * 130;
     __shared__ float scale[32], denom;
@@ -235,6 +261,22 @@ void strata::poly::q4_run(void* stream, unsigned groups, Q4Args a) {
     static_assert(sizeof(args) == sizeof(a));
     std::memcpy(&args, &a, sizeof(a));
 #if !defined(STRATA_USE_HIP)
+    // DfPack runs in the target graph too. Leave those writes fully
+    // serialized. Proposal inputs, including the live anchor, are mutable
+    // and must only be read after the grid dependency wait.
+    if (a.op > Q4Op::DfPack && strata::kernels::pdl_scope()) {
+        using strata::kernels::launch_pdl;
+        auto st = static_cast<cudaStream_t>(stream);
+        if (a.op == Q4Op::DfValues && (a.pos < 0 || a.pos >= 2048)) {
+            launch_pdl(q4_device::df_value_parts<true>, dim3(groups * 32), dim3(128), 0, st, args);
+            launch_pdl(q4_device::df_value_merge<true>, dim3(groups), dim3(128), 0, st, args);
+        } else if (a.op == Q4Op::DfScores) {
+            launch_pdl(q4_device::df_score_warps<true>, dim3((groups + 7) / 8), dim3(256), 0, st, args);
+        } else {
+            launch_pdl(q4_device::q4_df<true>, dim3(groups), dim3(256), 0, st, args);
+        }
+        return;
+    }
     if (a.op == Q4Op::DfValues && (a.pos < 0 || a.pos >= 2048)) {
         auto st = static_cast<cudaStream_t>(stream);
         q4_device::df_value_parts<<<groups * 32, 128, 0, st>>>(args);
@@ -466,6 +508,41 @@ void q4_plan_pair(void* stream, Q4PairPlan* plan, const void* const* slots, cons
 #include <cub/block/block_scan.cuh>
 #include <math_constants.h>
 namespace strata::poly {
+// PolyStrata 97f5f2cd9c4f, adapted from Strata 744b5d74b. Qwen4 in
+// Atomic has no FP16 host ring. Its per-sequence pools use BasinKV.
+bool q4_batch_kv_f16_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_POLY_BATCH_KV_F16");
+        return v && !std::strcmp(v, "1");
+    }();
+    return on;
+}
+
+static __global__ void append_kv_f16(half* keys, half* vals, const float* k, const float* v,
+                                      int width, int64_t pos, const long long* live, int offset) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= width) return;
+    const int t = offset + blockIdx.y;
+    const size_t src = size_t(t) * width + d;
+    const size_t dst = size_t(live ? *live : pos) * width + src;
+    keys[dst] = __float2half(k[src]);
+    vals[dst] = __float2half(v[src]);
+}
+
+void q4_kv_append_f16(uint16_t* keys, uint16_t* vals, const float* k, const float* v,
+                      int width, int64_t pos, int rows, void* stream, const long long* live) {
+    constexpr int chunk = 32768;
+    for (int first = 0; first < rows; first += chunk) {
+        const dim3 grid((width + 255) / 256, std::min(chunk, rows - first));
+        append_kv_f16<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+            reinterpret_cast<half*>(keys), reinterpret_cast<half*>(vals), k, v, width, pos, live, first);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+    }
+    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: paired FP16 KV append active\n");
+    (void) logged;
+}
+
 static __global__ void identity_pages(int* pages, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) pages[i] = i;
@@ -478,7 +555,7 @@ void q4_pages(void* stream, int* pages, int n) {
 // Keep 512 groups, breaking ties chronologically. Native attention always
 // includes the current group. Basin QSA ranks it once the fourth key arrives.
 // Strata's attention consumes ascending cell IDs and the live count per row.
-template <int Threads>
+template <int Threads, bool Coalesced = false>
 static __device__ void select_groups(const float* scores, int last, int* ids, int* steps, bool complete) {
     using Scan = cub::BlockScan<int, Threads>;
     __shared__ typename Scan::TempStorage temp;
@@ -523,6 +600,46 @@ static __device__ void select_groups(const float* scores, int last, int* ids, in
         __syncthreads();
         if (done) break;
     }
+    if constexpr (Coalesced) {
+        // #563. Keep Atomic's radix cutoff and tie budget. Consecutive
+        // lanes scan consecutive groups and emit in chronological order.
+        static_assert(Threads == 256);
+        __shared__ int s_wg[8], s_we[8];
+        const int lane = i & 31, warp = i >> 5;
+        const unsigned lt = (1u << lane) - 1u;
+        int eq_seen = 0, written = 0;
+        for (int base = 0; base < count; base += 256) {
+            const int b = base + i;
+            const uint32_t k = b < count ? __float_as_uint(scores[b]) : 0u;
+            const bool g = b < count && k > prefix;
+            const bool e = b < count && k == prefix;
+            const unsigned me = __ballot_sync(0xffffffffu, e);
+            if (lane == 0) s_we[warp] = __popc(me);
+            __syncthreads();
+            int e_before = eq_seen, e_round = 0;
+            for (int w = 0; w < 8; ++w) {
+                e_before += w < warp ? s_we[w] : 0;
+                e_round += s_we[w];
+            }
+            const bool sel = g || (e && e_before + __popc(me & lt) < need);
+            const unsigned ms = __ballot_sync(0xffffffffu, sel);
+            if (lane == 0) s_wg[warp] = __popc(ms);
+            __syncthreads();
+            int s_before = written, s_round = 0;
+            for (int w = 0; w < 8; ++w) {
+                s_before += w < warp ? s_wg[w] : 0;
+                s_round += s_wg[w];
+            }
+            if (sel) {
+                const int j = s_before + __popc(ms & lt);
+                reinterpret_cast<int4*>(ids)[j] = make_int4(4*b, 4*b+1, 4*b+2, 4*b+3);
+            }
+            eq_seen += e_round;
+            written += s_round;
+            __syncthreads();   // s_we / s_wg are rewritten next round
+        }
+        return;
+    }
     int lo = int((long long)count * i / Threads), hi = int((long long)count * (i + 1) / Threads);
     int equal = 0, greater = 0, before, offset;
     for (int j = lo; j < hi; ++j) {
@@ -549,6 +666,15 @@ static __global__ void compact_cells(const float* scores, int stride, const long
     const int row = blockIdx.x;
     select_groups<Threads>(scores + size_t(row) * stride, (live ? int(*live) : pos) + row,
                            ids + row * 2052, steps + row * 4, complete);
+}
+
+static __global__ void prefill_cells_tiled(const float* scores, int stride, int pos, int* ids, int* steps) {
+    const int row = blockIdx.x;
+    select_groups<256, true>(scores + size_t(row) * stride, pos + row, ids + row * 2052, steps + row * 4, true);
+}
+
+void q4_cells_tiled(void* stream, const float* scores, int stride, int pos, int n, int* ids, int* steps) {
+    prefill_cells_tiled<<<n, 256, 0, static_cast<cudaStream_t>(stream)>>>(scores, stride, pos, ids, steps);
 }
 
 static __global__ void restore_parent(float* past, const float* snap, size_t stride, int count,
@@ -664,8 +790,89 @@ void q4_live_index(void* stream, const float* raw, const float* norm, float* ind
             raw + i * 128, norm, index, i, theta, eps, live);
 }
 
+// PolyStrata aa9fda40898f, adapted from Infernix / NInfer (Ian Ranson,
+// Neroued and contributors) and Basalt under Apache-2.0. Preserve Atomic's
+// unscaled FP32 scores, untouched future rows and four raw rollback slots.
+// Transposed 4-head butterfly sum: bit-for-bit identical pairing to score_tile.
+__device__ __forceinline__ float live_heads_score(float a0, float a1, float a2, float a3, int lane) {
+    const bool hi = (lane & 16) != 0, b = (lane & 8) != 0;
+    const float r0 = __shfl_xor_sync(0xffffffffu, hi ? a0 : a2, 16);
+    const float r1 = __shfl_xor_sync(0xffffffffu, hi ? a1 : a3, 16);
+    const float e0 = (hi ? a2 : a0) + r0, e1 = (hi ? a3 : a1) + r1;
+    const float r2 = __shfl_xor_sync(0xffffffffu, b ? e0 : e1, 8);
+    float f = (b ? e1 : e0) + r2;
+    f += __shfl_xor_sync(0xffffffffu, f, 4);
+    f += __shfl_xor_sync(0xffffffffu, f, 2);
+    f += __shfl_xor_sync(0xffffffffu, f, 1);
+    const float r = f > 0.0f ? f : 0.0f;
+    const float g1 = __shfl_sync(0xffffffffu, r, 8);
+    const float g2 = __shfl_sync(0xffffffffu, r, 16);
+    const float g3 = __shfl_sync(0xffffffffu, r, 24);
+    return ((r + g1) + g2) + g3;
+}
+
+template<int NQ>
+static __global__ void score_registers(const float4* query, const float4* summaries, float* scores,
+                                       const long long* live, int rows, int stride) {
+    const int first = blockIdx.y * NQ, lane = threadIdx.x & 31;
+    const int n = min(NQ, rows - first);
+    const int base = int(*live) + first;
+    const int limit = min(stride, (base + n) / 4);
+    int pool = blockIdx.x * 8 + threadIdx.x / 32;
+    if (pool >= limit) return;
+    float4 qr[NQ][4];
+#pragma unroll
+    for (int i = 0; i < NQ; ++i) {
+#pragma unroll
+        for (int h = 0; h < 4; ++h)
+            qr[i][h] = query[((first + min(i, n - 1)) * 4 + h) * 32 + lane];
+    }
+    const int step = gridDim.x * 8;
+    float4 next = summaries[pool * 32 + lane];
+    for (; pool < limit; pool += step) {
+        const float4 k = next;
+        if (pool + step < limit) next = summaries[(pool + step) * 32 + lane];
+#pragma unroll
+        for (int i = 0; i < NQ; ++i) {
+            if (i >= n || pool >= (base + i + 1) / 4) continue;
+            float dot[4];
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const float4 q = qr[i][h];
+                float v = fmaf(q.x, k.x, 0.f);
+                v = fmaf(q.y, k.y, v);
+                v = fmaf(q.z, k.z, v);
+                dot[h] = fmaf(q.w, k.w, v);
+            }
+            const float value = live_heads_score(dot[0], dot[1], dot[2], dot[3], lane);
+            if (!lane) scores[size_t(first + i) * stride + pool] = value;
+        }
+    }
+}
+
 void q4_live_score(void* stream, float* query, float* index, float* scores,
                    const long long* live, int n, int pools) {
+    static const bool registers = [] {
+        const char* v = std::getenv("STRATA_QSA_SELECT_V2_RG");
+        return v && !std::strcmp(v, "1");
+    }();
+    if (registers && live && n > 0 && n <= 8 && pools > 0 &&
+        !((reinterpret_cast<uintptr_t>(query) | reinterpret_cast<uintptr_t>(index)) & 15u)) {
+        int device = 0, sms = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sms <= 0)
+            throw std::runtime_error("QSA register scoring requires CUDA device properties");
+        const int slices = (n + 3) / 4;
+        const dim3 grid(std::max(1, std::min(2 * sms, (pools + 7) / 8) / slices), slices);
+        auto st = static_cast<cudaStream_t>(stream);
+        auto q = reinterpret_cast<const float4*>(query);
+        auto keys = reinterpret_cast<const float4*>(index + 4 * 128);
+        if (n <= 2) score_registers<2><<<grid, 256, 0, st>>>(q, keys, scores, live, n, pools);
+        else score_registers<4><<<grid, 256, 0, st>>>(q, keys, scores, live, n, pools);
+        static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA register scoring active\n");
+        (void) logged;
+        return;
+    }
     Q4Args a{{query, index, scores, nullptr, nullptr, live}, Q4Op::ScorePools, n, 0, pools};
     q4_device::Q4Args args;
     std::memcpy(&args, &a, sizeof(a));
@@ -680,6 +887,99 @@ void q4_index_append(void* stream, const float* raw, const float* norm, float* i
     const int tail = (pos + n) % 4, keep = tail < n ? tail : n;
     if (keep) cudaMemcpyAsync(index + (tail - keep) * 128, raw + (n - keep) * 128,
                               keep * 128 * sizeof(float), cudaMemcpyDeviceToDevice, st);
+}
+
+// Adapted from PolyStrata #563 (0e9f8b600928). A 32-query by 64-group
+// tile reuses both inputs. Bit-reversed lanes and the binary carry tree
+// reproduce the 16, 8, 4, 2, 1 reduction in score_tile. Horizon consumes
+// unscaled scores and leaves invisible groups untouched.
+constexpr int kScT = 32, kScB = 64;
+__device__ __forceinline__ int sc_swz(int r, int l) { return ((l ^ r) & 31) * 4; }   // a row's quad l in shared memory
+
+__global__ void __launch_bounds__(256)
+score_tiled(const float* __restrict__ idx_q, const float* __restrict__ idx_pool,
+            float* __restrict__ score, int score_stride, int rows, int pos) {
+    __shared__ __align__(16) float sk[kScB][128];
+    __shared__ __align__(16) float sq[kScT][128];
+    const int tid = threadIdx.x;
+    const int tx = tid & 15, ty = tid >> 4;
+    const int b0 = blockIdx.x * kScB, t0 = blockIdx.y * kScT;
+    constexpr int idx_heads = 4, idx_block = 4;
+    // the pooled blocks this CTA can see: none past the last row's
+    const long long nv_last = (pos + min(t0 + kScT, rows)) / idx_block;
+    for (int i = tid; i < kScB * 32; i += 256) {
+        const int r = i >> 5, l = i & 31;
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (b0 + r < score_stride && b0 + r < nv_last)
+            v = *reinterpret_cast<const float4*>(idx_pool + (size_t) (b0 + r) * 128 + l * 4);
+        *reinterpret_cast<float4*>(&sk[r][sc_swz(r, l)]) = v;
+    }
+    float total[2][4];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int c = 0; c < 4; ++c) total[a][c] = 0.0f;
+
+    for (int h = 0; h < idx_heads; ++h) {
+        __syncthreads();
+        for (int i = tid; i < kScT * 32; i += 256) {
+            const int r = i >> 5, l = i & 31;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (t0 + r < rows)
+                v = *reinterpret_cast<const float4*>(idx_q + ((size_t) (t0 + r) * idx_heads + h) * 128 + l * 4);
+            *reinterpret_cast<float4*>(&sq[r][sc_swz(r, l)]) = v;
+        }
+        __syncthreads();
+        float st[2][4][5];   // a binary counter's partial sums, by level
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int l = ((j & 1) << 4) | ((j & 2) << 2) | (j & 4) | ((j & 8) >> 2) | ((j & 16) >> 4);
+            float4 qv[2], kv[4];
+#pragma unroll
+            for (int a = 0; a < 2; ++a) {
+                const int r = ty + 16 * a;
+                qv[a] = *reinterpret_cast<const float4*>(&sq[r][sc_swz(r, l)]);
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int r = tx + 16 * c;
+                kv[c] = *reinterpret_cast<const float4*>(&sk[r][sc_swz(r, l)]);
+            }
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float4 k4 = kv[c], q4 = qv[a];
+                    float v = fmaf(q4.x, k4.x, 0.f);
+                    v = fmaf(q4.y, k4.y, v);
+                    v = fmaf(q4.z, k4.z, v);
+                    v = fmaf(q4.w, k4.w, v);
+                    int lvl = 0;
+#pragma unroll
+                    for (; lvl < 5 && ((j >> lvl) & 1); ++lvl) v = st[a][c][lvl] + v;
+                    if (lvl < 5) st[a][c][lvl] = v;
+                    else total[a][c] += (v > 0.0f ? v : 0.0f);
+                }
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        const int t = t0 + ty + 16 * a;
+        if (t >= rows) continue;
+        const long long nv = (pos + t + 1) / idx_block;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int b = b0 + tx + 16 * c;
+            if (b < score_stride && b < nv) score[(size_t) t * score_stride + b] = total[a][c];
+        }
+    }
+}
+
+void q4_index_score_tiled(void* stream, const float* query, const float* index, float* scores,
+                          int pos, int n, int pools) {
+    const dim3 grid((pools + kScB - 1) / kScB, (n + kScT - 1) / kScT);
+    score_tiled<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        query, index + 4 * 128, scores, pools, n, pos);
 }
 
 // As in PolyStrata c297bf19c, each lane reads four adjacent FP32 components.
@@ -766,6 +1066,7 @@ static __global__ void mark_selected_rows(const int* ids, const int* steps, int*
 // Adapted from PolyStrata c297bf19c q4_qsa_attend_batch_kernel (MIT, see LICENSE).
 // Horizon already has the causal IDs for each query. Only their union was
 // staged, so never read padding, holes or another query's selection.
+template <bool ReferenceOrder>
 static __global__ void __launch_bounds__(256)
 prefill_g8(const float* q, const half* keys, const half* vals,
            const int* ids, const int* steps, float* out) {
@@ -792,11 +1093,26 @@ prefill_g8(const float* q, const half* keys, const half* vals,
             const half* k = keys + (size_t(cells[c]) * 2 + kv) * 256 + lane * 8;
             const uint4 packed = *reinterpret_cast<const uint4*>(k);
             float dot[8] = {};
+            if constexpr (ReferenceOrder) {
+                // Use the eight-product expression of PolyStrata a5063ce43087
+                // before the XOR reduction. An explicit chain of fmaf calls
+                // can round a different product first.
+                float key[8];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float v = __half2float(reinterpret_cast<const half*>(&packed)[j]);
+                for (int j = 0; j < 8; ++j) key[j] = __half2float(reinterpret_cast<const half*>(&packed)[j]);
 #pragma unroll
-                for (int h = 0; h < 8; ++h) dot[h] = fmaf(v, query[h][j], dot[h]);
+                for (int h = 0; h < 8; ++h) {
+                    dot[h] += key[0] * query[h][0] + key[1] * query[h][1] + key[2] * query[h][2] +
+                              key[3] * query[h][3] + key[4] * query[h][4] + key[5] * query[h][5] +
+                              key[6] * query[h][6] + key[7] * query[h][7];
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float v = __half2float(reinterpret_cast<const half*>(&packed)[j]);
+#pragma unroll
+                    for (int h = 0; h < 8; ++h) dot[h] = fmaf(v, query[h][j], dot[h]);
+                }
             }
             // Transpose the eight warp reductions. Each exchange halves
             // the number of heads per lane and doubles the covered dimensions.
@@ -856,20 +1172,291 @@ prefill_g8(const float* q, const half* keys, const half* vals,
 }
 
 void q4_prefill_g8(void* stream, const float* q, const void* keys, const void* vals,
-                   const int* ids, const int* steps, float* out, int n) {
-    prefill_g8<<<dim3(2, n), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        q, static_cast<const half*>(keys), static_cast<const half*>(vals), ids, steps, out);
+                   const int* ids, const int* steps, float* out, int n, bool reference_order) {
+    auto st = static_cast<cudaStream_t>(stream);
+    if (reference_order)
+        prefill_g8<true><<<dim3(2, n), 256, 0, st>>>(
+            q, static_cast<const half*>(keys), static_cast<const half*>(vals), ids, steps, out);
+    else
+        prefill_g8<false><<<dim3(2, n), 256, 0, st>>>(
+            q, static_cast<const half*>(keys), static_cast<const half*>(vals), ids, steps, out);
 }
 
 void q4_mark_selected(void* stream, const int* ids, const int* steps, int n, int* rows) {
     mark_selected_rows<<<n, 256, 0, static_cast<cudaStream_t>(stream)>>>(ids, steps, rows);
 }
 
+// PolyStrata aa9fda40898f, based on Infernix / NInfer (Ian Ranson,
+// Neroued and contributors) and Basalt, Apache-2.0. Select V2 on Ada.
+// Both variants rank the nonnegative FP32 bit patterns used by select_groups.
+// The cutoff is shared, but the wider variant streams scores a warp at a time.
+namespace qsa_topk {
+#include "qwen4_qsa_cluster.cuh"
+constexpr int TK_T = 1024;
+constexpr int TK_PER = 33;
+
+__device__ __forceinline__ int block_excl_scan_1024(int v, int* s_warp, int& total) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
+    }
+    if (lane == 31) s_warp[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        const int w = s_warp[lane];
+        int z = w;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, z, o);
+            if (lane >= o) z += y;
+        }
+        s_warp[lane] = z - w;
+        if (lane == 31) s_warp[32] = z;
+    }
+    __syncthreads();
+    total = s_warp[32];
+    const int r = s_warp[warp] + x - v;
+    __syncthreads();
+    return r;
+}
+
+__device__ __forceinline__ void choose_topk_digit(const int* bins, int target, int above,
+                                                  int& digit, int& above_digit) {
+    const int lane = threadIdx.x & 31;
+    int h[8], loc = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        h[i] = bins[lane * 8 + i];
+        loc += h[i];
+    }
+    int sfx = loc;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_down_sync(0xffffffffu, sfx, o);
+        if (lane + o < 32) sfx += y;
+    }
+    int cum = above + sfx - loc;
+    int d = -1, ca = 0;
+#pragma unroll
+    for (int i = 7; i >= 0; --i) {
+        if (d < 0 && cum + h[i] >= target) {
+            d = lane * 8 + i;
+            ca = cum;
+        }
+        cum += h[i];
+    }
+    const unsigned hit = __ballot_sync(0xffffffffu, d >= 0);
+    if (hit) {
+        const int src = 31 - __clz(hit);
+        d = __shfl_sync(0xffffffffu, d, src);
+        ca = __shfl_sync(0xffffffffu, ca, src);
+    } else {
+        d = 0;
+        ca = above + sfx - h[0];
+    }
+    if (lane == 0) {
+        digit = d;
+        above_digit = ca;
+    }
+}
+
+template <bool Wide>
+static __global__ void __launch_bounds__(TK_T)
+select_live(const float* scores, int stride, const long long* live, int* ids, int* steps) {
+    constexpr int top_blocks = 512, idx_block = 4;
+    constexpr int PER = Wide ? 1 : TK_PER;
+    __shared__ int hist[TK_T / 32][256];
+    __shared__ int s_digit, s_above;
+    const int qi = blockIdx.x;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int n_kv = int(*live) + qi + 1;
+    const int nv = n_kv / idx_block, n_tail = n_kv % idx_block;
+    int* out = ids + size_t(qi) * 2052;
+    if (!t) {
+        steps[qi * 4] = n_kv - 1;
+        steps[qi * 4 + 1] = n_kv;
+        steps[qi * 4 + 2] = nv;
+        steps[qi * 4 + 3] = min(nv, top_blocks) * idx_block + n_tail;
+    }
+    if (nv <= top_blocks) {
+        for (int j = t; j < n_kv; j += TK_T) out[j] = j;
+        return;
+    }
+    if (t < n_tail) out[2048 + t] = nv * idx_block + t;
+    const float* sc = scores + size_t(qi) * stride;
+    const int per = (nv + TK_T - 1) / TK_T;
+    const int b0 = t * per, b1 = min(b0 + per, nv);
+    uint32_t key[PER];
+    if constexpr (!Wide) {
+#pragma unroll
+        for (int j = 0; j < PER; ++j) key[j] = b0 + j < b1 ? __float_as_uint(sc[b0 + j]) : 0u;
+    }
+    uint32_t prefix = 0;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
+        const uint32_t mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        if constexpr (Wide) {
+            for (int b = t; b < nv; b += TK_T) {
+                const uint32_t k = __float_as_uint(sc[b]);
+                if ((k & mask) == prefix) atomicAdd(&hist[warp][(k >> shift) & 255u], 1);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < PER; ++j) {
+                if (b0 + j >= b1) break;
+                if ((key[j] & mask) == prefix) atomicAdd(&hist[warp][(key[j] >> shift) & 255u], 1);
+            }
+        }
+        __syncthreads();
+        if (t < 256) {
+            int sum = 0;
+#pragma unroll
+            for (int w = 0; w < TK_T / 32; ++w) sum += hist[w][t];
+            hist[0][t] = sum;
+        }
+        __syncthreads();
+        if (warp == 0) choose_topk_digit(hist[0], top_blocks, above, s_digit, s_above);
+        __syncthreads();
+        prefix |= uint32_t(s_digit) << shift;
+        above = s_above;
+        __syncthreads();
+    }
+    const uint32_t thr = prefix;
+    const int eq_budget = top_blocks - above;
+    if constexpr (!Wide) {
+        __shared__ int s_warp[33];
+        int gt = 0, eq = 0;
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            if (b0 + j >= b1) break;
+            if (key[j] > thr) ++gt;
+            else if (key[j] == thr) ++eq;
+        }
+        int tot;
+        const int eq_before = block_excl_scan_1024(eq, s_warp, tot);
+        int my_eq = eq_budget - eq_before;
+        if (my_eq < 0) my_eq = 0;
+        if (my_eq > eq) my_eq = eq;
+        const int sel = gt + my_eq;
+        int wblk = block_excl_scan_1024(sel, s_warp, tot);
+        int eq_left = my_eq;
+#pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            const int b = b0 + j;
+            if (b >= b1) break;
+            bool take = false;
+            if (key[j] > thr) take = true;
+            else if (key[j] == thr && eq_left > 0) {
+                take = true;
+                --eq_left;
+            }
+            if (take) {
+                const int base = wblk * idx_block;
+                for (int c = 0; c < idx_block; ++c) out[base + c] = b * idx_block + c;
+                ++wblk;
+            }
+        }
+    } else {
+        __shared__ int s_gt[32], s_eq[32];
+        const int w0 = warp * 32 * per;
+        const int w_end = min(nv, w0 + 32 * per);
+        int gt = 0, eq = 0;
+        for (int b = w0 + lane; b < w_end; b += 32) {
+            const uint32_t k = __float_as_uint(sc[b]);
+            if (k > thr) ++gt;
+            else if (k == thr) ++eq;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            gt += __shfl_xor_sync(0xffffffffu, gt, o);
+            eq += __shfl_xor_sync(0xffffffffu, eq, o);
+        }
+        if (lane == 0) {
+            s_gt[warp] = gt;
+            s_eq[warp] = eq;
+        }
+        __syncthreads();
+        if (t == 0) {
+            int eb = 0, sb = 0;
+            for (int w2 = 0; w2 < TK_T / 32; ++w2) {
+                const int g2 = s_gt[w2], e2 = s_eq[w2];
+                const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+                s_gt[w2] = sb;
+                s_eq[w2] = eb;
+                sb += g2 + take;
+                eb += e2;
+            }
+        }
+        __syncthreads();
+        int run_sel = s_gt[warp], run_eq = s_eq[warp];
+        for (int r0 = w0; r0 < w_end; r0 += 32) {
+            const int b = r0 + lane;
+            const bool ok = b < w_end;
+            const uint32_t k = ok ? __float_as_uint(sc[b]) : 0u;
+            const int my_gt = (ok && k > thr) ? 1 : 0;
+            const int my_eq = (ok && k == thr) ? 1 : 0;
+            if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
+            int pe = my_eq;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, pe, o);
+                if (lane >= o) pe += y;
+            }
+            const int left = eq_budget - (run_eq + pe - my_eq);
+            const int take = (left > 0 && my_eq) ? 1 : 0;
+            const int my_sel = my_gt + take;
+            int ps = my_sel;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, ps, o);
+                if (lane >= o) ps += y;
+            }
+            if (my_sel) {
+                const int base = (run_sel + ps - 1) * idx_block;
+                for (int c = 0; c < idx_block; ++c) out[base + c] = b * idx_block + c;
+            }
+            run_eq += __shfl_sync(0xffffffffu, pe, 31);
+            run_sel += __shfl_sync(0xffffffffu, ps, 31);
+        }
+    }
+}
+} // namespace qsa_topk
+
 void q4_cells(void* stream, const float* scores, int stride, const long long* live, int pos, int n,
               int* ids, int* steps, bool complete) {
     // Decode has only one or two blocks. Spread the long scan over more
     // warps while retaining contiguous ranges for chronological tie breaks.
     auto st = static_cast<cudaStream_t>(stream);
+    static const int topk = [] {
+        const char* v = std::getenv("STRATA_QSA_SELECT_V2_TOPK");
+        if (v && !std::strcmp(v, "2")) return 2;
+        return v && !std::strcmp(v, "1") ? 1 : 0;
+    }();
+    if (topk && live && complete && n > 0 && n <= 16) {
+        using namespace qsa_topk;
+#if CUDART_VERSION >= 12000
+        if (topk == 2 && launch_cluster_topk(scores, stride, live, n, ids, steps, st)) {
+            static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA cluster top-k active\n");
+            (void) logged;
+            return;
+        }
+#endif
+        if (stride <= TK_T * TK_PER) {
+            select_live<false><<<n, TK_T, 0, st>>>(scores, stride, live, ids, steps);
+            static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA register top-k active\n");
+            (void) logged;
+        } else {
+            select_live<true><<<n, TK_T, 0, st>>>(scores, stride, live, ids, steps);
+            static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA wide top-k active\n");
+            (void) logged;
+        }
+        return;
+    }
     if (n <= 2 && stride >= 4096)
         compact_cells<512><<<n, 512, 0, st>>>(scores, stride, live, pos, ids, steps, complete);
     else

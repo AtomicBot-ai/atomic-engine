@@ -1908,6 +1908,35 @@ class SharedPrefix(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.svc.prepare(self.MSGS, None, {}, 16, req={"strata_prefix": bad})
 
+    def test_a_head_the_template_refuses_alone_is_ignored_not_refused(self):
+        """#8183 / #8370 / #8420: the app marks the leading system message as the prefix of a first agent turn; Qwen's template raises "No user query found in messages." for a head with no user turn, which
+        made every new chat a 400.  The request must go on, with no pin."""
+        with tempfile.TemporaryDirectory() as d:
+            tpl = Path(d) / "chat_template.jinja"
+            tpl.write_text("{% set ns = namespace(user=false) %}{% for m in messages %}{% if m.role == 'user' %}{% set ns.user = true %}{% endif %}{% endfor %}"
+                           "{% if not ns.user %}{{ raise_exception('No user query found in messages.') }}{% endif %}"
+                           "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}", encoding="utf-8")
+            svc = Service(MockEngine(self.tok, "ok", max_context=CTX), self.tok, ChatTemplate(tpl))
+            msgs = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "Hello"}]
+            for spec, msgs_c, expect_ignored in (
+                ({"messages": 1}, msgs, True),
+                ({"message": 0, "chars": 3}, msgs, True),
+                ({"message": 0, "chars": 3}, [{"role": "user", "content": "Hello there, friend"}], False),
+            ):
+                req = {"strata_prefix": spec}
+                with contextlib.redirect_stdout(io.StringIO()) as said:
+                    ids, _, _ = svc.prepare(msgs_c, None, {}, 16, req=req)
+                self.assertTrue(ids, spec)
+                if expect_ignored:
+                    self.assertEqual(req["strata_prefix"], {}, spec)
+                    self.assertIn("ignored", said.getvalue())
+                    self.assertIn("No user query found", said.getvalue())
+                else:
+                    self.assertIn("tokens", req["strata_prefix"], spec)
+            # the whole conversation still refuses a template that finds no user turn: the 400 of #365 is unchanged
+            with self.assertRaises(ValueError):
+                svc.prepare([{"role": "system", "content": "Only a system."}], None, {}, 16)
+
     def test_chars_end_inside_a_message(self):
         # a document and its question in ONE message: the prefix is the first 160 characters of it
         text = "DOC " * 40 + "Which word repeats?"
@@ -2164,6 +2193,149 @@ class WarmStart(unittest.TestCase):
         self.assertEqual(([n for _, n, _ in engine.calls], engine.sessions), ([1], []))
 
 
+    def test_native_packed_batch_has_no_prefix_pins(self):
+        engine = BatchPinningEngine(self.tok, "ok", max_context=4096)
+        svc = self.service(engine)
+        for index in ("quest", "sphere", "qsa"):
+            engine.spawn = ("strata-poly", ["--basinkv-index", index])
+            self.assertEqual(svc._can_batch_pin_start(), index == "qsa")
+
+    def test_pinned_start_in_batch_mode_atomic_and_cancel_safe(self):
+        """A single --batch engine with named pin support runs prefill_only + PIN_CUR atomically under ctl, reloads
+        via PIN_LOAD when idle, skips when slots are busy, and never calls PIN_CUR when interrupted by warm_stop."""
+        self.ask(self.prompt("S" * 3000))
+        kept = json.loads(self.path.read_text(encoding="utf-8"))
+        stale = self.dir / "strata-m.warm-start-0123456789abcdef.bin"
+        stale.write_bytes(b"stale")
+
+        engine = BatchPinningEngine(self.tok, "ok", max_context=1 << 20)
+        out = self.started(self.service(engine))
+        files = sorted(self.dir.glob("strata-m.warm-start-*.bin"))
+        self.assertEqual(len(files), 1)
+        self.assertNotEqual(files[0], stale)
+        self.assertFalse(stale.exists())
+        # Prefill + PIN_CUR both ran while holding ctl continuously (zero TOCTOU window)
+        self.assertEqual(engine.prefills, [(kept, True)])
+        self.assertEqual(engine.ctl_locked_log, ["prefill", "pin_cur"])
+        self.assertEqual(engine.pin_calls, [("pin_cur", "_warm_start", "ram", str(files[0]), True)])
+        self.assertFalse(engine.ctl.locked())
+        self.assertIn(f"the {len(kept)}-token prompt start is pinned", out)
+
+        # Next start: file exists -> reloads via pin_load under ctl without prefilling
+        engine.prefills.clear()
+        engine.pin_calls.clear()
+        engine.ctl_locked_log.clear()
+        self.started(self.service(engine))
+        self.assertEqual(engine.prefills, [])
+        self.assertEqual(engine.ctl_locked_log, ["pin_load"])
+        self.assertEqual(engine.pin_calls, [("pin_load", "_warm_start", str(files[0]))])
+        self.assertFalse(engine.ctl.locked())
+
+        # Busy batch slot -> pin_start() skips cleanly without calling pin_load or pin_cur
+        engine.pin_calls.clear()
+        engine.slot_busy = [True, False]
+        svc = self.service(engine)
+        svc.warm_ids = kept
+        self.assertFalse(svc.pin_start())
+        self.assertFalse(svc.pin_start(make=True))
+        self.assertEqual(engine.pin_calls, [])
+        engine.slot_busy = [False, False]
+
+        # Interrupted mid-prefill (user request sets warm_stop): must abort without calling pin_cur
+        files[0].unlink()
+        engine.prefills.clear()
+        engine.pin_calls.clear()
+        engine.ctl_locked_log.clear()
+        engine.cancel_during_prefill = True
+        out_cancel = self.started(self.service(engine))
+        self.assertEqual(engine.prefills, [(kept, True)])
+        self.assertEqual(engine.pin_calls, [])
+        self.assertEqual(list(self.dir.glob("strata-m.warm-start-*.bin")), [])
+        self.assertFalse(engine.ctl.locked())
+        self.assertIn("stopped for a request", out_cancel)
+
+    def test_system_turn_end_across_all_template_formats(self):
+        """_system_turn_end() returns the leading system/tools boundary for ChatML/Gemma/GLM/Qwen4/DSML/Inkling
+        and returns None for user-only prompts and Laguna."""
+        # 1) ChatML (function): system turn vs user-only (raw prompt starting with <|im_start|>user)
+        sys_ids = self.svc.encode_prompt(
+            [{"role": "system", "content": "System rules"}, {"role": "user", "content": "Hi"}], None, {}
+        )
+        end = self.svc._system_turn_end(sys_ids)
+        self.assertIsNotNone(end)
+        self.assertTrue(self.tok.decode(sys_ids[end:]).startswith("<|im_start|>user\nHi"))
+        user_only = self.tok.encode("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n", parse_special=True)
+        self.assertIsNone(self.svc._system_turn_end(user_only))
+
+        # 2) Gemma: <|turn>system vs <|turn>user
+        class FormatTok(ByteTokenizer):
+            SPECIALS = list(ByteTokenizer.SPECIALS) + [
+                "<bos>", "<|turn>", "<turn|>",
+                "<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>",
+                "<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>",
+                "<|message_system|>", "<|message_user|>", "<|message_model|>",
+                "<assistant>",
+            ]
+
+            def __init__(self, pre):
+                super().__init__()
+                self.pre = pre
+                self.special_ids = {"tokenizer.ggml.bos_token_id": self.encode("<｜begin▁of▁sentence｜>", parse_special=True)[0]}
+
+        gemma_tok = FormatTok("gemma4")
+        gemma_svc = Service(SamplingEngine(gemma_tok, "ok"), gemma_tok, None)
+        g_sys = gemma_tok.encode("<bos><|turn>system\nRules<turn|>\n<|turn>user\nHi<turn|>\n<|turn>model\n", parse_special=True)
+        g_end = gemma_svc._system_turn_end(g_sys)
+        self.assertIsNotNone(g_end)
+        self.assertTrue(gemma_tok.decode(g_sys[g_end:]).startswith("<|turn>user\nHi"))
+        g_usr = gemma_tok.encode("<bos><|turn>user\nHi<turn|>\n<|turn>model\n", parse_special=True)
+        self.assertIsNone(gemma_svc._system_turn_end(g_usr))
+
+        # 3) GLM: <|system|> and <|developer|> vs <|user|>
+        glm_tok = FormatTok("glm5")
+        glm_svc = Service(SamplingEngine(glm_tok, "ok"), glm_tok, None)
+        gl_sys = glm_tok.encode("<|system|>\nRules<|user|>\nHi<|assistant|>", parse_special=True)
+        self.assertTrue(glm_tok.decode(gl_sys[glm_svc._system_turn_end(gl_sys):]).startswith("<|user|>"))
+        gl_dev = glm_tok.encode("<|developer|>\nDev rules<|user|>\nHi<|assistant|>", parse_special=True)
+        self.assertTrue(glm_tok.decode(gl_dev[glm_svc._system_turn_end(gl_dev):]).startswith("<|user|>"))
+        gl_usr = glm_tok.encode("<|user|>\nHi<|assistant|>", parse_special=True)
+        self.assertIsNone(glm_svc._system_turn_end(gl_usr))
+
+        user_text = glm_tok.encode("<|user|>system rules<|assistant|>", parse_special=True)
+        self.assertIsNone(glm_svc._system_turn_end(user_text))
+
+        # 4) DeepSeek V4 (dsml): system precedes <｜User｜>; BOS-only or user-at-0 returns None
+        dsml_tok = FormatTok("deepseek-v3")
+        dsml_svc = Service(SamplingEngine(dsml_tok, "ok"), dsml_tok, None)
+        d_sys = dsml_tok.encode("<｜begin▁of▁sentence｜>System instructions\n\n<｜User｜>Hi<｜Assistant｜>", parse_special=True)
+        d_end = dsml_svc._system_turn_end(d_sys)
+        self.assertIsNotNone(d_end)
+        self.assertTrue(dsml_tok.decode(d_sys[d_end:]).startswith("<｜User｜>Hi"))
+        d_bos_only = dsml_tok.encode("<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜>", parse_special=True)
+        self.assertIsNone(dsml_svc._system_turn_end(d_bos_only))
+        d_no_bos = dsml_tok.encode("<｜User｜>Hi<｜Assistant｜>", parse_special=True)
+        self.assertIsNone(dsml_svc._system_turn_end(d_no_bos))
+
+        # 5) Inkling 2: user-first returns None; system + effort returns effort boundary
+        ink_tok = FormatTok("inkling2")
+        ink_svc = Service(SamplingEngine(ink_tok, "ok"), ink_tok, None)
+        i_usr = ink_tok.encode("<|message_user|>Hi<|message_model|>", parse_special=True)
+        self.assertIsNone(ink_svc._system_turn_end(i_usr))
+        i_sys = ink_tok.encode(
+            "<|message_system|>Rules<|message_system|>Thinking effort level: high<|message_user|>Hi",
+            parse_special=True,
+        )
+        i_end = ink_svc._system_turn_end(i_sys)
+        self.assertIsNotNone(i_end)
+        self.assertTrue(ink_tok.decode(i_sys[i_end:]).startswith("<|message_system|>Thinking effort level:"))
+
+        # 6) Laguna: always None
+        lag_tok = FormatTok("laguna")
+        lag_svc = Service(SamplingEngine(lag_tok, "ok"), lag_tok, None)
+        l_ids = lag_tok.encode("<system>Rules<user>Hi<assistant>ok<assistant>", parse_special=True)
+        self.assertIsNone(lag_svc._system_turn_end(l_ids))
+
+
 class PinningEngine(SamplingEngine):
     """strata-poly's session files, as Service.pin_start uses them: SAVE writes the file, PIN takes one it wrote."""
 
@@ -2179,6 +2351,56 @@ class PinningEngine(SamplingEngine):
         if action == "save":
             Path(path).write_bytes(json.dumps(self.calls[-1][0]).encode())
         elif not Path(path).read_bytes().startswith(b"["):
+            raise SessionRefused("invalid", "the file was saved by another engine version")
+        return {"tokens": len(json.loads(Path(path).read_bytes())), "bytes": Path(path).stat().st_size, "ms": 1.0}
+
+
+class BatchPinningEngine(PinningEngine):
+    """Single --batch engine with named PIN_CUR/PIN_LOAD + ctl/slot_busy for atomic warm_start tests."""
+
+    batch = 2
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.info = {"sessions": 1, "pinned_tokens": 0, "pinned_slots": 0}
+        self.ctl = threading.Lock()
+        self._ctl_held = False
+        self.slot_cv = threading.Condition()
+        self.slot_busy = [False, False]
+        self.prefills = []
+        self.pin_calls = []
+        self.ctl_locked_log = []
+        self.cancel_during_prefill = False
+        self.last_prefill_ids = []
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
+        if prefill_only:
+            self.prefills.append((list(ids), prefill_only))
+            if self.ctl.locked() and self._ctl_held:
+                self.ctl_locked_log.append("prefill")
+            self.last_prefill_ids = list(ids)
+            if self.cancel_during_prefill:
+                cancel.set()
+                self.last = {"finish": "cancel"}
+                yield None
+                return
+            self.last = {"finish": "stop"}
+            return
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+    def pin_cur(self, name, resident="ram", path=None, save=None):
+        if self.ctl.locked() and self._ctl_held:
+            self.ctl_locked_log.append("pin_cur")
+        self.pin_calls.append(("pin_cur", name, resident, path, save))
+        if path and save:
+            Path(path).write_bytes(json.dumps(self.last_prefill_ids).encode())
+        return {"tokens": len(self.last_prefill_ids), "bytes": Path(path).stat().st_size if path else 0, "ms": 1.0}
+
+    def pin_load(self, name, path):
+        if self.ctl.locked() and self._ctl_held:
+            self.ctl_locked_log.append("pin_load")
+        self.pin_calls.append(("pin_load", name, path))
+        if not Path(path).read_bytes().startswith(b"["):
             raise SessionRefused("invalid", "the file was saved by another engine version")
         return {"tokens": len(json.loads(Path(path).read_bytes())), "bytes": Path(path).stat().st_size, "ms": 1.0}
 
@@ -3186,6 +3408,236 @@ class RepeatStop(unittest.TestCase):
         self.assertEqual(done["finish"], "stop")
 
 
+class OrphanTagLoopStop(unittest.TestCase):
+    TAGS = "</invoke>" * 12
+
+    def run_reply(self, script, tools=None, *, env="1", cfg=None):
+        tok = ByteTokenizer()
+        with mock.patch.dict(os.environ, {"STRATA_DEGENERATE_LOOP_GUARD": env}):
+            svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            if cfg is not None:
+                from serve.server_parts.base import degenerate_loop_guard_enabled
+                svc.degenerate_loop_guard = degenerate_loop_guard_enabled(cfg)
+            with contextlib.redirect_stdout(io.StringIO()):
+                events = list(svc.run(tok.encode("hi"), False, tools, 3000, {}, threading.Event()))
+        return events[-1][1], [event for kind, event in events if kind == "event"]
+
+    def test_abort_metric_distinguishes_guard_from_token_limit(self):
+        for limit, aborted in ((4, False), (3000, True)):
+            with self.subTest(limit=limit), mock.patch.dict(os.environ, {"STRATA_DEGENERATE_LOOP_GUARD": "1"}):
+                tok = ByteTokenizer()
+                svc = Service(MockEngine(tok, self.TAGS, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    list(svc.run(tok.encode("hi"), False, None, limit, {}, threading.Event()))
+                row = svc.history[-1]
+                self.assertEqual(row["finish"], "length")
+                self.assertEqual(row.get("degenerate_loop_guard"), "orphan_structural_tags" if aborted else None)
+                self.assertIn(f"strata:degenerate_loop_aborts_total {int(aborted)}\n", svc.prometheus())
+
+    def test_leading_orphan_tags_stop_unless_explicitly_disabled(self):
+        script = self.TAGS + " full answer"
+        done, _ = self.run_reply(script)
+        self.assertEqual((done["finish"], done["completion_tokens"]), ("length", 8 * len("</invoke>")))
+        for kwargs in ({"env": "0"}, {"cfg": {"degenerate_loop_guard": False}}):
+            with self.subTest(kwargs=kwargs):
+                done, events = self.run_reply(script, **kwargs)
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), script)
+
+    def test_literal_code_and_json_are_not_truncated(self):
+        for script in ("```xml\n" + self.TAGS + "\n```", json.dumps({"literal": self.TAGS})):
+            with self.subTest(script=script):
+                done, events = self.run_reply(script)
+                self.assertEqual(done["finish"], "stop")
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), script)
+
+    def test_valid_tool_argument_with_repeated_closers_is_not_truncated(self):
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}]
+        script = "<tool_call>\n<function=write>\n<parameter=text>\n" + self.TAGS + "\n</parameter>\n</function>\n</tool_call>"
+        _, events = self.run_reply(script, tools)
+        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                         [("write", {"text": self.TAGS})])
+
+
+class MalformedToolLoopStop(unittest.TestCase):
+    HEADER = "<tool_call>bash>"
+    TOOLS = [{"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}]
+
+    def run_script(self, script, *, enabled="1", master="1"):
+        tok = ByteTokenizer()
+        with mock.patch.dict(os.environ, {"STRATA_MALFORMED_TOOL_LOOP_GUARD": enabled,
+                                         "STRATA_DEGENERATE_LOOP_GUARD": master}):
+            svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            with contextlib.redirect_stdout(io.StringIO()):
+                events = list(svc.run(tok.encode("hi"), False, self.TOOLS, 3000, {}, threading.Event()))
+        reason = svc.history[-1].get("degenerate_loop_guard")
+        self.assertEqual(svc.totals["degenerate_loop_aborts"], int(reason is not None))
+        return events[-1][1], reason, [ev for kind, ev in events if kind == "event"]
+
+    def test_bad_opener_with_closers_or_repeating_command(self):
+        for suffix, bound in (("</reasoning>\n</think>\n" * 20, 128),
+                              ("echo hello && " * 40, len(self.HEADER) + 1 + 128),
+                              (("echo " + "x" * 78 + " ") * 6, len(self.HEADER) + 1 + 3 * 84)):
+            with self.subTest(suffix=suffix[:10]):
+                done, reason, _ = self.run_script(self.HEADER + "\n" + suffix)
+                self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+                self.assertLessEqual(done["completion_tokens"], bound)
+
+    def test_off_literals_and_short_runs(self):
+        text = self.HEADER + "echo hello && " * 25
+        for script, args in ((text, {"enabled": "0"}), (text, {"master": "0"}),
+                             ("example " + text, {}), ("<tool_call>unknown>" + "echo " * 40, {}),
+                             (self.HEADER + "echo " * 24, {}), (self.HEADER + "-=" * 100, {}),
+                             (self.HEADER + "```xml\n" + "</invoke>" * 25 + "\n```", {}),
+                             (json.dumps({"literal": text}), {})):
+            with self.subTest(script=script[:30], args=args):
+                done, reason, _ = self.run_script(script, **args)
+                self.assertIsNone(reason)
+                self.assertEqual(done["finish"], "stop")
+
+    def test_alternating_broken_openers(self):
+        pairs = "".join(f"</{tag}>\n{self.HEADER}\n" for tag in ("think", "reasoning", "thought", "think"))
+        text = self.HEADER + pairs
+        done, reason, _ = self.run_script(text + "more")
+        self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+        self.assertLess(done["completion_tokens"], len(text + "more"))
+        for script in (text[:-2], text.rsplit("bash>", 1)[0] + "unknown>",
+                       self.HEADER + "</think>" + self.HEADER + "echo hello && " * 25,
+                       "Example " + text, self.HEADER + "```xml\n" + pairs + "```",
+                       json.dumps({"literal": text}), "<xml>" + "</invoke>" * 8):
+            with self.subTest(script=script):
+                done, reason, _ = self.run_script(script)
+                self.assertEqual((done["finish"], reason), ("stop", None))
+
+    def test_consecutive_malformed_openers(self):
+        run = (self.HEADER + "\n") * 7
+        done, reason, _ = self.run_script(run + self.HEADER + "more")
+        self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+        self.assertEqual(done["completion_tokens"], len(run + self.HEADER))
+        for text in (run, run + self.HEADER[:-1], run + "<tool_call>unknown>",
+                     run + "example " + run, "Example " + run * 2,
+                     json.dumps({"literal": run * 2}), "<xml>" + run * 2 + "</xml>"):
+            with self.subTest(text=text):
+                done, reason, _ = self.run_script(text)
+                self.assertEqual((done["finish"], reason), ("stop", None))
+        script = (run + "<tool_call>\n<function=bash>\n<parameter=command>\n" + run * 2
+                  + "ok\n</parameter>\n</function>\n</tool_call>")
+        _, reason, events = self.run_script(script)
+        self.assertIsNone(reason)
+        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"command": run * 2 + "ok"}])
+
+    def test_split_unknown_opener_ends_command_check(self):
+        from serve.server_parts.base import MalformedToolLoopGuard
+        for split in range(1, len("<tool_call>unknown>")):
+            with self.subTest(split=split):
+                guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
+                ids = []
+                unknown = "<tool_call>unknown>"
+                for piece in (self.HEADER, unknown[:split], unknown[split:], "echo hello && " * 30):
+                    if not guard.active:
+                        break
+                    ids.extend(piece.encode())
+                    self.assertFalse(guard.feed(piece, ids))
+                self.assertFalse(guard.active)
+
+    def test_unquoted_closers_in_broken_json_call(self):
+        head = '<tool_call>{"name":"bash","arguments":'
+        tags = "</invoke>" * 8
+        for prefix in (head, head + '{"command":'):
+            with self.subTest(prefix=prefix):
+                done, reason, events = self.run_script(prefix + tags + "tail")
+                self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+                self.assertEqual(done["completion_tokens"], len(prefix + tags))
+                self.assertFalse(any(ev.kind in ("tool_call", "tool_start") for ev in events))
+        for text, flags in ((head + "</invoke>" * 7, {}), (head + tags, {"enabled": "0"}),
+                            (head + tags, {"master": "0"}), (head.replace("bash", "unknown") + tags, {})):
+            done, reason, _ = self.run_script(text, **flags)
+            self.assertEqual((done["finish"], reason), ("stop", None))
+
+    def test_unquoted_closers_after_nested_values(self):
+        tags = "</invoke>" * 8
+        value = json.dumps('quoted " ' + tags + ' row\\' + "abcd" * 140)
+        for key in ("arguments", "parameters"):
+            prefix = '<tool_call>{"name":"bash","' + key + '":{"command":' + value + ',"nested":[1,{"next":'
+            done, reason, events = self.run_script(prefix + tags + "tail")
+            self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+            self.assertEqual(done["completion_tokens"], len(prefix + tags))
+            self.assertFalse(any(ev.kind in ("tool_call", "tool_start") for ev in events))
+
+    def test_json_loop_after_preamble_or_previous_call(self):
+        valid = '<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>'
+        broken = '<tool_call>{"name":"bash","arguments":{"command":' + "</invoke>" * 8
+        for prefix in ("Checking the files.\n", valid + "\n"):
+            with self.subTest(prefix=prefix):
+                done, reason, events = self.run_script(prefix + broken + "never reached")
+                self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
+                self.assertEqual(done["completion_tokens"], len(prefix + broken))
+                self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"],
+                                 [{"command": "ls"}] if prefix.startswith(valid) else [])
+
+    def test_preamble_does_not_expose_markup_or_argument_data(self):
+        tags = "</invoke>" * 12
+        head = 'Checking.\n<tool_call>{"name":"bash","arguments":{"command":'
+        value = 'echo "quoted" ' + tags
+        for script, flags in (("XML example\n" + "<invoke>" * 12 + tags, {}),
+                              (json.dumps({"literal": tags}), {}),
+                              ("Example\n```json\n" + head + tags + "\n```", {}),
+                              (head + tags, {"enabled": "0"}), (head + tags, {"master": "0"})):
+            with self.subTest(script=script[:25], flags=flags):
+                _, reason, _ = self.run_script(script, **flags)
+                self.assertIsNone(reason)
+        for script in (head + json.dumps(value) + "}}</tool_call>",
+                       "Checking.\n<tool_call>\n<function=bash>\n<parameter=command>\n" + value
+                       + "\n</parameter>\n</function>\n</tool_call>"):
+            _, reason, events = self.run_script(script)
+            self.assertIsNone(reason)
+            self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"], [{"command": value}])
+
+    def test_json_tag_data_split_after_escape(self):
+        from serve.server_parts.base import MalformedToolLoopGuard
+        value = 'a\\"' + "</invoke>" * 10 + '\\'
+        body = json.dumps({"name": "bash", "arguments": {"values": [value, {"data": value}]}})
+        for size in (1, 7, len(body)):
+            guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
+            for i in range(0, len(body), size):
+                self.assertFalse(guard.observe("json", [], [], body[:i + size]))
+            self.assertIsNone(guard.json_bad)
+
+    def test_invalid_json_tags_and_tail_in_one_piece(self):
+        from serve.server_parts.base import MalformedToolLoopGuard
+        guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
+        body = '{"name":"bash","arguments":' + "</reasoning>" * 8 + "trailing words in same piece"
+        self.assertTrue(guard.observe("json", [], [], body))
+
+    def test_json_argument_closers_are_data(self):
+        for value in ("</invoke>" * 10, '{"command":' + "</think>" * 8,
+                      "0123456789" * 53 + "</function>" * 12):
+            with self.subTest(value=value[:25]):
+                payload = {"name": "bash", "arguments": {"command": value}}
+                script = "<tool_call>" + json.dumps(payload) + "</tool_call>"
+                _, reason, events = self.run_script(script)
+                self.assertIsNone(reason)
+                self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"],
+                                 [{"command": value}])
+
+    def test_nested_text_in_real_call(self):
+        prefix = self.HEADER + ("</think>" + self.HEADER) * 3 + "</think>"
+        value = self.HEADER + ("</reasoning>" + self.HEADER) * 5 + "</invoke>" * 8
+        script = (prefix + "<tool_call>\n<function=bash>\n<parameter=command>\n" + value
+                  + "\n</parameter>\n</function>\n</tool_call>")
+        _, reason, events = self.run_script(script)
+        self.assertIsNone(reason)
+        self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"], [{"command": value}])
+
+    def test_repeated_text_in_declared_call_remains_intact(self):
+        value = self.HEADER + "echo hello && " * 25 + "ok"
+        script = ("<tool_call>\n<function=bash>\n<parameter=command>\n" + value
+                  + "\n</parameter>\n</function>\n</tool_call>")
+        _, reason, events = self.run_script(script)
+        self.assertIsNone(reason)
+        self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"], [{"command": value}])
+
+
 class NonFiniteEngine(MockEngine):
     """#879: each pass ends on the engine's `DONE ... nonfinite` after plan[i] tokens (None, or no plan left: the
     script runs whole), as StrataEngine.generate raises it.  A pass that ends on it had reused all but the last
@@ -3372,6 +3824,25 @@ class DraftHeadHint(unittest.TestCase):
         self.assertEqual(start_failure_hint(p, off), "")
         self.assertEqual(start_failure_hint(None, 0), "")
         self.assertEqual(start_failure_hint(str(Path(tempfile.mkdtemp()) / "missing.log"), 0), "")
+
+    def test_unknown_cli_option_is_surfaced_even_above_long_usage_wall(self):
+        """#560: an invalid CLI flag printed above a long --help wall still appears in start_failure_hint()."""
+        usage_wall = "\n".join(f"  --flag-{i}  description {i}" for i in range(120))
+        p, off = self.log("strata-poly: unknown option --spec\nusage: strata-poly ...\n" + usage_wall + "\n")
+        h = start_failure_hint(p, off)
+        self.assertIn("strata-poly: unknown option --spec", h)
+        self.assertIn("--help", h)
+
+        p2, off2 = self.log("strata-poly: --kv badfmt: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n")
+        self.assertIn("--kv badfmt: unknown format", start_failure_hint(p2, off2))
+
+        p3, off3 = self.log("strata-poly: --draft-model needs a value\n")
+        self.assertIn("--draft-model needs a value", start_failure_hint(p3, off3))
+
+        # Earlier start's bad flag before offset must not leak into this start
+        p4, off4 = self.log("strata serve: cannot open the pack\n",
+                            before="strata-poly: unknown option --spec\n")
+        self.assertEqual(start_failure_hint(p4, off4), "")
 
 
 class DesktopVramNote(unittest.TestCase):

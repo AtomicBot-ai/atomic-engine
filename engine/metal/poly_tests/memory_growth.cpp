@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "qwen35.hpp"
 #include "runtime.hpp"
 #include "strata/gpu/metal.hpp"
 #include <algorithm>
@@ -13,6 +14,41 @@ namespace g = strata::gpu;
 using strata::poly::Layer;
 static void ck(g::Error e) { if (e != g::kSuccess) throw std::runtime_error(g::error_string(e)); }
 static void require(bool ok, const char* what) { if (!ok) throw std::runtime_error(what); }
+
+// The native Qwen4 session delegates K/V storage to Qwen35. Exercise
+// that common byte-copy path only, without enabling NVFP4 inference on Metal.
+class PackedRows final : public strata::poly::Qwen35 {
+public:
+    void check_slice() {
+        opt_.kv_format = strata::poly::KvFmt::kNvfp4;
+        opt_.max_context = 32;
+        opt_.kv_grow = false;
+        n_head_ = 16;
+        n_kv_ = 2;
+        head_dim_ = 256;
+        n_attn_ = 2;
+        n_layer_ = hi_ = 3;
+        blocks_.resize(n_layer_);
+        blocks_[1].gdn = true;
+        g::Stream stream;
+        ck(g::stream_create(&stream));
+        st_ = stream;
+        state_ = static_cast<float*>(dmalloc(sizeof(float), "packed rows test"));
+        alloc_caches();
+        constexpr size_t plane = 288, count = 19, skip = 4, take = 9;
+        require(card_row_bytes() == 4 * plane, "two K/V pairs");
+        require(!blocks_[1].k_nvfp4 && !blocks_[0].keys, "unexpected GDN or FP16 allocation");
+        std::vector<uint8_t> data(count * card_row_bytes()), got(data.size(), 0);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t((37 * i + i / plane) % 251);
+        load_card_rows(got.data(), 3, count, 3, count);
+        load_card_rows(data.data(), 3, count, 3 + skip, take);
+        save_card_rows(3, count, got.data());
+        for (size_t i = 0; i < data.size(); ++i) {
+            const size_t row = i / plane % count;
+            require(got[i] == (row >= skip && row < skip + take ? data[i] : 0), "partial KV restore");
+        }
+    }
+};
 
 // Exercise the real engine allocation, sequence and graph machinery without a model or memory-pressure
 // dependency. Only the host-memory reading and architecture-specific operations are replaced.
@@ -35,6 +71,67 @@ public:
         state_ = static_cast<float*>(dmalloc(16, "test state"));
         layers_.resize(1);
         alloc_caches(); cover(1); seqs_.resize(1);
+    }
+    void check_auto_window() {
+        require(metal_auto_window(8, true, true, true) == 2, "partial recurrent wide window");
+        require(metal_auto_window(4, true, true, true) == 2, "partial recurrent narrow window");
+        require(metal_auto_window(8, true, false, true) == 8, "wide window with full cache");
+        require(metal_auto_window(4, true, false, true) == 4, "narrow window with full cache");
+        require(metal_auto_window(4, true, true, false) == 4, "disabled window sizing");
+        require(metal_auto_window(8, false, true, true) == 8, "non-recurrent layers");
+        require(metal_auto_window(1, true, true, true) == 1, "do not raise a one-token window");
+        require(!metal_predict_partial_cache(), "disabled GPU experts");
+        opt_.gpu_experts = true;
+        n_moe_ = 1;
+        n_expert_ = 4;
+        Layer& l = layers_[0];
+        l.moe = true;
+        l.gu_type = l.u_type = l.d_type = 8; // GGML_TYPE_Q8_0
+        l.gu_bytes = l.u_bytes = l.d_bytes = size_t(1) << 20;
+        host = uint64_t(40) << 30;
+        require(!metal_predict_partial_cache(), "12 MiB experts fit");
+        host = (uint64_t(4) << 30) + (8 << 20);
+        require(metal_predict_partial_cache(), "8 MiB after the balanced reserve");
+        host = uint64_t(1) << 30;
+        require(metal_predict_partial_cache(), "host below the reserve");
+        host = uint64_t(40) << 30;
+        opt_.vram_reserve_mib = 1 << 20;
+        require(metal_predict_partial_cache(), "explicit GPU reserve");
+        opt_.vram_reserve_mib = -1;
+        expert_cap_ = 2;
+        require(metal_predict_partial_cache(), "partial expert cap");
+        expert_cap_ = 4;
+        require(!metal_predict_partial_cache(), "full expert cap");
+    }
+    void check_stage_tags() {
+        staged_il_ = ring_il_ = 3;
+        for (auto& group : ahead_) group.il = 3;
+        invalidate_stage();
+        require(staged_il_ == -1 && ring_il_ == -1, "staged prompt survived a remap");
+        for (const auto& group : ahead_) require(group.il == -1, "prefetched expert survived a remap");
+    }
+    void check_abi() const {
+        using namespace strata::poly;
+        check_options_abi(opt_, "memory_growth");
+        check_tu_abi(this, opt_, &dg_, &split_, "memory_growth");
+        auto layout = core_abi_layout();
+        const auto rejects = [&] {
+            try {
+                verify_poly_engine_abi<sizeof(Options), sizeof(Layer), sizeof(Stats), sizeof(Engine),
+                                       kPolyEngineAbiRev>(this, layout, "stale_test");
+            } catch (const std::logic_error& e) {
+                return std::string(e.what()).find("ABI mismatch in stale_test") != std::string::npos;
+            }
+            return false;
+        };
+        ++layout.opt.draft_model_off;
+        require(rejects(), "shifted draft options were accepted");
+        layout = core_abi_layout();
+        ++layout.opt.basin_off;
+        require(rejects(), "shifted Atomic BasinKV options were accepted");
+        layout = core_abi_layout();
+        ++layout.eng_split_off;
+        require(rejects(), "shifted Engine fields were accepted");
     }
     void grow(int64_t rows) { cover(rows); }
     size_t capacity() const { return bufs_[0].capacity; }
@@ -186,9 +283,45 @@ protected:
     void save_layer(int, int64_t, uint8_t*) override {}
 };
 
+static void check_cache_resize() {
+    MemoryEngine legacy(false), whole(true, true);
+    require(legacy.capacity() == 12288 * 8 && whole.capacity() == 12288 * 8, "legacy/whole KV changed");
+    const auto before = g::metal::testing::allocated_bytes();
+    legacy.legacy_cache_fixture(); legacy.resize_cache(-1); legacy.check_graphs_empty();
+    require(g::metal::testing::allocated_bytes() == before, "legacy cache resize retained the retired arena");
+}
+
 int main(int argc, char** argv) {
     try {
         g::metal::set_scoped_residency(true);
+        if (argc == 2 && std::string(argv[1]) == "nvfp4-rows") {
+            PackedRows rows;
+            rows.check_slice();
+            std::puts("Qwen4 NVFP4 session slice: OK");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "auto-window") {
+            MemoryEngine e;
+            e.check_auto_window();
+            std::puts("Metal partial-cache window and memory reserves: OK");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "resize") {
+            check_cache_resize();
+            std::puts("Metal expert cache resize: OK");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "stage-tags") {
+            MemoryEngine e;
+            e.check_stage_tags();
+            std::puts("Metal prompt, ring and prefetch tags: OK");
+            return 0;
+        }
+        { MemoryEngine e; e.check_abi(); }
+        if (argc == 2 && std::string(argv[1]) == "abi") {
+            std::puts("Metal cross-TU ABI and shifted layouts: OK");
+            return 0;
+        }
         { MemoryEngine e; e.piece_test(); }
         if (argc == 2 && std::string(argv[1]) == "pieces") return 0;
         {
@@ -259,13 +392,7 @@ int main(int argc, char** argv) {
             e.freeze_policy(); e.host = 0;
             require(!e.mind() && e.resizes == 2, "memory pressure resized frozen experts");
         }
-        {
-            MemoryEngine legacy(false), whole(true, true);
-            require(legacy.capacity() == 12288 * 8 && whole.capacity() == 12288 * 8, "legacy/whole KV changed");
-            const auto before = g::metal::testing::allocated_bytes();
-            legacy.legacy_cache_fixture(); legacy.resize_cache(-1); legacy.check_graphs_empty();
-            require(g::metal::testing::allocated_bytes() == before, "legacy cache resize retained the retired arena");
-        }
+        check_cache_resize();
         std::puts("Metal KV growth, rollback, graphs, sequences and memory reserve: OK");
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
 }

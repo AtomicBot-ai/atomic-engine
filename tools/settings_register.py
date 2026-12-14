@@ -54,7 +54,7 @@ FLOAT_FNS = {"env_num", "env_f"}
 
 HIP_MACROS = {"STRATA_USE_HIP", "__HIPCC__", "STRATA_HIP_GFX906", "FNX_HIP", "__HIP_PLATFORM_AMD__", "STRATA_HIPBLASLT_AVAILABLE",
               "STRATA_ROCBLAS_AVAILABLE", "__HIP_DEVICE_COMPILE__", "STRATA_PREFILL_MMQ_HIP"}
-CUDA_ONLY_MACROS = {"__CUDA_ARCH__", "CUDART_VERSION", "__NVPTX__", "STRATA_EXPERIMENTAL_SM60"}
+CUDA_ONLY_MACROS = {"STRATA_ARV_CUDA", "__CUDA_ARCH__", "CUDART_VERSION", "__NVPTX__", "STRATA_EXPERIMENTAL_SM60"}
 METAL_MACROS = {"STRATA_METAL", "STRATA_GPU_METAL", "__APPLE__"}
 
 
@@ -195,6 +195,12 @@ def _pp_states(lines):
 
 def _backend_of(path: str, flavours: set[str]) -> list[str]:
     p = path
+    # These sources are only added to CUDA targets in strata_poly.cmake.
+    if p in ("engine/src/poly/qwen4_gdn_prompt.cu", "engine/src/poly/qwen4_qsa_verify.cu",
+             "engine/src/poly/qwen4_lm_head_sm120.cu",
+             "engine/src/poly/qwen4_ops.cu", "engine/src/poly/qwen4_cells_test.cpp",
+             "engine/src/poly/qwen4_qsa_select.cuh", "engine/src/poly/dense_tc.cu"):
+        return ["cuda"]
     if p.startswith("engine/sycl/src"):
         return ["sycl"]
     if p.startswith("engine/metal/src"):
@@ -204,6 +210,8 @@ def _backend_of(path: str, flavours: set[str]) -> list[str]:
     fl = flavours
     if fl >= {"cuda", "hip"}:
         res = ["cuda-hip"]
+    elif fl == {"cuda", "metal"}:
+        return ["cuda", "metal"]
     elif fl == {"cuda"}:
         res = ["cuda"]
     elif fl == {"hip"}:
@@ -224,7 +232,7 @@ def _backend_of(path: str, flavours: set[str]) -> list[str]:
 
 
 _INT_RE = re.compile(r"\b(atoi|stoi|strtol|strtoll|strtoul|strtoull|atol|atoll|stoll|stoul|stoull)\b")
-_FLOAT_RE = re.compile(r"\b(atof|strtod|strtof|stof|stod)\b")
+_FLOAT_RE = re.compile(r"\b(atof|strtod|strtof|stof|stod|set_draft_boost)\b")
 _NUM = r"-?(?:0x[0-9a-fA-F]+|\d[\d.']*(?:e[+-]?\d+)?)[fFuUlL]*"
 
 
@@ -329,12 +337,17 @@ def scan_engine():
                     sets[name].append({"file": rel, "line": i + 1})
                     continue
                 kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
-                reads[name].append({
-                    "file": rel, "line": i + 1,
-                    "backend": _backend_of(rel, states[i])[0],
-                    "fn": fn.strip().rstrip("(").strip().split("::")[-1],
-                    "parse": kind, "default_state": dstate, "code_default": dflt,
-                })
+                backends = _backend_of(rel, states[i])
+                # The shared MTP priority parser is also compiled into the Metal CLI.
+                if name == "STRATA_DRAFT_CACHE_BOOST" and "metal" in states[i] and "metal" not in backends:
+                    backends.append("metal")
+                for backend in backends:
+                    reads[name].append({
+                        "file": rel, "line": i + 1,
+                        "backend": backend,
+                        "fn": fn.strip().rstrip("(").strip().split("::")[-1],
+                        "parse": kind, "default_state": dstate, "code_default": dflt,
+                    })
     return reads, sets
 
 

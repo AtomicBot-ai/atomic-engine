@@ -4,6 +4,10 @@
 // (fattn_mma.cuh, change 2).  A build without llama.cpp (STRATA_POLY_OWN) has the same kernel cut down to this
 // launch, from fattn_mma_d256.cuh.  Both builds compile this file with --use_fast_math, as llama.cpp's kernels are.
 #include "fattn.hpp"
+#if !defined(GGML_USE_HIP)
+#include "strata/kernels/pdl.hpp"
+#include "qwen4_kv_nvfp4.cuh"
+#endif
 
 #if !defined(GGML_USE_HIP) && !defined(STRATA_POLY_OWN)
 #include "fattn_mma.cuh"
@@ -13,6 +17,10 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <type_traits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -641,7 +649,370 @@ bool fdec_fits(int dim, int n_head, int kv_heads, int rows, size_t scratch_float
 
 namespace {
 
-template <bool F16, int Group>
+// PolyStrata 289781b27, adapted from Basalt gqa_attn.cu (Apache-2.0 / MIT).
+// Keep the same NTL=2 reduction for a single token and its verification
+// window. A change of tile or split size can change the accepted token.
+int fdec_xor_mode() {
+    static const int enabled = [] {
+        const char* s = std::getenv("STRATA_POLY_FDEC_XOR");
+        if (s && s[0] == '2' && !s[1]) return 2;
+        return s && s[0] == '1' && !s[1] ? 1 : 0;
+    }();
+    return enabled;
+}
+
+constexpr int kXorChunk = 32;
+
+struct FdecXorDynSmem {
+    half qs[32][kD];
+    half ks[kXorChunk][kD];
+    half vs[kXorChunk][kD];
+    long long rhi[32];
+};
+static_assert(sizeof(FdecXorDynSmem) <= 49664, "FdecXorDynSmem fits 2 CTAs/SM in 100 KiB SMEM");
+
+
+__device__ __forceinline__ int xor_smem_col(int row, int col) {
+    return col ^ ((row & 7) << 3);
+}
+
+__device__ __forceinline__ float xor_neg_inf() { return -__int_as_float(0x7f800000); }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned xor_smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void xor_ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(xor_smem_u32(p)));
+}
+__device__ __forceinline__ void xor_ldsm_x2(unsigned& r0, unsigned& r1, const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(xor_smem_u32(p)));
+}
+__device__ __forceinline__ void xor_ldsm_x2_t(unsigned& r0, unsigned& r1, const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1)
+                 : "r"(xor_smem_u32(p)));
+}
+#endif
+
+__device__ __forceinline__ uint4 xor_decode_q8_8(uint2 raw, uint16_t sc_bits) {
+    const half2 s2 = __half2half2(__ushort_as_half(sc_bits));
+    const uint32_t w0 = raw.x ^ 0x80808080u;
+    const uint32_t w1 = raw.y ^ 0x80808080u;
+    return make_uint4(mul2(i8pair(w0, 0x4140), s2), mul2(i8pair(w0, 0x4342), s2),
+                      mul2(i8pair(w1, 0x4140), s2), mul2(i8pair(w1, 0x4342), s2));
+}
+
+
+template <bool F16, int Group, bool Pdl, bool Nv4>
+__global__ void __launch_bounds__(128, 2)
+fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const void* vc, const uint16_t* vs_ptr,
+                long long pos, const long long* at, int first, int tokens, int total_tokens, bool whole, int n_head,
+                int kv_heads, float scale_log2, float* part, float* ml, size_t rs, int keys) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // PolyStrata 289781b27edb. No live position, Q or KV reads before
+    // the predecessor finishes. Keep these pointers free of __restrict__.
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
+    constexpr int NTL = 2, R = kDecRows;
+    extern __shared__ __align__(16) unsigned char dyn_smem[];
+    auto& sm = *reinterpret_cast<FdecXorDynSmem*>(dyn_smem);
+    auto& qs = sm.qs;
+    auto& ks = sm.ks;
+    auto& vs = sm.vs;
+    auto& rhi = sm.rhi;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int grp = blockIdx.y, split = blockIdx.x;
+    const long long base_pos = at ? *at : pos;
+    const long long p0 = base_pos + first;
+    const long long last = whole ? (base_pos + total_tokens - 1) : (p0 + tokens - 1);
+    const long long r0 = (long long) split * keys;
+    if (r0 > last) return;
+    const long long r1 = (r0 + keys < last + 1) ? (r0 + keys) : (last + 1);
+    const float NEG = xor_neg_inf();
+
+    if (tid < R) {
+        const int tok = tid / Group;
+        rhi[tid] = (tok < tokens) ? (whole ? (last + 1) : (p0 + tok + 1)) : 0LL;
+    }
+    for (int idx = tid; idx < R * kD; idx += 128) {
+        const int i = idx / kD, d = idx - i * kD, tok = i / Group;
+        const float v =
+            (tok < tokens) ? q[((size_t) (first + tok) * n_head + (size_t) grp * Group + (i % Group)) * kD + d] : 0.0f;
+        qs[i][xor_smem_col(i, d)] = __float2half_rn(v);
+    }
+    __syncthreads();
+
+    long long tile_hi[NTL];
+#pragma unroll
+    for (int j = 0; j < NTL; ++j) {
+        tile_hi[j] = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) tile_hi[j] = max(tile_hi[j], rhi[16 * j + i]);
+    }
+
+    const size_t width = rs;
+    const size_t swidth = rs >> 5;
+
+    constexpr int NI = (kXorChunk * kD / 8) / 128;   // 8 items per thread
+    using Word = std::conditional_t<Nv4, uint32_t, std::conditional_t<F16, uint4, uint2>>;
+    using ScType = std::conditional_t<Nv4, uint8_t, uint16_t>;
+    Word pk[NI], pv[NI];
+    ScType psk[NI], psv[NI];
+    unsigned pmask = 0;
+
+    auto fetch = [&](long long c0) {
+        pmask = 0;
+#pragma unroll
+        for (int j = 0; j < NI; ++j) {
+            const int idx = tid + j * 128;
+            const int cell = idx >> 5;
+            const int d8 = (idx & 31) << 3;
+            const long long key = c0 + cell;
+            if (key < r1) {
+                if constexpr (Nv4) {
+                    const size_t off = (size_t(key) * kv_heads + grp) * nv4::stride;
+                    const auto* k = static_cast<const uint8_t*>(kc) + off;
+                    const auto* v = static_cast<const uint8_t*>(vc) + off;
+                    pk[j] = reinterpret_cast<const uint32_t*>(k)[d8 / 8];
+                    pv[j] = reinterpret_cast<const uint32_t*>(v)[d8 / 8];
+                    psk[j] = k[128 + d8 / 16];
+                    psv[j] = v[128 + d8 / 16];
+                } else if constexpr (F16) {
+                    const size_t off = (size_t) key * width + (size_t) grp * kD + d8;
+                    pk[j] = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(kc) + off);
+                    pv[j] = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(vc) + off);
+                } else {
+                    const size_t off = (size_t) key * width + (size_t) grp * kD + d8;
+                    const size_t soff = (size_t) key * swidth + (size_t) grp * 8 + (d8 >> 5);
+                    pk[j] = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(kc) + off);
+                    pv[j] = *reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(vc) + off);
+                    psk[j] = ks_ptr[soff];
+                    psv[j] = vs_ptr[soff];
+                }
+                pmask |= (1u << j);
+            }
+        }
+    };
+
+    auto commit = [&]() {
+#pragma unroll
+        for (int j = 0; j < NI; ++j) {
+            const int idx = tid + j * 128;
+            const int cell = idx >> 5;
+            const int d8 = (idx & 31) << 3;
+            uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
+            if ((pmask >> j) & 1u) {
+                if constexpr (Nv4) {
+                    kw = nv4::expand(pk[j], psk[j]);
+                    vw = nv4::expand(pv[j], psv[j]);
+                } else if constexpr (F16) {
+                    kw = pk[j];
+                    vw = pv[j];
+                } else {
+                    kw = xor_decode_q8_8(pk[j], psk[j]);
+                    vw = xor_decode_q8_8(pv[j], psv[j]);
+                }
+            }
+            *reinterpret_cast<uint4*>(&ks[cell][xor_smem_col(cell, d8)]) = kw;
+            *reinterpret_cast<uint4*>(&vs[cell][xor_smem_col(cell, d8)]) = vw;
+        }
+    };
+
+    float acc2[kD / 16][4];
+    float rmr[2] = {NEG, NEG}, rlr[2] = {0.0f, 0.0f};
+#pragma unroll
+    for (int i = 0; i < kD / 16; ++i) acc2[i][0] = acc2[i][1] = acc2[i][2] = acc2[i][3] = 0.0f;
+
+    fetch(r0);
+    for (long long c0 = r0; c0 < r1; c0 += kXorChunk) {
+        commit();
+        __syncthreads();
+        if (c0 + kXorChunk < r1) fetch(c0 + kXorChunk);
+
+        {
+            const int j = warp >> 1, dh = warp & 1;
+            if (c0 < tile_hi[j]) {
+                float s[kXorChunk / 8][4];
+#pragma unroll
+                for (int nc = 0; nc < kXorChunk / 8; ++nc) s[nc][0] = s[nc][1] = s[nc][2] = s[nc][3] = 0.0f;
+#pragma unroll
+                for (int k = 0; k < kD; k += 16) {
+                    unsigned a0, a1, a2, a3;
+                    const int rq = 16 * j + (lane & 15);
+                    xor_ldsm_x4(a0, a1, a2, a3, &qs[rq][xor_smem_col(rq, k + (lane >> 4) * 8)]);
+                    const uint32_t af[4] = {a0, a1, a2, a3};
+#pragma unroll
+                    for (int nc = 0; nc < kXorChunk / 8; ++nc) {
+                        unsigned b0, b1;
+                        const int rk = nc * 8 + (lane & 7);
+                        xor_ldsm_x2(b0, b1, &ks[rk][xor_smem_col(rk, k + ((lane >> 3) & 1) * 8)]);
+                        mma16816(s[nc], af, b0, b1);
+                    }
+                }
+                const int ia = 16 * j + g, ib = ia + 8;
+                float mxa = NEG, mxb = NEG;
+#pragma unroll
+                for (int nc = 0; nc < kXorChunk / 8; ++nc) {
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const long long key = c0 + nc * 8 + 2 * c + e;
+                        s[nc][e] = (key < rhi[ia]) ? (s[nc][e] * scale_log2) : NEG;
+                        s[nc][2 + e] = (key < rhi[ib]) ? (s[nc][2 + e] * scale_log2) : NEG;
+                        mxa = fmaxf(mxa, s[nc][e]);
+                        mxb = fmaxf(mxb, s[nc][2 + e]);
+                    }
+                }
+#pragma unroll
+                for (int o_s = 1; o_s <= 2; o_s <<= 1) {
+                    mxa = fmaxf(mxa, __shfl_xor_sync(0xffffffffu, mxa, o_s));
+                    mxb = fmaxf(mxb, __shfl_xor_sync(0xffffffffu, mxb, o_s));
+                }
+                const float mna = fmaxf(rmr[0], mxa), mnb = fmaxf(rmr[1], mxb);
+                const float base_a = (mna == NEG) ? 0.0f : mna;
+                const float base_b = (mnb == NEG) ? 0.0f : mnb;
+#pragma unroll
+                for (int nc = 0; nc < kXorChunk / 8; ++nc)
+#pragma unroll
+                    for (int q4 = 0; q4 < 4; ++q4)
+                        s[nc][q4] = (s[nc][q4] == NEG) ? 0.0f : exp2f(s[nc][q4] - (q4 < 2 ? base_a : base_b));
+
+                float l_cur[2];
+#pragma unroll
+                for (int hr = 0; hr < 2; ++hr) {
+                    float w[2];
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const float u0 = s[0][2 * hr + e] + s[2][2 * hr + e];
+                        const float u1 = s[1][2 * hr + e] + s[3][2 * hr + e];
+                        w[e] = u0 + u1;
+                        w[e] += __shfl_xor_sync(0xffffffffu, w[e], 2);
+                        w[e] += __shfl_xor_sync(0xffffffffu, w[e], 1);
+                    }
+                    l_cur[hr] = w[0] + w[1];
+                }
+                const float ala = (rmr[0] == NEG || mna == NEG) ? (mna == NEG ? 1.0f : 0.0f) : exp2f(rmr[0] - mna);
+                const float alb = (rmr[1] == NEG || mnb == NEG) ? (mnb == NEG ? 1.0f : 0.0f) : exp2f(rmr[1] - mnb);
+                rlr[0] = fmaf(rlr[0], ala, l_cur[0]);
+                rlr[1] = fmaf(rlr[1], alb, l_cur[1]);
+                rmr[0] = mna;
+                rmr[1] = mnb;
+#pragma unroll
+                for (int n_i = 0; n_i < kD / 16; ++n_i) {
+                    acc2[n_i][0] *= ala;
+                    acc2[n_i][1] *= ala;
+                    acc2[n_i][2] *= alb;
+                    acc2[n_i][3] *= alb;
+                }
+                auto h2_pack = [](float lo, float hi) -> uint32_t {
+                    const half2 h = __floats2half2_rn(lo, hi);
+                    return *reinterpret_cast<const uint32_t*>(&h);
+                };
+#pragma unroll
+                for (int kk = 0; kk < kXorChunk / 16; ++kk) {
+                    const uint32_t af[4] = {h2_pack(s[2 * kk][0], s[2 * kk][1]),
+                                            h2_pack(s[2 * kk][2], s[2 * kk][3]),
+                                            h2_pack(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                                            h2_pack(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+                    const int rv = kk * 16 + (lane & 15);
+#pragma unroll
+                    for (int n_i = 0; n_i < kD / 16; ++n_i) {
+                        unsigned b0, b1;
+                        xor_ldsm_x2_t(b0, b1, &vs[rv][xor_smem_col(rv, dh * (kD / 2) + n_i * 8)]);
+                        mma16816(acc2[n_i], af, b0, b1);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    {
+        const int j = warp >> 1, dh = warp & 1;
+#pragma unroll
+        for (int hr = 0; hr < 2; ++hr) {
+            const int row = 16 * j + g + 8 * hr;
+            if (row / Group >= tokens) continue;
+            const size_t idx = ((size_t) split * kv_heads + grp) * kDecRows + row;
+            if (dh == 0 && c == 0) {
+                ml[2 * idx] = rmr[hr];
+                ml[2 * idx + 1] = rlr[hr];
+            }
+            float* dst = part + idx * kD;
+#pragma unroll
+            for (int n_i = 0; n_i < kD / 16; ++n_i) {
+                const int d = dh * (kD / 2) + n_i * 8 + 2 * c;
+                dst[d] = acc2[n_i][2 * hr];
+                dst[d + 1] = acc2[n_i][2 * hr + 1];
+            }
+        }
+    }
+#endif
+}
+
+template <int Group, bool Pdl>
+__global__ void fdec_xor_merge_kernel(const float* part, const float* ml, float* out, long long pos,
+                                      const long long* at, int first, int total_tokens, bool whole, int n_head,
+                                      int kv_heads, float* ml_out, int keys) {
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
+    const int h = blockIdx.x, tok = blockIdx.y, d = threadIdx.x, grp = h / Group;
+    const long long base_pos = at ? *at : pos;
+    const long long p = whole ? (base_pos + total_tokens - 1) : (base_pos + first + tok);
+    const int splits = p >= 0 ? (int(p / keys) + 1) : 0;
+    const int row = tok * Group + h % Group;
+    const float NEG = xor_neg_inf();
+    float top = NEG;
+    for (int i = 0; i < splits; ++i) {
+        const size_t idx = ((size_t) i * kv_heads + grp) * kDecRows + row;
+        if (ml[2 * idx + 1] > 0.0f) top = fmaxf(top, ml[2 * idx]);
+    }
+    float sum = 0.0f, acc = 0.0f;
+    for (int i = 0; i < splits; ++i) {
+        const size_t idx = ((size_t) i * kv_heads + grp) * kDecRows + row;
+        const float li = ml[2 * idx + 1];
+        if (li <= 0.0f || top == NEG) continue;
+        const float e = exp2f(ml[2 * idx] - top);
+        sum += li * e;
+        acc += part[idx * kD + d] * e;
+    }
+    const size_t out_row = (size_t) (first + tok) * n_head + h;
+    if (ml_out && d == 0) {
+        // Convert log2 max back to natural-log domain expected by merge_attn_piece().
+        ml_out[2 * out_row + 0] = (top == NEG) ? NEG : (top * 0.6931471805599453f);
+        ml_out[2 * out_row + 1] = sum;
+    }
+    out[out_row * kD + d] = sum > 0.0f ? acc / sum : 0.0f;
+}
+
+template <bool F16, int Group, bool Pdl, bool Nv4>
+bool ensure_fdec_xor_attr() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static std::atomic<int> state[64]{};
+    const int st = state[dev].load(std::memory_order_acquire);
+    if (st != 0) return st > 0;
+    constexpr int bytes = sizeof(FdecXorDynSmem);
+    int optin = 0;
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        optin < bytes || cudaFuncSetAttribute(fdec_xor_kernel<F16, Group, Pdl, Nv4>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    state[dev].store(1, std::memory_order_release);
+    std::fprintf(stderr, "strata-poly: FDEC XOR NTL=2 %s G=%d active\n", Nv4 ? "NVFP4" : F16 ? "FP16" : "Q8_0", Group);
+    return true;
+}
+
+template <bool F16, int Group, bool Nv4 = false>
 bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc, const uint16_t* vs, int64_t pos, int n,
              const long long* at, int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
              size_t scratch_floats, void* stream, bool whole, float* ml_out, size_t rs = 0) {
@@ -652,6 +1023,34 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
     float* ml = scratch + (size_t) splits * kv_heads * kDecRows * kD;
     const cudaStream_t s = (cudaStream_t) stream;
     constexpr int kDecTokens = kDecRows / Group;
+    // Explicit native NVFP4 has no legacy kernel. Use ordinary XOR launches
+    // unless dependent launches were requested.
+    const int mode = Nv4 ? std::max(1, fdec_xor_mode()) : fdec_xor_mode();
+    const bool pdl = mode == 2 && strata::kernels::pdl_scope() && ensure_fdec_xor_attr<F16, Group, true, Nv4>();
+    if (pdl || (mode && ensure_fdec_xor_attr<F16, Group, false, Nv4>())) {
+        for (int first = 0; first < n; first += kDecTokens) {
+            const int c = std::min(kDecTokens, n - first);
+            if (pdl) {
+                strata::kernels::launch_pdl(fdec_xor_kernel<F16, Group, true, Nv4>, dim3(splits, kv_heads), dim3(128),
+                    sizeof(FdecXorDynSmem), s, q, kc, ks, vc, vs, (long long) pos, at, first, c, n, whole,
+                    n_head, kv_heads, scale * 1.4426950408889634f, scratch, ml, rs, keys);
+                strata::kernels::launch_pdl(fdec_xor_merge_kernel<Group, true>, dim3(n_head, c), dim3(kD), 0, s,
+                    scratch, ml, out, (long long) pos, at, first, n, whole, n_head, kv_heads, ml_out, keys);
+                static const int logged = std::fprintf(stderr, "strata-poly: FDEC XOR PDL dispatch G=%d\n", Group);
+                (void) logged;
+                continue;
+            }
+            fdec_xor_kernel<F16, Group, false, Nv4><<<dim3(splits, kv_heads), 128, sizeof(FdecXorDynSmem), s>>>(
+                q, kc, ks, vc, vs, pos, at, first, c, n, whole, n_head, kv_heads,
+                scale * 1.4426950408889634f, scratch, ml, rs, keys);
+            fdec_xor_merge_kernel<Group, false><<<dim3(n_head, c), kD, 0, s>>>(
+                scratch, ml, out, pos, at, first, n, whole, n_head, kv_heads, ml_out, keys);
+        }
+        ck("decode attention xor");
+        return true;
+    }
+    // The older kernel would interpret these planes as Q8 plus null scales.
+    if constexpr (Nv4) return false;
     for (int first = 0; first < n; first += kDecTokens) {
         const int c = std::min(kDecTokens, n - first);
         const dim3 blocks(splits, kv_heads);
@@ -679,6 +1078,18 @@ bool fdec_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, const long 
                                     n_head, kv_heads, scale, scratch, scratch_floats, stream, whole, ml_out, kq8.rs));
 }
 
+bool fdec_nvfp4(const float* q, const uint8_t* keys, const uint8_t* vals, int64_t pos, int n, const long long* at,
+              int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
+              size_t scratch_floats, void* stream, bool whole, float* ml_out) {
+    if (!q || !out || !scratch || ((uintptr_t(keys) | uintptr_t(vals)) & 3) ||
+        (!at && (pos < 0 || pos > INT32_MAX - int64_t(n)))) return false;
+    return n_head == 16 * kv_heads
+               ? run_dec<false, 16, true>(q, keys, nullptr, vals, nullptr, pos, n, at, room, out, dim, n_head, kv_heads,
+                                          scale, scratch, scratch_floats, stream, whole, ml_out)
+               : run_dec<false, 8, true>(q, keys, nullptr, vals, nullptr, pos, n, at, room, out, dim, n_head, kv_heads,
+                                         scale, scratch, scratch_floats, stream, whole, ml_out);
+}
+
 bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, const long long* at,
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
               size_t scratch_floats, void* stream, bool whole, float* ml_out) {
@@ -697,6 +1108,11 @@ bool fdec_fits(int, int, int, int, size_t) { return false; }
 
 bool fdec_q8(const float*, Kvq8, Kvq8, int64_t, int, const long long*, int, float*, int, int, int, float, float*, size_t,
              void*, bool, float*) {
+    return false;
+}
+
+bool fdec_nvfp4(const float*, const uint8_t*, const uint8_t*, int64_t, int, const long long*, int, float*, int, int, int,
+              float, float*, size_t, void*, bool, float*) {
     return false;
 }
 

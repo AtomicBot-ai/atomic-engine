@@ -32,3 +32,16 @@ void allow_mm_rows(bool on);
 /// mm.metal's tile as "rows,outputs,values,simdgroups" (an instance mm.metal has); null: the default.  For benchmarks.
 void set_mm_tile(const char* tile);
 }
+
+namespace strata::poly {
+size_t metal_max_buffer_length() noexcept;
+// ctx has (current, previous, older) IDs per token. The three metadata arrays live on the CPU.
+void q4_ple_gather_dequant(const void* table, int type, size_t stride, uint64_t count,
+                           const int32_t* ctx, const uint64_t* mult, const uint64_t* offsets,
+                           const uint64_t* vocab, float* out, int rows, void* stream);
+void q4_embed_gather(const void* table, int type, size_t stride, int vocab, const int32_t* tokens,
+                     float* out, int rows, void* stream);
+/// Read validated vocabulary rows directly from the resident verifier matrix.
+void mmvq_rows_indexed(int ggml_type, const void* weights, const int32_t* row_ids, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int rows, void* stream);
+}

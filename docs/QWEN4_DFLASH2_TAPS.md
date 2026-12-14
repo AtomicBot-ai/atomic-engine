@@ -247,10 +247,10 @@ at most two newly completed groups from its ancestors, ranks causal pools
 and maps speculative IDs to private FP16 rows. The next launch gathers
 the union of historical groups once. The existing batched attention
 kernels then process all nodes together. Commit restores the selected recurrent checkpoint,
-rebuilds the selected index and FP16 tail, and compacts just those target
+rebuilds the selected index and cache tail, and compacts just those target
 taps into the draft ring. No sibling can seal a speculative block.
 
-In tree8, recorded linear windows of at least three rows also gather
+With FP16 hot rows in tree8, recorded linear windows of at least three rows also gather
 shared history once. Earlier queries finish before the final query can
 seal the block. Only the sealing query refreshes that block from INT8.
 To isolate this optimization, run `STRATA_DF2_UNION=1` with
@@ -261,7 +261,9 @@ against serial staging before, at and after sealing.
 For a short diagnostic run, `STRATA_DF2_TREE_CHECK=1` replays each leaf
 as a padded linear window from the same starting state. It checks target
 picks, tap bytes and the leaf recurrent state. It skips windows whose
-padding could seal a block. This diagnostic allocates host snapshots and
+padding could seal a block. Use `STRATA_DF2_TREE_CHECK=all` to also
+check eligible candidates when the controller chooses a linear window.
+The diagnostic allocates host snapshots and
 invalidates timing. It checks paths before commit. The CUDA GDN test also
 accepts `--tree` to compare each of eight nodes with its own linear path.
 
@@ -270,6 +272,32 @@ attention sums per head. The partials borrow the idle draft logits buffer.
 The changed summation order can affect proposal rounding. The target still
 checks the entire proposed prefix. Proposal graphs are keyed by width.
 Position and anchor are refreshed on the device for each replay.
+
+On SM90 or later with CUDA 12.3 or later, set `STRATA_POLY_DF2_PDL=1`
+and `STRATA_DF_PDL=1` to let the next draft kernel start early in a
+proposal graph. It waits for the previous writes before reading inputs.
+Only eligible kernel dependencies change. The target and cache commit
+keep their own ordering. Leave the first variable unset for ordinary
+proposal graphs. With the second variable set to 1, run
+`poly_qwen4_cells_test --draft-ring-pdl` to check the dependency and
+the attention result through ring wrap.
+
+For one greedy CUDA request with all experts on the GPU and device
+BasinKV QSA, `STRATA_POLY_DF2_EARLY_COMMIT=1` prepares draft keys and
+values while the target computes its verification scores. This needs
+linear verification windows, GPU picks and pass replay. The logits graph
+waits for all five target taps, uses the eight temporary draft slots and
+joins both streams before returning. Only the retained prefix goes into
+the ring. If graph allocation fails, the worker projects that prefix
+after verification as usual. Check the `DF2_EARLY` line at exit for
+the window count and the numbers of retained and discarded rows.
+Tree mode and profiling keep the ordinary commit path.
+
+The proposal graph also supports early launches with `--draft-head-q4`.
+Keep `STRATA_DF_PDL=1` for `poly_qwen4_cells_test --df-q4-pdl`.
+It checks the graph dependencies and compares scores for one to seven
+proposals, including tied scores with fused top-16 selection. Embedded
+MTP keeps its original single-column launch.
 
 Set STRATA_DF2_PROFILE=1 for diagnostic timings on CUDA. This disables
 proposal graph replay and synchronizes commit timing. Leave it unset for

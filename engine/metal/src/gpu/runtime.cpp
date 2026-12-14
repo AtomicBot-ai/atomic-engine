@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <stdexcept>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -119,7 +120,7 @@ struct HazardInterval {
 
 struct Op {
     static constexpr size_t kInlineAccess = 16;
-    enum Kind { Dispatch, Copy, Fill, Record, Wait, Submit, ParallelBegin, ParallelEnd } kind = Dispatch;
+    enum Kind { Dispatch, Copy, Fill, Record, Wait, Submit, ParallelBegin, ParallelEnd, BellSignal, BellWait } kind = Dispatch;
     MTL::ComputePipelineState* pipe = nullptr;
     uint8_t args[256];
     size_t arg_bytes = 0;
@@ -130,11 +131,14 @@ struct Op {
     const void* src = nullptr;
     size_t bytes = 0;
     int value = 0;
+    uint64_t bell_offset = 0;
     std::shared_ptr<EventState> ev;
     std::shared_ptr<ResourceHold> resources;
     bool complete_resources = false;
     const void* indirect_table = nullptr;
     uint64_t indirect_table_key = 0;
+    const void* indirect_table2 = nullptr;
+    uint64_t indirect_table2_key = 0;
     bool indirect_readonly = true;
     OpAccess inline_access[kInlineAccess]{};
     uint16_t n_inline_access = 0;
@@ -265,6 +269,9 @@ struct StreamImpl {
     MTL::Fence* fence = nullptr;
     bool fence_written = false;
     MTL::SharedEvent* tl = nullptr;
+    MTL::SharedEvent* bell_ev = nullptr;
+    uint64_t bell_ev_next = 0;
+    uint64_t bell_pass_base = 0;
     std::shared_ptr<Completion> completion = std::make_shared<Completion>();
     uint64_t submitted = 0;   // the timeline value the last committed command buffer signals
     int pending = 0;          // dispatches in the open command buffer
@@ -283,6 +290,7 @@ struct StreamImpl {
     metal::ProfCat cb_prof_cat = metal::ProfCat::Other;
     bool cb_prof_is_blit = false;
     ~StreamImpl() {
+        if (bell_ev) bell_ev->release();
         if (fence) fence->release();
         if (q) q->release();
     }
@@ -336,8 +344,9 @@ metal::ProfCat classify_kernel(const char* fn) {
         return metal::ProfCat::ConvMix;
     if (sw("poly_norm") || sw("poly_elementwise") || sw("poly_rope") || sw("poly_route") || sw("poly_expert_rows") ||
         sw("poly_likeliest") || sw("poly_scaled") || sw("poly_hc_") || sw("poly_idx_") || sw("poly_select") ||
-        sw("poly_dsv4_") || sw("poly_permute") || sw("ink_elem") || sw("ink_cat_norm") || sw("ink_gate") ||
-        sw("ink_qkv") || sw("ink_clips") || sw("ink_ctrl_down") || sw("ink_control3_gate") || sw("ink_moe_sum"))
+        sw("poly_dsv4_") || sw("poly_permute") || sw("poly_metal_bell_") || sw("ink_elem") || sw("ink_cat_norm") ||
+        sw("ink_gate") || sw("ink_qkv") || sw("ink_clips") || sw("ink_ctrl_down") || sw("ink_control3_gate") ||
+        sw("ink_moe_sum"))
         return metal::ProfCat::NormElem;
     if (sw("ds_") || sw("ds2_")) return metal::ProfCat::DraftDs;
     return metal::ProfCat::Other;
@@ -470,7 +479,8 @@ const Alloc* find(const void* p, size_t* off) {
 void dispose_alloc(std::map<uint64_t, Alloc>::iterator it) {
     auto& r = rt();
     auto a = it->second;
-    r.by_cpu.erase((uintptr_t)a.cpu);
+    const auto host = r.by_cpu.find((uintptr_t)a.cpu);
+    if (host != r.by_cpu.end() && host->second == a.gpu) r.by_cpu.erase(host);
     r.indirect.erase(a.gpu);
     r.rs->removeAllocation(a.buf);
     r.rs->commit();
@@ -854,12 +864,14 @@ bool step_wave_hazards(WaveHazardState& hs,
                        int enc_dispatches,
                        const Op& o,
                        const std::shared_ptr<ResourceHold>& indirect_hold,
-                       bool* skipped_by_parallel = nullptr) {
+                       bool* skipped_by_parallel = nullptr,
+                       const std::shared_ptr<ResourceHold>& indirect_hold2 = nullptr) {
     if (skipped_by_parallel) *skipped_by_parallel = false;
     bool want_barrier = false;
     const OpAccess* acc = o.access_data();
     const size_t n_acc = o.access_size();
-    const bool known_indirect = !o.indirect_table || (o.indirect_readonly && indirect_hold != nullptr);
+    const bool known_indirect = (!o.indirect_table || (o.indirect_readonly && indirect_hold != nullptr)) &&
+                                (!o.indirect_table2 || (o.indirect_readonly && indirect_hold2 != nullptr));
     const bool op_known = o.complete_resources && known_indirect;
 
     if (enc_dispatches > 0) {
@@ -888,6 +900,14 @@ bool step_wave_hazards(WaveHazardState& hs,
             }
             if (!want_barrier && indirect_hold) {
                 for (const auto& item : indirect_hold->items) {
+                    for (const auto& w : hs.wave_writes) {
+                        if (intervals_overlap(w, item.key, 0, item.bytes)) { want_barrier = true; break; }
+                    }
+                    if (want_barrier) break;
+                }
+            }
+            if (!want_barrier && indirect_hold2) {
+                for (const auto& item : indirect_hold2->items) {
                     for (const auto& w : hs.wave_writes) {
                         if (intervals_overlap(w, item.key, 0, item.bytes)) { want_barrier = true; break; }
                     }
@@ -943,18 +963,21 @@ bool step_wave_hazards(WaveHazardState& hs,
                 else dst_unknown = true;
             }
         }
-        if (indirect_hold && o.indirect_table_key) {
+        auto record_indirect = [&](uint64_t tkey, const std::shared_ptr<ResourceHold>& hold) {
+            if (!hold || !tkey) return;
             bool found = false;
             for (const auto& ind : dst_indirect) {
-                if (ind.first == o.indirect_table_key) { found = true; break; }
+                if (ind.first == tkey) { found = true; break; }
             }
             if (!found) {
                 if (dst_indirect.size() < kMaxWaveIndirect)
-                    dst_indirect.emplace_back(o.indirect_table_key, indirect_hold);
+                    dst_indirect.emplace_back(tkey, hold);
                 else
                     dst_unknown = true;
             }
-        }
+        };
+        record_indirect(o.indirect_table_key, indirect_hold);
+        record_indirect(o.indirect_table2_key, indirect_hold2);
     }
     return want_barrier;
 }
@@ -967,18 +990,21 @@ Error encode_dispatch(StreamImpl* s, const Op& o, bool skip_direct_use_hold = fa
         s->cb_prof_meta = o.prof_meta;
         s->cb_prof_cat = o.prof_cat;
     }
-    std::shared_ptr<ResourceHold> indirect_hold;
-    if (o.indirect_table) {
-        uint64_t tkey = o.indirect_table_key;
+    std::shared_ptr<ResourceHold> indirect_hold, indirect_hold2;
+    auto resolve_op_indirect = [&](const void* tbl, uint64_t tkey) -> std::shared_ptr<ResourceHold> {
+        if (!tbl) return {};
         if (!tkey) {
             std::lock_guard<std::mutex> lock(r.mu);
             size_t offset = 0;
-            const auto* table = find_unlocked(r, o.indirect_table, &offset);
+            const auto* table = find_unlocked(r, tbl, &offset);
             if (table) tkey = table->gpu;
         }
-        indirect_hold = resolve_indirect_hold(tkey);
-        if (!indirect_hold) s->fallback_residency = true;
-    }
+        auto hold = resolve_indirect_hold(tkey);
+        if (!hold) s->fallback_residency = true;
+        return hold;
+    };
+    indirect_hold = resolve_op_indirect(o.indirect_table, o.indirect_table_key);
+    indirect_hold2 = resolve_op_indirect(o.indirect_table2, o.indirect_table2_key);
     if (!o.complete_resources) s->fallback_residency = true;
     MTL::ComputeCommandEncoder* e = encoder(s);
     if (o.resources) {
@@ -988,10 +1014,11 @@ Error encode_dispatch(StreamImpl* s, const Op& o, bool skip_direct_use_hold = fa
         for (const auto& item : o.resources->items) use_buf(s, e, item.key, item.buf);
     }
     use_hold(s, e, indirect_hold);
+    use_hold(s, e, indirect_hold2);
     e->setComputePipelineState(o.pipe);
     bool skipped_parallel = false;
     const bool want_barrier = step_wave_hazards(
-        s->hs, s->enc_dispatches, o, indirect_hold, &skipped_parallel);
+        s->hs, s->enc_dispatches, o, indirect_hold, &skipped_parallel, indirect_hold2);
     if (want_barrier) {
         if (__builtin_expect(prof_lvl > 0, 0)) {
             const uint64_t tb0 = now_ns();
@@ -1139,6 +1166,20 @@ Error run_op(StreamImpl* s, const Op& o, bool skip_direct_use_hold = false,
             return kSuccess;
         case Op::ParallelEnd:
             s->hs.parallel_end(kMaxWaveIntervals, kMaxWaveIndirect);
+            return kSuccess;
+        case Op::BellSignal:
+            end_encoder(s);
+            if (!s->bell_ev || !o.bell_offset || o.bell_offset > s->bell_ev_next - s->bell_pass_base)
+                return fail(kErrorInvalidValue);
+            open_cb(s)->encodeSignalEvent(s->bell_ev, s->bell_pass_base + o.bell_offset);
+            s->hs.reset();
+            return kSuccess;
+        case Op::BellWait:
+            end_encoder(s);
+            if (!s->bell_ev || !o.bell_offset || o.bell_offset > s->bell_ev_next - s->bell_pass_base)
+                return fail(kErrorInvalidValue);
+            open_cb(s)->encodeWait(s->bell_ev, s->bell_pass_base + o.bell_offset);
+            s->hs.reset();
             return kSuccess;
     }
     return kSuccess;
@@ -1297,7 +1338,7 @@ Error free_host(void* p) {
     }
     return free_alloc(p);
 }
-Error host_register(void* p, size_t bytes, unsigned) {
+static Error register_mapping(void* p, size_t bytes, void** gpu_base) {
     // existing host memory (an mmapped file, an arena) as a NoCopy buffer: page-aligned start and length required
     const uintptr_t pg = 16384;
     if (((uintptr_t) p % pg) != 0) return fail(kErrorInvalidValue);
@@ -1309,10 +1350,20 @@ Error host_register(void* p, size_t bytes, unsigned) {
     alloc_log("host register", n);
     std::lock_guard<std::mutex> lk(r.mu);
     r.by_gpu[a.gpu] = a;
-    r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
+    // File views may end partway through the next tensor. Looking up its CPU
+    // address as a buffer would turn its entire upload into an out-of-range blit.
+    if (gpu_base) *gpu_base = reinterpret_cast<void*>(a.gpu);
+    else r.by_cpu[(uintptr_t) a.cpu] = a.gpu;
     r.rs->addAllocation(b);
     r.rs->commit();
     return kSuccess;
+}
+Error host_register(void* p, size_t bytes, unsigned) {
+    return register_mapping(p, bytes, nullptr);
+}
+Error metal::register_file_view(void** gpu_base, const void* mapping, size_t bytes) {
+    if (!gpu_base || !mapping || !bytes || bytes % 16384) return fail(kErrorInvalidValue);
+    return register_mapping(const_cast<void*>(mapping), bytes, gpu_base);
 }
 Error host_unregister(void* p) { return free_alloc(p); }
 Error host_device_pointer_raw(void** dev, void* host) {
@@ -1638,7 +1689,7 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
             hs.parallel_end(kMaxWaveIntervals, kMaxWaveIndirect);
             continue;
         }
-        std::shared_ptr<ResourceHold> ind_hold;
+        std::shared_ptr<ResourceHold> ind_hold, ind_hold2;
         if (o.indirect_table) {
             ind_hold = resolve_indirect_hold(o.indirect_table_key);
             if (o.indirect_table_key &&
@@ -1646,13 +1697,21 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
                 seg.indirect_tables.push_back(o.indirect_table_key);
             }
         }
-        const bool want_barrier = step_wave_hazards(hs, enc_dispatches, o, ind_hold);
+        if (o.indirect_table2) {
+            ind_hold2 = resolve_indirect_hold(o.indirect_table2_key);
+            if (o.indirect_table2_key &&
+                std::find(seg.indirect_tables.begin(), seg.indirect_tables.end(), o.indirect_table2_key) == seg.indirect_tables.end()) {
+                seg.indirect_tables.push_back(o.indirect_table2_key);
+            }
+        }
+        const bool want_barrier = step_wave_hazards(hs, enc_dispatches, o, ind_hold, nullptr, ind_hold2);
         if (want_barrier) {
             saw_internal_barrier = true;
             ++seg.barrier_count;
         }
         if (!saw_internal_barrier) {
-            const bool known_ind = !o.indirect_table || (o.indirect_readonly && ind_hold != nullptr);
+            const bool known_ind = (!o.indirect_table || (o.indirect_readonly && ind_hold != nullptr)) &&
+                                   (!o.indirect_table2 || (o.indirect_readonly && ind_hold2 != nullptr));
             if (!o.complete_resources || !known_ind) seg.entry_unknown = true;
             const OpAccess* acc = o.access_data();
             const size_t n_acc = o.access_size();
@@ -1660,6 +1719,10 @@ bool build_icb_segment(GraphExecImpl& gx, size_t begin, size_t end, GraphExecSeg
             if (ind_hold && o.indirect_table_key &&
                 std::find(seg.entry_indirect_tables.begin(), seg.entry_indirect_tables.end(), o.indirect_table_key) == seg.entry_indirect_tables.end()) {
                 seg.entry_indirect_tables.push_back(o.indirect_table_key);
+            }
+            if (ind_hold2 && o.indirect_table2_key &&
+                std::find(seg.entry_indirect_tables.begin(), seg.entry_indirect_tables.end(), o.indirect_table2_key) == seg.entry_indirect_tables.end()) {
+                seg.entry_indirect_tables.push_back(o.indirect_table2_key);
             }
         }
         ++enc_dispatches;
@@ -1956,6 +2019,87 @@ Error submit(Stream st) {
     else flush(s, FlushReason::Submit);
     return rt().failed.load() ? fail(kErrorLaunchFailure) : kSuccess;
 }
+uint64_t bell_begin_pass(Stream st, uint64_t n_slots) {
+    auto* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    if (!s->bell_ev) {
+        s->bell_ev = rt().dev->newSharedEvent();
+        if (!s->bell_ev) throw std::runtime_error("Metal shared event allocation failed");
+        s->bell_ev->setSignaledValue(0);
+        s->bell_ev_next = 0;
+    }
+    const uint64_t cur = s->bell_ev->signaledValue();
+    if (s->bell_ev_next < cur) s->bell_ev_next = cur;
+    if (!n_slots || n_slots > (UINT64_MAX - s->bell_ev_next) / 2)
+        throw std::invalid_argument("invalid Metal doorbell slot count");
+    s->bell_pass_base = s->bell_ev_next;
+    s->bell_ev_next += 2 * n_slots;
+    return s->bell_pass_base;
+}
+Error bell_record_signal(Stream st, uint64_t rel_offset) {
+    auto* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    Op o;
+    o.kind = Op::BellSignal;
+    o.bell_offset = rel_offset;
+    if (s->rec) { s->rec->ops.push_back(std::move(o)); return kSuccess; }
+    return run_op(s, o);
+}
+Error bell_record_wait(Stream st, uint64_t rel_offset) {
+    auto* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    Op o;
+    o.kind = Op::BellWait;
+    o.bell_offset = rel_offset;
+    if (s->rec) { s->rec->ops.push_back(std::move(o)); return kSuccess; }
+    return run_op(s, o);
+}
+bool bell_wait_host(Stream st, uint64_t want, uint64_t timeout_ms) {
+    auto* s = S(st);
+    MTL::SharedEvent* ev = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+        ev = s->bell_ev;
+    }
+    if (!ev) return false;
+    Runtime& r = rt();
+    if (ev->signaledValue() >= want) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return !r.failed.load(std::memory_order_acquire);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    unsigned spins = 0;
+    while (ev->signaledValue() < want) {
+        if (r.failed.load(std::memory_order_acquire)) return false;
+        if ((++spins & 4095u) == 0u && std::chrono::steady_clock::now() >= deadline) return false;
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#else
+        std::this_thread::yield();
+#endif
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return !r.failed.load(std::memory_order_acquire);
+}
+void bell_signal_host(Stream st, uint64_t val) {
+    auto* s = S(st);
+    MTL::SharedEvent* ev = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+        ev = s->bell_ev;
+    }
+    if (!ev) return;
+    std::atomic_thread_fence(std::memory_order_release);
+    if (val > ev->signaledValue()) ev->setSignaledValue(val);
+}
+void bell_unwind_host(Stream st, uint64_t target_val) {
+    auto* s = S(st);
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    if (!s->bell_ev) return;
+    std::atomic_thread_fence(std::memory_order_release);
+    if (target_val > s->bell_ev->signaledValue()) s->bell_ev->setSignaledValue(target_val);
+    if (s->bell_ev_next < target_val) s->bell_ev_next = target_val;
+}
 Error parallel_begin(Stream st) {
     auto* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
@@ -2084,6 +2228,7 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
     o.kind = Op::Dispatch;
     bool complete = resources.complete;
     o.indirect_table = resources.indirect_table;
+    o.indirect_table2 = resources.indirect_table2;
     o.indirect_readonly = resources.indirect_readonly;
     {
         Runtime& r = rt();
@@ -2092,6 +2237,13 @@ Error dispatch(Stream st, MTL::ComputePipelineState* p, const void* args, size_t
             size_t off = 0;
             const auto* allocation = find_unlocked(r, resources.indirect_table, &off);
             if (allocation) o.indirect_table_key = allocation->gpu;
+            auto it = allocation ? r.indirect.find(allocation->gpu) : r.indirect.end();
+            if (it == r.indirect.end()) complete = false;
+        }
+        if (resources.indirect_table2) {
+            size_t off = 0;
+            const auto* allocation = find_unlocked(r, resources.indirect_table2, &off);
+            if (allocation) o.indirect_table2_key = allocation->gpu;
             auto it = allocation ? r.indirect.find(allocation->gpu) : r.indirect.end();
             if (it == r.indirect.end()) complete = false;
         }

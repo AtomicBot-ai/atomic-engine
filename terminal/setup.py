@@ -140,7 +140,7 @@ HF_REVISIONS = {
     "unsloth/Inkling-2-Mini-GGUF": "ea0c79b2ecd73669e774c8519b79bfabfddbc027",                        # 2026-11-21
     "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF": "f0da1097633dd7c2f5733e4077cff861be122245",            # 2026-11-28 (GSQ-RCO IQ3_S)
     "strata-engine/Inkling-2-Mini-DFlash2": "04ecd36faef74e696f0a7b6b3c119264442a6234",               # 2026-11-30 (DFlash2 mixed I8/SF4)
-    "LiquidAI/LFM2.5-24B-A2B-GGUF": "0912d33141f77e10705345a6732bfd83f0252fdc",                       # 2026-10-15
+    "LiquidAI/LFM2.5-24B-A2B-GGUF": "d790f111166905bfb36a81e12a403701ac23a1ca",                       # 2026-11-17
     "unsloth/flint-GGUF": "20468edfc38ab43d6914cc88b08cbecb05d0fc62",                                 # 2026-10-21
     "openbmb/MiniCPM-V-4.7-35B-A3B-gguf": "77f6d8cb08b2b115ce27d2e2ac1359e126921689",                   # 2026-10-12
     "Hob-forge/Kolibri-1-GGUF": "40eaa5cf6cfca3afaf8b8832bac962652edb0bde",                              # 2026-10-08
@@ -1412,9 +1412,25 @@ def qwen4_fast_setup(parser, a, backend):
         a.host = "127.0.0.1"
 
 
-def qwen4_poly_args(mtp, ple_io, *, cuda=False):
+def qwen4_poly_cache(kv, draft, gpu, cuda):
+    """Native G16 cannot share the archive or an embedded draft."""
+    if kv != "nvfp4":
+        return kv, draft
+    if not cuda or not poly_kv_card(kv, gpu, False) or draft is True:
+        warn("Skipping --kv nvfp4. Qwen4 Poly needs one CUDA SM80+ card with --mtp off. "
+             "Keeping the default cache.")
+        return None, draft
+    warn("Experimental NVFP4 KV can change answers. Using native KV with drafting off.")
+    return kv, False
+
+
+def qwen4_poly_args(mtp, ple_io, *, cuda=False, kv=None):
     # Let the CUDA worker choose KV, lookup and the window after probing the model.
     args = ([] if cuda else ["--kv", "fp16", "--lookup", "0"]) + ["--ple-io", ple_io]
+    if kv == "nvfp4":
+        if not cuda or mtp is not False:
+            raise ValueError("NVFP4 needs CUDA with drafting off")
+        args += ["--no-basinkv", "--lookup", "0"]
     if mtp is False:
         args += ["--window", "1"]
     elif mtp:
@@ -6593,7 +6609,10 @@ def build_vision_hip(eng: Path, stamp: Path, meta: dict, llama, vsrc, archs: lis
     """The picture readers beside the HIP engine: the CPU reader always (the fallback), and for "gpu" the HIP reader
     (tools/vision, STRATA_VISION_HIP) for the same architectures.  The HIP reader needs the ROCm environment the engine build
     sets; a build that fails leaves the CPU reader and says so (pictures still work, on the CPU)."""
-    if vision == "gpu" and not (shutil.which("hipconfig") or os.environ.get("ROCM_PATH")):
+    # The ROCm environment the engine build sets, again when this process has not set it (the engine was built earlier).  Not
+    # only when hipconfig is missing: a system ROCm older than ROCM_SYSTEM_MIN (6.2 here) has hipconfig while rocm_root picks
+    # the wheels in .venv, and cmake then stopped with "Unexpected HIP_PLATFORM:".
+    if vision == "gpu" and not os.environ.get("HIP_PLATFORM"):
         root, dirs = rocm_root(archs)                    # the engine was built earlier: set the same environment again
         os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
                            "HIP_PATH": str(root)})
@@ -6755,6 +6774,9 @@ def build_image_engine(backend: str, gpu: dict, noise: bool = False, vae: bool =
     if exe.exists() and {k: meta.get(k) for k in want} == want:
         ok(f"image generator already built ({backend})")
         return exe, lib_dirs
+    if backend == "hip" and WIN:
+        fail("compiling the image generator for HIP is supported on Linux only (not Windows)",
+             "use --image-backend vulkan (or --backend vulkan in tools/image/install.py), or cpu")
     src = get_sd_cpp()
     if backend in QI.NATIVE_BACKENDS:                 # PolyStrata's DiT runner (inert unless the config asks for it)
         apply_native_runner(src)
@@ -6813,6 +6835,9 @@ def image_backend_choice(a, gpu: dict | None, hip: bool) -> tuple[str, str, floa
     QI = _qimage()
     vendor = "amd" if hip else ((gpu or {}).get("vendor") or "nvidia")
     backend = a.image_backend or QI.pick_backend({**gpu, "vendor": vendor} if gpu else None, WIN)
+    if backend == "hip" and WIN:
+        fail("image generation on HIP is supported on Linux only (not Windows)",
+             "use --image-backend vulkan (or --backend vulkan in tools/image/install.py), or cpu")
     gb = float((gpu or {}).get("vram_gb") or 0.0) if backend != "cpu" else 0.0
     rec = QI.pick_quant(gb) if backend != "cpu" else "Q4_K_M"
     quant = a.image_quant or rec
@@ -7610,6 +7635,42 @@ def fresh_if_other_generator(bdir: Path, generator: str = "Ninja") -> bool:
     return True
 
 
+def fresh_if_stale_msvc_deps(bdir: Path) -> bool:
+    """On localized Windows (e.g. zh-CN CP936), a Ninja build configured under a non-UTF-8 console code page writes a
+    non-UTF-8 `msvc_deps_prefix` into CMakeFiles/rules.ninja and caches it in CMakeCache.txt.  Running cl.exe under
+    UTF-8 (chcp 65001) then fails to match `/showIncludes`, silently recording 0 header dependencies in `.ninja_deps`
+    and linking stale .obj files with mismatched Options/Engine struct layouts (#439, #448, #492).  Reset such a build
+    folder so CMake re-detects the UTF-8 prefix and recompiles with valid header tracking."""
+    if not WIN:
+        return False
+    bdir = Path(bdir)
+    rules = bdir / "CMakeFiles" / "rules.ninja"
+    if not rules.is_file():
+        return False
+    stale_reason = None
+    try:
+        raw = rules.read_bytes()
+    except OSError:
+        return False
+    for line in raw.splitlines():
+        if line.startswith(b"msvc_deps_prefix"):
+            try:
+                line.decode("utf-8")
+            except UnicodeDecodeError:
+                stale_reason = "non-UTF-8 msvc_deps_prefix in rules.ninja"
+            break
+    if stale_reason is None and not (bdir / ".ninja_deps").is_file():
+        if any((bdir / "CMakeFiles").rglob("*.obj")):
+            stale_reason = "compiled .obj files without .ninja_deps"
+    if stale_reason is None:
+        return False
+    say(f"  {bdir.name}/ has stale MSVC header dependency state ({stale_reason}); configuring afresh so headers are tracked")
+    for p in ("CMakeCache.txt", "build.ninja", ".ninja_deps", ".ninja_log"):
+        (bdir / p).unlink(missing_ok=True)
+    shutil.rmtree(bdir / "CMakeFiles", ignore_errors=True)
+    return True
+
+
 def cmake_cache_entries(bdir: Path) -> dict:
     """The entries of a build folder's CMakeCache.txt as {name: value} (the type dropped); {} when it was never configured."""
     out = {}
@@ -7673,6 +7734,7 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
     acquisition.require("a compile (cmake)")
     cmake, ninja = ensure_build_tools()
     fresh_if_other_generator(bdir)
+    fresh_if_stale_msvc_deps(bdir)
     defs = forward_slash_defs(defs)                    # #5694: CMake 3.26 stops on a back-slash path
     # #6172: the vendored ggml wraps EVERY compile in ccache / sccache when one is on PATH (a global RULE_LAUNCH_COMPILE), PolyStrata's nvcc compiles
     # too, and sccache stops them at the fatbinary step ("Could not open input file 'device.ptx'"). Off here; a -DGGML_CCACHE in defs wins.
@@ -7690,7 +7752,9 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
                  "needs no compiler: `strata update` fetches it")
         bat = ROOT / bat_name
         q = lambda c: " ".join(bat_arg(x) for x in c)  # noqa: E731
-        bat.write_bytes((f'@echo off\r\ncall "{vcvars}"{vcvars_toolset(vcvars)} >nul\r\n{q(conf)} || exit /b 1\r\n{q(build)} && exit /b 0\r\n'
+        # chcp 65001 pins the console code page to UTF-8 so MSVC's localized /showIncludes prefix always matches
+        # Ninja's UTF-8 msvc_deps_prefix on non-English Windows (prevents silent 0-dep stale .obj links, #439/#448/#492).
+        bat.write_bytes((f'@echo off\r\nchcp 65001 >nul\r\ncall "{vcvars}"{vcvars_toolset(vcvars)} >nul\r\n{q(conf)} || exit /b 1\r\n{q(build)} && exit /b 0\r\n'
                          f'echo   (the build stopped - trying it once more)\r\n{q(build)} || exit /b 1\r\n').encode("utf-8"))
         # bytes, not text: the \r\n is written here, and text mode on Windows would turn each one into \r\r\n (#1939)
         run(["cmd", "/c", str(bat)])
@@ -8721,6 +8785,9 @@ def choices_from_config(cfg_path: Path) -> dict:
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None}
     family = next((f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])), "qwen")
+    # The shorter qwen4- tag also matches the Poly worker's config.
+    if family == "qwen4" and tag.startswith(FAMILIES["qwen4-poly"]["tag"]):
+        family = "qwen4-poly"
     model = (tag[len(FAMILIES[family]["tag"]):] if tag.startswith(FAMILIES[family]["tag"]) else tag).upper()
     sizes = FAMILIES[family].get("models", MODELS)     # a family's own sizes, where it has them
     # Some published quant names are lowercase (MiniCPM-V's mix_q3gud_im).
@@ -8735,7 +8802,8 @@ def choices_from_config(cfg_path: Path) -> dict:
     esp_path = esp.rsplit(":", 1)[0] if esp else None
     return {"family": family, "model": model if model in sizes else None,
             "context": int(val("--max-context")) if val("--max-context") else None,
-            "kv": val("--kv") if val("--kv") in ("int8", "q4_0") else None,
+            "kv": "nvfp4" if family == "qwen4-poly" and val("--kv") in ("nvfp4", "fp4") else
+                  val("--kv") if val("--kv") in ("int8", "q4_0") else None,
             "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none",
             "esp": ("on" if Path(esp_path).name == ESP_VECTOR.name else esp_path) if esp_path else "off",
             "host": cfg.get("host"), "api_key": cfg.get("api_key"), "port": cfg.get("port"), "gpu": cfg.get("gpu"),
@@ -8766,6 +8834,15 @@ def find_in(roots: list, rel: str):
         if (r / rel).exists():
             return r / rel
     return None
+
+
+def verify_shared_mmproj(path: Path, size: int, sha: str) -> None:
+    """Keep the shared reader's mark in marks/ without treating its whole folder as user-owned for later steps."""
+    own_files_in(path.parent)
+    try:
+        verify_sha256(path, size, sha, own=True)
+    finally:
+        _OWN_DIRS.pop()
 
 
 def mmproj_beside(gguf_dir, name: str, size: int | None = None):
@@ -9425,10 +9502,11 @@ def update_install(have: list, a) -> int:
                 "numpy, jinja2, regex, pyyaml, tqdm, requests, pillow, psutil, textual (the screens)")
     update_installed_engine(a.prebuilt, rebuild=bool(a.build))      # --update --build compiles it (#5214); it used to skip the engine step
     mtp_done: set = set()
+    poly_missed: set = set()
     for cfg_path in have:
         cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
         if poly_config(cfg):
-            update_poly_engine(cfg, cfg_path=cfg_path, rebuild=bool(a.build))
+            update_poly_engine(cfg, cfg_path=cfg_path, rebuild=bool(a.build), missed=poly_missed)
             poly_tail_skip(cfg, cfg_path)
             poly_kv_whole(cfg, cfg_path)
         if not own_path_config(cfg):
@@ -9444,6 +9522,10 @@ def update_install(have: list, a) -> int:
              f"{'.'.join(map(str, MIN_ENGINE))} or newer. The model still starts with the old engine.")
         say(f"  Next step: check the internet connection (and that the model window is closed), then run {'START-HERE.bat --update' if WIN else './setup.sh --update'} again; "
             "the line above this one says why the engine was not fetched.")
+        return 0
+    if poly_missed:                                      # #516: do not say "updated" when strata-poly stayed on an older release
+        warn("PolyStrata's files are updated, but strata-poly was NOT updated (no ready-made build for this "
+             "checkout's source yet); the previously installed engine still starts.")
         return 0
     ok("PolyStrata is updated" + (f" (engine {'.'.join(map(str, ver))})" if any(ver) else "") +
        f". Start the model with {start} when you want it.")
@@ -10338,13 +10420,13 @@ def poly_verdict(d, ram, vram_gb, hip, windows=False) -> str:
 # --kv for a model of strata-poly (docs/Q8_KV.md): the formats its architecture's attention caches have beside
 # fp16, the default.  The other engine's own are STRATA_KV.
 POLY_KV = {"q8_0": ("qwen36", "ornith", "ornith122", "tiel", "minicpmv", "kolibri", "flint", "lfm25", "inkling"),
-           "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
+           "nvfp4": ("qwen4-poly",), "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
 FP8_KV_MIN_ARCH = 80   # --kv fp8 needs an NVIDIA card from Ampere on (docs/models/inkling.md); it is not on AMD
 
 
 def poly_kv_card(kv, gpu, hip) -> bool:
-    """Whether this card can hold the attention caches as `kv`: all but fp8 can anywhere strata-poly runs them."""
-    if kv != "fp8":
+    """FP8 and unrotated G16 need an Ampere or newer CUDA card."""
+    if kv not in ("fp8", "nvfp4"):
         return True
     try:
         return not hip and int(gpu["arch"]) >= FP8_KV_MIN_ARCH
@@ -10364,7 +10446,8 @@ def poly_saved_kv(paths) -> str | None:
             args = json.loads(p.read_text(encoding="utf-8-sig")).get("args")
         except (OSError, ValueError, AttributeError):
             continue
-        return flag_value(args, "--kv") if isinstance(args, list) else None
+        kv = flag_value(args, "--kv") if isinstance(args, list) else None
+        return "nvfp4" if kv == "fp4" else kv
     return None
 
 
@@ -10473,6 +10556,45 @@ def poly_will_not_start(folder: Path) -> str:
     return ""
 
 
+def poly_latest_release_tag(base: str) -> str | None:
+    """#516: tag name (e.g. 'v0.2.20-poly.12') of the GitHub release `base` points at, or None if unavailable."""
+    where = release_of(base)
+    if where is None:
+        return None
+    releases, tag = where
+    if tag:
+        return "v" + tag
+    try:
+        req = urllib.request.Request(f"{releases}/latest", headers={"User-Agent": "strata-setup",
+                                                                    "Accept": "application/vnd.github+json"})
+        with _urlopen(req, timeout=15) as r:
+            rel = json.loads(r.read().decode("utf-8"))
+        name = str(rel.get("tag_name") or "").strip()
+        return name or None
+    except Exception:
+        return None
+
+
+def poly_prebuilt_miss_note(base: str, err: BaseException) -> None:
+    """Point to the selected GitHub release when it has no engine for this checkout."""
+    if not (isinstance(err, urllib.error.HTTPError) and err.code == 404):
+        return
+    if release_of(base) is None:
+        return
+    tag = poly_latest_release_tag(base)
+    run_cmd = "START-HERE.bat" if WIN else "./setup.sh"
+    if tag:
+        say(f"  Release {tag} has no matching engine for this checkout.")
+        say("  To use the ready-made engine instead of compiling locally, switch to that release and re-run setup:")
+        say(f"    git checkout {tag}")
+        say(f"    {run_cmd}")
+    else:
+        releases = base.split("/releases/", 1)[0] + "/releases/latest"
+        say("  The latest release has no matching engine for this checkout.")
+        say("  To use the ready-made engine instead of compiling locally, check out the latest release tag")
+        say(f"  ({releases}) and re-run {run_cmd}.")
+
+
 def get_poly_prebuilt(gpu) -> bool:
     """The ready-made strata-poly and image encoder of this checkout's source in engine-poly/, with NVIDIA's CUDA 13
     libraries from pip: on Windows the release's zip, on x86-64 Linux its tarball (#181).  False when the release has
@@ -10502,6 +10624,7 @@ def get_poly_prebuilt(gpu) -> bool:
             urllib.request.urlopen(req, timeout=60).close()
     except OSError as e:
         say(f"  No ready-made strata-poly for this checkout ({e})")
+        poly_prebuilt_miss_note(base, e)
         return False
     eng.mkdir(exist_ok=True)
     z = eng / asset
@@ -10631,6 +10754,7 @@ def get_poly_prebuilt_hip(gpu) -> bool:
             urllib.request.urlopen(req, timeout=60).close()
     except OSError as e:
         say(f"  No ready-made HIP strata-poly for {fam} / this checkout ({e})")
+        poly_prebuilt_miss_note(base, e)
         return False
     eng.mkdir(exist_ok=True)
     z = eng / asset
@@ -10741,11 +10865,35 @@ def build_engine_poly(gpu, yes, llama, vision="none", toolkit=13, portable=False
     return eng
 
 
+def poly_hip_pictures(asked) -> bool:
+    """Whether a poly family that reads pictures gets them on an AMD card: only when --vision asks for them (yes, gpu or
+    cpu), and only on Linux.  Opt-in, since the HIP picture reader has been checked on one card so far; without --vision
+    the model answers in text as before.  The Windows HIP build has no picture reader beside strata-poly yet."""
+    return not WIN and asked not in (None, "no", "none")
+
+
+def poly_hip_readers(eng: Path, vision: str, gpu: dict, llama):
+    """AMD on Linux: the picture readers beside strata-poly (tools/vision), as the HIP engine has them for its own-path families:
+    the CPU reader always, and the HIP reader for "gpu", built again only when tools/vision changed or one is missing.
+    Returns (vision, Reader) settled by hip_reader (the HIP reader, else the CPU one).  Inkling 2 Mini's inkling2v tower
+    is in vit_gpu.cu, which the HIP build compiles: on an RX 7900 XTX (gfx1100) the HIP reader matched the CPU reader on three
+    pictures (global cosine 0.999998, smallest per-token cosine 0.99973; compare_towers.py) in 0.26-0.40 s a picture
+    against 2.1-3.2 s, and the model described them correctly through the server."""
+    stamp = eng / "BUILD.json"
+    meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
+    vsrc = source_hash(VISION_SOURCES)
+    archs = sorted(set(gpu.get("archs") or [gpu["arch"]]))
+    have = (eng / VEXE).exists() and meta.get("vision_src") == vsrc and (vision != "gpu" or (eng / HVEXE).exists())
+    if not have:
+        build_vision_hip(eng, stamp, meta, llama, vsrc, archs, vision)
+    return hip_reader(eng, vision, gpu)
+
+
 def build_engine_poly_hip(gpu, llama, portable=False, force_build=False) -> Path:
     """Compile strata-poly for this AMD GPU into engine-poly/ (again only when its source changed: a `git pull`).
     Windows: AMD's TheRock Windows wheels in .rocm-win (build_engine_poly_hip_win; portable: see that function).
     Linux: ROCm from rocm_root: a system ROCm 7 or AMD's TheRock wheels in .venv, as for the main engine's HIP
-    build.  There is no HIP image encoder: images stay off."""
+    build.  Its picture readers come from poly_hip_readers (Linux)."""
     if WIN:
         return build_engine_poly_hip_win(gpu, llama, portable, **({"force_build": True} if force_build else {}))
     eng = ROOT / ENGINE_POLY_DIR
@@ -10854,7 +11002,8 @@ def build_engine_poly_hip_win(gpu, llama, portable=False, force_build=False) -> 
     return eng
 
 
-def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebuild=False) -> None:
+def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebuild=False,
+                       missed: set | None = None) -> None:
     """Before a model of strata-poly starts: the engine setup installed is replaced when its source changed (a `git
     pull`) or the card is another generation, a ready-made one by the release's for the new source, one compiled here
     by a compile.  A ready-made one stays while no release has the new source: a compile would first install the
@@ -10890,8 +11039,13 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
             changed = renamed
             if rebuild or not (meta.get("src") == source_hash(ENGINE_SOURCES) and (eng / POLY_EXE).exists() and fits):
                 if not rebuild and meta.get("source") == "release-hip":
+                    miss_key = (str(eng), "hip", tuple(hip_archs))
+                    if fits and missed is not None and miss_key in missed:
+                        return
                     if not get_poly_prebuilt_hip(hip_gpu):
                         if fits:
+                            if missed is not None:
+                                missed.add(miss_key)
                             warn("the latest release has no ready-made HIP strata-poly of this source: the one installed starts "
                                  f"({'START-HERE.bat' if WIN else './setup.sh'} --setup --build compiles this source)")
                             return
@@ -10918,10 +11072,16 @@ def update_poly_engine(cfg: dict, yes=False, cfg_path: Path | None = None, rebui
         if rebuild or not (meta.get("src") == source_hash(ENGINE_SOURCES) and (eng / POLY_EXE).exists() and fits
                            and (vision == "none" or meta.get("vision_src") == source_hash(VISION_SOURCES))):
             # one compiled here (--build, a CPU without AVX2) stays so
-            if not rebuild and meta.get("source") == "release" and not get_poly_prebuilt(gpu) and fits:
-                warn("the latest release has no ready-made strata-poly of this source: the one installed starts "
-                     f"({'START-HERE.bat' if WIN else './setup.sh'} --setup --build compiles this source)")
-                return
+            if not rebuild and meta.get("source") == "release":
+                miss_key = (str(eng), "cuda", tuple(gpu["archs"]))
+                if fits and missed is not None and miss_key in missed:
+                    return
+                if not get_poly_prebuilt(gpu) and fits:
+                    if missed is not None:
+                        missed.add(miss_key)
+                    warn("the latest release has no ready-made strata-poly of this source: the one installed starts "
+                         f"({'START-HERE.bat' if WIN else './setup.sh'} --setup --build compiles this source)")
+                    return
             build_engine_poly(gpu, yes, get_llama_cpp(), vision, int(meta.get("toolkit", 13)),
                               bool(meta.get("portable")), **({"force_build": True} if rebuild else {}))
             # a ready-made engine loads CUDA from pip, one compiled here from the toolkit it was compiled with
@@ -10996,8 +11156,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         # so the size, the images and the small-card flags below are this card's
         warn(f"{title} runs on one card so far (--layer-split is not supported for it yet): using {gpu_name(gpu)}")
     sees = fam.get("vision") is True
-    if sees and hip:   # the image encoder is a CUDA program: no HIP build of it yet (as for the main engine)
-        say("  Images: the image encoder is a CUDA program: on the AMD card images are off (text answers).")
+    if sees and hip and not poly_hip_pictures(a.vision):
+        say("  Images: on Windows with an AMD card images are off for now (text answers)." if WIN else
+            "  Images: off on the AMD card unless asked (text answers); --vision gpu (or cpu) builds the picture reader.")
         sees = False
     unused = [flag for flag, given in (
         ("--vision", not sees and a.vision not in (None, "no", "none")),
@@ -11124,7 +11285,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     # the attention caches' format (issue 183): --kv when this model has that one, else what its run config had;
     # --kv fp16 goes back to the default
     kv = a.kv or poly_saved_kv([cfg_path, earlier])
-    if family not in POLY_KV.get(kv, ()) or not poly_kv_card(kv, gpu, hip):
+    if family not in POLY_KV.get(kv, ()) or (kv != "nvfp4" and not poly_kv_card(kv, gpu, hip)):
         kv = None
     conv = poly_saved_conv([cfg_path, earlier])
     if conv is None:
@@ -11143,7 +11304,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
 
     draft_choice = poly_draft_on(a, [cfg_path, earlier])
     if family == "qwen4-poly":
-        draft_choice = qwen4_poly_draft(draft_choice, a.mtp, sys.platform != "darwin" and not hip)
+        cuda = sys.platform != "darwin" and not hip
+        draft_choice = qwen4_poly_draft(draft_choice, a.mtp, cuda)
+        kv, draft_choice = qwen4_poly_cache(kv, draft_choice, gpu, cuda)
     eff_parallel = (a.parallel if a.parallel >= 2 else 1) if a.parallel is not None else (
         1 if fam.get("one_request") is True else poly_saved_parallel([cfg_path, earlier]))
     # Inkling 2's DSpark drafter runs on one NVIDIA card or a Mac, one sequence at a time: skip it automatically on AMD
@@ -11196,9 +11359,15 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             names = ", ".join(f.name for f in sorted(cands))
             warn(f"found several files with 'mmproj' in {models_dir}: {names}\n"
                  f"renaming one to exactly {fam['mmproj']}, or deleting the others")
+    # a size from another repository can ship a draft model or an image encoder of the family's file names
+    sha = {**fam["sha256"], **d.get("sha256", {})}
+    shared_mmproj = None
+    if mmproj is not None and a.gguf_dir and not mmproj.exists():
+        shared_mmproj = mmproj_beside(models_dir, fam["mmproj"], sha[fam["mmproj"]][0])
+        mmproj = shared_mmproj or mmproj
     have_mmproj = mmproj is None or mmproj.exists() and (done(mmproj) or bool(a.gguf_dir) or whole_shard(mmproj))
     on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9
-    draft_bytes = ({**fam["sha256"], **d.get("sha256", {})}.get(Path(d["draft_model"]).name, (0,))[0]
+    draft_bytes = (sha.get(Path(d["draft_model"]).name, (0,))[0]
                    if d.get("draft_model") else 0)
     want_gb = (d["download_gb"] + (draft_bytes / 1e9 if _sg and use_guesser else 0.0)
                - (draft_bytes / 1e9 if not _sg and not use_guesser else 0.0))
@@ -11230,6 +11399,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     fb = {"force_build": True} if a.build and prev_meta.get("source") in ("release", "release-hip") else {}
     eng = build_engine_poly_hip(gpu, llama, portable, **fb) if hip else \
         build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable, **fb)
+    reader = None
+    if hip and vision != "none":
+        vision, reader = poly_hip_readers(eng, vision, gpu, llama)
     lib_dirs = engine_lib_dirs(eng)
     ok(f"engine: {eng / POLY_EXE}")
 
@@ -11247,14 +11419,15 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             rel = s.relative_to(models_dir).as_posix() if s.is_relative_to(models_dir) else s.name
             download(d.get("hf", fam["hf"]) + rel + d.get("remote_suffix", fam.get("remote_suffix", "")), s)
     check_shards(shards)
-    # a size from another repository can ship a draft model or an image encoder of the family's file names
-    sha = {**fam["sha256"], **d.get("sha256", {})}
 
     def _skip_or_verify(path, sha_key):
         """Verify a downloaded file's SHA-256; skip for user-supplied files (header-matched, no pinned hash)."""
         if _sg:                       # header-matched: trust it, the user pointed at this file
             return
-        verify_sha256(path, *sha[sha_key], own=bool(a.gguf_dir) and path.parent == models_dir)
+        if path == shared_mmproj:
+            verify_shared_mmproj(path, *sha[sha_key])
+        else:
+            verify_sha256(path, *sha[sha_key], own=bool(a.gguf_dir) and path.parent == models_dir)
 
     for s in shards:
         if _sg:
@@ -11319,7 +11492,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     step(7, "writing the start script")
     args = ["--model", str(gguf), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if family == "qwen4-poly":
-        args += qwen4_poly_args(draft_choice, a.ple_io, cuda=sys.platform != "darwin" and not hip)
+        args += qwen4_poly_args(draft_choice, a.ple_io, cuda=cuda, kv=kv)
         if getattr(a, "qwen4_cuda_fast", False):
             args.append("--qwen4-cuda-fast")
     if draft:
@@ -11407,6 +11580,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
                  "unless the engine is started with a larger --prompt-batch; a picture with more is refused")
         cfg["vision"] = {"exe": str(eng / VEXE), "mmproj": str(mmproj), "model": str(gguf), "gpu": vision == "gpu",
                          "max_tokens": vt}
+        if reader is not None:                          # AMD: the HIP reader with the CPU reader behind it, or the CPU reader
+            from strata_control import vision_reader as VR
+            cfg["vision"] = VR.vision_section(reader, cfg["vision"])
         if vision == "cpu":
             cfg["vision"]["threads"] = max(1, (os.cpu_count() or 8) // 2)
     # requests at once: written only when given, else an earlier "parallel" is carried over (write_setup_config).
@@ -12145,20 +12321,28 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             cands = list(folder.glob("*mmproj*"))     # user-supplied: accept any file with "mmproj" in the name
             if len(cands) == 1:
                 mmproj = cands[0]
+        if a.gguf_dir and not mmproj.is_file():
+            size = fam["sha256"][fam["mmproj"]][0]
+            mmproj = mmproj_beside(folder, fam["mmproj"], size) or mmproj
         if not _sg and not a.gguf_dir and not have(mmproj) and not mmproj.with_name(mmproj.name + ".part").exists():
             # another size of this model has it already (the same file, kept beside each size): linked here, not fetched again
             if share_sibling_file(mmproj, Path(a.models_dir), mmproj.name, fam["sha256"][mmproj.name][0]):
                 say(f"  {mmproj.name}: the copy of another {fam['title']} size is used (no download)")
+        shared = a.gguf_dir and mmproj.parent != folder
         if _sg and mmproj.is_file():
             ok(f"{mmproj.name} present")
         elif have(mmproj):
             ok(f"{mmproj.name} already downloaded")
-            verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+            if not shared:
+                verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
         else:
             if a.gguf_dir:
                 fail(f"{mmproj} is missing", f"put {mmproj.name} in {folder}, or drop --gguf-dir to download it")
             download(fam["mmproj_hf"] + mmproj.name, mmproj, "vision encoder")
-        verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
+        if shared:
+            verify_shared_mmproj(mmproj, *fam["sha256"][mmproj.name])
+        else:
+            verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
         ok(f"vision encoder: {mmproj}")
 
     step(6, "preparing the model for PolyStrata")
@@ -13208,12 +13392,13 @@ def main() -> int:
     ap.add_argument("--rope-scale", type=float,
                     help="the extension factor, finite and >= 1 (default: the final context over the trained "
                          "262144, at least 1 - 1.5 for 384K, 2 for 512K, 1 inside the trained range)")
-    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8"],
+    ap.add_argument("--kv", choices=["int8", "q4_0", "k8v4", "fp16", "q8_0", "int8k", "fp8", "nvfp4", "fp4"],
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8). "
                          "For a model of strata-poly (docs/Q8_KV.md): q8_0 (half the KV cache's VRAM: Qwen3.6, Ornith, "
                          "Tiel Coder, MiniCPM-V, Kolibri, Flint, LFM2.5, Inkling 2 Mini), fp8 (Inkling 2 Mini on an NVIDIA card from "
-                         "Ampere on), int8 or int8k (Gemma 4), fp16 (the default)")
+                         "Ampere on), int8 or int8k (Gemma 4), nvfp4 (alias fp4, experimental Qwen4 Poly on "
+                         "one CUDA SM80+ card with --mtp off), fp16 (the default)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (on by default where the model can; yes = the best reader for this card: the CPU "
                          "under 24 GB of VRAM, the GPU from 24 GB, any make; gpu / cpu = that reader; no = text only)")
@@ -13378,6 +13563,8 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.kv == "fp4":
+        a.kv = "nvfp4"
     qwen4_fast_setup(ap, a, "cuda")
     a._custom_gguf_shards = None                      # set by --custom-gguf; None means "not using your own file"
     if a.output == "jsonl":

@@ -3,6 +3,7 @@ so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -212,6 +213,24 @@ def commit_failure_hint(text: str) -> str:
     return ". memory: " + COMMIT_FAIL_HINT.format(left=warned["left_gib"], planned=warned["planned_gib"], floor=warned["floor_gib"])
 
 
+def cli_option_failure_hint(text: str) -> str:
+    """#560: surface an invalid or unknown CLI flag from this start's full log, even if an engine printed a long
+    --help usage block after the error line and pushed it out of start_log_tail()."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        low = line.lower()
+        if ("unknown option" in low
+                or "unrecognized option" in low
+                or "unrecognized argument" in low
+                or (low.startswith(("strata-poly:", "strata:"))
+                    and ("needs a value" in low or "unknown format" in low))):
+            return (f'. option: {line}. Check the "args" list in your model config '
+                    "(run the engine with --help to list supported flags)")
+    return ""
+
+
 def start_failure_hint(log: str | None, offset: int) -> str:
     """#474: what to change when the engine stopped at the start because the MTP draft head did not fit the VRAM
     left: the engine's own `strata mtp:` lines after that failure (0.1.36+: what it needs, what is free, the smaller
@@ -225,7 +244,7 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     except (OSError, ValueError):
         return ""
     if DRAFT_HEAD_FAIL not in text:
-        return commit_failure_hint(text)
+        return commit_failure_hint(text) or cli_option_failure_hint(text)
     said = [x.strip()[len("strata mtp: "):] for x in text.splitlines()
             if x.strip().startswith("strata mtp: ") and ("draft head over" in x or "hint:" in x)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
@@ -428,6 +447,58 @@ def btrace(*a):
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished",
                   "ERR verify: the GPU stopped waiting")
+
+# Unrecoverable sticky GPU error phrases from older/unpatched engines (e.g. strata-poly before #4350 parity):
+# the process prints a plain `ERR ...` and stays alive with a poisoned GPU context.
+FATAL_GPU_ERR_SUBSTRINGS = (
+    "command buffer failed",
+    "sycl kernel or command failed",
+    "illegal memory access",
+    "illegal address",
+    "unspecified launch failure",
+    "launch failure",
+    "hardware exception",
+    "illegal instruction",
+    "misaligned address",
+    "uncorrectable ecc",
+    "launch timed out",
+    "device-side assert",
+    "device lost",
+    "context is destroyed",
+)
+
+# Host file I/O, SHM, and request-validation prefixes that must never be misclassified as fatal GPU faults
+# even when a file path or argument contains words like "device lost".
+NON_GPU_ERR_PREFIXES = (
+    "cannot open ",
+    "cannot write ",
+    "cannot read ",
+    "cannot create ",
+    "cannot rename ",
+    "cannot stat ",
+    "cannot remove ",
+    "bad shm ",
+    "the file cannot ",
+    "the prompt ",
+    "prompt ",
+    "expected: ",
+    "bad request",
+    "unsupported model:",
+)
+
+
+def is_fatal_gpu_error_line(line: str) -> bool:
+    """True for plain `ERR ...` lines reporting a sticky fatal GPU context fault (canonical `ERR fatal GPU error:`
+    lines return False so they stay on the `#4350` `_raise_if_fatal_gpu` path)."""
+    if not line.startswith("ERR "):
+        return False
+    text = line[4:].strip()
+    if text.startswith("fatal GPU error"):
+        return False
+    low = text.lower()
+    if low.startswith(NON_GPU_ERR_PREFIXES):
+        return False
+    return any(tok in low for tok in FATAL_GPU_ERR_SUBSTRINGS)
 
 
 def parse_engine_stage_line(line: str) -> list[dict] | None:
@@ -946,6 +1017,80 @@ def engine_has_text(exe: str, needle: bytes) -> bool | None:
         except (OSError, ValueError):
             _engine_texts[key] = None
     return _engine_texts[key]
+
+
+# #8413 (Strata / PolyStrata): Atomic strata-poly already reserves 1024 MiB on Windows.
+def qwen4_ram_keep_gib(ram_gib) -> int:
+    """A fifth of physical RAM, rounded up to 5..8 GiB. Unknown RAM leaves the config alone."""
+    try:
+        ram = float(ram_gib)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return min(8, max(5, math.ceil(ram / 5))) if math.isfinite(ram) and ram > 0 else 0
+
+
+def qwen4_memory_guard_args(cfg, args, mine, *, backend, archs, vram_mib, exe, announce):
+    """Apply the opt-in Qwen4 memory margins to this launch only, after user overrides."""
+    env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+
+    def setting(key):
+        return str(env.get(key, os.environ.get(key, ""))).strip()
+
+    if (cfg.get("memory_guard") is False or setting("STRATA_NO_QWEN4_MEMORY_GUARD") == "1"
+            or (cfg.get("memory_guard") is not True and setting("STRATA_QWEN4_MEMORY_GUARD") != "1")):
+        return args
+    arch = str(cfg.get("arch") or "").lower()
+    qwen4 = arch == "qwen4exp" if arch else "qwen4" in str(cfg.get("model_name") or "").lower()
+    if not qwen4:
+        return args
+    if (sys.platform not in ("win32", "linux") or backend not in ("cuda", "hip")
+            or cfg.get("backend") not in (None, backend) or not archs or not vram_mib
+            or not math.isfinite(vram_mib) or vram_mib <= 0 or gpu_all_off(cfg)
+            or len(gpu_list(cfg)) > 1 or "--layer-split" in args):
+        return args
+    # Mixed UMA/discrete machines are left alone when the selected device is ambiguous.
+    if any(str(a).lower() in (*HIP_IGPU_ARCHS, "sm_87", "sm_121") for a in archs):
+        return args
+
+    out = list(args)
+    changes = []
+    reserve = "--vram-reserve-mib"
+    flags = {str(a).partition("=")[0] for a in args}
+    if sys.platform == "win32" and vram_mib >= 5.5 * 1024 and exe and engine_has_text(exe, reserve.encode()):
+        floor = 1280 if vram_mib >= 15 * 1024 else 1024
+        # Only replace a known generated 512 MiB value, never a hand-edited or legacy one.
+        written = cfg.get("args_written")
+        own = {str(a).partition("=")[0] for a in mine}
+        if reserve not in own and reserve not in flags and floor > 1024:
+            out.extend((reserve, str(floor)))
+            changes.append(f"{floor} MiB VRAM reserve")
+        elif (reserve not in own and isinstance(written, list) and written.count(reserve) == 1
+              and reserve in written[:-1] and written[written.index(reserve) + 1] == "512"
+              and out.count(reserve) == 1 and reserve in out[:-1] and out[out.index(reserve) + 1] == "512"):
+            out[out.index(reserve) + 1] = str(floor)
+            changes.append(f"{floor} MiB VRAM reserve")
+
+    flag = "--conversation-cache-min-free-mib"
+    if (not flags.intersection({flag, "--host-budget-mib", "--ram-experts-mib", "--lock-experts"})
+            and exe and engine_has_text(exe, flag.encode())):
+        # strata-poly uses the conversation cache flag. STRATA_RAM_KEEP_GIB alone
+        # is only consumed by the separate strata engine.
+        explicit = setting("STRATA_RAM_KEEP_GIB")
+        if explicit:
+            try:
+                keep = math.ceil(float(explicit) * 1024)
+            except (ValueError, OverflowError):
+                keep = 0
+        else:
+            from serve.telemetry import _CpuRamFallback
+            _, total = _CpuRamFallback.ram()
+            keep = 1024 * qwen4_ram_keep_gib((total or 0) / (1 << 30))
+        if 2560 < keep <= (1 << 24):  # strata-poly rejects larger cache options
+            out.extend((flag, str(keep)))
+            changes.append(f"{keep} MiB free RAM for parking conversations")
+    if changes and announce:
+        print("[strata] Qwen4 memory guard: " + ", ".join(changes), flush=True)
+    return out
 
 
 def draft_costs_dir() -> Path:

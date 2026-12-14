@@ -368,12 +368,52 @@ All three ways go through `Service.switch_model()` in the server. A switch:
 
 Measured: 8 to 16 s a switch between the four models on the machine above, with their files in the page cache.
 
+When launching `strata-poly` directly with renamed GGUF shards, give the first shard to `--model` and add a `--shard FILE`
+for each remaining file in order. With the standard numbered filenames, `--model` on its own finds the other shards.
+
 With `"memory_debug": true` in a run config, or `STRATA_MEMORY_DEBUG=1`, a switch prints the free VRAM before it,
 after the old engine ended and with the new one:
 
 ```
 [strata] memory: 18095 MiB of VRAM free with gemma-4-26b-a4b, 32109 MiB after it stopped, 12197 MiB with qwen3.6-35b-a3b
 ```
+
+### Pin Linux CPU workers
+
+With `strata-poly --pin-workers auto`, each background CPU expert worker stays
+on one logical CPU. The engine first uses one thread per performance core,
+leaving the first core until last. It then uses efficiency cores and sibling
+threads. The calling thread keeps its own placement.
+
+You can pass a list such as `--pin-workers 2,4,6-9`. Workers cycle through
+the list. Every CPU must be allowed by the process affinity mask. An explicit
+list bypasses automatic NUMA placement. The flag overrides
+`STRATA_POLY_PIN_WORKERS`. The default is `off`.
+
+On a multi-node Linux host with one GPU, `STRATA_NUMA_CARD=1` limits the
+automatic CPU thread count to a single NUMA node. The engine considers
+where the model pages already reside and which node is closest to the GPU.
+It prefers the GPU node when the experts fit on the card. The node must have
+enough allowed CPUs and satisfy the process memory policy when known.
+An explicit `--threads` count takes precedence over automatic sizing.
+`--any-node` or an explicit worker CPU list disables this policy. It is off
+by default.
+
+### Blend expert profiles
+
+For `strata-poly`, keep a copy of the original expert counts as `base.txt`.
+Start the engine with a second copy, `--expert-profile saved.txt`. After the
+engine exits, extract the counts added by your workload and mix them with
+the original profile for the same model.
+
+```sh
+python terminal/tools/blend_poly_profile.py delta saved.txt base.txt --out workload.txt
+python terminal/tools/blend_poly_profile.py blend base.txt:0.6 workload.txt:0.4 --out mixed.txt
+```
+
+This gives your workload 40% of the weight before rounding. Use
+`--expert-profile mixed.txt` on the next start. The engine updates that file
+as you use it, so keep the inputs for future runs.
 
 ## Benchmark
 
@@ -1947,11 +1987,21 @@ At about the same mean KL the weight is 10% to 12% faster; at 0.095 it moves the
 on every figure and leaves out 17% more experts. At 0.06 the most likely token agrees less often than at
 `--tail-skip 7`. With `--skip-weight` above 0, `--tail-skip` is not used. Other models were not measured.
 
-`--cache-bias F` (opt-in, off by default, `qwen35moe` and Inkling 2 models) adds F to the router score of each expert that is in
-the VRAM cache before a token that comes a few at a time picks its experts, so a pick that was close goes to the
-cached expert and not to one the CPU has to compute. The weights stay the softmax of the scores the router gave the
-chosen experts, not of the biased ones. A prompt batch and a call routed on the card (every expert in VRAM) route as before, and
-with the option at 0 nothing in the path changes. With `--tail-skip`, the places it counts are the biased order's.
+With `--cache-bias F`, an expert in VRAM gets F added to its router score for selection.
+This can change which experts run and what the model answers. It is off by default (0).
+It works with `qwen35moe`, Inkling 2, and Qwen4 with `--no-draft`. For Qwen the final
+weights are the softmax of the original scores of the selected experts. With a partial
+cache the Qwen GPU router now uses the same selection rule as the CPU router. Prompt
+batches and a full cache keep their usual GPU path. With `--tail-skip`, the places
+it counts are in the biased order.
+
+On CUDA, `--cache-bias-from-rank 2` keeps the two highest-scoring experts
+and applies `--cache-bias` only when picking the others. The engine then
+orders those remaining experts by their original scores before applying
+`--tail-skip`. Use a positive bias with Qwen35MoE or Qwen4 with `--no-draft`.
+The rank must be smaller than the number of experts used per token.
+Zero keeps the original bias behavior. Answers can still change.
+
 The idea and these numbers are from issue 81, measured on the author's TensorRT Edge-LLM fork (RTX 4060 laptop,
 Qwen3.6-35B-A3B, own INT4 GPTQ weights, a simulated LRU cache for the misses): F = 0.5 gave about 65% fewer cache
 misses for +0.09% held-out perplexity, and F = 1 about 85% fewer for +1.5%. On this engine a miss costs CPU time and
@@ -2063,6 +2113,36 @@ In a Claude Code session, turns of about 188 tokens had looked slower with `--st
 the laptop, with Qwen3.6 UD-Q3_K_M as setup runs it, six turns of 188 tokens behind 16,000 took 418 to 489 ms each
 with either value, two rounds of each in turn. The new prompts of 300, 500 and 800 tokens after them took 499 to
 844 ms with 1,024 and 1,276 to 1,432 with 256, where their calls copy ahead and the CPU takes no share.
+
+### Sharing expert choices in a trusted batch
+
+Use this option only for requests from the same trusted workload. An answer
+can depend on other active requests and their timing. Leave it off when
+serving independent users or when you need reproducible answers.
+
+On a single NVIDIA GPU with a partial expert cache, try
+`--batch 2 --no-draft --no-graphs --cache-bias 1 --cache-bias-from-rank 2 --consensus-bias 2`
+with Qwen35MoE or Qwen4. During a shared decode step, each token keeps
+its two best choices. An expert outside VRAM that any token needs for
+these choices gets a bonus of 2 when choosing the remaining experts.
+An expert in VRAM gets only the cache bonus. The final weights use the
+original scores. The host processes all rows together.
+
+The default bonus is zero. A positive bonus up to 16 requires 2 to 7
+batch slots, a positive cache bias and protected rank, and expert deferral
+turned off. A single active request keeps the usual routing rules.
+
+### Restoring weight after skipping experts
+
+With `--tail-skip 4 --tail-renorm`, the remaining experts of each token
+share the original total router weight in proportion to their scores
+after softmax. This can change the answer. The engine leaves the weights
+alone when it skips nothing or the remaining weight is zero.
+
+This is off by default. It requires a single NVIDIA GPU, Qwen35MoE or
+Qwen4, `--no-draft` and a positive `--tail-skip`. It excludes batch mode,
+`--route-top` and `--skip-weight`. The prompt batch path is unchanged.
+Sessions saved with this option require the same setting and skip rank.
 
 ### CPU left to other programs
 

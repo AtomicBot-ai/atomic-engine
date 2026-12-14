@@ -16,6 +16,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#ifndef _WIN32
+#include <string>
+#endif
 
 namespace strata::poly {
 
@@ -40,6 +43,49 @@ public:
     bool is_pinned_ram() const;
     bool has_heap() const;
 
+    /// Reference-counted read pin: returns a pointer guaranteed valid (neither freed nor madvise-dropped by
+    /// release() or Spill::write()) until the matching unpin_read() runs. Safe to read from a background thread.
+    const uint8_t* pin_read() const;
+    void unpin_read() const;
+
+    /// Move-only RAII guard holding a shared_ptr<const Spill> plus an active pin_read().
+    class ReadPin {
+    public:
+        ReadPin() = default;
+        explicit ReadPin(std::shared_ptr<const Spill> s) : spill_(std::move(s)) {
+            if (spill_) ptr_ = spill_->pin_read();
+            if (!ptr_) spill_.reset();
+        }
+        ~ReadPin() { reset(); }
+        ReadPin(ReadPin&& o) noexcept : spill_(std::move(o.spill_)), ptr_(o.ptr_) { o.ptr_ = nullptr; }
+        ReadPin& operator=(ReadPin&& o) noexcept {
+            if (this != &o) {
+                reset();
+                spill_ = std::move(o.spill_);
+                ptr_ = o.ptr_;
+                o.ptr_ = nullptr;
+            }
+            return *this;
+        }
+        ReadPin(const ReadPin&) = delete;
+        ReadPin& operator=(const ReadPin&) = delete;
+
+        void reset() noexcept {
+            if (spill_) {
+                spill_->unpin_read();
+                spill_.reset();
+            }
+            ptr_ = nullptr;
+        }
+        const uint8_t* data() const noexcept { return ptr_; }
+        size_t bytes() const noexcept { return spill_ ? spill_->bytes() : 0; }
+        explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+    private:
+        std::shared_ptr<const Spill> spill_;
+        const uint8_t* ptr_ = nullptr;
+    };
+
 private:
     void write() const;   // on the writer's thread
     void map() const;
@@ -53,6 +99,7 @@ private:
     mutable std::mutex m_;
     mutable uint8_t* heap_ = nullptr;
     mutable uint8_t* view_ = nullptr;   // the file's mapping, once the heap is freed and data() asked for it
+    mutable size_t readers_ = 0;      // snapshots owned by the shared-prefix writer
     mutable bool queued_ = false;       // handed to the writer: no other write follows, nor a second hand-over
     mutable bool filed_ = false;        // the file holds it
     mutable bool used_ = false;         // data() was asked since the last release()
@@ -61,5 +108,17 @@ private:
     mutable intptr_t file_ = -1;        // the file: a handle on Windows, a descriptor elsewhere
     mutable void* mapping_ = nullptr;   // Windows: the file mapping's handle
 };
+
+#ifndef _WIN32
+namespace detail {
+
+bool otmpfile_unsupported_errno(int err);
+std::string make_spill_template(const char* dir);
+int open_unlinked_spill_file(const char* dir);
+int open_spill_file_with_fallback(const char* dir, int (*try_otmpfile)(const char*),
+                                  int (*try_unlinked)(const char*));
+
+}  // namespace detail
+#endif
 
 }  // namespace strata::poly

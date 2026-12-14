@@ -59,14 +59,16 @@ token sequences may produce the same text.
 
 Omitting the field, `null`, `{}`, or `[]` clears the previous request's bias.
 Biases are request sampling state; they are not stored in a conversation cache.
-They do not change the model weights or prompt KV. A fixed dense vocabulary
-vector is uploaded when the bias changes and reused within the request.
+They do not change the model weights or prompt KV. The Strata engine uploads a dense
+vocabulary vector when the bias changes. In `strata-poly`, the CPU applies each
+request’s bias to a copy of the logits before repetition penalties. If any active
+slot uses a bias, the batch returns logits to the CPU for per-slot sampling.
+The next unbiased batch can use the GPU to pick tokens again.
 
 Malformed entries, duplicate IDs in pair lists, IDs outside the vocabulary,
 out-of-range biases, or banning the entire vocabulary return HTTP 400. Validation
 on the chat route occurs before SSE streaming headers are sent. Nonempty biases
-also return HTTP 400 with older engines or the current SYCL engine, rather than
-being silently ignored. The engine advertises
+also return HTTP 400 when the engine lacks this capability. The engine advertises
 `logit_bias=1` in its `INFO` response when this implementation is present.
 
 MTP target verification applies the bias; the draft model is not biased, so a

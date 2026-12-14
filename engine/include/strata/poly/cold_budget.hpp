@@ -17,11 +17,36 @@ inline size_t saturating_mul_sz(size_t a, size_t b) {
     return a > std::numeric_limits<size_t>::max() / b ? std::numeric_limits<size_t>::max() : a * b;
 }
 
+// PleReader uses complete eight-way sets. The default scratch allowance
+// already covers keys and replacement cursors for the first 65536 rows.
+inline constexpr size_t kDirectPleRows = 65536;
+inline size_t direct_ple_scratch_bytes(size_t rows, size_t chunk, size_t row_bytes) {
+    const size_t extra_sets = (rows - std::min(rows, kDirectPleRows)) / 8;
+    const size_t metadata = saturating_mul_sz(extra_sets, 8 * sizeof(uint32_t) + sizeof(uint8_t));
+    const size_t payload = saturating_mul_sz(saturating_add_sz(rows, chunk), row_bytes);
+    return saturating_add_sz(saturating_add_sz(payload, metadata), 8u << 20);
+}
+
 // Minimum physical OS headroom preserved when pinning cold experts in RAM.
 inline constexpr size_t kPinnedRamHeadroomBytes = size_t(3) << 30;
 inline constexpr size_t kMinPoolBudgetForPartialLut = size_t(1) << 30;
 inline constexpr size_t kMaxPartialLutPoolSlice = size_t(512) << 20;
 inline constexpr size_t kColdLutAlignBytes = 64;
+
+// Minimum physical OS headroom preserved when background-warming Qwen4's mmap'd PLE table.
+inline constexpr size_t kPleWarmHeadroomBytes = size_t(4) << 30;
+
+// Returns true iff background-warming Qwen4's mmap'd PLE table fits comfortably alongside
+// pending (not-yet-resident) cold routed expert RAM demand and OS headroom.
+// Buffers already allocated synchronously before on_loaded() (e.g., cold_lut_buf_, pinned mirror,
+// or mlock'd pool) are already reflected in avail_phys_bytes and must not be double-counted in
+// pending_cold_expert_bytes.
+inline bool should_warm_ple_table(size_t avail_phys_bytes, size_t ple_bytes, size_t pending_cold_expert_bytes,
+                                  size_t headroom_bytes = kPleWarmHeadroomBytes) {
+    if (ple_bytes == 0 || avail_phys_bytes == 0) return false;
+    const size_t need = saturating_add_sz(saturating_add_sz(ple_bytes, pending_cold_expert_bytes), headroom_bytes);
+    return avail_phys_bytes > need;
+}
 
 struct PinnedRamBudget {
     size_t effective_avail_bytes = 0;
@@ -209,6 +234,51 @@ inline void plan_pool_classes(size_t budget_bytes, const std::vector<PoolClassSp
 }
 
 }  // namespace detail
+
+// #650: share the usual 64-slot floor across mixed sizes. Atomic's explicit
+// uncached pool must fit even when one slot of every size would exceed the cap.
+// Reserve only for experts outside VRAM. A class with no slot uses the file map.
+inline void plan_uncached_pool(size_t budget_bytes, std::vector<PoolClassSpec> classes, size_t turn_cap,
+                               std::vector<PoolClassPlan>& out, size_t& slots, size_t& bytes) {
+    const size_t active = std::count_if(classes.begin(), classes.end(), [](const PoolClassSpec& c) {
+        return c.slot_bytes && c.outside_count;
+    });
+    size_t floor = active ? std::max<size_t>(4, 64 / active) : 0;
+    size_t remaining = budget_bytes;
+    for (; floor; --floor) {
+        remaining = budget_bytes;
+        bool fits = true;
+        for (const auto& c : classes) {
+            if (!c.slot_bytes) continue;
+            const size_t count = std::min(floor, c.outside_count);
+            if (count > remaining / c.slot_bytes) {
+                fits = false;
+                break;
+            }
+            remaining -= count * c.slot_bytes;
+        }
+        if (fits) break;
+    }
+    if (!floor) remaining = budget_bytes;
+    std::vector<size_t> reserved(classes.size());
+    for (size_t i = 0; i < classes.size(); ++i) {
+        auto& c = classes[i];
+        reserved[i] = c.slot_bytes ? std::min(floor, c.outside_count) : 0;
+        c.outside_count -= reserved[i];
+    }
+    // Allocate the rest by exact byte share, then pack the classes contiguously.
+    detail::plan_pool_classes(remaining, classes, turn_cap, out, slots, bytes);
+    slots = bytes = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        auto& z = out[i];
+        z.slots += reserved[i];
+        z.prot_max = z.slots - std::max(std::min(z.slots, turn_cap), z.slots / 4);
+        z.first_slot = slots;
+        z.byte_offset = bytes;
+        slots += z.slots;
+        bytes += z.slots * z.slot_bytes;
+    }
+}
 
 inline BoundedPinnedPlan compute_bounded_pinned_plan(size_t pinned_budget_bytes, bool cold_lut_enabled,
                                                      const std::vector<PoolClassSpec>& classes,

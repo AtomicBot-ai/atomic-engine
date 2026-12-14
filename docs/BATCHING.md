@@ -17,6 +17,55 @@ Qwen3.6-35B-A3B also runs on the Strata project's own engine (setup's `--family 
 same option there (`"parallel": N`, `--batch N`, `--batch-mtp`, up to 8 slots, the same engine protocol and the
 same server): its numbers, what a slot costs and where setup recommends it are in [QWEN36.md](QWEN36.md).
 
+## Limit how many slots generate at once
+
+The server can keep four conversations in memory while only two generate tokens.
+Start it with `--parallel 4 --max-active-decode 2` or set `"parallel": 4` and
+`"max_active_decode": 2` in the config. All four slots still need memory.
+The default is off. With `auto`, the server limits generation to two slots unless
+the engine reports that all experts fit on the card. Pipelined batch groups
+keep their own scheduling.
+
+When another slot is waiting, an active slot can give it a turn after 64 tokens.
+Set `--decode-quantum` (config `decode_quantum`) to 8 through 4096 to change that
+interval, or 0 to let each reply finish. A few tokens may already be on the way
+when the engine receives the stop request. Short tails, prompts with embeddings
+and sampled requests with a positive seed finish without a mid-reply switch.
+
+The environment defaults are `STRATA_MAX_ACTIVE_DECODE` and `STRATA_DECODE_QUANTUM`.
+With the cap enabled on a single engine, the live section of `/metrics` shows
+`max_active_decode`, `active_decode` and which slots are paused.
+
+## Reuse a long system prompt across requests
+
+For text requests on strata-poly, start the server with `--shared-prefix-mib 512`
+or set `"shared_prefix_mib": 512` in the config. The default is 0 (off).
+Each worker can keep up to four system and tool prefixes within that many MiB.
+A second request with the same starting tokens can reuse the saved work while
+the first reply is still running. The server needs a system prefix of at least
+256 tokens and a model template where it can identify the end of that prefix.
+
+The budget covers saved rows and checkpoints in RAM or temporary spill files.
+The engine can skip a capture under memory pressure. It drops the least recently
+used automatic entries first and leaves named pins alone. Keep prompt checkpoints
+on and use unpacked sessions. Image requests skip automatic capture.
+
+To reuse these prefixes after a restart, also set `--shared-prefix-dir DIR`
+(config `shared_prefix_dir`). With no folder set, automatic entries disappear at
+shutdown. Use a private, trusted local folder for each deployment. The files
+contain the actual system and tool tokens and model state. They are unencrypted.
+The checksum detects accidental damage. Only load files you trust.
+
+Each worker writes one snapshot at a time in the background. It skips new
+saves when busy or when a write would leave less than 4 GiB free. The
+`atomic-prefix-v1` subfolder keeps the four most recently used files per model
+and configuration identity. A worker looks up the exact prefix only when
+memory cannot provide it. It checks the stored tokens, model binding and
+checksum before reuse. An invalid entry or low memory leads to ordinary
+prompt processing. As with saved sessions the model binding samples the file
+edges. Use a fresh folder if replacing a model in place.
+See `conversation_cache.shared_prefix` in `/metrics` for saves, loads and skips.
+
 ## The strata-poly models
 
 `"parallel": N` in the model's config (`strata-<model>.json`), or `--parallel N` when you run setup, works for
@@ -76,6 +125,14 @@ slots that write together use it too, as Basalt and the Strata project's engine 
 block guesses the token after its next one, all slots in one pass, and the step takes each slot's token and its
 guess together. Where the guess is what the model picks, the slot gets two tokens from that step; where it is not,
 the slot goes back to the state after its first token. The answers are the ones each request gets alone.
+
+For a single CUDA or Metal device with a `qwen35moe` model, use
+`STRATA_POLY_MTP_SHARE_SNAPSHOTS=1` with `--batch-mtp --no-graphs` and
+a window of at least two to share the memory used for rollback. The
+engine keeps enough room for the larger of the solo and batch snapshots.
+Finish a solo window with `keep()` before drafting or stepping a batch.
+Finish a batch with `keep_step()` before starting a solo window. The
+switch is off by default. It does not enable Qwen4 batch MTP.
 
 Measured with `--check-batch` (the same tokens as each prompt alone, a Python prompt of 47 tokens, 160 tokens
 written, 94 to 96% of the guesses right), tokens/s of all slots together:

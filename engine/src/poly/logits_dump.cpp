@@ -54,6 +54,8 @@ const char* const kUsage =
     "  --gpu-experts N          cap resident GPU experts via STRATA_GPU_EXPERTS=N\n"
     "  --freeze-experts         freeze expert cache split for entire run\n"
     "  --ram-experts-mib N      RAM budget in MiB for cold experts (-1 = all)\n"
+    "  --pool-uncached          try to bypass the file cache for bounded cold expert pool reads\n"
+    "  --no-pool-uncached       disable the uncached pool opt-in (default)\n"
     "  --lock-experts           lock cold experts in RAM\n"
     "  --no-gpu-experts         keep all routed experts on CPU\n"
     "  --expert-gpu ID          secondary CUDA device for overflow routed experts\n"
@@ -293,6 +295,8 @@ int main(int argc, char** argv) {
                 set_env_var("STRATA_FREEZE_EXPERTS", "1", true);
             }
             else if (a == "--ram-experts-mib") o.ram_experts_mib = number64(a, val(), -2);
+            else if (a == "--pool-uncached") o.pool_uncached = true;
+            else if (a == "--no-pool-uncached") o.pool_uncached = false;
             else if (a == "--lock-experts") o.lock_experts = true;
             else if (a == "--expert-gpu") o.expert_gpu = number(a, val(), -1);
             else if (a == "--layer-split") o.layer_split = val();

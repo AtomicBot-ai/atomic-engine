@@ -10,7 +10,8 @@ int main(int argc,char** argv){
     auto* ctx=ggml_init({32*1024*1024,nullptr,false});auto* file=gguf_init_empty();
     const std::string requested=argc==3?argv[2]:"lfm2moe";
     const bool fp16_only=requested=="qwen35moe-fp16";
-    const std::string arch=fp16_only?"qwen35moe":requested;
+    const bool mixed_pool=requested=="qwen35moe-mixed-pool";
+    const std::string arch=(fp16_only||mixed_pool)?"qwen35moe":requested;
     const int head_dim=fp16_only?48:64;
     const bool lfm=arch=="lfm2moe",qwen=arch=="qwen35moe",gemma=arch=="gemma4",glm=arch=="glm5-next",deep=arch=="deepseek4";
     if(!lfm && !qwen && !gemma && !glm && !deep)return 2;
@@ -40,10 +41,12 @@ int main(int argc,char** argv){
             uint32_t ratios[]={0,4,128};gguf_set_arr_data(file,"deepseek4.attention.compress_ratios",GGUF_TYPE_UINT32,ratios,3);}
     }
     auto tensor=[&](std::string name,std::vector<int64_t> shape,bool quant=false,bool norm=false){
-        auto* t=ggml_new_tensor(ctx,quant?GGML_TYPE_Q8_0:GGML_TYPE_F32,shape.size(),shape.data());ggml_set_name(t,name.c_str());
+        const bool q4=mixed_pool && (name=="blk.1.ffn_gate_up_exps.weight" || name=="blk.1.ffn_down_exps.weight");
+        const auto type=q4?GGML_TYPE_Q4_0:GGML_TYPE_Q8_0;
+        auto* t=ggml_new_tensor(ctx,quant?type:GGML_TYPE_F32,shape.size(),shape.data());ggml_set_name(t,name.c_str());
         std::vector<float> values(ggml_nelements(t));
         for(size_t i=0;i<values.size();++i)values[i]=norm?1.f:.03f*std::sin(float(i)*.079f+float(name.size()));
-        if(quant)ggml_quantize_chunk(GGML_TYPE_Q8_0,values.data(),t->data,0,values.size()/shape[0],shape[0],nullptr);
+        if(quant)ggml_quantize_chunk(type,values.data(),t->data,0,values.size()/shape[0],shape[0],nullptr);
         else std::copy(values.begin(),values.end(),static_cast<float*>(t->data));
         gguf_add_tensor(file,t);
     };

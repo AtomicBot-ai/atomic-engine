@@ -39,6 +39,7 @@ void Lfm2Moe::begin_pass() {
 }
 
 void Lfm2Moe::load_geometry() {
+    check_tu_abi(this, opt_, &dg_, &split_, "lfm2moe");
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {

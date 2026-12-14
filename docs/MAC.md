@@ -115,6 +115,19 @@ and fills against compute, and macOS host-memory telemetry supplies the conversa
 
 ### Smaller-model Metal defaults
 
+For recurrent MoE models you can set `STRATA_AUTO_WINDOW=1` before starting `strata-poly`.
+If the engine expects only some experts to fit on the GPU, it limits the automatic
+verification window to two tokens. It estimates available memory before allocating
+snapshots. An explicit `--window N` or a model-specific window takes precedence.
+This option is off by default.
+
+You can also pass `--partial-window N` (2 to 8). This enables the same prediction
+unless `STRATA_AUTO_WINDOW=0`. Higher limits allow longer repeat matches, up to
+the model's normal window and snapshot capacity. A single-token draft starts with
+one guess per round. It may add one after eight fully correct rounds and backs off
+if accuracy drops or CPU work spikes. Block drafts, native DFlash2 and BasinKV
+pairs retain their own draft controls.
+
 For `strata-poly` families, optimized expert dispatch and balanced memory management are enabled by default.
 Compatible Qwen35MoE models automatically use Q8 KV caching. No optimization flags are needed:
 
@@ -139,6 +152,14 @@ Compatible Qwen35MoE models automatically use Q8 KV caching. No optimization fla
   Direct engine launches use `--kv` for these overrides.
   Q8 is supported for the Qwen35MoE families `qwen36`, `ornith`, `tiel` and `minicpmv`.
   Other architectures reject Q8 rather than silently substituting a format.
+
+For Qwen4-35B-A3B on `qwen4-poly`, setup estimates the key and value cache and the QSA index
+separately from the GGUF headers. The recurrent state includes PLE history. Enabling embedded MTP
+adds an attention layer. These estimates exclude weights, scratch buffers and speculative snapshots.
+
+For Inkling 2, each pass through the repeated layers uses a separate cache. Setup counts the
+sliding windows separately from layers that retain the full context. The estimate excludes
+a separate draft model.
 
 Setup uses explicit command-line choices first, then saved explicit settings, then these defaults.
 Saved opt-outs survive setup reruns. A normal start does not rewrite the config; omitted controls use the
@@ -306,6 +327,7 @@ API on `http://127.0.0.1:8080/v1`, the Anthropic API on `/v1/messages`, and the 
 | `--context N`, `--port`, `--host`, `--api-key` | Server settings. |
 | `--draft-vocab`, `--no-browser` | Draft vocabulary; do not open the browser. |
 | `--data-dir`, `--models-dir`, `--gguf-dir` | Where files go, or where yours are. |
+| `--custom-gguf PATH` | Use a local GGUF or a folder with all shards of one recognized strata-poly model. Setup reads the headers and skips model downloads. For vision, put the matching mmproj next to the model. Omit `--gguf-dir`. |
 | `--setup`, `--no-start`, `--check`, `--build`, `--update` | Choose another model or settings; install only; only check the Mac; build the engine again; update without starting. |
 
 The model list and the recommendation judge a Mac by its unified memory with the rules of
@@ -464,9 +486,34 @@ For testing. All are off unless set; the defaults are described above.
 | `STRATA_METAL_WIRE_ARENA=0` | Streaming, 64 GB or more: leave the filled arena pageable (default: wired) |
 | `STRATA_METAL_IGNORE_REPACK=1` | Start although a model repack or setup's preparation is running (the engine refuses by default) |
 | `STRATA_METAL_KEEP_HOST_WEIGHTS=1` | Streaming: keep the host code's own copies of the weights (2 to 3 GB) |
+| `STRATA_NEON_DOT_ROWS=1` | ARM64 CPU experts: reuse a row of IQ2 or IQ3 weights across several tokens. Set `STRATA_EXPERIMENT_DOWN_MULTIROW=1` to also use it for the down projection. |
+| `STRATA_METAL_FAST_CTRL=1` | Read four weights at a time for aligned Inkling 2 controller gates. Requires a gate rank below 128 divisible by four. Off by default. |
+| `STRATA_METAL_FAST_GEMV=1` | Read four values at once for aligned FP32 and BF16 matrix-vector products with widths divisible by four from 256 up. This changes the summation order. Off by default. |
+| `STRATA_METAL_IQ3S_K1=1` | Use a shared lookup table for routed IQ2_XXS and IQ3_S weights during decode with `--metal-optimize`. Requires a multiple of four outputs per expert and at least 8,192 outputs in the call. Rounding can differ. Off by default. |
+| `STRATA_METAL_MUL_AT=1` | Group cached experts by row count even when their weights are far apart. Requires `--metal-optimize --no-graphs`, Metal matrix operations and one aligned cache allocation. Mixed gate and up types keep the regular path. Off by default. |
+| `STRATA_METAL_UMA_PICKS=1` | During single-token greedy decoding with `--no-graphs`, read the selected token from shared memory after Metal finishes. If the buffer is private, use the usual copy. Off by default. |
+| `STRATA_METAL_FUSED_OUT_HEAD=1` | On Inkling 2 with `--metal-optimize`, produce Q8_1 input for the quantized vocabulary matrix during normalization. Applies to a single output row with a width divisible by 32 and at most 4,096. Off by default. |
+| `STRATA_METAL_FUSED_GU_SITU=1` | On a single Inkling 2 decode step, combine Q8_0 gate and up projections, SiTU and Q8_1 packing. Other weight formats and explicit Q568 K1 keep separate products. Off by default. |
+| `STRATA_METAL_MM_TILE` | Experimental size for direct Metal 4 matrix products during prefill. Choose `64,64,64,4`, `32,64,64,4`, `64,64,32,4`, `32,64,32,2`, `16,64,64,2` or `16,64,32,2`. The four numbers give rows, outputs, values per step and SIMD groups. Invalid choices are ignored. Indexed reads keep the original kernels. |
+| `STRATA_METAL_MM_TILE_16` | Override the direct tile for matrices with up to 16 rows. The same six sizes apply. |
+| `STRATA_METAL_MM_TILE_32` | Override the direct tile for 17 to 32 rows. Leave all three settings unset to keep the original automatic choice. |
+| `STRATA_METAL_SITU_Q8_ONLY=1` | Skip writing a second FP32 copy of the Inkling 2 expert activations when the next operation reads only their packed Q8_1 values. Off by default. |
+| `STRATA_METAL_STAGE_RING=1` | With a partial expert cache, let the CPU fill one half of the prompt buffer while Metal reads the other. Use `--no-graphs --ram-experts-mib -1` and leave `--stage-ring` off. Requires space for at least one expert per half. Check the exit log for `Metal stage rounds` and `half reuses`. Off by default. |
+| `--prefill-prefetch` | With a nonnegative `--ram-experts-mib` limit, ask macOS to read mapped weights for up to 64 cold experts per hint during prompt processing. A short prompt uses the first pending upload. A prompt processed layer by layer also uses the next layer’s profile. Skips uncached pools, locked experts and dropped pages. With `--trace-events`, `accepted_ranges` counts accepted hints, not disk reads. Off by default. |
+| `STRATA_METAL_STAGE_SORT=1` | Read prompt experts by expert ID, grouping gate, up and down reads separately. Keeps the original destination slots in the regular and two-half buffers. Off by default. |
+| `STRATA_METAL_STAGERS=N` | Set the number of threads that copy prompt weights while the CPU computes other experts. Accepts 1 to 16, including the calling thread. Defaults to 4. |
+| `STRATA_METAL_MOE_SUM_V4=1` | Sum routed expert outputs four values at a time when the Metal buffers are aligned and the output width is a multiple of four. Off by default. |
+| `STRATA_POOL_UNCACHED=1` | With `--ram-experts-mib N`, try to read cold experts into the bounded pool without adding them to the OS file cache. For mixed expert sizes the pool divides its minimum slots across sizes that have experts outside GPU memory. The RAM cap still applies. Reads use the regular file cache when needed. |
 | `STRATA_METAL_F16=1` / `=0` | Decode windows of a resident model: the GEMVs of Q2_0, Q3_K-Q6_K and IQ4_XS and the Q2_0 routed experts in fp16. On in the config setup writes for a resident IQ3_S or Q2_0 pack (M5 Max: decode +9 to +15%, top-1 96-97% and mean KL 0.009-0.016 against fp32; the 61-task quality suite passes the same tasks as with it off); `=0` in the config's `env` turns it off. Other sets: off unless set. M1 Max: a 2-token window's GPU time 56-60 -> 40-41 ms, mean KL 0.009 against fp32 |
 | `STRATA_METAL_TRACE=1`, `STRATA_METAL_PROFILE=1`, `STRATA_METAL_KPROF=T` | Per-window traces, a time breakdown, per-kernel GPU times |
 | `STRATA_MACOS_SENSORS=1` | The Monitor's GPU temperature and power without root (see below) |
+| `STRATA_METAL_Q568_K1=1` | With `--metal-optimize`, compute 16 output rows per threadgroup for routed Q5_K, Q6_K and Q8_0 experts. Requires a multiple of four outputs per expert and at least 8,192 outputs per call. Rounding can differ. Off by default. |
+| `STRATA_METAL_ROUTED_K1=1` | With `--metal-optimize`, compute 16 output rows per group for Q4_K or 64 for IQ2_XS, IQ2_S and IQ3_XXS routed experts. Requires a multiple of four outputs per expert and at least 8,192 outputs per call. Rounding can differ. Off by default. |
+| `STRATA_METAL_DEDUP_256=1` | With `--metal-optimize`, group up to 256 GPU expert assignments across three or more rows. Reuse decoded weights for IQ2_XS, IQ3_XXS, IQ3_S, Q5_K, Q6_K and Q8_0. Requires at least 8,192 outputs. Explicit IQ3_S and Q568 integer K1 switches take priority. Off by default. |
+| `STRATA_METAL_LIN_MIXED=1` | On Qwen4 with `--metal-optimize`, run two compatible projections in one launch for 3 to 8 rows. They must use the same weight format, input width and Q8_1 input. Look for `Qwen4 Metal paired projections` in the log. Off by default. |
+| `STRATA_METAL_LIKELIEST_V4=1` | With `--metal-optimize`, read four scores at a time when picking the most likely token. Ties still use the lowest token ID. The probability may round differently and change a draft decision. Off by default. |
+| `STRATA_METAL_GEMV_SG=1` | With `--metal-optimize`, share BF16 or FP32 weights across up to eight inputs. Requires one input per token and a width divisible by four. `STRATA_METAL_FAST_GEMV=1` takes priority. Off by default. |
+| `STRATA_METAL_ROUTE_256=1` | With `--metal-optimize`, use 256 threads per token for the shared router with 64 to 512 experts. Equal scores favor lower IDs. Softmax rounding can differ. Off by default. |
 
 ### Temperature and power in the Monitor
 

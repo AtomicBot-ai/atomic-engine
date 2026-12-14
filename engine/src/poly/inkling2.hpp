@@ -15,6 +15,9 @@
 #pragma once
 
 #include "engine.hpp"
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+#include "basinkv.hpp"
+#endif
 #include "inkling2_kernels.hpp"
 
 namespace strata::poly {
@@ -44,6 +47,16 @@ protected:
     size_t extra_bytes() const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+    std::vector<std::unique_ptr<BasinKvPool>> basins_;
+    BasinKvPool* basin_ = nullptr;
+    void copy_sequence_cache(int from, int to, int64_t pos) override;
+    BasinKvPool* packed_session_pool() override { return basin_; }
+    uint16_t *basin_stage_k_ = nullptr, *basin_stage_v_ = nullptr;
+    float* basin_ml_ = nullptr;
+    int basin_stage_rows_ = 0;
+    void reset_archive() override { if (basin_) basin_->reset_all(st_); }
+#endif
     void assign_scratch() override;
     // A call of a few tokens keeps a scratch of its own, and a prompt batch's is lent to the expert cache between
     // prompts (Engine::use_scratch()); the drafter's features are strided by the layout's rows (buf_rows_).  Not on
@@ -95,6 +108,9 @@ protected:
     float* carried(int i) override;
     void save_run(int il, int64_t pos, uint8_t* dst) override;
     void output_rows(int first, int rows, float* h) override;
+#if defined(STRATA_GPU_METAL)
+    const void* output_rows_q8(int first, int rows, float* h, void* xq_out) override;
+#endif
     void finish_logits(float* logits, int rows) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
     void route_cached(const Layer& L, int il, const float* logits, int32_t token, int* ids, float* w,
@@ -136,6 +152,9 @@ private:
         uint16_t* keys = nullptr;   ///< fp16, n_kv * head_dim a row: a row a position, or a window layer's ring
         uint16_t* vals = nullptr;
         float* past = nullptr;      ///< the convolutions' last inputs: K, V, the attention's output, the FFN's
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+        int basin_layer = -1;      ///< Each pass has its own full-attention archive.
+#endif
     };
 
     int slot_of(int il, int pass) const {

@@ -179,7 +179,13 @@ bool native_mmvq_slots_wide();
 // step's routed experts when every one of them is in VRAM): matrix j is table[ids[j]] + offset bytes, times the
 // Q8_1 column x + (j / x_every) * x_stride bytes, into y + j * y_stride floats.  count may pass 8.  False, with
 // nothing launched: there is no kernel for the format (native_mmvq_ids_supported() says so beforehand).
+#ifdef STRATA_GPU_METAL
+constexpr std::size_t kMmvqIdsGroupBytes = 4096;
+bool metal_group_ids_enabled();
+bool metal_group_ids_supports(int type);
+#else
 constexpr std::size_t kMmvqIdsGroupBytes = 1024;
+#endif
 struct MmvqIds {
     const void* const* table;
     const int32_t* ids;
@@ -190,9 +196,14 @@ struct MmvqIds {
     float* y;
     std::size_t y_stride;
     bool lanes = false;        ///< as MmvqSlots::lanes
-    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 64)
+    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (64 routes, Metal up to 256)
     bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
 };
+#ifdef STRATA_GPU_METAL
+// Contiguous Q8_0 gate and up matrices. False leaves the caller on the separate products.
+bool metal_gu_situ_q8(int type, const MmvqIds& a, int rows, int ni, int ff, void* packed,
+                      const float* gate, const float* up, float beta, float lb, void* stream);
+#endif
 bool native_mmvq_ids_supported(int ggml_type);
 void native_mmvq_ids_group(const int32_t* ids, int count, void* group_buf, void* stream);
 bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream);

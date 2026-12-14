@@ -503,11 +503,32 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
 | What the model is doing now | `GET /status`, `GET /slots` (busy or idle, with `n_prompt_tokens`; one entry per slot with `--batch`) |
 | Save or restore the conversation to a file | `POST /slots/0?action=save\|restore` ([session files](#session-files-disk)) |
+| Recent inference timings | `GET /v1/trace` (optional `since_ms` and `until_ms` in Unix milliseconds) |
 | Everything the Monitor tab shows | `GET /metrics` (JSON) |
 | The same for Prometheus with vLLM's metric names | `GET /metrics` with `Accept: text/plain` or `?format=prometheus` |
 | Request totals in llama-server's metric names | `GET /metrics/prometheus` |
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
 | API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
+
+For detailed timings, start `strata-poly` with `--trace-events` or set `STRATA_TRACE_EVENTS=1` before server startup.
+Open `#ttrace` in the Monitor. The server keeps up to 4096 recent engine events in memory. They cover prefix reuse,
+prompt chunks, decode windows and request totals. A batch window counts tokens across active slots.
+Transfer counts cover instrumented expert uploads. They do not measure all PCIe traffic.
+Without events, the endpoint shows recent request totals marked `history_fallback`.
+It uses the same access checks as `/v1/telemetry`.
+
+With tracing enabled, the engine also writes timings to standard error. For a single request, `dispatch`
+covers setup after the worker takes the request from the queue and before the prompt timer starts.
+After sending `DONE`, the worker logs `cleanup` for the engine and conversation cache. An immediate
+follow-up can wait for this work. The `trim` line breaks down the engine part into checkpoint buffers
+and page locks, expert pages, the host residual buffer and other work. These timings overlap the
+client's wait when requests arrive back to back. Do not add them to client timings.
+
+On NVIDIA, the `hardware` object in `GET /metrics` reports `gpu_mem_used` in bytes and `gpu_mem_util` as a
+percentage of time the GPU memory was active. NVML can include driver reservations in the byte count.
+`gpu_sm_clock_mhz` and `gpu_mem_clock_mhz` give current clock rates. `gpu_throttle_reasons` is the NVML bit mask.
+With several GPUs, memory activity is the mean of available readings. Clocks and the mask describe the first
+card. See `hardware.gpus` for individual readings.
 
 ```python
 from openai import OpenAI
@@ -561,16 +582,18 @@ key, MCP and program keys are not editable there.
 | Key | Default | Effect |
 | --- | --- | --- |
 | `reasoning_effort` | model default (high) | Level for requests that name none. The engine has no such option; `--reasoning-effort` in `"args"` is moved here with a note. A request's level and the shared settings (`POST /settings`) win. |
-| `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
+| `reasoning_budget_tokens` | `0` (no budget) | The server flag `--reasoning-budget-tokens N` overrides this setting across model switches. Use 0 to clear the configured budget. A request can still set its own. At the limit the server ends thinking with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
 | `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
 | `repeat_stop_tokens` | `256` | A reply that repeats one token this many times in a row ends as `"length"`. `0` turns it off. |
-| `effort_position` | `"start"` | `"end"` puts a `low` or `medium` effort in a short system turn right before the answer, so a request that only changes the effort reuses the conversation cache. How well the model follows a level in that place is not measured. |
+| `effort_position` | `"start"` | `"end"` puts a non-default effort in a short system turn before the answer on Qwen ChatML models. Qwen4 moves `low` and `xhigh`. Qwen3.8 moves `low` and `medium`. This lets the engine reuse the earlier conversation when the effort changes. How well the model follows a level in that place is not measured. |
 | `anthropic_thinking` | as the template | `"on_request"` renders a `/v1/messages` request that asks for no thinking without thinking, as Anthropic does. Claude Code's short helper calls need it. |
 | `tool_call_recovery` | on (since 0.2.8; off in 0.2.7 and before) | Also reads a declared tool's call written as `<parameter=NAME>`, as JSON inside `<tool_call>`, as a `<function=NAME>` block without `<tool_call>`, or as a second call inside one `<tool_call>`. On 1,462 agent turns 98.3% read as intended with it and 92.9% without; the 49 specimens of the test corpus read the same with it on or off. Only a declared tool's call is ever recovered; anything else stays text. `"tool_call_recovery": false` turns it off. |
 | `undeclared_tool_calls` | `"text"` | A well-formed call of a tool the request did not declare stays the text the model wrote, with `strata_rejected_tool_calls` beside it (the default, as since 0.2.2). `"call"` returns it as a tool call instead, for a client with its own policy for unknown names: it can answer the model with the tool names it has and ask again, which a call kept as text never lets it do. The environment variable `STRATA_UNDECLARED_TOOL_CALLS` sets the same; the config wins. Only a call the parser reads as a whole call is returned; prose and quoted examples stay text (#4622). |
 | `tool_markup_retry` | on | A reply to a request with tools that ends in tool-call markup the server does not run (a tool name the request did not declare, a call cut off before its end, a block that reads as no call) is written again once, inside the same request: the markup is held back, the model reads a short note naming the declared tools (and the closest one to the name it wrote), and its new reply takes the markup's place. Nothing is run under a guessed name. `/metrics` counts the retries (`strata:tool_markup_retries_total`). A reply that still ends in such markup carries `strata_unread_tool_markup` (`reason`: `cut_off` or `unreadable`, `chars`). `false`, or `STRATA_TOOL_MARKUP_RETRY=0` in the environment, sends the markup as text, as before. |
+| `degenerate_loop_guard` | on | Ends a reply with `length` if its answer starts with eight orphan model-control closing tags in a row. The request history marks this with `degenerate_loop_guard` set to `orphan_structural_tags`. The `strata:degenerate_loop_aborts_total` counter in `/metrics/prometheus` excludes ordinary token limits. It does not inspect tool arguments or text after ordinary answer content starts. Set `false`, or set `STRATA_DEGENERATE_LOOP_GUARD=0` in the server environment, to turn it off. |
+| `STRATA_MALFORMED_TOOL_LOOP_GUARD` (server environment) | off | Set to `1` to extend the guard for Qwen tool calls. If the answer starts with a broken opener like `<tool_call>bash>` naming a declared tool, the server can stop eight orphan closing tags or an exact command loop of at least 128 tokens and three cycles. It also stops eight consecutive broken openers for declared tools or four consecutive pairs of a reasoning closer and another broken opener. A valid tool opening ends the leading-text check. Inside a JSON tool wrapper for a declared tool, the guard also stops eight consecutive unquoted closing tags in an invalid argument value, even after introductory text or a previous call. Quoted JSON strings and XML parameter values can contain these tags. History records `malformed_tool_loop` and the same counter increases. The guard skips forced openings. It may stop a literal example starting with that broken opener. Disabling `degenerate_loop_guard` also disables this check. |
 | `env_to_user` | off | Moves opencode's `<env>` block (working directory, date) to the first user message so the system turn is the same for every session and the disk prefix cache restores it. |
 | `return_progress` | off | Per request `"return_progress": true` adds llama.cpp's `prompt_progress` (`total`, `cache`, `processed`, `time_ms`) to the stream, one update per `--prefill` chunk. A prompt shorter than one chunk sends nothing. |
 | `prevent_sleep` | off | Windows only: keeps the PC awake while a request runs or waits (`SetThreadExecutionState`). On Linux and macOS one startup line says it does nothing. |
@@ -797,6 +820,12 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
   `/v1/chat/completions` takes them, whose first turn is the start: an installation that knows its agent's system
   prompt has it ready from the first start on, and a changed file is read at the next start. The file may come
   later (the agent can write it): until it is there the server starts as it would without it.
+
+  On a single strata-poly engine with batch slots and named prefix pins, warm start
+  saves the prefix next to the config as `strata-<model>.warm-start-<hash>.bin`.
+  It loads this file into the `_warm_start` pin on the next launch. Treat both warm
+  files as private. A busy slot or an interrupted read skips the save. Replicas and
+  native packed BasinKV sessions (`quest` and `sphere`) skip batch pinning.
 
   With strata-poly answering one request at a time, the server also saves the kept start as a session file,
   `strata-<model>.warm-start-<hash>.bin` next to the config, right after it read it, and has the engine pin it
@@ -1091,7 +1120,8 @@ outside address. It has no chat: chat with the model in an app ([Linger](https:/
 app from [Connecting apps](#connecting-apps)) or in the terminal (`python polystrata.py --model <name>`). Its tabs:
 
 - **Monitor:** what the model is doing (reading the prompt, with progress, or writing, at how many tokens/s); GPU load,
-  VRAM, temperature, power and PCIe traffic; CPU and disk; the conversation cache and the MCP servers.
+  VRAM, temperature, power and PCIe traffic; CPU, disk, RAM, swap and memory pressure when available; the conversation
+  cache and the MCP servers.
 - **Requests:** always there. With the [API request monitor](#api-request-monitor) on, it has a button that opens
   `/api-monitor` in a browser tab of its own (the page's security policy allows no frames); with the monitor off, it says
   how to turn it on.
@@ -1118,6 +1148,31 @@ shows a language for one visit.
 
 Tests: `serve/test_web_*.py` and `serve/test_web_i18n.js` (Node), and a browser run against a stand-in server with no model:
 `WEBTEST_MODULES=<folder with puppeteer-core> node terminal/tools/webtest/browser_test.mjs`.
+
+### Optional native tokenizer
+
+On Linux or macOS, use the same Python as the server to run `python terminal/tools/build_fast_bpe.py`.
+Start the server with `STRATA_FAST_BPE=1` to try the C++ BPE encoder. Python still splits the text and handles special
+tokens. The tokenizer falls back to Python if the extension is missing or its startup token comparison fails.
+Clear `STRATA_FAST_BPE` to use the Python encoder.
+
+### Optional streaming batches
+
+On Linux or macOS, run `python terminal/serve/build_fast_stream.py` with the server's Python.
+Set `STRATA_FAST_SSE_BATCH=1` to send up to 16 ready tokens in one write for streaming Chat Completions.
+Each token keeps its own SSE frame. The server does not wait for a batch to fill.
+Tool markup, incomplete UTF-8 characters and possible stop strings go through the regular parser.
+Structured output, MCP and logprobs use the regular stream. Clear the variable to turn batching off.
+
+### Prefill during batch decode
+
+For `strata-poly --batch`, set `STRATA_POLY_MIXED_BATCH=1` to try smaller prefill chunks while another request decodes.
+It applies to text requests when the GPU cache holds all routed experts. The regular schedule applies when the cache is
+partial. Different chunk boundaries can change floating-point rounding in the prompt.
+
+`STRATA_POLY_PREFILL_SLICE_MS` defaults to 20 ms. `STRATA_POLY_PREFILL_MIN_CHUNK` and
+`STRATA_POLY_PREFILL_MAX_CHUNK` default to 64 and 512 tokens, in steps of 64. `STRATA_POLY_DECODE_SHARE` defaults to 0.5
+and controls the share of the preceding prefill time available for the next decode burst.
 
 ### API request monitor
 

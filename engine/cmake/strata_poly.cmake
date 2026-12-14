@@ -14,18 +14,32 @@ macro(strata_poly)
 if(STRATA_BUILD_TESTS)
   add_executable(glm_conversations_test src/poly/conversations_test.cpp src/poly/spill.cpp)
   add_test(NAME glm_conversations_test COMMAND glm_conversations_test)
+  add_executable(poly_qwen4_loop_test src/poly/qwen4_loop_test.cpp)
+  target_compile_features(poly_qwen4_loop_test PRIVATE cxx_std_17)
+  add_test(NAME poly_qwen4_loop_loader COMMAND poly_qwen4_loop_test)
+  add_executable(poly_spill_test src/poly/spill_test.cpp src/poly/spill.cpp)
+  add_test(NAME poly_spill_test COMMAND poly_spill_test)
   add_executable(poly_guesses_test src/poly/guesses_test.cpp src/spec/draft_policy.cpp)
   target_include_directories(poly_guesses_test PRIVATE include)
   add_test(NAME poly_guesses_test COMMAND poly_guesses_test)
+  add_executable(poly_prefill_slice_test src/poly/prefill_slice_test.cpp)
+  add_test(NAME poly_prefill_slice_test COMMAND poly_prefill_slice_test)
   add_executable(poly_cold_budget_test src/poly/cold_budget_test.cpp)
   target_include_directories(poly_cold_budget_test PRIVATE include)
   add_test(NAME poly_cold_budget_test COMMAND poly_cold_budget_test)
   add_executable(poly_vram_budget_test src/poly/vram_budget_test.cpp)
   target_include_directories(poly_vram_budget_test PRIVATE include)
   add_test(NAME poly_vram_budget_test COMMAND poly_vram_budget_test)
+  add_executable(poly_metal_compat_fp16_test src/poly/metal_compat_fp16_test.cpp)
+  target_include_directories(poly_metal_compat_fp16_test PRIVATE metal/include)
+  add_test(NAME poly_metal_compat_fp16_test COMMAND poly_metal_compat_fp16_test)
   add_executable(poly_cpu_topology_test src/poly/cpu_topology_test.cpp)
   target_include_directories(poly_cpu_topology_test PRIVATE include)
   add_test(NAME poly_cpu_topology_test COMMAND poly_cpu_topology_test)
+  add_executable(poly_host_res_alloc_test src/poly/host_res_alloc_test.cpp)
+  add_test(NAME poly_host_res_alloc_test COMMAND poly_host_res_alloc_test)
+  add_executable(poly_expert_layout_test src/poly/expert_layout_test.cpp)
+  add_test(NAME poly_expert_layout_test COMMAND poly_expert_layout_test)
   add_executable(poly_cover_rollback_order_test src/poly/cover_rollback_order_test.cpp)
   target_include_directories(poly_cover_rollback_order_test PRIVATE include)
   add_test(NAME poly_cover_rollback_order_test COMMAND poly_cover_rollback_order_test)
@@ -63,6 +77,7 @@ endif()
 
 # The opt-in lifecycle is a host-only test, including on non-CUDA builds.
 if(STRATA_BUILD_TESTS)
+  add_executable(poly_hip_cache_rows_test EXCLUDE_FROM_ALL src/poly/hip_cache_rows_test.cpp)
   add_executable(poly_hip_value_split_policy_test src/poly/hip_value_split_policy_test.cpp)
   add_test(NAME poly_hip_value_split_policy_test COMMAND poly_hip_value_split_policy_test)
   add_executable(poly_device_pick_test src/poly/device_pick_test.cpp)
@@ -73,6 +88,8 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME poly_q35_scratch_arena_test COMMAND poly_q35_scratch_arena_test)
   add_executable(poly_stream_stage_test src/poly/stage_copy_test.cpp)
   add_test(NAME poly_stream_stage_test COMMAND poly_stream_stage_test)
+  add_executable(poly_prompt_int8_test src/poly/prompt_int8_test.cpp)
+  add_test(NAME poly_prompt_int8_test COMMAND poly_prompt_int8_test)
   add_executable(poly_prompt_budget_test src/poly/prompt_budget_test.cpp)
   add_test(NAME poly_prompt_budget_test COMMAND poly_prompt_budget_test)
   add_executable(poly_dflash_tree_test src/poly/dflash_tree_test.cpp)
@@ -184,7 +201,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(strata_poly_mmq PUBLIC ggml-base hip::host)
   else()
     target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_NVFP4=1)
-    target_link_libraries(strata_poly_mmq PUBLIC ggml-base ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_poly_mmq PUBLIC ggml-base strata_kernels ${_strata_gpu_runtime_target})
   endif()
 
   else()
@@ -211,6 +228,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       set_target_properties(strata_poly_nvfp4_x2 PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_fp4_archs}")
       target_sources(strata_poly_mmq PRIVATE $<TARGET_OBJECTS:strata_poly_nvfp4_x2>)
       target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_X2=1)
+      add_executable(poly_nvfp4_x2_fast_test EXCLUDE_FROM_ALL src/poly/nvfp4_x2_fast_test.cu)
+      target_include_directories(poly_nvfp4_x2_fast_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                 ${_strata_gpu_include_directories})
+      target_link_libraries(poly_nvfp4_x2_fast_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target}
+                            ${_strata_gpu_runtime_target})
     endif()
   endif()
 
@@ -237,8 +259,28 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu
                             src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
+  if(STRATA_ENABLE_HIP)
+    option(STRATA_HIP_VMM_CACHE_COPY "Use 1D transfers for strided session caches on ROCm" OFF)
+    if(STRATA_HIP_VMM_CACHE_COPY)
+      target_compile_definitions(strata-poly PRIVATE STRATA_HIP_VMM_CACHE_COPY=1)
+    endif()
+  endif()
   if(NOT STRATA_ENABLE_HIP)
-    target_sources(strata-poly PRIVATE src/poly/qwen4.cpp src/poly/qwen4_ops.cu src/poly/basinkv.cpp src/poly/basinkv.cu)
+    # Poly sources include CUDA objects compiled directly into the executable.
+    # Inspect the linked image so those kernels count alongside the libraries.
+    add_custom_target(poly_kernel_stack
+      COMMAND "${CMAKE_COMMAND}" "-DINPUT=$<TARGET_FILE:strata-poly>"
+              "-DTOOLKIT_BIN=${CUDAToolkit_BIN_DIR}"
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/poly_kernel_stack.cmake"
+      DEPENDS strata-poly
+      COMMENT "Reading CUDA stack frames in strata-poly"
+      VERBATIM)
+    add_executable(poly_dense_tc_test EXCLUDE_FROM_ALL src/poly/dense_tc_test.cpp src/poly/dense_tc.cu)
+    target_include_directories(poly_dense_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(poly_dense_tc_test PRIVATE strata_kernels ${_strata_gpu_blas_target} CUDA::cudart CUDA::cuda_driver)
+    target_sources(strata-poly PRIVATE src/poly/dense_tc.cu src/poly/qwen4.cpp src/poly/qwen4_ops.cu src/poly/qwen4_gdn_prompt.cu
+                                      src/poly/qwen4_qsa_verify.cu src/poly/qwen4_lm_head_sm120.cu
+                                      src/poly/basinkv.cpp src/poly/basinkv.cu)
     target_compile_definitions(strata-poly PRIVATE STRATA_ARV_CUDA)
     target_compile_definitions(strata-poly PRIVATE STRATA_POLY_QWEN4)
     # The shared kernels retain the selected geometry. Only Poly's Qwen4
@@ -255,10 +297,22 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_link_libraries(poly_qwen4_mix_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
                           ${_strata_gpu_blas_target} CUDA::cudart CUDA::cuda_driver Threads::Threads)
     if(STRATA_GEOMETRY STREQUAL "q4_lite")
-      add_executable(poly_qwen4_cells_test EXCLUDE_FROM_ALL src/poly/qwen4_cells_test.cpp src/poly/qwen4_ops.cu)
+      add_executable(poly_qwen4_loop_cuda_test EXCLUDE_FROM_ALL src/poly/qwen4_loop_cuda.cu
+                     src/poly/qwen4_loop_cuda_test.cu)
+      target_link_libraries(poly_qwen4_loop_cuda_test PRIVATE CUDA::cudart)
+      add_executable(poly_qwen4_kv_nvfp4_test EXCLUDE_FROM_ALL src/poly/qwen4_kv_nvfp4_test.cu)
+      target_link_libraries(poly_qwen4_kv_nvfp4_test PRIVATE CUDA::cudart)
+      add_executable(poly_qwen4_lm_head_sm120_test EXCLUDE_FROM_ALL src/poly/qwen4_lm_head_sm120_test.cu
+                     src/poly/qwen4_lm_head_sm120.cu src/poly/kernels.cu)
+      target_include_directories(poly_qwen4_lm_head_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                 ${_strata_gpu_include_directories})
+      target_link_libraries(poly_qwen4_lm_head_sm120_test PRIVATE strata_kernels ${_strata_gpu_blas_target} CUDA::cudart)
+      add_executable(poly_qwen4_cells_test EXCLUDE_FROM_ALL src/poly/qwen4_cells_test.cpp src/poly/qwen4_ops.cu
+                     src/poly/qwen4_qsa_verify.cu)
+      target_compile_definitions(poly_qwen4_cells_test PRIVATE STRATA_ARV_CUDA STRATA_Q4_CELLS_TEST)
       target_include_directories(poly_qwen4_cells_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
       target_link_libraries(poly_qwen4_cells_test PRIVATE strata_kernels CUDA::cudart)
-      add_executable(poly_qwen4_gdn_test EXCLUDE_FROM_ALL src/poly/qwen4_gdn_test.cpp src/poly/kernels.cu)
+      add_executable(poly_qwen4_gdn_test EXCLUDE_FROM_ALL src/poly/qwen4_gdn_test.cpp src/poly/qwen4_gdn_prompt.cu src/poly/kernels.cu)
       target_include_directories(poly_qwen4_gdn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
       target_link_libraries(poly_qwen4_gdn_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
                             ${_strata_gpu_blas_target} CUDA::cudart CUDA::cuda_driver Threads::Threads)
@@ -556,7 +610,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     # BasinKV GPU suite: Quest INT8 outward rounding + scoring parity, SphereIndex INT4 WHT parity,
     # Radix Top-K + successor co-fetch + LRS eviction bijection, short-context bit-identicality,
     # INT8/WHT-INT4 UVA & non-UVA gather, CUDA graph replay across block boundaries, truncate & export/import.
-    add_executable(poly_basinkv_test src/poly/basinkv_test.cu src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/kernels.cu)
+    add_executable(poly_basinkv_test src/poly/basinkv_test.cu src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/kernels.cu
+                                     src/core/conversation_file.cpp)
     target_include_directories(poly_basinkv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
     target_link_libraries(poly_basinkv_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}

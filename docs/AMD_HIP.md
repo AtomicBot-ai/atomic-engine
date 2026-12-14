@@ -783,6 +783,7 @@ Tables in `terminal/tools/hip`:
 | `gfx1100-hipblaslt-100100.txt`, `-100200.txt`, `-100202.txt` | RX 7900 XTX | 100202 is for system ROCm 7.2.4 |
 | `gfx1100-hipblaslt-100401.txt` | RX 7900 XTX, ROCm 10.0.0 | 43 rows; setup uses it only with hipBLASLt 1.4.1 |
 | `gfx1100-hipblaslt-100500.txt` | RX 7900 XTX, ROCm 10.2.0a20261003 nightly | 32 rows |
+| `gfx1101-hipblaslt-100500-opt-in.txt` | RX 7800 XT, Windows, ROCm 10.2.0a20260930 (hipBLASLt 1.5.0) | 32 rows calibrated upstream on one RX 7800 XT. Set `STRATA_HIPBLASLT_TUNING` to the file's full path to try it on that profile. |
 | `gfx1201-hipblaslt-100202.txt` | R9700, for hipBLASLt 1.2.2 | 24 of the gfx1100 table's 26 shapes |
 | `gfx1201-hipblaslt-100500.txt` | R9700, ROCm 10.2.0a20260914 (`gfx120X-all` nightly) | 32 rows. The engine can check only the version number, so recalibrate for a different 1.5.0 build. |
 | `gfx1200-hipblaslt-100202.txt` | RX 9060 XT | See [Community-validated cards](#community-validated-cards) |
@@ -1096,3 +1097,21 @@ other cache formats (an FP16 cache runs the default path) and text quality beyon
 `poly_hip_prefill_fp32_test` (32 checks, about 10 s, needs a card; exits 77 without one) compares both levels
 with an FP64 reference and the default path at several lengths and chunk sizes, for heads of 64, 128 and 256,
 and checks the fallbacks.
+
+## Session copies across HIP memory mappings
+
+For a HIP build of `strata-poly`, add `-DSTRATA_HIP_VMM_CACHE_COPY=ON`
+when configuring CMake to try the workaround from PolyStrata #554.
+It is off by default. It affects saving and loading Qwen3.5 MoE,
+GLM and DeepSeek V4 session rows with gaps between them.
+
+A single two-dimensional copy can span separate virtual memory mappings.
+This option uses one-dimensional transfers. It gathers or scatters rows
+on the host in chunks of up to 8 MiB (at least one row). Restoring
+interleaved device rows takes a separate copy per row to preserve the
+other layers. That can slow down session restores.
+
+The host test `poly_hip_cache_rows_test` checks row contents, gaps and
+error handling. Validation on ROCm is pending. Save a session across a
+mapping boundary, restore it, then compare the next greedy tokens with
+an uninterrupted run on the same device.

@@ -56,6 +56,64 @@ class Options(unittest.TestCase):
         P.apply_options(command, args('--family', 'tiel', '--metal-optimize'), {})
         self.assertEqual(command, ['--metal-optimize', '--metal-memory', 'balanced'])
 
+    def test_auto_kv_provenance(self):
+        old = {'poly_auto_kv': True, 'args': ['--kv', 'q8_0'], 'args_written': ['--kv=q8_0']}
+        def rerun(config, *extra):
+            command = []
+            P.apply_options(command, args('--family', 'tiel', *extra), config)
+            return P.flag_value(command, '--kv')
+        self.assertIsNone(rerun(old))
+        self.assertEqual(rerun(old, '--poly-kv', 'fp16'), 'fp16')
+        self.assertEqual(rerun(dict(old, args=['--kv', 'fp16'])), 'fp16')
+        self.assertEqual(rerun(dict(old, poly_auto_kv=False)), 'q8_0')
+        self.assertEqual(rerun(dict(old, user_args=old['args'])), 'q8_0')
+        self.assertEqual(rerun(dict(old, user_args=['--kv=fp16'])), 'fp16')
+        for written in (None, [], [True], 'invalid'):
+            self.assertEqual(rerun(dict(old, args_written=written)), 'q8_0')
+
+    def test_q8_header_guard_matches_engine_geometry(self):
+        self.assertIsNone(P.kv_header_error([header()], 'q8_0'))
+        self.assertIsNone(P.kv_header_error([], 'fp16'))
+        self.assertTrue(P.kv_header_error([], 'q8_0'))
+        for key, value in [('head_count_kv', 0), ('key_length', 48), ('value_length', 128),
+                           ('head_count_kv', True), ('key_length', None)]:
+            h = header()
+            h.metadata['qwen35moe.attention.' + key] = value
+            if value == 48:
+                h.metadata['qwen35moe.attention.value_length'] = value
+            self.assertTrue(P.kv_header_error([h], 'q8_0'))
+
+    def test_kv_round_trip_through_setup_writer(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(M.S, 'ok'), mock.patch.object(M.S, 'say'):
+            path = Path(d) / 'strata-test.json'
+            original = ['--kv', 'q8_0']
+            path.write_text(json.dumps({'args': original, 'args_written': original, 'poly_auto_kv': True}))
+
+            def rerun(*extra):
+                old = P.read_config(path)
+                a = args('--family', 'tiel', *extra)
+                cfg = {'args': []}
+                P.apply_options(cfg['args'], a, old)
+                M.write_poly_config(path, cfg, a, 'fixture')
+                result = P.read_config(path)
+                self.assertNotIn('poly_auto_kv', result)
+                self.assertEqual(result['args_written'], result['args'])
+                return P.flag_value(result['args'], '--kv')
+
+            self.assertIsNone(rerun())
+            path.write_text(json.dumps({'args': ['--kv=q8_0'], 'args_written': original, 'poly_auto_kv': True}))
+            self.assertIsNone(rerun())
+            path.write_text(json.dumps({'args': original, 'args_written': original, 'user_args': ['--kv=q8_0']}))
+            self.assertEqual(rerun('--poly-kv', 'fp16'), 'fp16')
+            self.assertEqual(P.read_config(path)['user_args'], ['--kv', 'fp16'])
+            self.assertEqual(rerun('--poly-kv', 'q8_0'), 'q8_0')
+            self.assertEqual(rerun(), 'q8_0')
+            edited = P.read_config(path)
+            edited['args'][-1] = 'fp16'
+            path.write_text(json.dumps(edited))
+            self.assertEqual(rerun(), 'fp16')
+            self.assertEqual(rerun('--poly-kv', 'q8_0'), 'q8_0')
+
     def test_saved_opt_outs_and_explicit_overrides(self):
         old = {'args': ['--no-metal-optimize', '--metal-memory', 'legacy', '--kv', 'fp16']}
         command = []
@@ -141,7 +199,121 @@ class Options(unittest.TestCase):
         self.assertTrue(any(P.flag_value(command, '--kv') == 'q8_0' for command in captured))
 
 
+def inkling_header(arch='inkling2_loop', *, key_length=128, value_length=None, heads=None):
+    vlen = key_length if value_length is None else value_length
+    pattern24 = [i % 6 != 5 for i in range(24)]
+    if arch == 'inkling2':
+        # Unsloth top-level inkling2: block_count=48 visits, expanded pattern of 48 entries
+        pattern = pattern24[:6] + pattern24[6:18] * 3 + pattern24[18:]
+        meta = {
+            'general.architecture': 'inkling2',
+            'inkling2.block_count': 48,
+            'inkling2.attention.head_count_kv': [8] * 48 if heads is None else heads,
+            'inkling2.attention.key_length': key_length,
+            'inkling2.attention.value_length': vlen,
+            'inkling2.attention.sliding_window': 1024,
+            'inkling2.attention.sliding_window_pattern': pattern,
+            'inkling2.loop.core_start': 6,
+            'inkling2.loop.core_end': 18,
+            'inkling2.num_loops': 3,
+        }
+    else:
+        meta = {
+            'general.architecture': 'inkling2_loop',
+            'inkling2_loop.block_count': 24,
+            'inkling2_loop.attention.head_count_kv': [8] * 24 if heads is None else heads,
+            'inkling2_loop.attention.key_length': key_length,
+            'inkling2_loop.attention.value_length': vlen,
+            'inkling2_loop.attention.sliding_window': 1024,
+            'inkling2_loop.attention.sliding_window_pattern': pattern24,
+            'inkling2_loop.loop.start': 6,
+            'inkling2_loop.loop.end': 18,
+            'inkling2_loop.loop.count': 3,
+        }
+    return SimpleNamespace(metadata=meta, tensors=[])
+
+
+def qwen4_header():
+    meta = {
+        'general.architecture': 'qwen4exp',
+        'qwen4exp.block_count': 41,
+        'qwen4exp.nextn_predict_layers': 1,
+        'qwen4exp.embedding_length': 2048,
+        'qwen4exp.attention.indexer.head_count': 4,
+        'qwen4exp.attention.indexer.key_length': 128,
+        'qwen4exp.attention.head_count_kv': 2,
+        'qwen4exp.attention.key_length': 256,
+        'qwen4exp.attention.value_length': 256,
+        'qwen4exp.ssm.state_size': 128,
+        'qwen4exp.ssm.group_count': 16,
+        'qwen4exp.ssm.time_step_rank': 32,
+        'qwen4exp.ssm.inner_size': 4096,
+    }
+    names = [
+        f'blk.{i}.attn_k.weight' if i % 4 == 3 or i == 40 else f'blk.{i}.attn_qkv_gate.weight'
+        for i in range(41)
+    ]
+    names.append('blk.40.nextn.eh_proj.weight')
+    names.append('per_layer_token_embd.weight')
+    return SimpleNamespace(metadata=meta, tensors=[SimpleNamespace(name=n) for n in names])
+
+
 class Estimates(unittest.TestCase):
+    def test_inkling_visits_and_sliding_cache(self):
+        for arch in ('inkling2_loop', 'inkling2'):
+            h = inkling_header(arch)
+            h.metadata[arch + '.shortconv.l_cache'] = 4
+            h.metadata[arch + '.embedding_length'] = 2048
+            e = P.estimate([h], 32768, kv='auto', memory='balanced', parallel=2)
+            self.assertEqual(e['kv_format'], 'fp16')
+            self.assertEqual(e['attention_layers'], 48)
+            self.assertEqual(e['sliding_layers'], 40)
+            self.assertEqual(e['kv_initial_bytes'], (40 * 2048 + 8 * 4096) * 4096 * 3)
+            self.assertEqual(e['kv_max_bytes'], (40 * 2048 + 8 * 32768) * 4096 * 3)
+            self.assertEqual(e['recurrent_bytes'], 48 * 3 * (2 * 8 * 128 + 2 * 2048) * 4 * 3)
+            lines = []
+            P.report(e, lines.append)
+            self.assertIn('40 sliding-window visits out of 48', ' '.join(lines))
+
+    def test_inkling_quantized_rows_and_short_context(self):
+        h = inkling_header(heads=8)
+        e = P.estimate([h], 8192, kv='q8_0', parallel=4, prompt_batch=512)
+        self.assertEqual(e['sequence_count'], 1)
+        self.assertEqual(e['kv_initial_bytes'], (40 * 1536 + 8 * 8192) * 2176)
+        self.assertEqual(P.estimate([h], 512)['kv_max_bytes'], 48 * 512 * 4096)
+
+    def test_inkling_rejects_inconsistent_visits_and_missing_geometry(self):
+        h = inkling_header('inkling2')
+        h.metadata['inkling2.attention.sliding_window_pattern'][18] = False
+        for bad in (h, inkling_header(heads=[8] * 23 + [4]), inkling_header(value_length=64)):
+            self.assertIsNone(P.estimate([bad], 8192)['kv_max_bytes'])
+        self.assertIsNone(P.estimate([inkling_header()], 8192, prompt_batch=0)['kv_max_bytes'])
+
+    def test_qwen4_index_and_ple_with_embedded_mtp(self):
+        h = qwen4_header()
+        auto = P.estimate([h], 16384, kv='auto', memory='balanced')
+        self.assertEqual(auto['kv_format'], 'fp16')
+        self.assertTrue(auto['draft_enabled'])
+        self.assertEqual(auto['kv_initial_bytes'], 11 * 2048 * 4096)
+        self.assertEqual(auto['kv_max_bytes'], 11 * 2048 * 16384)
+        self.assertEqual(auto['index_initial_bytes'], 11 * 1024 * 4096)
+        self.assertEqual(auto['index_max_bytes'], 11 * 1024 * 16384)
+        self.assertEqual(auto['recurrent_bytes'], (30 * (3 * 8192 + 32 * 128 * 128) + 9 * 8192 + 2) * 4)
+        lines = []
+        P.report(auto, lines.append)
+        self.assertIn('additional QSA index', lines[1])
+
+    def test_qwen4_no_draft_and_incomplete_shards(self):
+        h = qwen4_header()
+        h.tensors = [t for t in h.tensors if not t.name.startswith('blk.40.')]
+        self.assertIsNone(P.estimate([h], 8192, draft=True)['kv_max_bytes'])
+        e = P.estimate([h], 8192, kv='q8_0', draft=False, parallel=2)
+        self.assertEqual(e['kv_initial_bytes'], 10 * 1088 * 8192 * 3)
+        self.assertEqual(e['index_max_bytes'], 10 * 1024 * 8192 * 3)
+        del h.metadata['qwen4exp.attention.indexer.key_length']
+        self.assertIsNone(P.estimate([h], 8192, draft=False)['kv_max_bytes'])
+
+
     def test_auto_format_uses_geometry_and_unknown_stays_unknown(self):
         h = header()
         auto = P.estimate([h], 256000, kv='auto', memory='balanced')

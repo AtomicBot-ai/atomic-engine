@@ -2,14 +2,18 @@
 #include "cpu_experts.hpp"
 
 #include "strata/platform/cpu_relax.hpp"
-#include "strata/poly/cpu_topology.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dot.hpp"
 #include "strata/quant/fp16.hpp"
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -142,6 +146,122 @@ Workers::Workers(int threads) : busy_((size_t) std::max(threads - 1, 0)) {
     for (int i = 1; i < threads; ++i) th_.emplace_back([this, i] { loop(i - 1); });
 }
 
+int Workers::pin(const std::vector<int>& cpus) {
+    if (cpus.empty()) return 0;
+#if defined(__linux__)
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return 0;
+    for (int c : cpus)
+        if (c < 0 || c >= CPU_SETSIZE || !CPU_ISSET(c, &allowed)) return 0;
+    int done = 0;
+    for (size_t i = 0; i < th_.size(); ++i) {
+        const int c = cpus[i % cpus.size()];
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(c, &set);
+        if (pthread_setaffinity_np(th_[i].native_handle(), sizeof set, &set) == 0) ++done;
+    }
+    return done;
+#else
+    return 0;
+#endif
+}
+
+bool parse_cpu_list(const std::string& s, std::vector<int>& out) {
+    out.clear();
+    size_t i = 0;
+    const auto number = [&](int& v) {
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+        long n = 0;
+        for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; ++i) {
+            n = n * 10 + (s[i] - '0');
+            if (n > 1 << 20) return false;
+        }
+        v = (int) n;
+        return true;
+    };
+    while (i < s.size()) {
+        int a = 0, b = 0;
+        if (!number(a)) return false;
+        b = a;
+        if (i < s.size() && s[i] == '-') {
+            ++i;
+            if (!number(b) || b < a) return false;
+        }
+        // Bound expansion even for repeated overlapping ranges from the CLI.
+        if (out.size() + size_t(b - a + 1) > (1u << 20)) return false;
+        for (int c = a; c <= b; ++c) out.push_back(c);
+        if (i < s.size()) {
+            if (s[i] != ',' || i + 1 == s.size()) return false;
+            ++i;
+        }
+    }
+    return !out.empty();
+}
+
+std::vector<int> worker_cpu_order(std::vector<CpuSlot> cpus) {
+    std::vector<int> order;
+    if (cpus.empty()) return order;
+    std::sort(cpus.begin(), cpus.end(), [](const CpuSlot& a, const CpuSlot& b) { return a.cpu < b.cpu; });
+    // the first performance core (or the first core of all where there is none): the caller's
+    int first = -1;
+    for (const CpuSlot& c : cpus)
+        if (!c.efficient) {
+            first = c.core;
+            break;
+        }
+    if (first < 0) first = cpus.front().core;
+    std::vector<int> seen, firsts, efficient, seconds, own;
+    for (const CpuSlot& c : cpus) {
+        if (c.core == first) {
+            own.push_back(c.cpu);
+        } else if (c.efficient) {
+            efficient.push_back(c.cpu);
+        } else if (std::find(seen.begin(), seen.end(), c.core) == seen.end()) {
+            seen.push_back(c.core);
+            firsts.push_back(c.cpu);
+        } else {
+            seconds.push_back(c.cpu);
+        }
+    }
+    for (const std::vector<int>* v : {&firsts, &efficient, &seconds, &own}) order.insert(order.end(), v->begin(), v->end());
+    return order;
+}
+
+std::vector<CpuSlot> cpu_slots() {
+    std::vector<CpuSlot> out;
+#if defined(__linux__)
+    cpu_set_t may;
+    if (sched_getaffinity(0, sizeof may, &may) != 0) return out;
+    const auto read_int = [](const std::string& path, int& v) {
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (!f) return false;
+        const bool ok = std::fscanf(f, "%d", &v) == 1;
+        std::fclose(f);
+        return ok;
+    };
+    std::vector<int> atom;   // a hybrid Intel CPU's efficiency cores (the cpu_atom PMU's CPUs)
+    if (FILE* f = std::fopen("/sys/devices/cpu_atom/cpus", "r")) {
+        char buf[512] = {};
+        if (std::fgets(buf, sizeof buf, f)) {
+            std::string s(buf);
+            while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
+            if (!parse_cpu_list(s, atom)) atom.clear();
+        }
+        std::fclose(f);
+    }
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (!CPU_ISSET(c, &may)) continue;
+        const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
+        int core = c, pkg = 0;
+        read_int(dir + "core_id", core);
+        read_int(dir + "physical_package_id", pkg);
+        out.push_back({c, pkg * 65536 + core, std::find(atom.begin(), atom.end(), c) != atom.end()});
+    }
+#endif
+    return out;
+}
+
 Workers::~Workers() {
     quit_.store(true);
     posted_.fetch_add(1);
@@ -177,7 +297,7 @@ bool Workers::drain(Batch& b) {
 // posted_ moves.  Going round the finished batch instead, the workers kept run() off the CPU for the rest of
 // their time slices, every batch.
 void Workers::loop(int i) {
-    lower_background_thread_priority();
+    // run() waits at normal priority; demoting its workers starves the work it is waiting on.
     std::atomic<int>& busy = busy_[(size_t) i].on;
     int idle = 0;
     uint32_t seen = posted_.load() - 1;   // the count at which this worker last found nothing to do
@@ -245,7 +365,7 @@ Aside::~Aside() {
 // It pauses between functions, as an idle worker does, and sleeps once that has gone on for long: the next comes a
 // few hundred microseconds after the last while a model answers.
 void Aside::loop() {
-    lower_background_thread_priority();
+    // finish() waits at normal priority for this thread.
     uint32_t seen = 0;
     int idle = 0;
     while (true) {
@@ -500,42 +620,46 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 }
             }
         } else {
-            // Four weight rows at a time (Rows::x4, a format's four-row kernel), the last few one by one.
-            for (int r = r0; r < r1;) {
-                const int nr = r + 4 <= r1 ? 4 : 1;
-                const uint8_t* gate = e.gate + (size_t) r * gu_row;
-                const uint8_t* up = e.up + (size_t) r * u_row;
-                for (int i = i0; i < i1;) {
-                    const int m = std::min(kUses, i1 - i);
-                    float gs[4][kUses], us[4][kUses];
-                    const void *as[kUses], *aus[kUses];
-                    for (int k = 0; k < m; ++k) {
-                        as[k] = actp + (size_t) experts[byp[i + k]].row * a_bytes;
-                        aus[k] = actup + (size_t) experts[byp[i + k]].row * au_step;
+            // Stream the task's gate rows, then its up rows, without alternating between distant matrices.
+            const int span = r1 - r0;
+            for (int i = i0; i < i1;) {
+                const int m = std::min(kUses, i1 - i);
+                float gs[std::max(kRowsPerTask, Q::kTmacTileM)][kUses];
+                float us[std::max(kRowsPerTask, Q::kTmacTileM)][kUses];
+                const void *as[kUses], *aus[kUses];
+                for (int k = 0; k < m; ++k) {
+                    const size_t row = (size_t) experts[byp[i + k]].row;
+                    as[k] = actp + row * a_bytes;
+                    aus[k] = actup + row * au_step;
+                }
+                const auto project = [&](const Rows& format, const uint8_t* w, size_t stride,
+                                         const void* const* a, float (*s)[kUses]) {
+                    for (int q = 0; q < span;) {
+                        const int nr = q + 4 <= span ? 4 : 1;
+                        products(format, n_embd, nr, m, s + q, w + (size_t) (r0 + q) * stride, stride, a);
+                        q += nr;
                     }
-                    products(tg, n_embd, nr, m, gs, gate, gu_row, as);
-                    products(tu, n_embd, nr, m, us, up, u_row, aus);
-                    for (int k = 0; k < m; ++k, ++i) {
-                        const int j = byp[i];
-                        for (int q = 0; q < nr; ++q) {
-                            float g = gs[q][k] * e.gate_scale, uv = us[q][k] * e.up_scale;
-                            float& hv = hp[(size_t) j * n_ff + r + q];
-                            if (situ_beta > 0.f) {
-                                if (situ_lb > 0.f) uv = situ_lb * std::tanh(uv / situ_lb);
-                                hv = situ_beta * std::tanh(g / situ_beta) / (1.f + std::exp(-g)) * uv;
-                                continue;
-                            }
-                            if (gelu) {
-                                hv = 0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uv;
-                                continue;
-                            }
-                            g = std::min(g, limit);
-                            uv = std::clamp(uv, -limit, limit);
-                            hv = g / (1.f + std::exp(-g)) * uv;
+                };
+                project(tg, e.gate, gu_row, as, gs);
+                project(tu, e.up, u_row, aus, us);
+                for (int k = 0; k < m; ++k, ++i) {
+                    float* dst = hp + (size_t) byp[i] * n_ff + r0;
+                    for (int q = 0; q < span; ++q) {
+                        float g = gs[q][k] * e.gate_scale, uv = us[q][k] * e.up_scale;
+                        if (situ_beta > 0.f) {
+                            if (situ_lb > 0.f) uv = situ_lb * std::tanh(uv / situ_lb);
+                            dst[q] = situ_beta * std::tanh(g / situ_beta) / (1.f + std::exp(-g)) * uv;
+                            continue;
                         }
+                        if (gelu) {
+                            dst[q] = 0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uv;
+                            continue;
+                        }
+                        g = std::min(g, limit);
+                        uv = std::clamp(uv, -limit, limit);
+                        dst[q] = g / (1.f + std::exp(-g)) * uv;
                     }
                 }
-                r += nr;
             }
         }
         // the last of the run's tasks sees every other one's rows (release by each, acquire by the last)
@@ -556,6 +680,22 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
         return v && std::strcmp(v, "1") == 0;
     }();
+    const bool use_multirow_down = multirow_down && rows > 1 && td.dots;
+    const auto down_rows = [&](const uint8_t* weight, float* out, int i0, int i1, int nr) {
+        for (int q = 0; q < nr; ++q) {
+            const uint8_t* drow = weight + (size_t) q * d_row;
+            float* dst = out + (size_t) q * n;
+            for (int i = i0; i < i1;) {
+                const int m = std::min(kUses, i1 - i);
+                const void* a[kUses];
+                float o[kUses];
+                for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                td.dots(n_ff, m, o, drow, a);
+                for (int k = 0; k < m; ++k) dst[byp[i + k]] = o[k];
+                i += m;
+            }
+        }
+    };
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
     const int d_tasks = (n_embd + d_per - 1) / d_per;
     workers.run(d_tasks, [&](int t) {
@@ -594,6 +734,11 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     for (int r = r0; r < r1;) {
                         const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                         const uint8_t* down = e.down + (size_t) r * d_row;
+                        if (use_multirow_down && i1 - i0 > 1) {
+                            down_rows(down, tile_one.data() + (size_t) (r - r0) * n, i0, i1, nr);
+                            r += nr;
+                            continue;
+                        }
                         for (int i = i0; i < i1; ++i) {
                             const int j = byp[i];
                             const uint8_t* hj = hqp + (size_t) j * h_bytes;
@@ -623,47 +768,43 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             return;
         }
 
-        static thread_local std::vector<float> one;   // an output value of every use, for each of up to four rows
-        one.resize((size_t) 4 * n);
-        for (int r = r0; r < r1;) {
-            const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has a four-row kernel
-            for (int u = 0; u < n_run; ++u) {
-                const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
-                if (multirow_down && rows > 1 && nr == 1 && td.dots && runp[u + 1] - runp[u] > 1) {
-                    for (int i = runp[u]; i < runp[u + 1];) {
-                        const int m = std::min(kUses, runp[u + 1] - i);
-                        const void* a[kUses];
-                        float o[kUses];
-                        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                        td.dots(n_ff, m, o, down, a);
-                        for (int k = 0; k < m; ++k) one[(size_t) byp[i + k]] = o[k];
-                        i += m;
-                    }
-                    continue;
-                }
-                for (int i = runp[u]; i < runp[u + 1]; ++i) {
-                    const int j = byp[i];
-                    const uint8_t* hj = hqp + (size_t) j * h_bytes;
-                    if (nr == 4) {
-                        float o[4];
-                        td.x4(n_ff, o, down, d_row, hj);
-                        for (int q = 0; q < 4; ++q) one[(size_t) q * n + j] = o[q];
-                    } else {
-                        td.dot(n_ff, one.data() + j, down, hj);
+        static thread_local std::vector<float> one;
+        one.resize((size_t) span * n);
+        // Stream contiguous down rows per expert; store products in route order for reduction below.
+        for (int u = 0; u < n_run; ++u) {
+            const int i0 = runp[u], i1 = runp[u + 1];
+            const uint8_t* down_base = experts[byp[i0]].down;
+            for (int r = r0; r < r1;) {
+                const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
+                const uint8_t* down = down_base + (size_t) r * d_row;
+                float* s = one.data() + (size_t) (r - r0) * n;
+                if (use_multirow_down && i1 - i0 > 1) {
+                    down_rows(down, s, i0, i1, nr);
+                } else {
+                    for (int i = i0; i < i1; ++i) {
+                        const int j = byp[i];
+                        const uint8_t* hj = hqp + (size_t) j * h_bytes;
+                        if (nr == 4) {
+                            float o[4];
+                            td.x4(n_ff, o, down, d_row, hj);
+                            for (int q = 0; q < 4; ++q) s[(size_t) q * n + j] = o[q];
+                        } else {
+                            td.dot(n_ff, s + j, down, hj);
+                        }
                     }
                 }
+                r += nr;
             }
-            // a token's sum in the order its experts were given: the order it has in a call of its own
-            for (int q = 0; q < nr; ++q) {
-                const float* s = one.data() + (size_t) q * n;
-                int j = 0;
-                for (int row = 0; row < rows; ++row) {
-                    float acc = 0.f;
-                    for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
-                    out[(size_t) row * n_embd + r + q] = acc;
-                }
+        }
+        // A token's sum in the order its experts were given: the order it has in a call of its own.
+        for (int q = 0; q < span; ++q) {
+            const float* s = one.data() + (size_t) q * n;
+            int j = 0;
+            for (int row = 0; row < rows; ++row) {
+                float acc = 0.f;
+                for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
+                out[(size_t) row * n_embd + r0 + q] = acc;
             }
-            r += nr;
         }
     });
 }

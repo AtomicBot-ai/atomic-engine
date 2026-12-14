@@ -1117,5 +1117,93 @@ class RepackTypeSizes(unittest.TestCase):
             self.assertIn(type_id, metal_repack.TYPE_SIZE)
 
 
+class CustomGgufMac(unittest.TestCase):
+    """#414: setup_mac.py handles --custom-gguf cleanly instead of ignoring it and downloading default Qwen."""
+
+    def test_custom_gguf_poly_family_wires_local_file_without_downloading(self):
+        self._local()
+
+    def test_local_shards_and_projector_keep_name_and_order(self):
+        self._local(sharded=True)
+
+    def _local(self, sharded=False):
+        from contextlib import ExitStack
+        no_feed(self)
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            eng_root = root / "engine"
+            eng_root.mkdir()
+            (root / "terminal" / "data").mkdir(parents=True)
+            (root / "terminal" / "data" / "expert-profile-inkling-mini.txt").write_text("", encoding="utf-8")
+            base = "My-Inkling2.1-Mini-IQ3_S" if sharded else "My-Inkling2-Mini-IQ3_S"
+            gguf = root / (base + ("-00001-of-00002.gguf" if sharded else ".gguf"))
+            import struct
+            def string(value):
+                return struct.pack("<Q", len(value)) + value
+            gguf.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 0, 1) + string(b"general.architecture")
+                             + struct.pack("<I", 8) + string(b"inkling2_loop"))
+            if sharded:
+                (root / (base + "-00002-of-00002.gguf")).write_bytes(gguf.read_bytes())
+                projector = root / "my-mmproj.gguf"
+                projector.write_bytes(gguf.read_bytes())
+            def patch(obj, name, **kw):
+                return stack.enter_context(mock.patch.object(obj, name, **kw))
+            patch(M, "ROOT", new=eng_root)
+            patch(setup, "_CONTROL_HOME", new=root)
+            patch(M, "mac_configs", return_value=[])
+            patch(M, "mac_info", return_value={"chip": "Apple M3 Max", "ram_gb": 128.0, "macos": "27.3", "arm64": True, "clt": "/tools", "perf_cores": 12})
+            patch(setup, "data_folder_for", return_value=(root, []))
+            patch(setup, "free_gb", return_value=1000)
+            patch(setup, "llama_override", return_value=None)
+            patch(setup, "find_in", return_value=None)
+            patch(M, "build_engine", return_value=root / "strata-poly")
+            patch(setup, "download", side_effect=AssertionError("must not download"))
+            for name in ("pip_install", "run", "say", "ok", "warn", "step"):
+                patch(setup, name)
+            patch(M.P, "read_headers", return_value=([], None))
+            patch(M.P, "estimate", return_value={"status": "fits"})
+            patch(M.P, "report")
+            write = patch(setup, "write_setup_config")
+            patch(setup, "write_run_script", return_value=root / "run.sh")
+            patch(M, "build_vision", return_value=root / "vision")
+            rc = M.main(["--custom-gguf", str(root if sharded else gguf), "--context", "131072",
+                         "--vision", "yes" if sharded else "no", "--port", "8082", "--yes", "--no-start"])
+            self.assertEqual(rc, 0)
+            cfg_path, cfg = write.call_args.args
+            self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1], str(gguf))
+            self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "131072")
+            self.assertEqual(cfg["port"], 8082)
+            self.assertFalse(cfg["mtp"])
+            self.assertNotIn("--draft-model", cfg["args"])
+            self.assertEqual(cfg["model_name"], base.lower())
+            self.assertEqual(cfg["display_name"], base)
+            self.assertIn(base.lower(), cfg_path.name.lower())
+            if sharded:
+                self.assertEqual(cfg["vision"]["mmproj"], str(projector))
+                self.assertEqual(M.P.read_headers.call_args.args[0], [gguf, root / (base + "-00002-of-00002.gguf")])
+
+    def test_custom_gguf_rejects_unsupported_family_instead_of_downloading_qwen(self):
+        no_feed(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            gguf = Path(tmp) / "other.gguf"
+            gguf.write_bytes(b"fixture")
+            with mock.patch.object(setup, "resolve_custom_gguf", return_value=("qwen", "IQ3_S", [gguf])), \
+                    mock.patch.object(setup, "download", side_effect=AssertionError("must not download")):
+                with self.assertRaises(SystemExit):
+                    M.main(["--custom-gguf", str(gguf), "--yes", "--no-start"])
+
+    def test_custom_gguf_conflicts_with_gguf_dir(self):
+        no_feed(self)
+        with self.assertRaises(SystemExit):
+            M.main(["--custom-gguf", "a.gguf", "--gguf-dir", "dir", "--yes", "--no-start"])
+
+    def test_explicit_family_cannot_override_local_header(self):
+        no_feed(self)
+        with mock.patch.object(setup, "resolve_custom_gguf", return_value=("inkling", "IQ3_S", [Path("a.gguf")])), \
+                mock.patch.object(M, "build_engine", side_effect=AssertionError("unexpected build")):
+            with self.assertRaises(SystemExit):
+                M.main(["--family", "qwen36", "--custom-gguf", "a.gguf", "--yes"])
+
+
 if __name__ == "__main__":
     unittest.main()

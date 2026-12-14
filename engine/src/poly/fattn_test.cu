@@ -23,6 +23,10 @@
 //                              to 170,000 rows; a token alone and with others, and from a position on the card,
 //                              to the bit; in Qwen35's scratch and in a quarter of it (the splits of 1,024 keys)
 #include "fattn.hpp"
+#include "qwen4_kv_nvfp4_fixture.hpp"
+#if !defined(__HIPCC__)
+#include "strata/kernels/pdl.hpp"
+#endif
 #include "strata/poly/kernels.hpp"
 
 #include <cublas_v2.h>
@@ -35,6 +39,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -193,8 +198,18 @@ std::vector<double> exact(const Cache& K, const Cache& V, const float* qh, int g
     return o;
 }
 
-int decode_main() {
-    constexpr int kRows = 172032, kMaxN = 9;
+#if !defined(__HIPCC__) && CUDART_VERSION >= 12030
+// The position is a kernel dependency of both the partials and the merge.
+// A graph with only normal edges must not pass the PDL test.
+__global__ void set_live_position(const long long* src, long long* dst) {
+    strata::kernels::pdl_trigger();
+    *dst = *src;
+}
+#endif
+
+int decode_main(bool short_window, bool test_pdl, bool test_nv4) {
+    const int kRows = short_window ? 2048 : 172032;
+    constexpr int kMaxN = 9;
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> q(size_t(kMaxN) * kHeads * kDim);
@@ -208,6 +223,14 @@ int decode_main() {
     for (size_t i = 0; i < kf.size(); ++i) {
         kf[i] = __half_as_ushort(__float2half(K.at(i / kWidth, int(i % kWidth))));
         vf[i] = __half_as_ushort(__float2half(V.at(i / kWidth, int(i % kWidth))));
+    }
+    uint8_t *kn = nullptr, *vn = nullptr;
+    if (test_nv4) {
+        std::vector<uint8_t> bytes(kRows * kv_nvfp4_bytes_per_row(kKvHeads, kDim));
+        nvfp4_fixture(bytes.data(), kf.data(), kRows * kKvHeads, 17);
+        kn = upload(bytes);
+        nvfp4_fixture(bytes.data(), vf.data(), kRows * kKvHeads, 91);
+        vn = upload(bytes);
     }
     uint16_t *kh = upload(kf), *vh = upload(vf);
     bool f16 = false;
@@ -240,6 +263,76 @@ int decode_main() {
                    : fdec_q8(dq, kq, vq, pos, n, a, std::min(room, kRows), out, kDim, kHeads, kKvHeads, scale, score,
                              floats, nullptr);
     };
+    if (test_pdl) {
+#if !defined(__HIPCC__) && CUDART_VERSION >= 12030
+        if (!strata::kernels::pdl_supported()) return 77;
+        auto good = [](cudaError_t e) {
+            if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        };
+        cudaStream_t stream;
+        good(cudaStreamCreate(&stream));
+        long long* live;
+        good(cudaMalloc(&live, sizeof(long long)));
+        for (bool half_cache : {false, true}) {
+            if (test_nv4 && !half_cache) continue;
+            f16 = half_cache;
+            constexpr int n = 2;
+            if (!dec(1536, n, true)) return 1;
+            good(cudaDeviceSynchronize());
+            cudaGraph_t graph;
+            cudaGraphExec_t exec;
+            good(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            set_live_position<<<1, 1, 0, stream>>>(live, at);
+            strata::kernels::pdl_scope() = true;
+            const bool used = test_nv4 ?
+                fdec_nvfp4(dq, kn, vn, 0, n, at, kRows, out, kDim, kHeads, kKvHeads, scale, score, floats, stream) : f16 ?
+                fdec_f16(dq, kh, vh, 0, n, at, kRows, out, kDim, kHeads, kKvHeads, scale, score, floats, stream) :
+                fdec_q8(dq, kq, vq, 0, n, at, kRows, out, kDim, kHeads, kKvHeads, scale, score, floats, stream);
+            strata::kernels::pdl_scope() = false;
+            good(cudaStreamEndCapture(stream, &graph));
+            if (!used) return 1;
+            size_t count = 2;
+            cudaGraphNode_t from[2], to[2];
+            cudaGraphEdgeData edges[2]{};
+#if CUDART_VERSION >= 13000
+            good(cudaGraphGetEdges(graph, from, to, edges, &count));
+#else
+            good(cudaGraphGetEdges_v2(graph, from, to, edges, &count));
+#endif
+            if (count != 2 || edges[0].type != cudaGraphDependencyTypeProgrammatic ||
+                edges[1].type != cudaGraphDependencyTypeProgrammatic) {
+                std::printf("FAIL: expected two PDL edges, got %zu edges of types %d and %d\n",
+                            count, int(edges[0].type), int(edges[1].type));
+                return 1;
+            }
+            good(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+            for (long long pos : {1536, 2046, 1024}) {
+                const size_t size = size_t(n) * kHeads * kDim;
+                if (!dec(pos, n, true)) return 1;
+                const auto ref = download(out, size);
+                good(cudaMemset(out, 0, size * sizeof(float)));
+                good(cudaMemset(at, 0, sizeof(pos)));
+                good(cudaMemcpy(live, &pos, sizeof(pos), cudaMemcpyHostToDevice));
+                good(cudaGraphLaunch(exec, stream));
+                good(cudaStreamSynchronize(stream));
+                const auto got = download(out, size);
+                if (std::memcmp(ref.data(), got.data(), size * sizeof(float))) return 1;
+            }
+            good(cudaGraphExecDestroy(exec));
+            good(cudaGraphDestroy(graph));
+            std::printf("FDEC %s: two programmatic edges, replay and rewind exact\n", test_nv4 ? "NVFP4" : f16 ? "FP16" : "Q8_0");
+        }
+        if (test_nv4) {
+            good(cudaFree(kn));
+            good(cudaFree(vn));
+        }
+        good(cudaFree(live));
+        good(cudaStreamDestroy(stream));
+        return 0;
+#else
+        return 77;
+#endif
+    }
     auto time = [&](auto&& run) {
         run();
         cudaEventRecord(e0);
@@ -252,11 +345,13 @@ int decode_main() {
     };
     int bad = 0;
     struct Case { long long pos; int n; };
-    const Case cases[] = {{0, 1}, {5, 3}, {1022, 2}, {1023, 4}, {1024, 1}, {2047, 5}, {30000, 2},
+    const std::vector<Case> cases = short_window ? std::vector<Case>{{511, 1}, {1536, 2}, {1535, 4}} :
+        std::vector<Case>{{0, 1}, {5, 3}, {1022, 2}, {1023, 4}, {1024, 1}, {2047, 5}, {30000, 2},
                           {120000, 3}, {140000, 1}, {140000, 3}, {170000, 4}, {170000, 6}, {170000, 9}};
     for (const size_t scratch : {kScore, kScore / 4})
     for (const bool half_cache : {false, true})
     for (const Case& c : cases) {
+        if (short_window && scratch != kScore) continue;
         f16 = half_cache;
         floats = scratch;
         const size_t n_cells = size_t(c.n) * kHeads * kDim;
@@ -317,13 +412,16 @@ int decode_main() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool decode = false;
+    bool decode = false, short_window = false, test_pdl = false, test_nv4 = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg(argv[i]);
         if (arg == "dec") decode = true;
+        else if (arg == "dec-nvfp4") test_nv4 = test_pdl = short_window = decode = true;
+        else if (arg == "dec-pdl") test_pdl = short_window = decode = true;
+        else if (arg == "dec-window") short_window = decode = true;
         else if (arg == "gqa16") kHeads = 32;
         else {
-            std::fprintf(stderr, "usage: poly_fattn_test [dec] [gqa16]\n");
+            std::fprintf(stderr, "usage: poly_fattn_test [dec|dec-window|dec-pdl|dec-nvfp4] [gqa16]\n");
             return 2;
         }
     }
@@ -344,7 +442,7 @@ int main(int argc, char** argv) {
             std::printf("no decode kernel for this card\n");
             return 1;
         }
-        return decode_main();
+        return decode_main(short_window, test_pdl, test_nv4);
     }
     if (!fattn_fits(kDim, kHeads, kKvHeads, kBatch, kScore)) {
         std::printf("no kernel for this card\n");

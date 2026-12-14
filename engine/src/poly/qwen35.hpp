@@ -8,6 +8,9 @@
 #pragma once
 
 #include "engine.hpp"
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+#include "basinkv.hpp"
+#endif
 #include "gdn_mma_control.hpp"
 
 namespace strata::poly {
@@ -33,6 +36,16 @@ protected:
     void save_layer(int il, int64_t pos, uint8_t* dst) override;
     void load_extra(const uint8_t* src, int64_t pos) override;
     void alloc_caches() override;
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+    // Qwen4 has its own sequence pools and overrides the archive hooks.
+    std::vector<std::unique_ptr<BasinKvPool>> archives_;
+    BasinKvPool* archive_ = nullptr;  // Follows bound() for prompt reads and resets.
+    BasinKvPool* packed_session_pool() override { return archive_; }
+    void copy_sequence_cache(int from, int to, int64_t pos) override;
+    void archive_graph_attention(BasinKvPool& pool, int layer, const float* q, int64_t pos, int capacity, float* out);
+    int archive_rows_ = 0;
+    void reset_archive() override { if (archive_) archive_->reset_all(st_); }
+#endif
     void assign_scratch() override;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     bool scratch_layouts() const override { return true; }
@@ -44,6 +57,8 @@ protected:
     void prefetch_layer(int il, int n) override;
     void output_rows(int first, int rows, float* h) override;
     void route(int il, const float* logits, int32_t token, int* ids, float* w, float* tmp) const override;
+    void slots_moved() override;
+    float* cache_b_ = nullptr;  ///< bias for the GPU router, refreshed with the expert slot table
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     void moe_shared(const Layer& L, int il, int n) override;
     void shared_with_router(const Layer& L, int il, int n, bool route, bool defer_gate = false, bool pack_shared = false);
@@ -60,6 +75,9 @@ protected:
     virtual bool hyper_connections() const { return false; }
     /// A layer's weights beside the ones every architecture has (Layer), and its places in the state and caches.
     struct Block {
+#if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
+        int archive_layer = -1;
+#endif
         bool gdn = false;   ///< the gated delta net; else attention over the cache
         Dev wo;
         // gated delta net
@@ -73,6 +91,9 @@ protected:
         Dev wq, wk, wv, q_norm, k_norm;
         uint16_t* keys = nullptr;   ///< max_context * n_kv * head_dim, fp16
         uint16_t* vals = nullptr;
+        // Native Qwen4 G16. Keep these out of the half and Q8 fallback paths.
+        uint8_t* k_nvfp4 = nullptr;
+        uint8_t* v_nvfp4 = nullptr;
         // q8_0 cache (opt-in): codes are n_kv*head_dim int8 a row; scales are one fp16 per 32-value block
         // (n_kv*(head_dim/32) a row).  Used instead of keys/vals when Options::kv_format == kQ8_0.  With kv_rs_ the
         // four point into a sequence's one array of codes and one of scales, kv_rs_ codes a row.

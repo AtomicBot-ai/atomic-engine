@@ -151,6 +151,11 @@ work. It can reduce the expert target or refuse a request. If a request reports
 `reason=managed_budget`, release unused saved states or reduce the request.
 Omit this option to keep the usual memory policy.
 
+With a bounded RAM pool, `STRATA_POLY_POOL_SPIN_1MS=1` lets the background
+expert read threads check for the next job for up to 1 ms before sleeping.
+The default is 250 microseconds. Longer waits can use more CPU between layers.
+This switch has no effect when all CPU experts are mapped.
+
 Omitting `--ram-experts-mib` keeps automatic budgeting. Adding
 `--ram-experts-mib -1` maps all CPU experts and can increase the working set.
 The OS can reclaim file pages. This mode still responds to memory pressure,
@@ -165,6 +170,115 @@ Add `--pressure-floor-mib 14000` to that check to exercise eviction on
 the 16 GiB Legion. This enables ranked trimming in its bounded process.
 Check stderr for `trim mapped experts` and actual pressure events. Choose
 the floor for the machine. A machine with ample free RAM may never trim.
+
+On CUDA, `STRATA_QWEN4_KERNEL_TABLES=1` lets a kernel read routing tables
+from pinned memory during a prompt split into several calls. This keeps
+the upload engine available for experts. It applies when experts are staged
+ahead of routing. A single call keeps the regular copy unless MTP uses
+the next-layer upload below. The default is off.
+With `STRATA_POLY_TRACE_STAGE_RING=1`, the first expert layer logs
+`stage-ring tables: kernel` when it uses this path.
+
+Set `STRATA_QWEN4_KERNEL_TABLES=2` to also use a kernel for short,
+single-call MTP reads with a prefill cache bonus. For up to 256 rows
+below the batch limit, the engine packs token indices, expert positions
+and weights for just the rows in use. The selection rule stays the same.
+With `--trace-events`, look for `Qwen4 compact tables`. The counts are
+in 32-bit words per layer.
+
+With either setting, add `--stage-ring 1 --stage-next 1` to let a layer
+upload the first group of experts for the next layer while it finishes
+its own work. The group must fit in the free half of the existing staging
+buffer. The upload waits for its last reader. If the list of experts
+changes, the engine loads the group again.
+
+Use a single Qwen4 request on CUDA with a positive `--stage-ahead`.
+With `--no-draft --no-graphs`, this applies to reads with two packs
+that stay on the GPU. With single-GPU `--qwen4-mtp`, it also works for a single
+prompt call at or above the threshold, including when decode graphs
+are on. In that case the next layer waits for the upload at its first
+use. Reads with intermediate rows in RAM keep regular staging.
+The option is off by default and requests no extra VRAM.
+
+With embedded MTP, you can also use
+`--stage-ring 0 --stage-next 1` with the same kernel tables and threshold.
+The upload waits for the last reader of the whole staging buffer. It uses
+the existing host buffers and can overlap the next layer's attention.
+Only an exact match of layer and expert IDs can reuse that upload.
+This works for a single call or a single sequence split into packs of
+at least 32 rows each. With three or more packs, the engine also moves
+intermediate rows through host RAM on a separate stream. The last pack
+starts the expert upload and the first pack of the next layer waits
+for it. Reads below the threshold and calls using prefill cache bias
+skip it.
+Use `STRATA_POLY_TRACE_STAGE_RING=1` to compare `stage-next` uploads with
+`stage-next reuse` records.
+
+### Automatic MTP width with a Q8_0 hot cache
+
+For one CUDA Qwen4 request with device QSA, add these worker options.
+
+```text
+--basinkv --basinkv-index qsa --basinkv-hot-quant q8_0 --qwen4-mtp --window auto --lookup 0
+```
+
+The existing MTP controller times each width and can use one row for
+the current token plus at most one proposal. A numeric window of 4 stays
+disabled with Q8_0 because rejected proposals must leave the previous
+keys intact. To check the active limit, look for
+`BasinKV MTP window=auto max=2`. Set `STRATA_POLY_QWEN4_TRACE=1` to see
+how often each width ran. Leave `STRATA_POLY_QWEN4_FORCE_WINDOW` unset
+for automatic selection.
+
+A fixed window of 3 remains experimental. On a Legion RTX 4070 Laptop
+with Qwen4 35B AD-IQ2_XS and 2,500 fixed experts, forcing that width
+changed the second token of a continuation after 2,063 saved tokens.
+The automatic limit of 2 matched single-token decoding for all 16
+tokens both before and after restoring that session.
+
+### Optional MTP proposal weights on CUDA
+
+For a single request with embedded Qwen4 MTP, you can choose the tokens
+that the draft block may propose. The main model still checks all 248,320
+tokens. For example, from the repository root, add these worker options.
+
+```text
+--qwen4-mtp --window 3 --lookup 0 --draft-vocab-file terminal/data/draft_vocab.bin --draft-head-q4
+```
+
+* `--draft-vocab-file FILE` selects rows in file order. The file contains
+  unique little-endian 32-bit token IDs from 0 to 248,319, with no header.
+  Use it in place of `--draft-vocab N`, which selects the first N tokens.
+* `--draft-head-q4` packs the proposal weights in Q4_0. You can use it
+  with either selection method. It adds a separate matrix even when
+  you use the first N tokens. Without either new option a prefix shares
+  the main model’s weights.
+
+On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS, the 106,299 selected
+rows took 170.3 MiB in their original Q6_K format and 116.8 MiB packed.
+Both runs produced the same 24 tokens and 12 continuation tokens with
+graphs off. Fewer proposals may be accepted on other inputs. Look for
+`MTP Q4_0 rows=` or `MTP curated draft vocab rows=` in the startup log.
+Both options exclude batch mode.
+
+The worker also reads `STRATA_QWEN4_DRAFT_VOCAB_FILE` on CUDA and
+Metal. A file passed on the command line takes precedence. On CUDA,
+`STRATA_QWEN4_DRAFT_HEAD_Q4=1` enables Q4_0 packing. Set it to `0` or
+leave it unset to use the command line alone. Metal rejects Q4_0
+packing. Neither setting can be combined with two-bit selection on CUDA.
+
+#### Two-bit candidate selection
+
+With a Q6_K output matrix, CUDA Qwen4 MTP can use
+`STRATA_QWEN4_DRAFT_HEAD2=1`. The worker scores the vocabulary prefix
+using a two-bit copy, then checks up to 64 candidates against the Q6_K
+rows. This can change the proposal and its estimated probability. The
+main model still verifies each proposal. Choose either this mode or the
+options above. It cannot be combined with a vocabulary file or Q4_0.
+
+Use `--draft-vocab 131072` for an 80 MiB copy or `--draft-vocab 0` for
+all 248,320 rows at about 152 MiB. Check the row count in the
+`Qwen4 MTP 2-bit` log line. The setting is off by default.
 
 ### CUDA auto measurements
 
@@ -296,7 +410,63 @@ in FP32. These are payload sizes. Actual allocations grow in chunks and
 include scratch space, recurrent state and the expert cache.
 
 
+* `--ple-gguf FILE` selects the tensor `per_layer_token_embd.weight` from another
+  GGUF. Use a table made for this exact model. Shape and head ranges are checked,
+  but they cannot prove that the weights match. A split model may omit the final
+  shard if it contained only the PLE table. The other shards are still required.
+  Saved sessions and disk prefixes include the external file and table edges
+  in their identity. If you replace weights in place, start with a fresh cache
+  and new sessions because the engine does not hash every row.
 * `--ple-io mmap` lets the operating system page the n-gram embedding table in as needed.
+* On Metal, `STRATA_METAL_PREFILL_EMBED=1` reads quantized token embeddings
+  from the mapped GGUF for prompt chunks of at least 32 rows. Use
+  `--metal-optimize` with one sequence, no DFlash and GPU PLE off.
+  Decode and short continuations keep CPU lookup. The table must fit in
+  a single Metal buffer with at least 1 GiB of host memory left.
+  With Qwen4 AD-IQ2_XS on a 48 GiB M4 Max the GPU read 42 rows of a
+  43-token prompt. The model produced the same 32 tokens as CPU lookup
+  and the same 16-token continuation before and after restoring 74 tokens.
+  The first run included warm-up, so it cannot establish a speedup.
+* `STRATA_METAL_GPU_EMBED=1` lets Metal read mapped token embeddings for
+  prompts and single tokens. Use `--metal-optimize` with native KV, one
+  sequence, GPU PLE off and either `--no-draft --window 1` or
+  `--qwen4-mtp --window 2`. With MTP the CPU still looks up speculative
+  windows and prompt tails of 2 to 31 tokens. Moving a three-token tail to
+  the GPU changed the third token of a continuation, even after RESTORE.
+  On a 48 GiB M4 Max with Qwen4 AD-IQ2_XS, each mode matched CPU lookup
+  on 70 generated tokens, including a continuation repeated after RESTORE.
+  The MTP run reused all 74 saved tokens. The number of accepted draft
+  tokens varied, so these runs do not establish a speedup.
+* On Metal, `STRATA_METAL_GPU_PLE=1` lets the GPU read the mapped table directly
+  during optimized single-sequence runs. Use `--ple-io mmap --metal-optimize`
+  without DFlash. Leave it off on small Macs. The table must fit in one Metal
+  buffer and the loader checks for room for the model plus 4 GiB.
+  With Qwen4 AD-IQ2_XS on a 48 GiB M4 Max the engine reported 10,987 MiB less
+  free at exit. The first two prompt tokens took 4,100 ms on the initial
+  GPU run and 268 ms after isolating the file view, versus 138 ms with CPU
+  lookup. Warm-up and file caching can affect these times. After warm-up,
+  43 tokens took 221 ms on the revised path and 220 ms on CPU. Both generated the same
+  32 tokens and reproduced a 16-token continuation after restoring 74 tokens.
+* On CUDA and Metal, `--ple-io direct` reads only requested PLE rows from the model file
+  through a separate I/O thread. It reads up to 128 tokens per chunk and
+  caches 65,536 quantized rows in RAM by default. Set `STRATA_PLE_CACHE_ROWS`
+  to a decimal number from 0 to 67,108,864 to change the limit. The cache
+  rounds down to groups of eight. Zero disables it. Invalid values warn
+  and keep the default. Larger caches must fit the host budget or leave
+  3 GiB free when there is no managed budget. The model file stays mapped. This option
+  bypasses the parallel mapped gather and does not lock the table. An unsupported
+  direct read fails explicitly. Use `mmap` on filesystems without direct I/O.
+  The exit log lists requests, cache hits, reads, bytes and time spent waiting.
+  On Mac this uses `F_NOCACHE` on a separate file descriptor. Keep
+  `STRATA_METAL_GPU_PLE` off. It requires the mapped table.
+  With `STRATA_QWEN4_PLE_AHEAD=1`, a single-sequence prompt starts one
+  read for up to 1,024 tokens before the first layer. Continuations skip
+  the first two tokens during read-ahead because their history is on the GPU.
+  With Qwen4 MTP, the same switch also fetches rows for the current draft
+  chain. Each round starts from the tokens already emitted. A rejected
+  guess can warm the row cache but cannot change the saved history.
+  The actual lookup still uses the device state. Read-ahead is off by
+  default and skips batch requests and co-reads.
 * `--ple-io ram` requires the entire table to stay in physical RAM. Startup fails if the OS refuses
   the lock. Compact needs about 10.73 GiB for this table alone.
 * The default `--ple-io auto` attempts the lock only when available host memory exceeds the GGUF
@@ -317,6 +487,34 @@ the selected mode. Use `--mtp-hnorm pooled` or `--mtp-hnorm stream` to override 
 The native DFlash2 CLI also accepts the RadixArk Q4-K-Mixed GGUF with its
 BF16 selector. Pass it to `--qwen4-dflash2` and use the same target GGUF.
 See the [one-shot DFlash2 example](../README.md#qwen4-dflash2).
+
+For a single greedy DFlash2 request, `--draft-vocab-file FILE` replaces
+the numeric prefix with at least 16 unique little-endian int32 token IDs.
+The GPU breaks ties in file order and translates the 16 shortlisted rows
+back to model IDs before scoring them against the previous token. The
+verifier keeps all 248,320 tokens. CUDA gathers a separate copy of the
+selected rows. Metal indexes the original unscaled native weights directly.
+Changing the set of candidates can change how many guesses are accepted.
+
+For native DFlash2, a nonempty `STRATA_POLY_DF2_VOCAB` overrides the
+numeric `--draft-vocab`. Set it to 0 for all tokens or to a decimal
+integer of at least 16 for a prefix. Values at or above the vocabulary
+size use every token. Unset it when supplying a vocabulary file, including
+with embedded MTP. The worker rejects the combination before loading
+the drafter.
+
+On CUDA, add `--draft-head-q4` to pack the selected DFlash2 rows directly
+into Q4_0. This works with a prefix or a file. Packing a prefix costs
+extra memory because the ordinary prefix shares the original weights.
+For a file of 32,769 IDs on a Legion RTX 4070 Laptop with AD-IQ2_XS and
+Gufo Q4_K_M, the additional matrix took 36.0 MiB packed versus 52.5 MiB
+in Q6_K. These sizes exclude scratch buffers and the token ID map.
+The verifier always uses the original weights.
+
+With that CUDA Q4_0 head, `STRATA_POLY_DF2_FUSED_TOPK=1` selects
+16 candidates per block while computing scores. This reuses the attention
+buffer and skips writing the full list of draft scores. File order still
+breaks ties. Leave the variable unset or set it to `0` for separate steps.
 
 Poly keeps four residual streams, the recurrent layers, the two previous token IDs and nine
 convolution rows. The attention index groups four positions at a time. A query sees up to 512
@@ -356,10 +554,95 @@ selected positions and buffers. Rounding can change generated tokens.
 The default is off. Unsupported launches fall back to the usual kernel.
 Decode and two-token MTP verification keep their usual kernel.
 
-On CUDA, set `STRATA_POLY_QWEN4_BATCH_PLE=1` to distribute prompt rows
-across CPU workers when parallel mapped PLE reads are enabled. This applies
-to batches of at least 16 tokens. By default workers share the heads of
-each row. Both paths use the same two preceding token IDs.
+On CUDA, `STRATA_POLY_QWEN4_BATCH_PLE=1` splits mapped PLE reads across
+CPU workers for linear batches of four or more tokens. This also works with
+a fixed expert count. Setting `STRATA_POLY_QWEN4_PARALLEL_PLE=0` disables it.
+Direct reads, speculative trees and multi-slot calls keep their own paths.
+Each worker reads the two preceding token IDs for its row.
+
+#### Experimental Qwen4 kernels
+
+These switches are off by default. Set one to `1` to test it. Compare
+the generated token IDs and a continuation with the switch off and on.
+The prompt and verification kernels can round differently. In particular,
+a matching first reply does not guarantee a matching continuation.
+
+| CUDA switch | When it applies |
+| --- | --- |
+| `STRATA_POLY_QWEN4_PLE_PAIR` | Share one Q8_1 embedding between the key and value projections for up to eight rows with supported quantized weights. |
+| `STRATA_POLY_GDN_PROMPT` | Process prompt rows in blocks of 16 on SM80 or later. This uses BF16 and skips calls that need intermediate snapshots. |
+| `STRATA_BASINKV_QSA_FLASH` | Use flash attention for dense QSA prompts in resident Q8_0 or a single staged FP16 slice. Requires `STRATA_FATTN` support. |
+| `STRATA_BASINKV_Q8_WARP` | Unpack a 256-element key or value head with one warp in device QSA decode. |
+| `STRATA_QSA_SELECT_V2_RG` | Keep queries in registers while scoring QSA blocks during CUDA graph replay for one to eight rows. The block selector and prompt scorer stay unchanged. |
+| `STRATA_QSA_SELECT_V2_TOPK` | Select up to 512 complete blocks per row during CUDA device QSA replay. Set 1 for register selection up to 33,792 allocated blocks and streaming above that. Set 2 to try eight cooperating thread blocks per query on SM90+ with CUDA 12 or later. If the GPU cannot run that cluster, mode 2 uses mode 1. Ties keep the oldest blocks. |
+| `STRATA_QSA_SELECT_V2_PROMPT` | On SM80 or later, select up to 512 blocks for each selective QSA prompt row in partitions of 4,096. Requires more than 16 rows. The tiled path takes priority. |
+| `STRATA_QSA_SELECT_V2_SCORE` | Experimental prompt scores on SM80+ with selective prefill, grouped scores enabled and more than 512 complete blocks. Set 1 for BF16 or 2 for three TF32 products. Off by default. Rounding can change block selection. |
+| `STRATA_QSA_V3` | After the dense prefix, use tensor cores on SM80 or later to verify one staged FP16 row at a time. The next proposal can change which keys are quantized. |
+| `STRATA_QSA_V3_VERIFY_Q8` | On SM80 or later, read Q8_0 and sealed INT8 rows directly during CUDA graph replay with device QSA. This takes priority over staged FP16 verification. Use 16-row blocks. Tensor-core rounding can change the reply. |
+| `STRATA_QSA_V3_HOT_Q8` | Use tensor cores on SM80 or later to read Q8_0 codes and scales directly for dense QSA prompts of 32 or more rows. The entire prefix must fit in the hot cache. Takes priority over hot Q8 flash attention. Rounding can change the reply. |
+| `STRATA_QSA_V3_PROMPT` | Use tensor cores on SM80 or later for a dense QSA prompt in one staged FP16 slice. Requires flash attention support. Takes priority over the staged flash switch. Rounding can change the reply. |
+| `STRATA_POLY_QWEN4_SHARED_FUSE` | Pack quantized shared expert inputs during verification. Apply the FP32 gate directly when routing and residuals leave it independent. |
+| `STRATA_POLY_QWEN4_GR_PACK` | Pack the 256 SiLU outputs directly for a quantized up projection in the Q5_K mixer during device QSA verification. |
+| `STRATA_POLY_QWEN4_PLE_WARM` | On Windows with one GPU, `--ple-io mmap` and `--host-budget-mib`, read PLE pages in the background. The budget must cover the table, CPU experts and at least 4 GiB of free RAM. |
+
+On Metal, `STRATA_METAL_GR_NORM_VEC4=1` reads four floats at a time in the
+gated residual normalization of the optimized one- and two-token path.
+Unaligned buffers use the original kernel.
+
+For short Metal prompt chunks, `STRATA_METAL_GR_FUSED=1` extends the
+optimized Qwen4 gated residual projections to 3 through 8 rows. Use
+`--qwen4-metal-fast` with Q5_K or optimized Metal with Q8_0. It is
+off by default and excludes batch and DFlash. On a 48 GiB M4 Max using
+AD-IQ2_XS, a 7-token append after restoring 132 tokens took 55.1 ms
+to process versus 61.7 ms with the switch off. The GPU handled six
+rows together. Both runs generated the same 24 tokens. This was one pair.
+
+#### MTP expert cache priority
+
+`--draft-cache-boost 2` doubles the priority of experts in the draft layer
+when choosing GPU cache entries. The default is 1. Values from 1 to 16
+are accepted. The option overrides `STRATA_DRAFT_CACHE_BOOST`.
+Without a profile, a boost above 1 gives unused draft experts priority
+over other unused experts. With a fixed slot count, each extra draft
+expert displaces a main model expert. Check both draft and verification
+speed. Changing which experts run on the CPU can change the output.
+
+#### Dense prompt projections on CUDA
+
+`STRATA_POLY_DENSE_TC=1` tries BF16 Tensor Core products on SM80 or newer
+for a single GPU and a single sequence. `STRATA_POLY_DENSE_TC_MIN_N` sets
+the minimum number of rows (default 128, values below 16 use the default).
+The engine also requires a prompt batch of at least 32 rows.
+Native INT8 Tensor Core products stay on their original path.
+The temporary buffers respect the GPU reserve and are released after the
+prompt. A BF16 product can change the generated tokens. Look for
+`DenseTc single active` or `DenseTc pair active` in the engine log.
+
+#### Three-row MTP on CUDA
+
+`STRATA_POLY_BELL_MULTI=1` lets one GPU send missing expert assignments
+for three verification rows to the CPU together. This requires Qwen4 MTP
+with `--window 3`, one sequence, eight experts per token and bounded
+expert pool replay (`STRATA_POLY_QWEN4_POOL_REPLAY=1`).
+Filtered routing keeps its ordinary path. Look for `MTP doorbell rows=3`
+when a CPU worker receives a job.
+
+Keep `STRATA_POLY_BELL_MULTI` off when comparing saved sessions across modes.
+On a Legion RTX 4070 Laptop with AD-IQ2_XS and 2500 fixed experts, both
+modes reproduced 16 tokens after restoring each of two prefixes (1119
+and 2063 tokens). Switching modes changed the fourth generated token
+after the shorter prefix and a 65-token append.
+
+For explicit `--defer-rank N`, set `STRATA_POLY_QWEN4_DEFER_POOL=1`
+as well as `STRATA_POLY_QWEN4_POOL_REPLAY=1` to let the GPU send immediate
+and deferred jobs to a bounded RAM pool. This requires CUDA, one GPU,
+one sequence and embedded MTP with a window of 2 or 3. Use
+`STRATA_POLY_BELL_MULTI=1` for three-row verification. Each group waits
+for missing weights before reading them. With `--trace-events`, look for
+`Qwen4 deferred pool wait` on a miss and `Qwen4 deferred pool rows` on a
+full window with deferred jobs. The switch is off by default. Delaying
+experts to the next layer can change the answer. A rank of 8 keeps all
+eight picks immediate.
 
 #### Single requests with AD-IQ3_S and embedded MTP
 
@@ -382,6 +665,42 @@ Metal used mmap PLE and `--qwen4-metal-fast`. These runs do not isolate the
 effect of batch size or check eviction. In the earlier MSI Strata comparison
 with context limit 9216, the log reported an 8192-token auto chunk despite
 the argument `--prefill auto:256`.
+
+### Optional CPU expert hand-off on Metal
+
+For a fixed partial expert cache, `STRATA_METAL_BELL=1` lets Metal signal
+missing experts to the CPU and run cached experts while the CPU works.
+Use `--metal-optimize --no-graphs --no-draft --window 1 --ram-experts-mib -1`
+and a partial cache such as `STRATA_GPU_EXPERTS=8192`. Leave
+`--qwen4-metal-fast`, batching, BasinKV and routing overrides off.
+Only frozen, single-row passes use the hand-off. At shutdown the log
+reports the number of layers and CPU picks that used it.
+
+For embedded MTP, replace `--no-draft --window 1` with
+`--qwen4-mtp --window 2`. A separate table tracks the draft experts.
+The log reports draft steps and their CPU picks separately as a subset
+of the totals. Verification of two rows still uses ordinary routing.
+
+On an M4 Max with 48 GiB and AD-IQ2_XS, 8,192 of 10,240 experts cached,
+mmap PLE and FP16 KV, one 24-token continuation matched ordinary routing
+before and after restoring 28 tokens. Decode took 703 vs 611 ms before
+restore and 626 vs 541 ms after. Leave the switch off for normal use.
+
+### Optional MTP proposal vocabulary on Metal
+
+For one conversation with embedded MTP, add
+`--draft-vocab-file terminal/data/draft_vocab.bin` to
+`--qwen4-metal-fast --qwen4-mtp --window 2 --lookup 0` from the repository
+root. The file format is the same as on CUDA. Metal reads the selected
+rows of the original output matrix directly. It needs a native quantized
+matrix with a global scale of 1. Check for `MTP indexed draft vocab` in
+the log. The 106,299 IDs take 425,196 bytes on the GPU. The full model
+still checks the proposals. Use the file to restrict Metal MTP, since
+Qwen4 resets a numeric `--draft-vocab` to the full vocabulary in this mode.
+
+On an M4 Max with 48 GiB and Qwen4 AD-IQ2_XS, a 43-token prompt gave
+the same 32 output tokens with and without the file. Both runs accepted
+12 of 17 proposals. This single comparison does not establish a speedup.
 
 ### Metal prompt and decode changes after 0ff479204
 
@@ -1140,6 +1459,24 @@ uses engine time. Time to first token and decode use streamed token times.
 The latter excludes the first token. The JSON lines include generated IDs,
 input hashes and draft counts. Single runs can vary with GPU load and text.
 
+## Checking a Looped Qwen4 adapter on the CPU
+
+Build the `poly_qwen4_loop_test` target with tests enabled. Run the binary
+to check synthetic MLX and Sushi adapters. To check a local adapter too,
+set `STRATA_TEST_LOOP_ADAPTER_DIR` to a directory containing
+`loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`. The loader
+reads the weights into host memory, prepares the projections and gates,
+and reports the pass count and ranks. It rejects layer LoRA tensors.
+
+For a CUDA build with `STRATA_GEOMETRY=q4_lite`, build and run
+`poly_qwen4_loop_cuda_test` to check the computations between passes.
+It compares the entry projections’ inputs, the gated updates and the
+final hidden state correction with CPU calculations. It uses synthetic
+inputs with four streams, widths 256 and 2048, and one or five rows.
+
+Both checks run outside the server. Recurrent generation, snapshots and
+MTP with these adapters are still unsupported.
+
 ## Reproducing the measurements
 
 Run `tools/bench/qwen4_metal.py` once per engine and quantization, sequentially. Give it the
@@ -1170,3 +1507,293 @@ from `cases()` in the benchmark. Compare the outputs with Strata's `--dump-logit
 1026 --max-new 1` on those IDs using `tools/bench/qwen4_compare.py`. Each line gives the sample
 index, both top IDs, top-ten overlap and KL divergence in nats. The Poly probe also restores a
 checkpoint after rejecting a token that completed an attention group.
+
+### Smaller prompt buffers for short follow-ups
+
+On one CUDA GPU, `STRATA_POLY_QWEN4_PROMPT_VMM=1` lets Qwen4 with embedded
+MTP and BasinKV QSA map fewer pages when a prompt takes its buffers back
+from the expert cache. The first allocation still covers the full batch.
+For later reads the worker allows four rows per input token, rounds up
+to 256 rows and stops at the batch limit. Buffers already in use keep
+their capacity for the rest of the read. Decode graphs keep their own
+scratch addresses.
+
+With `STRATA_POLY_QWEN4_PROMPT_VMM=2` the worker reserves addresses at
+startup and maps pages on demand. A partial expert cache can use the space
+until the first prompt. A fully resident model gets its buffers at load.
+The worker keeps checking for memory pressure during the read. It waits
+until the read ends to refill the cache and limits that refill to the pages
+the prompt took from it, subject to the current VRAM budget.
+
+With `STRATA_POLY_QWEN4_PROMPT_VMM=3` the worker also maps pages on demand.
+It sizes the buffers for one row per input token because Atomic projects
+the four streams in separate calls. The same 256-row rounding, batch limit
+and minimum capacity during a read apply. This can leave more experts on
+the GPU for short prompts. A full batch takes the same space as in mode 2.
+
+With `STRATA_POLY_QWEN4_PROMPT_VMM=4` the worker follows mode 3 but
+rounds up to 64 rows. A continuation with 64 rows to process before
+the final token can map a smaller buffer. The worker keeps that capacity
+until the read ends, even when it splits the input into smaller calls.
+
+All four modes require CUDA virtual memory, a movable GPU expert cache and
+a prompt batch above 256. Leave the VRAM pool, locked experts, tree drafting and
+multi-sequence mode off. The worker checks device and desktop headroom
+before returning pages to the expert cache. Changes in expert placement
+can change the generated tokens. Set `STRATA_POLY_QWEN4_TRACE=1` and look
+for `Qwen4 prompt VMM` records to check the row capacity and bytes mapped.
+
+### Returning experts while generation starts
+
+On CUDA, `STRATA_POLY_ASYNC_RETURN=1` uses the expert upload worker to refill
+empty slots after a prompt. Enable one of the two prompt VMM modes above
+and allow expert swaps. The setting has no effect with `--expert-swaps 0`,
+a pinned expert mirror, a separate expert GPU or a cold lookup table.
+
+The worker starts with experts used often in the prompt or recent output.
+It reuses the two pinned upload buffers. The first decode call can start
+without waiting for a group. Later calls publish one complete group each,
+up to 64 experts or the configured swap limit if smaller. By default a prompt-only
+request or a request for one token keeps the usual incremental refill.
+Its first token uses the prompt logits and cannot use a returned group.
+A new read or a cache resize waits for any bulk transfer to finish.
+With `STRATA_POLY_QWEN4_TRACE=1`,
+look for `Qwen4 async return published` to see how many slots became usable.
+The option can change generated tokens through expert placement.
+
+### Choosing an expert upload limit on CUDA
+
+Set `STRATA_POLY_PCIE_SWAPS=1` and leave `--expert-swaps` at automatic
+(`-1`). On a single GPU with a partial, movable expert cache, the engine
+uses the existing staging buffers to time three 16 MiB uploads after one
+warmup. Below 50 GB/s it scales the usual limit by the peak rate divided
+by 50, rounded to the nearest integer with a minimum of eight. Look for
+`PCIe H2D probe` in the startup log. If either buffer is too small or
+unavailable, the usual limit stays in effect. An explicit limit, including
+zero, skips the probe. A different limit can change the generated tokens.
+
+### A fixed cuBLAS workspace
+
+On CUDA, `STRATA_POLY_CUBLAS_WORKSPACE=1` gives the engine's cuBLAS
+handle a 4 MiB buffer before sizing the expert cache. Prompt products
+that select the stream again also restore the buffer. This option leaves
+the GPU stack limit alone. Look for `cuBLAS workspace bound` at startup.
+
+### Limiting saved CUDA passes
+
+Set `STRATA_POLY_PASS_GRAPHS` to a positive count to keep at most that
+many whole-model target graphs on one GPU with one sequence. The engine
+drops the least recently used graph before recording another. Draft,
+logit, split and batch graphs are separate. A low limit may slow down
+generation by forcing repeated recordings. Zero or unset leaves only
+the existing memory pressure checks. With `STRATA_POLY_QWEN4_TRACE=1`,
+look for `CUDA pass evicted` to check that the limit was reached.
+
+### Starting CPU experts earlier
+
+For Qwen4 MTP on one CUDA GPU, set `STRATA_POLY_QWEN4_EARLY_BELL=1`
+to send misses to the CPU before the GPU computes the shared expert.
+Mode 1 requires a partial expert cache and layer graph replay with the
+CPU doorbell. Mode 2 (`STRATA_POLY_QWEN4_EARLY_BELL=2`) also covers
+whole passes with bounded expert pool replay. It moves the paired
+router and shared gate calculation ahead of the CPU notification.
+The shared expert can then run while the CPU handles missing experts.
+With device QSA, whole passes require sparse attention. Mode 2 keeps
+mode 1's layer order for short histories. Initial routing, batches,
+trees and deferred experts keep their usual order. Both modes are off
+by default. Set `STRATA_POLY_QWEN4_TRACE=1` to see `Qwen4 early bell`
+and, on the first whole graph launch, `Qwen4 early pass launched`.
+
+### Sending the first token before returning prompt memory
+
+On CUDA, `STRATA_POLY_QWEN4_LATE_RETURN=1` lets Qwen4 MTP send the first
+token before unmapping the prompt buffers and starting expert uploads.
+It requires lazy prompt VMM (mode 2), asynchronous return, a partial
+cache with swaps and a text prompt that borrowed expert memory. Requests
+for one token keep the usual order by default. Prefix capture and batch
+calls always keep the usual order.
+Set `STRATA_POLY_QWEN4_LATE_RETURN=2` to also defer unmapping a short
+prompt that fit without evicting any experts. This keeps the usual
+expert swaps. The memory stays mapped until the first token is sent.
+Look for `Qwen4 late unmap` in the trace for this case.
+Check the pause before token two and total response time too. With
+`STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 post-token return`.
+
+### Returning both prompt buffers together
+
+For Qwen4 MTP on CUDA with lazy prompt VMM and asynchronous return,
+`STRATA_POLY_QWEN4_JOIN_RETURN=1` lets a multi-batch read return the
+extra staging space together with the prompt buffers. The worker checks
+the current memory budget before filling the cache. With late return
+enabled, the first token can be sent before either buffer shrinks.
+This can change expert placement and generated tokens. Leave it off
+for the usual separate returns. With `STRATA_POLY_QWEN4_TRACE=1`, look
+for `Qwen4 joined return` and the two byte counts.
+
+### Using completed uploads during generation
+
+With asynchronous return enabled on CUDA Qwen4 MTP,
+`STRATA_POLY_QWEN4_READY_RETURN=1` lets the next decode step use all
+groups that have finished copying. If none are ready, generation
+continues with the current placement. The first step still uses the
+prompt placement. A new read or a cache resize waits for all uploads.
+
+This can change which experts run on the CPU and which tokens are
+generated, even on repeated requests. Leave it off for comparisons
+that need a fixed publication order. With `STRATA_POLY_QWEN4_TRACE=1`,
+`Qwen4 return ready_only=1` reports the first groups and the wait
+for any remaining transfers at a read or resize.
+
+### Refilling the cache between requests
+
+With the late return path above, `STRATA_POLY_QWEN4_IDLE_RETURN=1`
+also lets the upload worker fill the cache after sending a one-token
+answer. A pause before the next request can hide this work. An immediate
+follow-up may have to wait for the remaining copies. A different set of
+cached experts can change the next answer.
+
+The worker still uses the normal VRAM budget. Prefill-only requests,
+cancellation before upload and end-of-sequence tokens keep incremental
+refill. With `STRATA_POLY_QWEN4_TRACE=1`, check for
+`Qwen4 idle return requested=1` and the number of experts published at
+the next read. Compare both turns together when choosing a setting.
+
+A session saves the conversation state. Expert placement belongs to
+the running worker and can change between calls. Even a byte-identical
+restored session can produce different tokens. The prompt bonus and
+weight cutoff below both depend on which experts are in VRAM. For
+repeatable comparisons use a fixed expert set, the same expert profile
+and no adaptive VRAM. This also disables idle return.
+
+### Prioritizing expert uploads after a short request
+
+With CUDA Qwen4 MTP prompt VMM and asynchronous return enabled,
+`STRATA_POLY_QWEN4_HOT_REFILL=1` uses prompt and recent expert counts
+to fill returned slots after a one-token answer, a prefill-only call
+or a cancelled read. The usual swap limit still applies. A different
+CPU/GPU split can change the next answer. With
+`STRATA_POLY_QWEN4_TRACE=1`, look for `Qwen4 hot refill`.
+
+### Favoring cached experts on short follow-ups
+
+On one CUDA GPU, `--prefill-cache-bias F` adds a bonus from 0 to 16 to
+the scores of experts already in VRAM when selecting experts for a batch
+of new text. The weights of the selected experts use their original scores.
+This is an approximation. It can change the answer and is off by default.
+
+`--prefill-cache-bias-max N` limits the bonus to requests with at most
+N unread tokens. The default is 256. Set N to 32 through 1048576, or 0
+for no limit. The count includes the last input token even though the
+engine processes it separately. The bonus does not apply to that single
+row, generated tokens or draft verification. It also turns off speculative
+expert uploads for affected batches, so only selected experts are staged.
+
+With Qwen4 MTP, set `STRATA_POLY_PREFILL_MASK=1` to send the cache
+bonuses for all layers in one copy. Each layer still checks for changes
+before routing. This uses one float per expert per layer in both pinned
+RAM and VRAM. It has no effect without a positive prefill bonus.
+
+This path supports single text requests on Qwen4 and Qwen3.5 MoE.
+Batch serving, DFlash2, probe and tree modes are excluded. Session files
+saved with the bonus require the same bonus and limit when restored.
+With `STRATA_TRACE_EVENTS=1`, look for `Qwen prefill bias` and compare
+`htod_bytes` on identical histories. Check the generated text as well.
+
+### Skipping small expert weights during prompt reading
+
+On the same CUDA text path, `--prefill-skip-weight F` skips an expert
+outside VRAM if its share of a token's selected weight is below F.
+The first two choices and all experts in VRAM stay. For example, 0.06
+means less than 6%. Skipping work can change the answer.
+
+An explicit value between 0 and 1 (exclusive) applies to prompt batches
+even without a cache bonus or above its token limit. Use 0 to disable
+skipping. The default, -1, uses `--skip-weight` only while the prompt
+bonus applies. The default for `--skip-weight` is zero. Keep these
+settings when restoring a session. With `STRATA_TRACE_EVENTS=1`,
+`Qwen prefill skip` reports the number skipped in the first MoE layer.
+
+### Releasing adjacent expert pages on Windows
+
+With CUDA Qwen4 bounded pool replay and ranked trimming enabled,
+`STRATA_POLY_QWEN4_TRIM_RUNS=1` groups adjacent experts when releasing
+mapped file pages after a request. Each group stops at a CPU expert
+kept in the mapping. Locked experts keep the regular path. The limit
+on host memory and the pressure checks stay in effect. With
+`--trace-events`, look for `trim runs` and `pages_ms` in standard error.
+
+### Sharing temporary memory during prompt processing
+
+On one CUDA GPU with Qwen4 MTP and BasinKV QSA, set
+`STRATA_POLY_QWEN4_PROMPT_SHARE=1` to reuse the layer workspace for
+the PLE convolution and the draft input projection. Set
+`STRATA_POLY_QWEN4_PROMPT_SHARE=2` to also reuse space for normalization
+and gating. With `STRATA_POLY_QWEN4_PROMPT_SHARE=3`, a worker with
+separate prompt and decode workspaces can also reuse the attention
+buffers for expert products once the layer finishes attention and mixing.
+Look for `Qwen4 MoE scratch overlap` with `--trace-events` to see the
+number of bytes reused. The embedding and recurrent state stay separate. This can
+leave more experts on the GPU during prompt processing. A change in
+placement can change the answer.
+Batch serving, tree drafting, probes and DFlash2 keep separate buffers.
+Use `--trace-events` and look for `Qwen4 shared scratch` in standard error.
+
+### Picking the next token on CUDA
+
+For greedy generation on a single NVIDIA GPU (SM80 or later), try
+`STRATA_POLY_LM_HEAD_SM120=1`. It keeps an extra copy of part of the output
+weights in VRAM. It checks the high bits first and scores the remaining
+candidates with the original weights. This can save work when the engine
+only needs the winning token. It is off by default.
+
+The option supports Q8_0, Q4_K, Q5_K and Q6_K output weights and up to 16
+rows at a time. If the copy would use the VRAM reserve, the engine skips
+it. Look for `bit-plane greedy picks active` in the log. Sampling, requests
+for scores and draft proposals still use their usual paths.
+
+### Writing keys and values together on CUDA
+
+Set `STRATA_POLY_BATCH_KV_F16=1` to write the keys and values for a group of
+tokens in one CUDA launch. This works with the native FP16 cache and the
+temporary FP16 buffer used while BasinKV reads an exact prompt. It preserves
+the cache layout. Separate writes remain the default. The switch leaves
+the per-sequence INT8 stores in batch serving unchanged.
+
+### Including token selection in a CUDA graph
+
+For greedy decoding with all experts in VRAM, try `STRATA_POLY_FULL_GRAPH=1`
+with `--no-draft --no-basinkv --kv fp16` and CUDA graphs enabled. Once the
+engine can replay the layers together, it can also compute and copy the
+winning token in that graph. Input preparation still runs separately.
+Look for `full greedy graph active` in the log.
+
+Set `STRATA_POLY_FULL_GRAPH=2` to include transfers of the input embedding,
+position and PLE data in the same graph. The CPU still prepares fresh data
+for each token from the current session. Until the graph is ready, the
+engine sends the inputs separately. Look for `graph input active`.
+
+On an RTX 5090 Laptop GPU with Qwen4 AD-IQ2_XS and FP16 KV, modes 1 and 2
+matched on 114 tokens and produced identical session files at 2,071 tokens.
+Both reproduced the same 24-token continuation after replacing the cache
+and restoring the session. In one pair the first continuation took 131
+and 128 ms to start. After restore, generation ran at 162 and 132 tokens/s.
+These results do not show a consistent speedup.
+
+Mode 2 can also return all scores for sampling. It keeps a separate
+graph for greedy token IDs. Look for `full logits graph active` when
+the sampler needs the scores. On the same GPU, both modes agreed on
+the eight highest probabilities printed by `--top-probs 8` at each
+of eight forced steps. They also matched on 114 tokens when switching
+between greedy and seeded sampling, including a restored continuation.
+
+For a single greedy DFlash2 request with native FP16 KV, mode 2 can
+include the final prompt token in the full graph. The draft model reads
+the target features on the same stream after the graph finishes. Draft
+verification and rollback stay outside this graph. With Gufo Q4_K_M,
+window 4 and a 64-token prompt on the same GPU, both modes matched on
+24 output tokens, 11 draft calls and 24 lists of draft candidates.
+Each accepted 13 of 24 proposals.
+
+The option is off by default. MTP, batch serving and runs with experts
+in RAM keep the separate output step. Mode 1 also keeps that step for
+DFlash2 and when the sampler needs all scores.

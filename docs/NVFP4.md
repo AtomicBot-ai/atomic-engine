@@ -198,6 +198,9 @@ too small for the blocks' E4M3 scales, and llama.cpp multiplies the product by t
   RTX 50 card its two-term FP4 products, `w4a4x2`); `STRATA_PREFILL_NVFP4=w4a8` takes the int8 kernel (`i8_mma.cuh`)
   instead where the card has it, the weights exact and the activations int8 with a scale per 32 values. Before that
   kernel took NVFP4, `w4a8` kept the halves in this build.
+  On SM120 with `w4a4x2`, set `STRATA_POLY_NVFP4_FAST=1` to group reads of the activation rows
+  and let one launch handle cached experts in separate slots. This is off by default.
+  `STRATA_POLY_EXPERT_TILES=0` keeps separate launches while retaining the grouped reads.
 - CPU experts: ggml-cpu's `ggml_vec_dot_nvfp4_q8_0`.
 - Global scales: a dense matrix's on its product (`Engine::lin()`). A routed expert's gate and up scales go on their
   products before the activation (`ExpertScales`, in each path's SwiGLU), and its down scale on its weight in the

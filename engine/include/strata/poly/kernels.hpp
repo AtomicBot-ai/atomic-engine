@@ -256,7 +256,7 @@ inline bool geglu_half_rows(const float*, void*, int, int, void*, const ExpertSc
 #endif
 /// Inkling 2's activation (SiTU) for the same rows: out = beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up /
 /// lb), each row's gate and up values times its expert's scales first.  Declared here because the experts' shared
-/// code calls it (Engine::situ_beta_); the kernel is inkling2.cu's, and Metal has none.
+/// code calls it (Engine::situ_beta_); on Metal, out may be null when q8 receives the packed rows.
 void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, float lb, void* stream, void* q8,
                const ExpertScales* scales = nullptr);
 /// swiglu_clamp_rows, its rows written straight into xq as gemm_iq_i8_quantize writes them (n a multiple of 32),
@@ -269,15 +269,22 @@ void geglu(const float* gate, const float* up, float* out, int n, void* stream);
 void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream, const ExpertScales* scales = nullptr);
 /// w[r] *= scale[ids[r]] for `rows` weights: the down scales of ExpertScales' experts, on their routing weights.
 void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, void* stream);
+inline constexpr int kGateSoftmaxLogitAdd = 4;
 /// The routing of `rows` tokens from their router scores (n_expert a token, times in_scale), as an architecture's
 /// route() does it on the host: probabilities by `gate` (0 softmax, 1 sigmoid, 2 sqrt(softplus), 3 sigmoid with the
 /// pick on the bare scores), the n_used largest of the probabilities plus `bias` (null: none), the lower expert
 /// first among equals; their weights are the probabilities, with `norm` divided by their sum (ggml's floor under
 /// it), times escale[expert] (null: none), times w_scale (0: not).  ids and w: n_used a token, on the card.  Gate 3
 /// is llama.cpp's SIGMOID_LOGIT_ADD, Kolibri 1's: the weights are sigmoid(scores) and the pick is scores + bias.
+/// Gate 4 selects on scores + bias, then normalizes the original selected logits (Qwen cache bias, norm=true).
 /// Throws std::invalid_argument past 512 experts.
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
                 const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+/// CUDA gate 4 with the first keep choices unbiased. Sort the remaining choices by raw score.
+void route_rows_ranked(const float* logits, int n_expert, int n_used, int rows, int keep,
+                       const float* bias, int32_t* ids, float* w, void* stream);
+#endif
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
@@ -329,19 +336,21 @@ struct ExpertBell {
     uint32_t pad3[15];
     BellDeferSlot dslot[2];    ///< ping-pong job descriptions indexed by (ring_seq & 1)
 };
-/// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones whose slots[] entry is null, at a place
-/// under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the rings;
-/// seq[1] is this one, or 0 when there is none).  One block.  CUDA and HIP.
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
-               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1);
+/// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones in [0, n_expert) whose slots[] entry is null,
+/// at a place under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the
+/// rings; seq[1] is this one, or 0 when there is none).  One block.  CUDA and HIP.
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream,
+               int rows = 1);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
-/// Doorbell ring with Expert Deferral: misses whose min rank across the call's rows is >= defer_from go into the
-/// deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending deferred ring)
-/// is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g. the last MoE layer).
-void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from,
-                     int defer_from, int layer, const float* x, float* hx0, float* hx1, int n, ExpertBell* bell,
-                     uint32_t* seq, void* stream, int rows = 1);
+/// Doorbell ring with Expert Deferral: misses in [0, n_expert) whose min rank across the call's rows is >= defer_from
+/// go into the deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending
+/// deferred ring) is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g.
+/// the last MoE layer).
+void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used,
+                     int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
+                     ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1);
 /// Doorbell merge with Expert Deferral: waits for seq[2] (previous layer's deferred share in hy_def0/1, added onto
 /// def_acc) and seq[1] (current layer's immediate share in hy_imm, added onto imm_acc), then advances seq[2] = seq[3],
 /// seq[3] = 0, seq[1] = 0.
@@ -349,6 +358,43 @@ void bell_add_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, 
                     const float* hy_def0, const float* hy_def1, float* def_acc, int n, void* stream);
 /// Pokes bell->ack = seq from a CUDA/HIP stream after its preceding D2H writes are visible to the peer.
 void bell_ack(ExpertBell* bell, uint32_t seq, void* stream);
+#if defined(STRATA_GPU_METAL)
+constexpr int kMetalBellMaxJobs = 128;
+constexpr int kMetalBellMaxRows = 16;
+/// One MoE layer's shared-memory doorbell slot on Metal (unified memory, synchronized via MTLSharedEvent).
+/// Job arrays are partitioned into [0 .. n_jobs) immediate CPU jobs and [n_jobs .. n_jobs + defer_n_jobs) deferred
+/// CPU jobs (computed after signaling the current layer done and merged at the next MoE layer).
+struct MetalBellSlot {
+    int32_t il;
+    int32_t n;
+    int32_t n_used;
+    int32_t n_jobs;
+    int32_t defer_n_jobs;
+    int32_t tail_skipped;
+    int32_t has_cpu;
+    int32_t has_def_cpu;
+    int32_t all_ids[kMetalBellMaxJobs];
+    int32_t job_row[kMetalBellMaxJobs];
+    int32_t job_e[kMetalBellMaxJobs];
+    int32_t job_k[kMetalBellMaxJobs];
+    float job_w[kMetalBellMaxJobs];
+};
+/// Scans n * n_used picks against `table` (device pointers, null = miss), writes `bell_ids` (-1 for misses/skips),
+/// populates `slot` (partitioning surviving misses into immediate [0..n_jobs) and deferred [n_jobs..n_jobs+defer_n_jobs)
+/// when 0 <= defer_from < n_used), and copies `xn` into `bell_x` when n_jobs + defer_n_jobs > 0.
+/// When tail_renorm is true and any expert in a row is pruned (route_top / skip_weight / tail_skip), surviving GPU hit
+/// weights in `wts` and surviving CPU miss weights in `slot->job_w` are scaled in-place to preserve pre-scale weight
+/// sum (optional `escale` recovers pre-scale weights for architectures like Gemma 4).  Default tail_renorm=false leaves
+/// `wts` read-only and bit-identical.
+void metal_bell_ring(const void* const* table, const int32_t* ids, float* wts, const float* xn,
+                     int32_t* bell_ids, MetalBellSlot* slot, float* bell_x, int il, int n, int n_used, int n_embd,
+                     int tail_skip, float skip_weight, int route_top, void* stream, int defer_from = -1,
+                     bool tail_renorm = false, const float* escale = nullptr);
+/// Adds `bell_cpu` into `fo` (total_floats floats) when slot->has_cpu != 0, and optionally adds
+/// `prev_bell_cpu_def` into `fo` when prev_slot != nullptr && prev_slot->has_def_cpu != 0.
+void metal_bell_add(const MetalBellSlot* slot, const float* bell_cpu, float* fo, int total_floats, void* stream,
+                    const MetalBellSlot* prev_slot = nullptr, const float* prev_bell_cpu_def = nullptr);
+#endif
 /// copy2() with a third run.  CUDA and HIP only.
 void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,
            void* stream);
@@ -580,10 +626,24 @@ void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* 
                       const float* z, const float* norm, float* out, int rows, float eps, void* stream,
                       float* conv_snap, float* state_snap, void* packed = nullptr, size_t stride = 0, unsigned parents = 0,
                       const long long* live_parents = nullptr);
+// Two contiguous activation rows, one token per independent sequence.
+struct Qwen4GdnPair {
+    float* past[2];
+    float* state[2];
+};
+void qwen4_gdn_decode_two_seqs(const float* proj, Qwen4GdnPair slots, const float* conv, float* qkv,
+                              float* alpha, float* beta, const float* dt, const float* a,
+                              const float* z, const float* norm, float* out, float eps, void* stream,
+                              void* packed = nullptr);
 void qwen4_stream_q8(float* residual, const float* scale, const float* add, const float* inject,
                      float* norm, void* packed, int rows, void* stream);
 void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream);
+// The shared expert has one FP32 gate per 2048-element row.
+void qwen4_shared_gate(const float* weight, const float* input, float* output, int rows, void* stream);
 void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream);
+// Consecutive expert rows hold gate then up. Width must be a multiple of 32.
+void qwen4_expert_swiglu_q8(const float* gate_up, void* packed, int width, int rows, float limit,
+                            void* stream, const ExpertScales& scales);
 void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count, void* stream);
 #endif
 /// The rows of several sequences in one call, each with a recurrent state of its own: sequence k has rows

@@ -3,6 +3,8 @@
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#include "ranked_route.hpp"
+#include "qwen4_ops.hpp"
 #define STRATA_Q81_FASTMATH_DIV
 #include "strata/kernels/q8_1_finite.hpp"
 #undef STRATA_Q81_FASTMATH_DIV
@@ -23,10 +25,12 @@
 #endif
 
 #include <algorithm>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -1388,7 +1392,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
             p[k] = e < n_expert ? 1.0f / (1.0f + expf(-p[k])) : -INFINITY;
         }
-    } else {
+    } else if (gate != kGateSoftmaxLogitAdd) {
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const float x = p[k];
@@ -1400,6 +1404,15 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         for (int k = 0; k < PER; ++k) {
             const int e = lane + k * WARP;
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
+        }
+    }
+    // Keep valid indices selectable when the row has too few usable scores.
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        if (e < n_expert && (!isfinite(p[k]) || !(pick[k] > -INFINITY))) {
+            pick[k] = -FLT_MAX;
+            p[k] = gate == kGateSoftmaxLogitAdd ? -INFINITY : 0.0f;
         }
     }
     float sum = 0.0f, mine = 0.0f;
@@ -1424,6 +1437,16 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
         sum += pw;
         if (lane == j) mine = pw, my_id = at;
     }
+    if (gate == kGateSoftmaxLogitAdd) {
+        // Only the selection sees the bias. Keep the whole warp in both reductions.
+        const bool valid = lane < n_used && isfinite(mine);
+        float top = valid ? mine : -INFINITY;
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1)
+            top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, o, WARP));
+        mine = valid ? expf(mine - top) : 0.0f;
+        sum = warp_sum(mine);
+    }
     if (lane >= n_used) return;
     float v = mine;
     if (norm) v /= fmaxf(sum, 6.103515625e-5f);   // the floor ggml's MoE graph puts under the gate sum
@@ -1432,6 +1455,65 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
     ids[size_t(row) * n_used + lane] = my_id;
     w[size_t(row) * n_used + lane] = v;
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+// #645. Separate from route_kernel so the default gates pay no extra registers.
+template<int PER>
+__global__ void ranked_route_kernel(const float* logits, int experts, int used, int rows, int keep,
+                                    const float* bias, int32_t* ids, float* w) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / WARP, lane = threadIdx.x % WARP;
+    if (row >= rows) return;
+    float raw[PER];
+    bool available[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        available[k] = e < experts;
+        const float x = e < experts ? logits[size_t(row) * experts + e] : -INFINITY;
+        raw[k] = isfinite(x) ? x : -INFINITY;
+    }
+    int id = experts;
+    float mine = -INFINITY;
+    for (int j = 0; j < used; ++j) {
+        int at = experts;
+        float best = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            if (!available[k]) continue;
+            const int e = lane + k * WARP;
+            const float score = raw[k] + (j < keep ? 0.f : bias[e]);
+            if (score > best || (score == best && e < at)) best = score, at = e;
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) {
+            const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+            const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+            if (b > best || (b == best && a < at)) best = b, at = a;
+        }
+        float x = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+            if (lane + k * WARP == at) x = raw[k], available[k] = false;
+        x = __shfl_sync(0xffffffff, x, at % WARP, WARP);
+        if (lane == j) id = at, mine = x;
+    }
+    // Rank the selected tail by raw logit, breaking ties by expert ID. All lanes
+    // participate in the shuffles, including the ones with no output slot.
+    int rank = keep;
+    for (int j = keep; j < used; ++j) {
+        const float x = __shfl_sync(0xffffffff, mine, j, WARP);
+        const int other = __shfl_sync(0xffffffff, id, j, WARP);
+        rank += x > mine || (x == mine && other < id);
+    }
+    const float top = __shfl_sync(0xffffffff, mine, 0, WARP);
+    const float weight = isfinite(mine) ? expf(mine - top) : 0.f;
+    const float sum = warp_sum(weight);
+    if (lane >= used) return;
+    const size_t dst = size_t(row) * used + (lane < keep ? lane : rank);
+    ids[dst] = id;
+    w[dst] = weight / fmaxf(sum, 6.103515625e-5f);
+}
+#endif
 
 __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ acc,
                                int n, int n_used) {
@@ -3176,7 +3258,7 @@ __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __r
 // token's inputs are read while the token before is computed: a walk that waited for each token's reads took
 // about a microsecond a token, the latency of those reads.  A block is 32 warps, so the bound: without it PER 8
 // took 79 registers a thread on sm_70 and 71 on sm_75, more than a 1024-thread launch can have.
-template <int PER>
+template <int PER, bool StreamSnap = false>
 __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                    const float* __restrict__ share, float* __restrict__ s,
                                                    float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
@@ -3231,7 +3313,13 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
             const int i = lane + k * WARP;
             const float n = __fmaf_rn(da, c[k], __fmul_rn(ka[k], d));
             c[k] = n;
-            if (m) m[i] = n;
+            if (m) {
+#if defined(__CUDA_ARCH__) && !defined(STRATA_USE_HIP)
+                if constexpr (StreamSnap) __stcs(m + i, n);
+                else
+#endif
+                    m[i] = n;
+            }
             o = __fmaf_rn(n, qa[k], o);
         }
         o = warp_sum(o);
@@ -3470,6 +3558,12 @@ void* blas_create(void* stream) {
     cudaFree(p);
     return h;
 }
+
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+void blas_set_workspace(void* blas, void* ws, size_t bytes) {
+    blas_ck(cublasSetWorkspace((cublasHandle_t) blas, ws, bytes), "cublasSetWorkspace");
+}
+#endif
 
 void blas_destroy(void* blas) {
     if (blas) cublasDestroy((cublasHandle_t) blas);
@@ -4008,18 +4102,49 @@ void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, v
         throw std::runtime_error(std::string("far_pull: ") + cudaGetErrorString(e));
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+// Read the live slot table on each replay. Both doorbells keep all hits
+// and only misses above the cut. Scale before either copies its CPU jobs.
+__global__ void bell_tail_kernel(const void* const* slots, const int32_t* ids, float* w,
+                                 int experts, int used, int skip_from, int rows) {
+    const int row = threadIdx.x;
+    if (row >= rows) return;
+    ids += row * used;
+    w += row * used;
+    uint32_t removed = 0;
+    for (int k = 0; k < used; ++k) {
+        const int e = ids[k];
+        if (e < 0 || e >= experts) return;
+        if (k >= skip_from && !slots[e]) removed |= 1u << k;
+    }
+    const float sc = route_tail_scale(w, used, removed);
+    if (sc != 1.f)
+        for (int k = 0; k < used; ++k)
+            if (!(removed & (1u << k))) w[k] *= sc;
+}
+
+void bell_tail_renorm(const void* const* slots, const int32_t* ids, float* w, int experts, int used,
+                      int skip_from, int rows, void* stream) {
+    bell_tail_kernel<<<1, kBellJobs, 0, cs(stream)>>>(slots, ids, w, experts, used, skip_from, rows);
+}
+#endif
+
 __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                 const float* __restrict__ w, int n_used, int skip_from, int layer,
+                                 const float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
                                  const float* __restrict__ x, float* hx, int n, int rows, ExpertBell* bell,
                                  uint32_t* seq) {
     __shared__ int jobs;
     if (threadIdx.x == 0) {
+        // A graph can still launch more layers while the host drains an
+        // aborted request. Use the no-work path without publishing a ring.
+        const int active_rows = bell_peek(&bell->abort) ? 0 : rows;
         int j = 0;
-        for (int t = 0; t < rows && j < kBellJobs; ++t) {
+        for (int t = 0; t < active_rows && j < kBellJobs; ++t) {
             for (int u = 0; u < n_used && j < kBellJobs; ++u) {
                 const int k = t * n_used + u;
-                if (!slots[ids[k]] && u < skip_from) {
-                    bell->e[j] = ids[k];
+                const int e = ids[k];
+                if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
+                    bell->e[j] = e;
                     bell->row[j] = t;
                     bell->w[j] = w[k];
                     ++j;
@@ -4042,7 +4167,8 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
         bell->n = jobs;
         bell->rows = rows;
         __threadfence_system();
-        const uint32_t s = ++seq[0];
+        uint32_t s = ++seq[0];
+        if (s == 0) s = ++seq[0];   // zero means no work to bell_add
         bell_poke(&bell->ring, s);
         __threadfence_system();
         seq[1] = s;
@@ -4060,9 +4186,10 @@ __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restri
     for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += *(volatile const float*) (hy + i);
 }
 
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from, int layer,
-               const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
-    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, layer, x, hx, n, rows, bell, seq);
+void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+    bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, rows, bell,
+                                               seq);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
 }
@@ -4079,20 +4206,26 @@ void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, floa
 }
 
 __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                       const float* __restrict__ w, int n_used, int skip_from, int defer_from,
-                                       int layer, const float* __restrict__ x, float* hx0, float* hx1, int n, int rows,
-                                       ExpertBell* bell, uint32_t* seq) {
+                                       const float* __restrict__ w, int n_expert, int n_used, int skip_from,
+                                       int defer_from, int layer, const float* __restrict__ x, float* hx0, float* hx1,
+                                       int n, int rows, ExpertBell* bell, uint32_t* seq) {
     __shared__ int s_n_imm, s_n_def;
     __shared__ uint32_t s_ring;
+    // Only lane zero builds the list. One copy per block avoids a
+    // kBellJobs-sized local stack frame for every thread in the launch.
+    __shared__ int e_all[kBellJobs], r_all[kBellJobs], rk_all[kBellJobs];
+    __shared__ float w_all[kBellJobs];
+    __shared__ uint8_t is_def[kBellJobs];
     if (threadIdx.x == 0) {
-        int e_all[kBellJobs], r_all[kBellJobs], rk_all[kBellJobs];
-        float w_all[kBellJobs];
+        // As in bell_ring_kernel, leave both host slots untouched on abort.
+        const int active_rows = bell_peek(&bell->abort) ? 0 : rows;
         int total_m = 0;
-        for (int t = 0; t < rows && total_m < kBellJobs; ++t) {
+        for (int t = 0; t < active_rows && total_m < kBellJobs; ++t) {
             for (int u = 0; u < n_used && total_m < kBellJobs; ++u) {
                 const int k = t * n_used + u;
-                if (!slots[ids[k]] && u < skip_from) {
-                    e_all[total_m] = ids[k];
+                const int e = ids[k];
+                if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
+                    e_all[total_m] = e;
                     r_all[total_m] = t;
                     rk_all[total_m] = u;
                     w_all[total_m] = w[k];
@@ -4101,7 +4234,6 @@ __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, co
             }
         }
         int n_imm = 0, n_def = 0;
-        uint8_t is_def[kBellJobs];
         for (int i = 0; i < total_m; ++i) {
             bool d = defer_from < n_used;
             for (int j = 0; j < total_m && d; ++j)
@@ -4177,11 +4309,11 @@ __global__ void bell_add_defer_kernel(const ExpertBell* bell, uint32_t* __restri
     }
 }
 
-void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_used, int skip_from,
-                     int defer_from, int layer, const float* x, float* hx0, float* hx1, int n, ExpertBell* bell,
-                     uint32_t* seq, void* stream, int rows) {
-    bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_used, skip_from, defer_from, layer, x, hx0, hx1,
-                                                      n, rows, bell, seq);
+void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used,
+                     int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
+                     ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+    bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
+                                                      hx0, hx1, n, rows, bell, seq);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring_defer: ") + cudaGetErrorString(e));
 }
@@ -4254,6 +4386,20 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     else if (n_expert <= 8 * WARP) launch(route_kernel<8>);
     else launch(route_kernel<ROUTE_PER>);
 }
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+void route_rows_ranked(const float* logits, int n_expert, int n_used, int rows, int keep,
+                       const float* bias, int32_t* ids, float* w, void* stream) {
+    if (rows <= 0) return;
+    if (n_expert > ROUTE_PER * WARP || n_used > WARP || n_used > n_expert || keep <= 0 || keep >= n_used || !bias)
+        throw std::invalid_argument("route_rows_ranked: invalid routing shape, rank or bias");
+    const auto launch = [&](auto kernel) {
+        kernel<<<grid(rows * WARP, 256), 256, 0, cs(stream)>>>(logits, n_expert, n_used, rows, keep, bias, ids, w);
+    };
+    if (n_expert <= 8 * WARP) launch(ranked_route_kernel<8>);
+    else launch(ranked_route_kernel<ROUTE_PER>);
+}
+#endif
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
     moe_sum_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n, n_used);
@@ -5555,11 +5701,45 @@ __global__ void q4_mix_pack(const float* norm, const float* gate, float* out, vo
     pack_activation(packed, i, .25f * sum);
 }
 
+// PolyStrata q4_gr_silu_quant for the four-stream, rank-256 mixer.
+// Match Q4Op::LowSilu before quantization, including the division order.
+__global__ void q4_low_silu_pack(const float* low, void* packed) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    const float x = .25f * low[i];
+    pack_activation(packed, i, x / (1.f + expf(-x)));
+}
+
+// Adapt PolyStrata q4_shexp_gate_mul to the CUDA gemv_f32 reduction.
+// One block per row computes the same dot product as the scalar gate and
+// applies its sigmoid directly to the shared expert's down projection.
+__global__ void q4_shared_gate_kernel(const float* weight, const float* input, float* output) {
+    __shared__ float part[32];
+    const int base = blockIdx.x * 2048;
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x)
+        sum += weight[i] * input[base + i];
+    const float gate = sigmoid(block_sum(sum, part));
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x)
+        output[base + i] *= gate;
+}
+
 __global__ void q4_swiglu_pack(const float* gate, const float* up, float limit, void* packed) {
     int i = blockIdx.x * 128 + threadIdx.x;
     float g = fminf(gate[i], limit);
     float u = fminf(fmaxf(up[i], -limit), limit);
     pack_activation(packed, i, g / (1.f + expf(-g)) * u);
+}
+
+// PolyStrata 316008cc: keep the row scales and clamp order of
+// swiglu_clamp_rows_kernel, then pack the down projection input in place.
+__global__ void q4_expert_swiglu_pack(const float* gu, void* packed, int width, float limit, ExpertScales scales) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const float* row = gu + size_t(blockIdx.y) * 2 * width;
+    const float2 sc = row_scales(scales, blockIdx.y);
+    const float g = fminf(row[i] * sc.x, limit);
+    const float u = fminf(fmaxf(row[width + i] * sc.y, -limit), limit);
+    pack_activation(packed, blockIdx.y * width + i, g / (1.0f + expf(-g)) * u);
 }
 
 __global__ void q4_gate_pack(const float* att, const float* gate, void* packed) {
@@ -5578,7 +5758,7 @@ __global__ void q4_norm_pack(const float* out, const float* z, const float* norm
 // One block owns a complete 128-channel Q/K/V head. Normalize Q and K
 // immediately after convolution. The last block prepares the independent gates.
 template<int Rows>
-__global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv, float* qkv,
+__device__ __forceinline__ void q4_gdn_inputs_body(const float* proj, float* past, const float* conv, float* qkv,
                               float* alpha, float* beta, const float* dt, const float* a, float eps,
                               float* snap, size_t stride, unsigned parents, const long long* live_parents) {
     if (blockIdx.x == 64) {
@@ -5601,14 +5781,34 @@ __global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv,
     }
 }
 
-// Eight warps per block instead of 32 distribute the 4096 columns across
-// more SMs. Keep the same per-column reduction and rollback arithmetic.
 template<int Rows>
+__global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv, float* qkv,
+                              float* alpha, float* beta, const float* dt, const float* a, float eps,
+                              float* snap, size_t stride, unsigned parents, const long long* live_parents) {
+    q4_gdn_inputs_body<Rows>(proj, past, conv, qkv, alpha, beta, dt, a, eps, snap, stride, parents, live_parents);
+}
+
+__global__ void q4_gdn_inputs_two_seqs(const float* proj, Qwen4GdnPair slots, const float* conv, float* qkv,
+                                       float* alpha, float* beta, const float* dt, const float* a, float eps) {
+    const int row = blockIdx.y;
+    q4_gdn_inputs_body<1>(proj + row * 8192, slots.past[row], conv, qkv + row * 8192,
+                          alpha + row * 32, beta + row * 32, dt, a, eps, nullptr, 0, 0, nullptr);
+}
+
+// Four or eight warps per block. Every warp still owns one column.
+template<int Rows, bool StreamSnap = false>
 __global__ void q4_gdn_state(const float* qkv, const float* alpha, const float* beta, float* state,
                              float* out, float* snap, size_t stride, unsigned parents, const long long* live_parents) {
-    gdn_state_reg_body<4>(qkv, alpha, beta, state, out, 128, 32, 16, Rows, snap, stride,
+    gdn_state_reg_body<4, StreamSnap>(qkv, alpha, beta, state, out, 128, 32, 16, Rows, snap, stride,
                       snap ? ((1u << (Rows > 1 ? Rows - 1 : 1)) - 1) : 0u,
                       live_parents ? unsigned(*live_parents) : parents);
+}
+
+__global__ void q4_gdn_state_two_seqs(const float* qkv, const float* alpha, const float* beta, Qwen4GdnPair slots,
+                                      float* out) {
+    const int row = blockIdx.y;
+    gdn_state_reg_body<4>(qkv + row * 8192, alpha + row * 32, beta + row * 32, slots.state[row],
+                          out + row * 4096, 128, 32, 16, 1, nullptr, 0, 0);
 }
 } // namespace
 
@@ -5621,8 +5821,24 @@ void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed
     q4_mix_pack<<<16 * rows, 128, 0, cs(stream)>>>(norm, gate, out, packed);
 }
 
+void qwen4_low_silu_q8(const float* low, void* packed, int rows, void* stream) {
+    q4_low_silu_pack<<<rows, 256, 0, cs(stream)>>>(low, packed);
+}
+
+void qwen4_shared_gate(const float* weight, const float* input, float* output, int rows, void* stream) {
+    q4_shared_gate_kernel<<<rows, sum_threads(2048), 0, cs(stream)>>>(weight, input, output);
+}
+
 void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream) {
     q4_swiglu_pack<<<count / 128, 128, 0, cs(stream)>>>(gate, up, limit, packed);
+}
+
+void qwen4_expert_swiglu_q8(const float* gate_up, void* packed, int width, int rows, float limit,
+                            void* stream, const ExpertScales& scales) {
+    if (width <= 0 || width % 32 || rows < 1 || rows > 32)
+        throw std::invalid_argument("Qwen4 expert Q8_1 needs whole warps and 1 to 32 rows");
+    q4_expert_swiglu_pack<<<dim3(grid(width, 256), rows), 256, 0, cs(stream)>>>(
+        gate_up, packed, width, limit, scales);
 }
 
 void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count, void* stream) {
@@ -5638,6 +5854,24 @@ void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* 
     auto launch = [&]<int Rows>() {
         q4_gdn_inputs<Rows><<<65, 128, 0, st>>>(proj, past, conv, qkv, alpha, beta, dt, a, eps,
                                                  conv_snap, stride, parents, live_parents);
+        // A tree can read a saved parent in the very next row. Use
+        // streaming stores only for independent linear rollback snapshots.
+        if constexpr (Rows == 2 || Rows == 3) {
+            static const bool enabled = [] {
+                const char* v = std::getenv("STRATA_POLY_QWEN4_GDN128");
+                return v && v[0] == '1' && !v[1];
+            }();
+            if (enabled && state_snap && !parents && !live_parents) {
+                q4_gdn_state<Rows, true><<<1024, 128, 0, st>>>(qkv, alpha, beta, state, out, state_snap,
+                                                             stride, 0, nullptr);
+                static thread_local bool reported = false;
+                if (!reported) {
+                    std::fprintf(stderr, "Qwen4 CUDA: GDN128 streaming snapshot rows=%d\n", Rows);
+                    reported = true;
+                }
+                return;
+            }
+        }
         q4_gdn_state<Rows><<<512, 256, 0, st>>>(qkv, alpha, beta, state, out, state_snap,
                                                  stride, parents, live_parents);
     };
@@ -5651,6 +5885,17 @@ void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* 
     else launch.template operator()<1>();
     if (packed) q4_norm_pack<<<rows * 32, 128, 0, st>>>(out, z, norm, eps, packed);
     else gdn_out_kernel<<<rows * 32, 128, 0, st>>>(out, z, norm, 128, eps, true);
+}
+
+void qwen4_gdn_decode_two_seqs(const float* proj, Qwen4GdnPair slots, const float* conv, float* qkv,
+                              float* alpha, float* beta, const float* dt, const float* a,
+                              const float* z, const float* norm, float* out, float eps, void* stream,
+                              void* packed) {
+    auto st = cs(stream);
+    q4_gdn_inputs_two_seqs<<<dim3(65, 2), 128, 0, st>>>(proj, slots, conv, qkv, alpha, beta, dt, a, eps);
+    q4_gdn_state_two_seqs<<<dim3(512, 2), 256, 0, st>>>(qkv, alpha, beta, slots, out);
+    if (packed) q4_norm_pack<<<64, 128, 0, st>>>(out, z, norm, eps, packed);
+    else gdn_out_kernel<<<64, 128, 0, st>>>(out, z, norm, 128, eps, true);
 }
 #endif
 

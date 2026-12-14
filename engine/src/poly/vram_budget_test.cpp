@@ -1,6 +1,7 @@
 #include "strata/poly/vram_budget.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -131,6 +132,45 @@ void test_dual_dxgi_and_cuda_constraints_with_vpool() {
     CHECK(d4.vpool_release_bytes == 38 * MiB);     // preserves 64 MiB in vpool_ for extra_need_bytes
 }
 
+void test_wddm_recycled_vpool_kv_growth() {
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = cfg.wddm_floor_bytes = 256 * MiB;
+    cfg.grow_reserve_bytes = 512 * MiB;
+    VramBudgetSnapshot snap{};
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = 7131 * MiB;
+    snap.dxgi_usage_bytes = 6620 * MiB;
+    snap.cuda_free_bytes = 1100 * MiB;
+    snap.extra_need_bytes = 384 * MiB;
+    snap.vpool_bytes = 386 * MiB;
+    snap.dxgi_prepaid_bytes = 384 * MiB;
+    CHECK(evaluate_vram_budget(cfg, snap).can_cover_need);
+    CHECK(can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+
+    // Handles created but not mapped yet satisfy CUDA, not the DXGI budget.
+    snap.dxgi_prepaid_bytes = 128 * MiB;
+    CHECK(evaluate_vram_budget(cfg, snap).shrink_target_bytes == MiB);
+    CHECK(evaluate_vram_budget(cfg, snap).vpool_release_bytes == MiB);
+    CHECK(!can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+    CHECK(can_cover_vram_at_hard_floor(snap, 192 * MiB));
+
+    // A genuinely short pool, and then no pool at all.
+    snap.vpool_bytes = 128 * MiB;
+    CHECK(evaluate_vram_budget(cfg, snap).shrink_target_bytes == MiB);
+    CHECK(evaluate_vram_budget(cfg, snap).vpool_release_bytes == 0);
+    snap.vpool_bytes = snap.dxgi_prepaid_bytes = 0;
+    CHECK(evaluate_vram_budget(cfg, snap).shrink_target_bytes == 129 * MiB);
+    CHECK(!can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+
+    // Unavailable DXGI is not a blank check: CUDA still needs the actual allocation and a hard floor.
+    snap.dxgi_valid = false;
+    snap.cuda_free_bytes = 447 * MiB;
+    CHECK(!can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+    snap.cuda_free_bytes += MiB;
+    CHECK(can_cover_vram_at_hard_floor(snap, cfg.reserve_bytes));
+}
+
 void test_hysteresis_hold_and_grow() {
     VramBudgetConfig cfg{};
     cfg.wddm_active = true;
@@ -154,6 +194,27 @@ void test_hysteresis_hold_and_grow() {
     const VramPressureDecision grow = evaluate_vram_budget(cfg, snap);
     CHECK(grow.action == VramPressureAction::GrowCache);
     CHECK(grow.grow_budget_bytes == 112 * MiB);
+}
+
+void test_boundary_growth() {
+    VramBudgetConfig cfg{};
+    cfg.reserve_bytes = GiB;
+    cfg.grow_reserve_bytes = 2 * GiB;
+    cfg.wddm_active = true;
+    VramBudgetSnapshot snap{};
+    snap.cuda_free_bytes = 3 * GiB;
+    snap.dxgi_valid = true;
+    snap.dxgi_budget_bytes = 7 * GiB;
+    snap.dxgi_usage_bytes = 4 * GiB;
+    CHECK(evaluate_vram_budget(cfg, snap).action == VramPressureAction::GrowCache);
+    auto dec = evaluate_vram_budget(cfg, snap, false);
+    CHECK(dec.action == VramPressureAction::Hold && dec.grow_budget_bytes == 0 && dec.can_cover_need);
+    snap.dxgi_usage_bytes = 6 * GiB + 64 * MiB;
+    dec = evaluate_vram_budget(cfg, snap, false);
+    CHECK(dec.action == VramPressureAction::ShrinkAndFree && dec.shrink_target_bytes == 64 * MiB);
+    snap.cuda_free_bytes = 768 * MiB;
+    dec = evaluate_vram_budget(cfg, snap, false);
+    CHECK(!dec.can_cover_need && dec.shrink_target_bytes == 256 * MiB);
 }
 
 void test_rate_limiter() {
@@ -241,10 +302,18 @@ void test_separate_grow_reserve_honored_over_shrink_cap() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--boundary-growth") == 0) {
+        test_boundary_growth();
+        test_rate_limiter();
+        return failed ? 1 : 0;
+    }
+    if (argc != 1) return 2;
+    test_boundary_growth();
     test_adaptive_prompt_loan();
     test_wddm_floor_and_reserve();
     test_dual_dxgi_and_cuda_constraints_with_vpool();
+    test_wddm_recycled_vpool_kv_growth();
     test_hysteresis_hold_and_grow();
     test_rate_limiter();
     test_kv_step_and_overflow_safety();
