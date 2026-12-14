@@ -317,6 +317,21 @@ Placement can change rounding and generated tokens.
 trunk summaries in QSA, without changing Quest, Sphere or the draft's
 index. The VRAM it frees can change expert placement and generated tokens.
 
+### Inspect CUDA stack frames
+
+With `cuobjdump` in the CUDA toolkit or on PATH, run
+`cmake --build <cuda-build-dir> --target poly_kernel_stack`. This optional
+target scans the linked `strata-poly` executable, including CUDA kernels
+compiled directly into it. It reports the largest stack frame and the
+value that the upstream calculation would consider for each thread.
+It leaves the CUDA context and its stack limit alone. Nested calls and
+code compiled at runtime can require more space.
+
+On an RTX 5090 Laptop GPU with CUDA 13.1.80 and the Release `q4_lite`
+build for SM120, the largest frame was 1,664 bytes. A fresh context
+reported a limit of 1,024 bytes per thread. The upstream calculation
+would therefore skip lowering the limit for this build.
+
 ### Repeated text with MTP
 
 For greedy CUDA Qwen4 with device MTP the worker defaults to

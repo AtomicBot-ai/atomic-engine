@@ -266,6 +266,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     endif()
   endif()
   if(NOT STRATA_ENABLE_HIP)
+    # Poly sources include CUDA objects compiled directly into the executable.
+    # Inspect the linked image so those kernels count alongside the libraries.
+    add_custom_target(poly_kernel_stack
+      COMMAND "${CMAKE_COMMAND}" "-DINPUT=$<TARGET_FILE:strata-poly>"
+              "-DTOOLKIT_BIN=${CUDAToolkit_BIN_DIR}"
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/poly_kernel_stack.cmake"
+      DEPENDS strata-poly
+      COMMENT "Reading CUDA stack frames in strata-poly"
+      VERBATIM)
     add_executable(poly_dense_tc_test EXCLUDE_FROM_ALL src/poly/dense_tc_test.cpp src/poly/dense_tc.cu)
     target_include_directories(poly_dense_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(poly_dense_tc_test PRIVATE strata_kernels ${_strata_gpu_blas_target} CUDA::cudart CUDA::cuda_driver)
