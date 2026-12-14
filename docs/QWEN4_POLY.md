@@ -1748,3 +1748,14 @@ tokens in one CUDA launch. This works with the native FP16 cache and the
 temporary FP16 buffer used while BasinKV reads an exact prompt. It preserves
 the cache layout. Separate writes remain the default. The switch leaves
 the per-sequence INT8 stores in batch serving unchanged.
+
+### Including token selection in a CUDA graph
+
+For greedy decoding with all experts in VRAM, try `STRATA_POLY_FULL_GRAPH=1`
+with `--no-draft --no-basinkv --kv fp16` and CUDA graphs enabled. Once the
+engine can replay the layers together, it can also compute and copy the
+winning token in that graph. Input preparation still runs separately.
+Look for `full greedy graph active` in the log.
+
+This is off by default. Drafting, batch serving, calls that need all scores
+and runs with experts in RAM keep the separate output step.

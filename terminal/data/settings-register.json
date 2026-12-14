@@ -37217,6 +37217,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_FULL_GRAPH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 12334,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1754"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Include the Qwen4 greedy output step in the CUDA layer graph with all experts in VRAM and no drafting or BasinKV.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_GDN_PROMPT",
    "backends": [
     "cuda"

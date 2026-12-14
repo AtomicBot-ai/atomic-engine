@@ -11996,8 +11996,22 @@ void Engine::begin_eval() {
     reset_call();
 }
 
+// picked() consumes only token IDs. Never use the bit-plane result as a
+// probability for a draft proposal or as a substitute for requested logits.
+static bool bitplane_picks(Engine* engine, const float* h, int rows, Likeliest* out) {
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+    if (auto* q4 = dynamic_cast<Qwen4*>(engine)) return q4->try_bitplane_picks(h, rows, out);
+#else
+    (void) engine;
+    (void) h;
+    (void) rows;
+    (void) out;
+#endif
+    return false;
+}
+
 // n tokens from pos() through every layer. The caller decides how far to advance.
-void Engine::run(const int32_t* tokens, int n) {
+void Engine::run(const int32_t* tokens, int n, bool* greedy_done) {
     if (n < 1 || n > rows_) throw std::logic_error("eval takes 1 to max_rows() tokens");
     lock_idle_.store(false, std::memory_order_relaxed);
     if (!block_pass_) mind_card_vram(/*during_eval=*/true);
@@ -12312,6 +12326,21 @@ void Engine::run(const int32_t* tokens, int n) {
         // Two recordings where the family asks for it: the card starts on the first few layers while this thread
         // still hands it the rest (a launch takes this thread about 0.1 us a kernel).
         const int first = whole_first_layers();
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+        // Adapt PolyStrata 6acc9b4dad61 to the existing pass cache. Keep
+        // live PLE staging outside capture. Cache drops, room changes and
+        // replay at a restored position use the same keys as the trunk.
+        static const bool full_graph = [] {
+            const char* v = std::getenv("STRATA_POLY_FULL_GRAPH");
+            return v && !std::strcmp(v, "1");
+        }();
+        const bool include_pick = full_graph && greedy_done && n == 1 && first == 0 && !draft_ &&
+            !block_pass_ && !tree_shape_ && !split_ && !opt_.batch && !opt_.basinkv && !opt_.dump &&
+            opt_.qwen4_dflash.empty() && !prompt_scratch_ && !bell_ && all_cached() && dynamic_cast<Qwen4*>(this);
+        if (include_pick) key[1] = 4;  // 0..3 name trunk-only recordings
+#else
+        (void) greedy_done;
+#endif
         int il = lo_;
         prev_il = -1;
         prev_pass = 0;
@@ -12343,6 +12372,18 @@ void Engine::run(const int32_t* tokens, int n) {
                     if (direct_ && bell_) bell_serve();   // unrecorded (run_direct())
                     layer_tail(L, il, n);
                 }
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+                if (include_pick) {
+                    output_rows(0, 1, xn_);
+                    if (!bitplane_picks(this, xn_, 1, d_picks_)) {
+                        lin(output_, xn_, logits_, 1);
+                        finish_logits(logits_, 1);
+                        likeliest(logits_, n_vocab_, d_picks_, st_);
+                    }
+                    ck(cudaMemcpyAsync(h_picks_, d_picks_, sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
+                       "Qwen4 full graph pick");
+                }
+#endif
             };
         };
         const auto runs_done = [&] {   // a run of a layer each (a looped core's layers run several times a token)
@@ -12420,6 +12461,18 @@ void Engine::run(const int32_t* tokens, int n) {
             ck(cudaGraphLaunch((cudaGraphExec_t) *rest, cs(st_)), "layer graph");
             if (bell_) bell_pending_ = true;
         } else if (rest) run_direct(rest_work);
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+        // record() runs the same body directly when instantiation fails.
+        // Consume its pick exactly once even in that case.
+        if (include_pick) {
+            *greedy_done = true;
+            if (pass) {
+                static const int logged = std::fprintf(stderr, "Qwen4 CUDA: full greedy graph active pos=%lld\n",
+                                                        (long long) pos_);
+                (void) logged;
+            }
+        }
+#endif
         runs_done();
         if (bell_) bell_serve();
         return;
@@ -12564,20 +12617,6 @@ bool Engine::should_draft_step(int active_seqs) {
         }
     }
     return auto_draft_on_;
-}
-
-// picked() consumes only token IDs. Never use the bit-plane result as a
-// probability for a draft proposal or as a substitute for requested logits.
-static bool bitplane_picks(Engine* engine, const float* h, int rows, Likeliest* out) {
-#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
-    if (auto* q4 = dynamic_cast<Qwen4*>(engine)) return q4->try_bitplane_picks(h, rows, out);
-#else
-    (void) engine;
-    (void) h;
-    (void) rows;
-    (void) out;
-#endif
-    return false;
 }
 
 int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
@@ -13427,8 +13466,9 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
         ~WantsLogits() { flag = prev; }
     } wants_logits{eval_wants_logits_, eval_wants_logits_};
     eval_wants_logits_ = want_logits;
+    bool greedy_done = false;
     try {
-        run(tokens, n);
+        run(tokens, n, picks ? &greedy_done : nullptr);
     } catch (...) {
         for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
         throw;
@@ -13482,11 +13522,11 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
                                cs(st_)),
                "logits");
         };
-        if (replay) {
+        if (replay && !greedy_done) {
             void*& graph = picks ? tail_picks_ : tail_;
             if (!graph) graph = record(tail);
             if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "logits graph");
-        } else {
+        } else if (!greedy_done) {
             tail();
         }
         if (want_logits) {
