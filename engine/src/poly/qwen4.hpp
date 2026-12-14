@@ -3,6 +3,7 @@
 #include "qwen4_taps.hpp"
 #ifdef STRATA_ARV_CUDA
 #include "basinkv.hpp"
+#include "qwen4_lm_head_sm120.hpp"
 #endif
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
 #include "strata/ngram/ple_reader.hpp"
@@ -14,6 +15,8 @@ class Qwen4 final : public Qwen35 {
     ~Qwen4() override;
 #ifdef STRATA_ARV_CUDA
     void start_ple_warmer();
+    void prepare_lm_head();
+    bool try_bitplane_picks(const float* h, int rows, Likeliest* out);
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     static bool cuda_defaults(const Shards&, Options&);
@@ -160,6 +163,7 @@ class Qwen4 final : public Qwen35 {
     void* mtp_q4_ = nullptr;
     void* mtp_q4_act_ = nullptr;
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+    Q4BitplaneHead* lm_head_sm120_ = nullptr;
     void* head2_ = nullptr;
     void* head2_scratch_ = nullptr;
     void pick_guess() override;

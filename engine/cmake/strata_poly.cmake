@@ -263,7 +263,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_include_directories(poly_dense_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(poly_dense_tc_test PRIVATE strata_kernels ${_strata_gpu_blas_target} CUDA::cudart CUDA::cuda_driver)
     target_sources(strata-poly PRIVATE src/poly/dense_tc.cu src/poly/qwen4.cpp src/poly/qwen4_ops.cu src/poly/qwen4_gdn_prompt.cu
-                                      src/poly/qwen4_qsa_verify.cu src/poly/basinkv.cpp src/poly/basinkv.cu)
+                                      src/poly/qwen4_qsa_verify.cu src/poly/qwen4_lm_head_sm120.cu
+                                      src/poly/basinkv.cpp src/poly/basinkv.cu)
     target_compile_definitions(strata-poly PRIVATE STRATA_ARV_CUDA)
     target_compile_definitions(strata-poly PRIVATE STRATA_POLY_QWEN4)
     # The shared kernels retain the selected geometry. Only Poly's Qwen4
@@ -285,6 +286,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       target_link_libraries(poly_qwen4_loop_cuda_test PRIVATE CUDA::cudart)
       add_executable(poly_qwen4_kv_nvfp4_test EXCLUDE_FROM_ALL src/poly/qwen4_kv_nvfp4_test.cu)
       target_link_libraries(poly_qwen4_kv_nvfp4_test PRIVATE CUDA::cudart)
+      add_executable(poly_qwen4_lm_head_sm120_test EXCLUDE_FROM_ALL src/poly/qwen4_lm_head_sm120_test.cu
+                     src/poly/qwen4_lm_head_sm120.cu src/poly/kernels.cu)
+      target_include_directories(poly_qwen4_lm_head_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                 ${_strata_gpu_include_directories})
+      target_link_libraries(poly_qwen4_lm_head_sm120_test PRIVATE strata_kernels ${_strata_gpu_blas_target} CUDA::cudart)
       add_executable(poly_qwen4_cells_test EXCLUDE_FROM_ALL src/poly/qwen4_cells_test.cpp src/poly/qwen4_ops.cu
                      src/poly/qwen4_qsa_verify.cu)
       target_compile_definitions(poly_qwen4_cells_test PRIVATE STRATA_ARV_CUDA STRATA_Q4_CELLS_TEST)

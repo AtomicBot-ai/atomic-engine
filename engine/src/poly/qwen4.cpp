@@ -223,6 +223,9 @@ Qwen4::~Qwen4() {
     }
 #endif
     drain_model_stream();
+#ifdef STRATA_ARV_CUDA
+    q4_lm_head_sm120_destroy(lm_head_sm120_);
+#endif
 #ifdef STRATA_GPU_METAL
     if (draft_bell_steps_)
         std::fprintf(stderr, "strata-poly: Metal draft steps=%llu CPU picks=%llu\n",
@@ -1593,6 +1596,36 @@ void Qwen4::output_rows(int first, int n, float* h) {
            "MTP residuals");
     mix(head_, residual, n, h);
 }
+
+#ifdef STRATA_ARV_CUDA
+// Pack only after the expert cache, KV and temporary buffers have their share.
+// Do not evict experts or spend the user's VRAM reserve to enable this option.
+void Qwen4::prepare_lm_head() {
+    if (opt_.dump || !output_.p || output_.scale != 1.f || !q4_lm_head_sm120_enabled()) return;
+    const size_t bytes = q4_lm_head_sm120_estimate_bytes(output_.type, output_.n_in, output_.n_out);
+    if (!bytes) return;
+    const int guard = std::max(512, std::max(reserve_mib_, opt_.vram_reserve_mib));
+    if (vram_free_mib() - guard < int64_t((bytes + 1048575) >> 20)) {
+        std::fprintf(stderr, "Qwen4 CUDA: bit-plane head skipped (need %.1f MiB beyond %d MiB reserve)\n",
+                     bytes / 1048576.0, guard);
+        return;
+    }
+    lm_head_sm120_ = q4_lm_head_sm120_create(output_.type, output_.p, output_.n_in, output_.n_out);
+    if (lm_head_sm120_)
+        std::fprintf(stderr, "Qwen4 CUDA: bit-plane head type=%u rows=%d %.1f MiB\n", output_.type,
+                     output_.n_out, q4_lm_head_sm120_bytes(lm_head_sm120_) / 1048576.0);
+}
+
+bool Qwen4::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
+    if (!lm_head_sm120_ || !xq_ || rows < 1 || rows > 16) return false;
+    kernels::native_quantize_q8_1(h, xq_, output_.n_in, rows, st_);
+    if (!q4_lm_head_sm120_pick_likeliest(lm_head_sm120_, xq_, rows, out, st_))
+        throw std::runtime_error("Qwen4 CUDA: bit-plane head launch failed");
+    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: bit-plane greedy picks active rows=%d\n", rows);
+    (void) logged;
+    return true;
+}
+#endif
 
 void Qwen4::load_drafter() {
     auto part = [&](const char* name, int in, int out, Want want) {

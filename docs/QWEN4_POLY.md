@@ -1727,3 +1727,16 @@ leave more experts on the GPU during prompt processing. A change in
 placement can change the answer.
 Batch serving, tree drafting, probes and DFlash2 keep separate buffers.
 Use `--trace-events` and look for `Qwen4 shared scratch` in standard error.
+
+### Picking the next token on CUDA
+
+For greedy generation on a single NVIDIA GPU (SM80 or later), try
+`STRATA_POLY_LM_HEAD_SM120=1`. It keeps an extra copy of part of the output
+weights in VRAM. It checks the high bits first and scores the remaining
+candidates with the original weights. This can save work when the engine
+only needs the winning token. It is off by default.
+
+The option supports Q8_0, Q4_K, Q5_K and Q6_K output weights and up to 16
+rows at a time. If the copy would use the VRAM reserve, the engine skips
+it. Look for `bit-plane greedy picks active` in the log. Sampling, requests
+for scores and draft proposals still use their usual paths.

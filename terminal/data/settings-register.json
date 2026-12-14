@@ -37242,6 +37242,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_LM_HEAD_SM120",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_lm_head_sm120.cu",
+     "line": 999,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:1734"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Use a bit-plane copy of the Qwen4 output weights for greedy token selection on a single SM80 or later GPU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_MIRROR",
    "backends": [
     "cuda"

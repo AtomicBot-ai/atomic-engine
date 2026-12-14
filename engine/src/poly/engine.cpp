@@ -3429,6 +3429,7 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
             engine->load(configured);
 #ifdef STRATA_ARV_CUDA
             // Only the single-card Qwen4 factory reaches this point.
+            static_cast<Qwen4*>(engine.get())->prepare_lm_head();
             static_cast<Qwen4*>(engine.get())->start_ple_warmer();
 #endif
             return engine;
@@ -12552,6 +12553,20 @@ bool Engine::should_draft_step(int active_seqs) {
     return auto_draft_on_;
 }
 
+// picked() consumes only token IDs. Never use the bit-plane result as a
+// probability for a draft proposal or as a substitute for requested logits.
+static bool bitplane_picks(Engine* engine, const float* h, int rows, Likeliest* out) {
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+    if (auto* q4 = dynamic_cast<Qwen4*>(engine)) return q4->try_bitplane_picks(h, rows, out);
+#else
+    (void) engine;
+    (void) h;
+    (void) rows;
+    (void) out;
+#endif
+    return false;
+}
+
 int Engine::step_rows_alone() const { return std::min(rows_, kStageRows - 1); }
 
 void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses) {
@@ -12764,10 +12779,12 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     const auto logits_rows = [&](int r0, int m) {
         float* lg = wlogits_ + (size_t) r0 * n_vocab_;
         output_rows(0, m, xn_);
-        lin(output_, xn_, lg, m);
-        finish_logits(lg, m);
+        if (!picks || !bitplane_picks(this, xn_, m, d_picks_ + r0)) {
+            lin(output_, xn_, lg, m);
+            finish_logits(lg, m);
+            if (picks) likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
+        }
         if (picks) {
-            likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
             ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
                                cs(st_)),
                "logits");
@@ -13435,10 +13452,13 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
                 output_rows(n - m, m, h);
             dbg("out_norm", n_layer_, h, n_embd_);
             if (!want_logits) return;
-            lin(output_, h + (size_t) (m - 1) * n_embd_, logits_, 1, out_q8);
-            finish_logits(logits_, 1);
-            if (picks) {   // the lowest id of the largest score, as most_likely() picks it
-                likeliest(logits_, n_vocab_, d_picks_, st_);
+            const float* last = h + (size_t) (m - 1) * n_embd_;
+            if (!picks || !bitplane_picks(this, last, 1, d_picks_)) {
+                lin(output_, last, logits_, 1, out_q8);
+                finish_logits(logits_, 1);
+                if (picks) likeliest(logits_, n_vocab_, d_picks_, st_);
+            }
+            if (picks) {
 #if defined(STRATA_GPU_METAL)
                 if (shared_pick) return;
 #endif
@@ -14305,10 +14325,12 @@ void Engine::window(const int32_t* tokens, int t) {
     float* h = draft_ ? draft_output() : xn_;
     const auto tail = [&] {
         output_rows(0, t, h);
-        lin(output_, h, wlogits_, t);
-        finish_logits(wlogits_, t);
+        if (!picks || !bitplane_picks(this, h, t, d_picks_)) {
+            lin(output_, h, wlogits_, t);
+            finish_logits(wlogits_, t);
+            if (picks) likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+        }
         if (picks) {
-            likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
             ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
                "logits");
         } else {

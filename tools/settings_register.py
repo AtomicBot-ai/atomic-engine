@@ -197,6 +197,7 @@ def _backend_of(path: str, flavours: set[str]) -> list[str]:
     p = path
     # These sources are only added to CUDA targets in strata_poly.cmake.
     if p in ("engine/src/poly/qwen4_gdn_prompt.cu", "engine/src/poly/qwen4_qsa_verify.cu",
+             "engine/src/poly/qwen4_lm_head_sm120.cu",
              "engine/src/poly/qwen4_ops.cu", "engine/src/poly/qwen4_cells_test.cpp",
              "engine/src/poly/qwen4_qsa_select.cuh", "engine/src/poly/dense_tc.cu"):
         return ["cuda"]
