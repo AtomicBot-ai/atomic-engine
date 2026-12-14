@@ -48,6 +48,8 @@ def build(root, stage, archs, jobs):
     else:
         git("apply", "--reverse", "--check", patch)
     subprocess.run(["cmake", "-S", src, "-B", out, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+                    # Debug CUDA probes use a shared MSVC PDB that sccache rejects.
+                    "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release",
                     "-DMAYA_ENABLE_CUDA=ON", "-DMAYA_PORTABLE=ON", "-DMAYA_BUILD_TESTS=OFF",
                     "-DMAYA_GGML_DIR=" + ggml.as_posix(),
                     "-DCMAKE_CUDA_ARCHITECTURES=" + archs, "-DATOMIC_MAYA_DIR=" + HERE.as_posix()], check=True)
