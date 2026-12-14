@@ -10330,12 +10330,12 @@ void Engine::build_mirror() {
         return;
     }
 #ifdef _WIN32
-    // None on Windows unless STRATA_POLY_MIRROR=1 asks or --lock-experts takes it: the copy is memory the process holds,
-    // where the mapping's pages are the file cache's.  On the RTX 4070 laptop Gemma 4 UD-Q3_K_M with its 7.2 GiB copy
-    // read 1,881 tokens/s and wrote 68.2 where poly.10, mapped, read 1,906 and wrote 76.6, and committed 17,227 MiB
-    // against 9,513.  Whether it was made turned on a few hundred MiB: the copy and 4 GiB beside it needed 11.2 GiB
-    // free, one start on that laptop found 11.0 and made none, another made it.
-    if (!(asked && asked[0] == '1') && !opt_.lock_experts) {
+    // PolyStrata 28450f27af0b. Try the Windows prompt mirror only where
+    // normal mapping is allowed. Keep Atomic's standby and reserve checks.
+    const char* fast = std::getenv("STRATA_POLY_PREFILL_FAST");
+    const bool fast_mirror = fast && !std::strcmp(fast, "1") && !host_budget_ &&
+                             !opt_.batch && !pool_on_ && opt_.expert_gpu < 0;
+    if (!(asked && asked[0] == '1') && !opt_.lock_experts && !fast_mirror) {
         std::fprintf(stderr, "strata-poly: the experts outside VRAM stay in the mapped files: no pinned copy of them on "
                              "Windows (STRATA_POLY_MIRROR=1 makes one)\n");
         return;
@@ -10420,6 +10420,11 @@ void Engine::build_mirror() {
     size_t avail = ram_available();
 #ifdef _WIN32
     if (avail) avail -= std::min(avail, cached_file_bytes());   // as the budget counts them (load())
+    if (fast_mirror) {
+        MEMORYSTATUSEX m{};
+        m.dwLength = sizeof(m);
+        avail = GlobalMemoryStatusEx(&m) ? std::min<size_t>(avail, m.ullAvailPageFile) : 0;
+    }
 #endif
     if (avail && total + kHeadroom > avail) {   // the copies of the experts that leave for the prompt do not fit: without them, as before
         for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(want[c].size() - added[c]);
@@ -10514,6 +10519,25 @@ void Engine::build_mirror() {
                      opt_.lock_experts ? ", so --lock-experts locks their pages in the model file" : "");
         return;
     }
+#ifdef _WIN32
+    // WDDM may charge device memory for pinned host mappings. Check the
+    // actual placement before publishing any pointers to the swap worker.
+    if (fast_mirror) {
+        size_t free_b = 0, total_b = 0;
+        const size_t reserve = opt_.adaptive_vram ? size_t(vram_budget_config().grow_reserve_bytes) :
+                                                    size_t(reserve_mib_) << 20;
+        const cudaError_t err = cudaMemGetInfo(&free_b, &total_b);
+        if (err != cudaSuccess || free_b < reserve) {
+            free_pieces(got);
+            ck(err, "cudaMemGetInfo after prompt mirror");
+            std::fprintf(stderr, "strata-poly: prompt mirror released below VRAM reserve (%zu < %zu)\n",
+                         free_b, reserve);
+            return;
+        }
+        std::fprintf(stderr, "strata-poly: Windows prompt mirror bytes=%zu free_vram=%zu reserve=%zu\n",
+                     total, free_b, reserve);
+    }
+#endif
     std::vector<uint8_t*> table(layers_.size() * ne, nullptr);
     std::vector<std::vector<uint8_t*>> spare((size_t) n_trade_);
     size_t n = 0;
@@ -10651,6 +10675,13 @@ void Engine::build_mirror() {
     // (--expert-swaps 0, the regression tests' way to get the same answer twice) gets none.  STRATA_POLY_AHEAD=0
     // turns it off.
     const char* ahead = std::getenv("STRATA_POLY_AHEAD");
+#ifdef _WIN32
+    // Avoid a cross-stream wait at every decode layer unless explicitly requested.
+    if (fast_mirror && !(ahead && ahead[0] == '1')) {
+        ahead_slots_ = 0;
+        return;
+    }
+#endif
     ahead_slots_ = std::min<int>(Ahead::kSlots, (int) (stage_narrow_ / ahead_stride_ / (kAheadGroups + 1)));
     if ((ahead && ahead[0] == '0') || opt_.batch > 0 || opt_.expert_swaps == 0 || card_far_ || !up_ || !ahead_dev_ ||
         ahead_slots_ < 4) {

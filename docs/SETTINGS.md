@@ -310,6 +310,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_PCIE_SWAPS` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_PIN_WORKERS` | text | NVIDIA and AMD | [BACKENDS.md](BACKENDS.md) |
 | `STRATA_POLY_POOL_SPIN_1MS` | on / off | NVIDIA and AMD | [QWEN4_POLY.md](QWEN4_POLY.md) |
+| `STRATA_POLY_PREFILL_FAST` | on / off | NVIDIA | [BASINKV_QSA.md](BASINKV_QSA.md) |
 | `STRATA_POLY_PREFILL_MASK` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_PREFILL_MAX_CHUNK` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_PREFILL_MIN_CHUNK` | number | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |

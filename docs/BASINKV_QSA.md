@@ -328,6 +328,26 @@ Placement can change rounding and generated tokens.
 trunk summaries in QSA, without changing Quest, Sphere or the draft's
 index. The VRAM it frees can change expert placement and generated tokens.
 
+### Pinned prompt weights on Windows
+
+On a single NVIDIA GPU, `STRATA_POLY_PREFILL_FAST=1` lets the engine keep
+a pinned copy of experts outside VRAM for prompt reads. Use it with mapped
+experts and enough free RAM. With a bounded RAM cache, a host budget, a
+VRAM pool or batch serving, the option leaves the existing policy in place.
+`STRATA_POLY_MIRROR=0` disables the copy.
+
+The engine keeps the 4 GiB host margin, accounts for standby pages and
+checks the Windows commit limit. If the copy would leave too little VRAM,
+the engine releases it before use. Decode lookahead stays off unless
+you set `STRATA_POLY_AHEAD=1`. Prompt batch size and staging options
+stay as configured.
+
+With Qwen4 AD-IQ2_XS and 9,216 of 10,240 experts on an RTX 5090 Laptop GPU,
+the copy took about 1 GiB with `STRATA_POLY_MIRROR_LENT=0`. Both runs
+returned the same 28 tokens. With the expert RAM cache limited to 256 MiB
+and a 12 GiB host budget, the engine skipped the copy and processed the
+64-token prompt.
+
 ### Inspect CUDA stack frames
 
 With `cuobjdump` in the CUDA toolkit or on PATH, run
