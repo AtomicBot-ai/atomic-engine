@@ -226,6 +226,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       set_target_properties(strata_poly_nvfp4_x2 PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_fp4_archs}")
       target_sources(strata_poly_mmq PRIVATE $<TARGET_OBJECTS:strata_poly_nvfp4_x2>)
       target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_X2=1)
+      add_executable(poly_nvfp4_x2_fast_test EXCLUDE_FROM_ALL src/poly/nvfp4_x2_fast_test.cu)
+      target_include_directories(poly_nvfp4_x2_fast_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                 ${_strata_gpu_include_directories})
+      target_link_libraries(poly_nvfp4_x2_fast_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target}
+                            ${_strata_gpu_runtime_target})
     endif()
   endif()
 

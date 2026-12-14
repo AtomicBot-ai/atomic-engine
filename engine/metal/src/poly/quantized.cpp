@@ -699,6 +699,8 @@ bool Mmq::reads_by_index(int,int64_t cols) {
     static const bool on = std::getenv("STRATA_METAL_MM_INDEXED") && std::string(std::getenv("STRATA_METAL_MM_INDEXED")) == "1";
     return on && mm_rows(cols);
 }
+bool Mmq::nvfp4(int,int64_t) { return false; }
+bool Mmq::nvfp4_fast() { return false; }
 bool Mmq::int8(int,int64_t) { return false; }   // rows in q8_1 or fp16 here, never gemm_iq_i8_quantize's
 static void mmq_mul_impl(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,const void* x,
                          const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,

@@ -368,6 +368,11 @@ void Mmq::mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows
                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                  int64_t ld_dst, void* stream, const int32_t* from) {
     if (n <= 0 || total_rows <= 0) return;
+#if STRATA_POLY_X2
+    if (x2_rows(ggml_type, w_cols))
+        return nvfp4_x2_mul_at(w, at, w_rows, w_cols, n, xq, bounds, ids, total_rows, max_rows, dst, ld_dst, stream,
+                               from);
+#endif
     if (!int8_rows(ggml_type, w_cols) ||
         !kernels::gemm_iq_i8_grouped(ggml_type, w, 0, (int) w_rows, (int) w_cols, xq, total_rows, bounds, n, (int) max_rows,
                                      ids, dst, ld_dst, stream, from, at))
@@ -420,6 +425,16 @@ bool Mmq::reads_by_index(int ggml_type, int64_t w_cols) {
 }
 
 bool Mmq::int8(int ggml_type, int64_t w_cols) { return int8_rows(ggml_type, w_cols); }
+
+bool Mmq::nvfp4(int ggml_type, int64_t w_cols) { return x2_rows(ggml_type, w_cols); }
+
+bool Mmq::nvfp4_fast() {
+#if STRATA_POLY_X2
+    return nvfp4_x2_fast_enabled();
+#else
+    return false;
+#endif
+}
 
 void Mmq::quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
                    void* stream) {

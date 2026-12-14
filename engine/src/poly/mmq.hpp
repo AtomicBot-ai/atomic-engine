@@ -32,6 +32,10 @@ public:
     /// quantize() writes the rows for a matrix of ggml_type with w_cols columns as gemm_iq_i8_quantize does
     /// (strata/kernels/iq_kernels.hpp), so that a kernel of the caller's may write them in its place.
     static bool int8(int ggml_type, int64_t w_cols);
+    /// quantize() and mul() / mul_at() take the two-term NVFP4 path (nvfp4_x2.hpp) for this matrix on Blackwell sm_120.
+    static bool nvfp4(int ggml_type, int64_t w_cols);
+    /// True when STRATA_POLY_NVFP4_FAST=1 opt-in Blackwell NVFP4 prefill fast path is active.
+    static bool nvfp4_fast();
 
     /// The rows of a product with a matrix of ggml_type: row i of xq is row ids[i] of x, or row i when ids is null.
     /// x has ld floats a row, 16-byte aligned.  The rows are interleaved in xq, so a product takes the xq of one

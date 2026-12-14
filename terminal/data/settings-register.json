@@ -37146,13 +37146,20 @@
   {
    "name": "STRATA_POLY_EXPERT_TILES",
    "backends": [
+    "cuda",
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/poly/inkling2.cpp",
-     "line": 302,
+     "line": 303,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 6660,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
@@ -37165,6 +37172,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/NVFP4.md:203",
     "docs/models/inkling.md:98"
    ],
    "first_commit": "752e0c2c5d",
@@ -37508,6 +37516,36 @@
    "status": "rollback",
    "owner": "",
    "note": "0: NVFP4 rows of 128 values (Inkling 2's downs) go to a dequantized copy and cuBLAS again instead of the grouped prompt tiles",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_NVFP4_FAST",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/mmq_nvfp4_x2.cu",
+     "line": 307,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NVFP4.md:201"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Group activation reads and use offsets for scattered cached NVFP4 experts on SM120 with w4a4x2.",
    "retire_after": "",
    "retired_in": ""
   },

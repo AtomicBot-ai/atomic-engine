@@ -304,6 +304,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_POLY_LM_HEAD_SM120` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_MIXED_BATCH` | on / off | NVIDIA and AMD, Mac | [DETAILS.md](DETAILS.md) |
 | `STRATA_POLY_MTP_SHARE_SNAPSHOTS` | on / off | NVIDIA, Mac | [BATCHING.md](BATCHING.md) |
+| `STRATA_POLY_NVFP4_FAST` | on / off | NVIDIA | [NVFP4.md](NVFP4.md) |
 | `STRATA_POLY_PASS_GRAPHS` | number | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_PCIE_SWAPS` | on / off | NVIDIA | [QWEN4_POLY.md](QWEN4_POLY.md) |
 | `STRATA_POLY_PIN_WORKERS` | text | NVIDIA and AMD | [BACKENDS.md](BACKENDS.md) |

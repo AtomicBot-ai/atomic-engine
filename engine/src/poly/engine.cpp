@@ -6651,6 +6651,16 @@ void Engine::alloc() {
 #endif
         tab_ = (int32_t*) dmalloc(tab, "scratch");
         h_tab_ = (int32_t*) hmalloc(tab, "pinned memory");
+#ifdef STRATA_ARV_CUDA
+        // Avoid allocating offset tables for models without NVFP4 experts.
+        if (!expert_tiles_ && Mmq::nvfp4_fast() &&
+            std::any_of(layers_.begin(), layers_.end(), [](const Layer& l) {
+                return l.moe && !l.mixed() && (l.gu_type == kTypeNVFP4 || l.d_type == kTypeNVFP4);
+            }) && Mmq::nvfp4(kTypeNVFP4, 256)) {
+            const char* v = std::getenv("STRATA_POLY_EXPERT_TILES");
+            expert_tiles_ = !v || v[0] != '0';
+        }
+#endif
         if (expert_tiles_) {
             d_slot_at_ = (int64_t*) dmalloc((size_t) n_expert_ * sizeof(int64_t), "scratch");
             h_slot_at_ = (int64_t*) hmalloc((size_t) n_expert_ * sizeof(int64_t), "pinned memory");
@@ -11213,7 +11223,10 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         if (by_at && il == first_moe_layer() && std::getenv("STRATA_POLY_TRACE_STAGE_RING"))
             std::fprintf(stderr, "Metal mul_at cached=%d rows=%d\n", n_cached, rc);
 #else
-    bool by_at = d_slot_at_ && n_cached > 0 && !L.mixed() && Mmq::int8(gt, n_embd_) && Mmq::int8(dt, ff);
+    const auto takes_at = [](int type, int64_t cols) {
+        return Mmq::int8(type, cols) || (type == kTypeNVFP4 && Mmq::nvfp4_fast() && Mmq::nvfp4(type, cols));
+    };
+    bool by_at = d_slot_at_ && n_cached > 0 && !L.mixed() && takes_at(gt, n_embd_) && takes_at(dt, ff);
     if (by_at) {
         for (int g = 0; g < n_cached; ++g) {
             const uint8_t* p = L.slot[(size_t) group_[(size_t) g]];
