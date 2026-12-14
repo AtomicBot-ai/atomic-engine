@@ -12092,9 +12092,7 @@ void Engine::run(const int32_t* tokens, int n, bool* greedy_done) {
     tok_ = tokens;
     const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
 #if defined(STRATA_GPU_METAL)
-    // Keep decode, verification and short continuation rows on the CPU path.
-    const bool gpu_input = n >= kStageRows && in_read_ && opt_.metal_optimize && !pass_ && images_.empty() &&
-                           metal_embed_tokens(tokens, n);
+    const bool gpu_input = opt_.metal_optimize && !pass_ && images_.empty() && metal_embed_tokens(tokens, n);
     if (!gpu_input)
 #endif
     {

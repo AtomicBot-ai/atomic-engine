@@ -698,15 +698,20 @@ void Qwen4::load_geometry() {
 #ifdef STRATA_GPU_METAL
 // Register only once, after the loader has checked the token tensor.
 void Qwen4::setup_metal_token_table() {
+    if (metal_token_base_) return;
+    const char* decode = std::getenv("STRATA_METAL_GPU_EMBED");
+    metal_gpu_embed_ = decode && std::strcmp(decode, "1") == 0;
     const char* enable = std::getenv("STRATA_METAL_PREFILL_EMBED");
-    if (metal_token_base_ || !enable || std::strcmp(enable, "1") != 0) return;
+    if (!metal_gpu_embed_ && (!enable || std::strcmp(enable, "1") != 0)) return;
+    if (metal_gpu_embed_ && (draft_ || opt_.basinkv || opt_.qwen4_mtp))
+        throw std::invalid_argument("STRATA_METAL_GPU_EMBED needs --no-draft and native KV");
     if (!opt_.metal_optimize || opt_.batch || !opt_.qwen4_dflash.empty())
-        throw std::runtime_error("Metal prefill embed requires --metal-optimize, one sequence without DFlash");
+        throw std::runtime_error("Metal token lookup requires --metal-optimize, one sequence without DFlash");
     // Adjacent tensors in one GGUF can share a page. Do not register it twice.
     if (metal_ple_base_)
-        throw std::runtime_error("STRATA_METAL_PREFILL_EMBED requires STRATA_METAL_GPU_PLE off");
+        throw std::runtime_error("Metal token lookup requires STRATA_METAL_GPU_PLE off");
     if (!metal_detail::quant_name(tok_type_) || embed_scale() != 1.f)
-        throw std::runtime_error("Metal prefill embed requires quantized unscaled Qwen4 token rows");
+        throw std::runtime_error("Metal token lookup requires quantized unscaled Qwen4 token rows");
     constexpr size_t page = 16384;
     const size_t delta = uintptr_t(tok_embd_) % page;
     const size_t limit = metal_max_buffer_length() / page * page;
@@ -719,8 +724,8 @@ void Qwen4::setup_metal_token_table() {
     const auto* base = reinterpret_cast<const void*>(uintptr_t(tok_embd_) - delta);
     ck(gpu::metal::register_file_view(&metal_token_base_, base, span), "Metal token no-copy registration");
     metal_token_table_ = static_cast<uint8_t*>(metal_token_base_) + delta;
-    std::fprintf(stderr, "strata-poly: Metal prefill embed no-copy %s, %d rows\n",
-                 metal_detail::quant_name(tok_type_), n_vocab_);
+    std::fprintf(stderr, "strata-poly: Metal %s embed no-copy %s, %d rows\n",
+                 metal_gpu_embed_ ? "GPU" : "prefill", metal_detail::quant_name(tok_type_), n_vocab_);
 }
 #endif
 
@@ -858,7 +863,7 @@ void Qwen4::assign_scratch() {
     }
 #if defined(STRATA_GPU_METAL)
     metal_tail_ = fbuf(2 * n);
-    if (metal_token_table_) metal_token_ids_ = reinterpret_cast<int32_t*>(fbuf(n));
+    if (metal_token_table_ && !metal_gpu_embed_) metal_token_ids_ = reinterpret_cast<int32_t*>(fbuf(n));
     if (metal_ple_table_) metal_ple_ctx_ = reinterpret_cast<int32_t*>(fbuf(3 * n));
     if (opt_.metal_balanced)
         score_ = fbuf(size_t(chunk_) * 16 * opt_.max_context);
@@ -1230,7 +1235,8 @@ void Qwen4::gather_row(int32_t token, const float* prev, float* out, bool parall
 
 #if defined(STRATA_GPU_METAL)
 bool Qwen4::metal_embed_tokens(const int32_t* tokens, int n) {
-    if (!metal_token_table_) return false;
+    if (!metal_token_table_ || (!metal_gpu_embed_ && (n < kStageRows || !in_read_))) return false;
+    if (metal_gpu_embed_ && size_t(n) > metal_token_capacity_) return false;
     auto* ids = static_cast<int32_t*>(gpu::host_view(metal_token_ids_));
     if (!ids || size_t(n) > buf_rows_) throw std::runtime_error("invalid Qwen4 Metal token staging");
     for (int i = 0; i < n; ++i) {
@@ -1990,6 +1996,14 @@ void Qwen4::alloc_caches() {
     if (draft_ && basin_device_)
         std::fprintf(stderr, "Qwen4 MTP proposal vocabulary=%d verifier=%d\n", Engine::draft_rows(), n_vocab_);
     Qwen35::alloc_caches();
+#ifdef STRATA_GPU_METAL
+    // Keep host-written IDs separate from the prompt and decode scratch
+    // layouts. Cache growth can rebind the layer buffers between calls.
+    if (metal_gpu_embed_ && !metal_token_ids_) {
+        metal_token_capacity_ = size_t(rows_);
+        metal_token_ids_ = static_cast<int32_t*>(dmalloc(metal_token_capacity_ * sizeof(int32_t), "Metal token IDs"));
+    }
+#endif
 #ifdef STRATA_ARV_CUDA
     // Only the archive and learned index belong to the sequence. Staging and
     // attention scratch stay shared, in stream order, across the step's rows.

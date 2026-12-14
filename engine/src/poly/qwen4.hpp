@@ -71,6 +71,8 @@ class Qwen4 final : public Qwen35 {
     void setup_metal_token_table();
     bool metal_embed_tokens(const int32_t*, int) override;
     void* metal_ple_base_ = nullptr;
+    bool metal_gpu_embed_ = false;
+    size_t metal_token_capacity_ = 0;
     void* metal_token_base_ = nullptr;
     void* metal_token_table_ = nullptr;
     int32_t* metal_token_ids_ = nullptr;
