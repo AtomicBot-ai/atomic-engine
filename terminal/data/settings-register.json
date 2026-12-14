@@ -37137,6 +37137,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DF2_PDL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_dflash2.inc",
+     "line": 191,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_DFLASH2_TAPS.md:276"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Enable programmatic dependencies during native DFlash2 CUDA proposal graph recording on SM90 and later.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DF2_VOCAB",
    "backends": [
     "cuda",

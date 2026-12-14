@@ -1,5 +1,8 @@
 #include "qwen4_ops.hpp"
 #include "dflash_rank.hpp"
+#if !defined(STRATA_USE_HIP)
+#include "strata/kernels/pdl.hpp"
+#endif
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <cuda_fp16.h>
@@ -157,7 +160,12 @@ __global__ void score_tile(Q4Args a, bool compact = false) {
 
 // Eight scores per block. Match the shared kernel's 64,32,...,1 tree
 // including separate product rounding, so near ties keep the same candidates.
+template<bool Pdl = false>
 __global__ void df_score_warps(Q4Args a) {
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
     if (a.pos < 0) a.pos = reinterpret_cast<const int*>(a.v)[0];
     const unsigned row = blockIdx.x * 8 + threadIdx.x / 32;
     const unsigned lane = threadIdx.x % 32, head = row / a.stride, j = row % a.stride;
@@ -177,7 +185,12 @@ __global__ void df_score_warps(Q4Args a) {
 // Each block handles up to 64 valid positions. Empty blocks contribute zero. Keep
 // the local maximum and denominator to merge without exponent overflow.
 // Only proposal arithmetic changes. Target verification uses its own kernels.
+template<bool Pdl = false>
 __global__ void df_value_parts(Q4Args a) {
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
     const int pos = a.pos < 0 ? reinterpret_cast<const int*>(a.v)[0] : a.pos;
     const unsigned h = blockIdx.x / 32, part = blockIdx.x % 32, i = threadIdx.x;
     const int end = pos + int(h / 16);
@@ -216,7 +229,12 @@ __global__ void df_value_parts(Q4Args a) {
     out[i] = v;
 }
 
+template<bool Pdl = false>
 __global__ void df_value_merge(Q4Args a) {
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
     const unsigned h = blockIdx.x, i = threadIdx.x;
     const float* parts = a.w + h * 32 * 130;
     __shared__ float scale[32], denom;
@@ -243,6 +261,22 @@ void strata::poly::q4_run(void* stream, unsigned groups, Q4Args a) {
     static_assert(sizeof(args) == sizeof(a));
     std::memcpy(&args, &a, sizeof(a));
 #if !defined(STRATA_USE_HIP)
+    // DfPack runs in the target graph too. Leave those writes fully
+    // serialized. Proposal inputs, including the live anchor, are mutable
+    // and must only be read after the grid dependency wait.
+    if (a.op > Q4Op::DfPack && strata::kernels::pdl_scope()) {
+        using strata::kernels::launch_pdl;
+        auto st = static_cast<cudaStream_t>(stream);
+        if (a.op == Q4Op::DfValues && (a.pos < 0 || a.pos >= 2048)) {
+            launch_pdl(q4_device::df_value_parts<true>, dim3(groups * 32), dim3(128), 0, st, args);
+            launch_pdl(q4_device::df_value_merge<true>, dim3(groups), dim3(128), 0, st, args);
+        } else if (a.op == Q4Op::DfScores) {
+            launch_pdl(q4_device::df_score_warps<true>, dim3((groups + 7) / 8), dim3(256), 0, st, args);
+        } else {
+            launch_pdl(q4_device::q4_df<true>, dim3(groups), dim3(256), 0, st, args);
+        }
+        return;
+    }
     if (a.op == Q4Op::DfValues && (a.pos < 0 || a.pos >= 2048)) {
         auto st = static_cast<cudaStream_t>(stream);
         q4_device::df_value_parts<<<groups * 32, 128, 0, st>>>(args);

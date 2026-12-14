@@ -1,5 +1,6 @@
 // Compare the CUDA selector with Qwen4's chronological, stable pool rule.
 #include "qwen4_ops.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "qwen4_qsa_verify.hpp"
 #include "qwen4_kv_nvfp4_fixture.hpp"
 #include "qwen4_df_vocab_test.hpp"
@@ -646,7 +647,7 @@ static void check_wide_retry() {
 }
 
 // Poison unused slots. Replay one graph across partial tiles and ring wrap.
-static void check_draft_ring() {
+static void check_draft_ring(bool pdl = false) {
     using namespace strata::poly;
     constexpr int n = 8, heads = n * 16;
     float *scores, *values, *out, *parts;
@@ -660,9 +661,30 @@ static void check_draft_ring() {
     cudaGraph_t graph;
     cudaGraphExec_t exec;
     check(cudaStreamCreate(&stream));
+    if (pdl && !strata::kernels::pdl_supported())
+        throw std::runtime_error("draft PDL requires SM90+ and STRATA_DF_PDL=1");
+    strata::kernels::pdl_scope() = pdl;
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
     q4_run(stream, heads, {{scores, values, out, parts, nullptr, pos}, Q4Op::DfValues, n, -1, 2048});
     check(cudaStreamEndCapture(stream, &graph));
+    strata::kernels::pdl_scope() = false;
+#if CUDART_VERSION >= 12030
+    if (pdl) {
+        // The first kernel has no predecessor. Only the merge can
+        // overlap the partial sums, and only after its dependency wait.
+        size_t count = 2;
+        cudaGraphNode_t from[2], to[2];
+        cudaGraphEdgeData edges[2]{};
+#if CUDART_VERSION >= 13000
+        check(cudaGraphGetEdges(graph, from, to, edges, &count));
+#else
+        check(cudaGraphGetEdges_v2(graph, from, to, edges, &count));
+#endif
+        if (count != 1 || edges[0].type != cudaGraphDependencyTypeProgrammatic)
+            throw std::runtime_error("missing draft PDL edge");
+        std::puts("Draft ring graph has one programmatic dependency");
+    }
+#endif
     check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (int p : {0, 57, 63, 64, 512, 2041, 2047, 2048, 4099}) {
         *pos = p;
@@ -1214,6 +1236,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--routes") {
         check_routes();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--draft-ring-pdl") {
+        check_draft_ring(true);
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--draft-ring") {

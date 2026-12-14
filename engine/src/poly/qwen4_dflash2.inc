@@ -52,6 +52,7 @@ struct Qwen4::DFlash {
 
     // Diagnostic only. Stream intervals include any gaps between launches.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+    bool proposal_pdl = false;
     bool profile = std::getenv("STRATA_DF2_PROFILE") != nullptr;
     cudaEvent_t events[24] = {};
     int marks = 0;
@@ -186,6 +187,10 @@ struct Qwen4::DFlash {
             capacity = std::max(capacity, std::min(ring, int(e.opt_.max_context)));
         pending = buffer(size_t(capacity) * 5 * width);
 #ifdef STRATA_ARV_CUDA
+#if !defined(STRATA_USE_HIP)
+        const char* pdl = std::getenv("STRATA_POLY_DF2_PDL");
+        proposal_pdl = e.opt_.graphs && !profile && pdl && !std::strcmp(pdl, "1") && kernels::pdl_supported();
+#endif
         const char* short_mode = std::getenv("STRATA_DF2_SHORT");
         short_graph = e.basin_device_ && short_mode && !std::strcmp(short_mode, "1");
         // Private staging survives the target lending its prompt scratch to experts.
@@ -502,7 +507,18 @@ struct Qwen4::DFlash {
             ck(cudaMemcpyAsync(live_inputs, metadata, sizeof(metadata), cudaMemcpyHostToDevice, cs(e.st_)),
                "DFlash2 live inputs");
             live = true;
-            e.replay_dflash(n + (span < ring ? batch : 0), forward);
+            e.replay_dflash(n + (span < ring ? batch : 0), [&] {
+                // Only proposal recording owns this scope. A failed graph
+                // allocation retries the same callback in direct mode.
+                bool& scope = kernels::pdl_scope();
+                struct Restore {
+                    bool& scope;
+                    bool previous;
+                    ~Restore() { scope = previous; }
+                } restore{scope, scope};
+                scope = proposal_pdl && !e.direct_;
+                forward();
+            });
             live = false;
         } else
 #endif

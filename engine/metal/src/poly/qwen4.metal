@@ -1135,7 +1135,16 @@ __device__ float df_code(const float* table, unsigned id, unsigned i, bool bf16)
 kernel void q4_df(constant Q4Args& a [[buffer(0)]], uint i [[thread_position_in_threadgroup]],
                   uint b [[threadgroup_position_in_grid]]) {
 #else
+#if !defined(STRATA_USE_HIP)
+template<bool Pdl = false>
+#endif
 __global__ void q4_df(Q4Args a) {
+#if !defined(STRATA_USE_HIP)
+    if constexpr (Pdl) {
+        strata::kernels::pdl_trigger();
+        strata::kernels::pdl_wait();
+    }
+#endif
     if (a.pos < 0) a.pos = reinterpret_cast<const int*>(a.v)[a.op == 31 ? 1 : 0];
     unsigned i = threadIdx.x, b = blockIdx.x;
 #endif

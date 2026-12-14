@@ -273,6 +273,15 @@ The changed summation order can affect proposal rounding. The target still
 checks the entire proposed prefix. Proposal graphs are keyed by width.
 Position and anchor are refreshed on the device for each replay.
 
+On SM90 or later with CUDA 12.3 or later, set `STRATA_POLY_DF2_PDL=1`
+and `STRATA_DF_PDL=1` to let the next draft kernel start early in a
+proposal graph. It waits for the previous writes before reading inputs.
+Only eligible kernel dependencies change. The target and cache commit
+keep their own ordering. Leave the first variable unset for ordinary
+proposal graphs. With the second variable set to 1, run
+`poly_qwen4_cells_test --draft-ring-pdl` to check the dependency and
+the attention result through ring wrap.
+
 Set STRATA_DF2_PROFILE=1 for diagnostic timings on CUDA. This disables
 proposal graph replay and synchronizes commit timing. Leave it unset for
 throughput comparisons. DF2_MS lines report the stage, row count and
