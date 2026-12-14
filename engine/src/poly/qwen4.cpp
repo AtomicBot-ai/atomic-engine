@@ -1358,7 +1358,7 @@ float* Qwen4::prepare_ple(int n, float* ids, float* staging) {
     return tail;
 }
 
-bool Qwen4::can_replay_pass(int n) {
+bool Qwen4::can_replay_pass(int n, bool cold_route) {
     // A replay must use the same checkpoint addresses and mask.
     const bool verify = n >= 2 && n <= opt_.window && n <= 8 && staged_ids_ &&
                         snap_bits_ == ((1u << (n - 1)) - 1) && snap_at_ == snap_;
@@ -1366,9 +1366,13 @@ bool Qwen4::can_replay_pass(int n) {
     if (!pass_replay_ || (!verify && (n != 1 || snap_bits_)) || prefetch_k_ > 0 || kv_ring() || (!sparse_batch_ && pos_ + n > 2052) ||
         (!all_cached() && !bell_))
         return false;
-    for (int il = 0; il < n_layer_; ++il)
-        if (layers_[il].moe && layers_[il].card != 1)
-            return false;
+    // The final prompt row can precede the first routed decode token.
+    // Qwen35::route_card supports Qwen4. Check every expert type without
+    // marking an untried layer as routed until moe_card actually runs.
+    for (int il = 0; il < n_layer_; ++il) {
+        const Layer& l = layers_[il];
+        if (l.moe && l.card != 1 && !(cold_route && picks_like_alone(l))) return false;
+    }
     return true;
 }
 
@@ -1377,7 +1381,7 @@ bool Qwen4::can_replay_pass(int n) {
 // current PLE history, including after a session restore. Only the transfers
 // are recorded. Gather the next row on every call, even on a graph hit.
 bool Qwen4::prepare_graph_input() {
-    if (!can_replay_pass(1) || !staged_) return false;
+    if (!can_replay_pass(1, df_ != nullptr) || !staged_) return false;
     prepare_ple(1, state_ + Qwen35::recurrent_floats() + 9 * H, history_ + 2);
     return true;
 }

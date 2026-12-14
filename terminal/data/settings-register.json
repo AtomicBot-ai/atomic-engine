@@ -37255,7 +37255,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 12108,
+     "line": 12149,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37274,7 +37274,7 @@
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Qwen4 with all experts in VRAM, no draft or BasinKV. 1 includes greedy output in the CUDA layer graph. 2 also records input transfers and has a separate graph for full logits.",
+   "note": "Resident Qwen4 without BasinKV. 1 includes greedy output without drafting. 2 adds input transfers, full logits and the final prompt row of native FP16 DFlash2.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37739,7 +37739,7 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 10335,
+     "line": 10338,
      "backend": "cuda",
      "fn": "getenv"
     }

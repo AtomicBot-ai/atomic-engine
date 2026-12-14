@@ -1786,6 +1786,14 @@ the eight highest probabilities printed by `--top-probs 8` at each
 of eight forced steps. They also matched on 114 tokens when switching
 between greedy and seeded sampling, including a restored continuation.
 
-This is off by default. Drafting, batch serving and runs with experts in
-RAM keep the separate output step. Mode 1 also keeps that step when the
-sampler needs all scores.
+For a single greedy DFlash2 request with native FP16 KV, mode 2 can
+include the final prompt token in the full graph. The draft model reads
+the target features on the same stream after the graph finishes. Draft
+verification and rollback stay outside this graph. With Gufo Q4_K_M,
+window 4 and a 64-token prompt on the same GPU, both modes matched on
+24 output tokens, 11 draft calls and 24 lists of draft candidates.
+Each accepted 13 of 24 proposals.
+
+The option is off by default. MTP, batch serving and runs with experts
+in RAM keep the separate output step. Mode 1 also keeps that step for
+DFlash2 and when the sampler needs all scores.

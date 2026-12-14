@@ -12149,9 +12149,14 @@ void Engine::run(const int32_t* tokens, int n, PassOutput* result) {
         const char* v = std::getenv("STRATA_POLY_FULL_GRAPH");
         return v && !std::strcmp(v, "2") ? 2 : v && !std::strcmp(v, "1") ? 1 : 0;
     }();
+    // Atomic commits the five DFlash2 taps on st_ after wait_decode.
+    // Only the final prompt row has a fixed tap destination here. Never
+    // include an accepted/rejected window or a layer-major read in this graph.
+    const bool df_tail = full_graph == 2 && !opt_.qwen4_dflash.empty() && native_dflash() &&
+        !dflash_read_end_ && !windowed_ && pos_ + 1 == df_prompt_end_ && opt_.kv_format == KvFmt::kFp16;
     auto* const graph_q4 = full_graph && result && (result->picks || full_graph == 2) &&
         n == 1 && !draft_ && !block_pass_ && !tree_shape_ &&
-        !split_ && !opt_.batch && !opt_.basinkv && !opt_.dump && opt_.qwen4_dflash.empty() &&
+        !split_ && !opt_.batch && !opt_.basinkv && !opt_.dump && (opt_.qwen4_dflash.empty() || df_tail) &&
         !prompt_scratch_ && all_cached() ? dynamic_cast<Qwen4*>(this) : nullptr;
     const bool defer_input = full_graph == 2 && graph_q4 && !pass_ && opt_.graphs && images_.empty();
 #else

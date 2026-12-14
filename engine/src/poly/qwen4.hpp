@@ -225,7 +225,7 @@ class Qwen4 final : public Qwen35 {
     bool batch_ple_ = false;
     bool df_fast_ = false;
     bool basin_device_ = false, basin_decode_ = false;
-    bool can_replay_pass(int n);
+    bool can_replay_pass(int n, bool cold_route = false);
     bool prepare_dynamic_pass(int n) override;
     bool bells() const override { return pass_replay_; }
     bool draft_card_picks() const override {
