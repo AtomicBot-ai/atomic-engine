@@ -11,6 +11,7 @@
 
 #include "vector_types.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -91,7 +92,7 @@ static inline float __fmul_rn(float a, float b) { return a * b; }
 static inline float __fadd_rn(float a, float b) { return a + b; }
 static inline float __fmaf_rn(float a, float b, float c) { return a * b + c; }
 static inline float __frcp_rn(float a) { return 1.0f / a; }
-static inline float __fsqrt_rn(float a) { return __builtin_sqrtf(a); }
+static inline float __fsqrt_rn(float a) { return std::sqrt(a); }
 
 // the half2 pack/unpack and arithmetic helpers the trellis and vision paths use
 static inline __half2 __halves2half2(__half lo, __half hi) { __half2 h; h.x = lo.x; h.y = hi.x; return h; }
