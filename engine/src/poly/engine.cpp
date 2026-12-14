@@ -3761,7 +3761,7 @@ void Engine::fill_expert_cache() {
 #if defined(_WIN32) && defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
     // PolyStrata becd21d0f4ec. Measure the actual WDDM charge of required
     // host buffers before placing experts. Mode 2 also handles a partial
-    // cache caused by the reserve, and an explicitly enabled swap stream.
+    // cache caused by the reserve and the two buffers for active swaps.
     if (!split_ && !pool_claimed_ && expert_cap_ < 0 && mmq_ && chunk_bytes_ &&
         !h_stage_[0] && !h_stage_[1] && free_b > reserve && all > free_b - reserve) {
         const char* pins = std::getenv("STRATA_POLY_WDDM_STAGE_PINS");
@@ -3769,7 +3769,10 @@ void Engine::fill_expert_cache() {
         if (extended || (pins && !std::strcmp(pins, "1") && all > total_b)) {
             stage_pins();
             size_t swap_bytes = 0;
-            if (extended && opt_.expert_swaps > 0 && !swap_ && !swap_pin_[0] && slot_max_ &&
+            // The PCIe probe can reduce the automatic count but keeps at
+            // least one swap active. Its queue depth never sizes the pins.
+            const int swaps = opt_.expert_swaps < 0 ? default_swaps() : opt_.expert_swaps;
+            if (extended && swaps > 0 && !swap_ && !swap_pin_[0] && slot_max_ &&
                 free_b - reserve >= slot_max_) {
                 for (auto& pin : swap_pin_) pin = (uint8_t*) hmalloc(slot_max_, "pinned memory");
                 swap_bytes = kSwapPins * slot_max_;

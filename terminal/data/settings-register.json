@@ -39386,7 +39386,7 @@
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Windows CUDA. 1 prepares upload buffers when experts exceed the card. 2 accounts for the reserve and includes swap buffers for explicit positive swap counts outside VRAM pools.",
+   "note": "Windows CUDA. 1 prepares upload buffers when experts exceed the card. 2 accounts for the reserve and includes swap buffers for positive and automatic swap counts outside VRAM pools.",
    "retire_after": "",
    "retired_in": ""
   },

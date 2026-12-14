@@ -297,9 +297,10 @@ an already claimed pool and split models.
 
 Use `STRATA_POLY_WDDM_STAGE_PINS=2` when the expert weights exceed the
 space left after the VRAM reserve. This mode also prepares two swap buffers
-when you set `--expert-swaps` above zero and there is room for a slot.
-The swap worker reuses these buffers. Automatic swap counts keep the
-usual allocation time. Mode 2 skips VRAM pools and separate expert GPUs.
+when swaps are enabled and there is room for a slot. The swap worker
+reuses both buffers regardless of how many swaps the PCIe probe selects.
+With `--expert-swaps 0` it allocates neither swap buffer. Mode 2 skips
+VRAM pools and separate expert GPUs.
 
 With Qwen4 AD-IQ2_XS on an RTX 5090 Laptop GPU, a 14 GiB reserve and
 `--expert-swaps 16`, mode 2 pinned 128 MiB for uploads and 2,185,792 bytes
