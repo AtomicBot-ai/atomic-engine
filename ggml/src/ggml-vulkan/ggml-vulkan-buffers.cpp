@@ -198,8 +198,13 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     buf->size = size;
 
     if (device->buffer_device_address) {
+#ifdef ATOMIC_ANDROID_QWEN4
+        const VkBufferDeviceAddressInfo info{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buf->buffer };
+        buf->bda_addr = device->pfn_vkGetBufferDeviceAddress(device->device, &info);
+#else
         const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
         buf->bda_addr = device->device.getBufferAddress(addressInfo);
+#endif
     }
 
     device->memory_logger->log_allocation(buf, size);

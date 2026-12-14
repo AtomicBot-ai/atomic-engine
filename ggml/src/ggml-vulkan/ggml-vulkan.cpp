@@ -1,4 +1,7 @@
 #include "ggml-vulkan-common.h"
+#ifdef ATOMIC_ANDROID_QWEN4
+#    include "ggml-vulkan-android-bda.h"
+#endif
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
@@ -5441,6 +5444,17 @@ vk_device ggml_vk_get_device(size_t idx) {
             .setPEnabledExtensionNames(device_extensions);
         device_create_info.setPNext(&device_features2);
         device->device = device->physical_device.createDevice(device_create_info);
+
+#ifdef ATOMIC_ANDROID_QWEN4
+        // The instance dispatcher can lack this entry even when the device reports bufferDeviceAddress.
+        device->pfn_vkGetBufferDeviceAddress = ggml_vk_android_address_proc(
+            device->device, device->properties.apiVersion, device->buffer_device_address, vkGetDeviceProcAddr);
+        if (device->buffer_device_address && !device->pfn_vkGetBufferDeviceAddress) {
+            device->buffer_device_address = false;
+            GGML_LOG_WARN("ggml_vulkan: %s: vkGetBufferDeviceAddress unavailable, disabling address-based kernels\n",
+                          device->name.c_str());
+        }
+#endif
 
         if (device->device_fault) {
             device->pfn_vkGetDeviceFaultInfoEXT = (PFN_vkGetDeviceFaultInfoEXT)
