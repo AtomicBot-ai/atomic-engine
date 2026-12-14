@@ -247,10 +247,10 @@ at most two newly completed groups from its ancestors, ranks causal pools
 and maps speculative IDs to private FP16 rows. The next launch gathers
 the union of historical groups once. The existing batched attention
 kernels then process all nodes together. Commit restores the selected recurrent checkpoint,
-rebuilds the selected index and FP16 tail, and compacts just those target
+rebuilds the selected index and cache tail, and compacts just those target
 taps into the draft ring. No sibling can seal a speculative block.
 
-In tree8, recorded linear windows of at least three rows also gather
+With FP16 hot rows in tree8, recorded linear windows of at least three rows also gather
 shared history once. Earlier queries finish before the final query can
 seal the block. Only the sealing query refreshes that block from INT8.
 To isolate this optimization, run `STRATA_DF2_UNION=1` with
@@ -261,7 +261,9 @@ against serial staging before, at and after sealing.
 For a short diagnostic run, `STRATA_DF2_TREE_CHECK=1` replays each leaf
 as a padded linear window from the same starting state. It checks target
 picks, tap bytes and the leaf recurrent state. It skips windows whose
-padding could seal a block. This diagnostic allocates host snapshots and
+padding could seal a block. Use `STRATA_DF2_TREE_CHECK=all` to also
+check eligible candidates when the controller chooses a linear window.
+The diagnostic allocates host snapshots and
 invalidates timing. It checks paths before commit. The CUDA GDN test also
 accepts `--tree` to compare each of eight nodes with its own linear path.
 

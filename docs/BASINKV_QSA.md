@@ -147,8 +147,14 @@ budget choose how many proposals to check at each step. Leave
 `STRATA_DF2_UNION` and `STRATA_DF2_FAST` off. With a maximum of four rows the verifier
 shortens the window at a four-key boundary. Larger windows save the
 unfinished group so rejected keys can be replaced. Each row finishes
-attention before the next row can seal a block. Trees need FP16 resident
-rows. Q8_0 MTP remains limited to three rows.
+attention before the next row can seal a block. Q8_0 MTP remains limited to three rows.
+
+For experimental Q8_0 branching, use `--window tree8 --lookup 0` with
+CUDA graphs and `STRATA_BASINKV_DEVICE=1`. Leave `STRATA_QSA_V3_VERIFY_Q8`
+off. The controller can branch from position 2052 when all experts are
+on the GPU and pass replay is active. Each node has a separate temporary
+row with the same rounding as the Q8_0 cache. Only accepted rows go into
+that cache. Linear windows handle block boundaries.
 
 Check `hot=q8_0` and `hot_bytes` in the startup log.
 On a Legion RTX 4070 Laptop with Qwen4 AD-IQ2_XS and 512 resident rows,

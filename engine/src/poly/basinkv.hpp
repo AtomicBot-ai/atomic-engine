@@ -430,7 +430,8 @@ public:
     void qsa_finish_window(int layer, const long long* at, int n, const int* last_ids,
                            uint16_t* keys, uint16_t* vals, void* stream);
     void qsa_tree(int layer, const long long* at, const int* rows, const int* steps, const int* owner,
-                  int n, uint16_t* keys, uint16_t* values, void* stream);
+                  int n, uint16_t* keys, uint16_t* values, void* stream,
+                  const float* k = nullptr, const float* v = nullptr);
     void qsa_open_row(int layer, const float* k, const float* v, int pos, void* stream);
     // Supplying direct skips FP16 materialization. The consumer must read
     // this row on the same stream before the next speculative append.

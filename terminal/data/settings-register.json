@@ -7858,12 +7858,12 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4.cpp",
-     "line": 1824,
+     "line": 2555,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -7876,7 +7876,7 @@
    ],
    "status": "research",
    "owner": "poly",
-   "note": "Check DFlash2 tree evaluation.",
+   "note": "Replay selected DFlash2 trees against linear paths. Set all to include eligible candidates rejected by the controller. Leave unset for timing.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45995,8 +45995,14 @@
    ],
    "reads": [
     {
+     "file": "engine/src/poly/qwen4.cpp",
+     "line": 335,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/poly/qwen4_qsa_verify.cu",
-     "line": 506,
+     "line": 512,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -46010,11 +46016,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:571"
+    "docs/BASINKV_QSA.md:153",
+    "docs/QWEN4_POLY.md:581"
    ],
    "status": "research",
    "owner": "poly",
-   "note": "CUDA SM80+ direct Q8_0 and INT8 reads for Qwen4 device QSA graph replay. Tensor-core rounding can change continuations.",
+   "note": "CUDA SM80+ direct Q8_0 and INT8 reads for Qwen4 device QSA graph replay. Tensor-core rounding can change continuations. Incompatible with Q8_0 tree8.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -3843,8 +3843,8 @@ int main(int argc, char** argv) {
         if (!o.window) budget_df = true;
         if (!lookup_set) lookup = 8;
         if (o.basinkv && o.basin_index == "qsa" && o.window >= 4 &&
-            (o.basin_hot_quant == "q8_0" || o.basin_hot_quant == "q8") && (auto_window || o.qwen4_tree || lookup)) {
-            std::fprintf(stderr, "Q8_0 QSA DFlash2 needs a numeric window, auto4 or auto8 and --lookup 0 for three or more proposals\n");
+            (o.basin_hot_quant == "q8_0" || o.basin_hot_quant == "q8") && (auto_window || lookup)) {
+            std::fprintf(stderr, "Q8_0 QSA DFlash2 needs a numeric window, auto4, auto8 or tree8 and --lookup 0 for three or more proposals\n");
             return 2;
         }
         if (lookup && (lookup < 3 || lookup > 64)) {

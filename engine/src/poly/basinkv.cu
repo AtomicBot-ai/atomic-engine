@@ -2546,15 +2546,18 @@ __device__ __forceinline__ void seal_sphere_block_from_q8_warp(
     }
 }
 
-template <typename IN_T, bool Decode = false>
+template <typename IN_T, bool Decode = false, bool Tree = false>
 __global__ void copy_to_q8_rows_kernel(
     const IN_T* __restrict__ k_in, const IN_T* __restrict__ v_in,
     int8_t* __restrict__ hot_k_q8, int8_t* __restrict__ hot_v_q8,
     half* __restrict__ hot_k_scale, half* __restrict__ hot_v_scale,
     int64_t in_row0, int64_t dst_row0, int32_t count, int32_t row_elems,
-    const long long* live = nullptr, int B = 0, int W = 0
+    const long long* live = nullptr, int B = 0, int W = 0,
+    half* preview_k = nullptr, half* preview_v = nullptr
 ) {
-    if constexpr (Decode) {
+    if constexpr (Tree) {
+        dst_row0 = *live;  // private physical rows, one per node, never a hot slot
+    } else if constexpr (Decode) {
         const int pos = int(dst_row0) + (live ? int(*live) : 0);
         dst_row0 = min(pos / B, W - 1) * B + pos % B;
     }
@@ -2576,11 +2579,20 @@ __global__ void copy_to_q8_rows_kernel(
     const float dv = warp_max_all_f32(fabsf(fv)) / 127.0f;
     const float idk = (dk > 0.0f) ? (1.0f / dk) : 0.0f;
     const float idv = (dv > 0.0f) ? (1.0f / dv) : 0.0f;
-    hot_k_q8[dst_i] = static_cast<int8_t>(fminf(fmaxf(rintf(fk * idk), -127.0f), 127.0f));
-    hot_v_q8[dst_i] = static_cast<int8_t>(fminf(fmaxf(rintf(fv * idv), -127.0f), 127.0f));
-    if (lane == 0) {
-        hot_k_scale[dst_g] = __float2half(dk);
-        hot_v_scale[dst_g] = __float2half(dv);
+    const int8_t k = static_cast<int8_t>(fminf(fmaxf(rintf(fk * idk), -127.0f), 127.0f));
+    const int8_t v = static_cast<int8_t>(fminf(fmaxf(rintf(fv * idv), -127.0f), 127.0f));
+    if constexpr (Tree) {
+        // Match a linear Q8 write and read, including rounding both scales
+        // to half. Siblings at the same logical depth must not alias.
+        preview_k[dst_i] = __float2half(float(k) * __half2float(__float2half(dk)));
+        preview_v[dst_i] = __float2half(float(v) * __half2float(__float2half(dv)));
+    } else {
+        hot_k_q8[dst_i] = k;
+        hot_v_q8[dst_i] = v;
+        if (lane == 0) {
+            hot_k_scale[dst_g] = __float2half(dk);
+            hot_v_scale[dst_g] = __float2half(dv);
+        }
     }
 }
 
@@ -3134,7 +3146,7 @@ __global__ void seal_hot_slot_block_q8_kernel(
     }
 }
 
-template<bool Decode = false>
+template<bool Decode = false, bool Tree = false>
 __global__ void materialize_range_int8_q8_kernel(
     const int8_t* __restrict__ cpu_k, const int8_t* __restrict__ cpu_v,
     const float* __restrict__ cpu_sk, const float* __restrict__ cpu_sv,
@@ -3144,7 +3156,8 @@ __global__ void materialize_range_int8_q8_kernel(
     int32_t H_kv, int32_t M, int32_t B, int32_t D,
     int32_t row0, int32_t count, int32_t flushed_rows, int32_t tail_slot,
     const int32_t* selected = nullptr, int32_t limit = 0,
-    const long long* live = nullptr, int slots = 0, QsaMirror mirror = {}
+    const long long* live = nullptr, int slots = 0, QsaMirror mirror = {},
+    const int* steps = nullptr, const int* owner = nullptr
 ) {
     if constexpr (Decode) {
         if (live) limit += int(*live);
@@ -3152,11 +3165,20 @@ __global__ void materialize_range_int8_q8_kernel(
         flushed_rows = limit / B * B;
         tail_slot = min(limit / B, slots - 1);
     }
+    if constexpr (Tree) {
+        count = steps[4 * blockIdx.z + 3];
+        selected += 2052 * blockIdx.z;
+    }
     const int32_t r = static_cast<int32_t>(blockIdx.x);
     const int32_t h = static_cast<int32_t>(blockIdx.y);
     if (r >= count || h >= H_kv) return;
     const int32_t log_row = selected ? selected[r] : row0 + r;
     if (selected && (log_row < 0 || log_row >= limit)) return;
+    // Each historical group has a single writer. Rows at or beyond
+    // the live base were already placed by the private tree preview.
+    if constexpr (Tree) {
+        if (owner[log_row / 4] != int(blockIdx.z)) return;
+    }
     const int32_t dst_row = selected ? log_row : r;
     const int64_t dst_off = (static_cast<int64_t>(dst_row) * H_kv + h) * D;
 
@@ -5242,10 +5264,28 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
 }
 
 void BasinKvPool::qsa_tree(int layer, const long long* at, const int* rows, const int* steps, const int* owner,
-                           int n, uint16_t* keys, uint16_t* values, void* stream) {
-    if (impl_->cfg.hot_is_q8()) throw std::logic_error("BasinKV device QSA requires FP16 hot rows");
+                           int n, uint16_t* keys, uint16_t* values, void* stream,
+                           const float* k, const float* v) {
     const auto& c = impl_->cfg;
     auto& a = impl_->layers.at(layer);
+    if (c.hot_is_q8()) {
+        if (!k || !v || !at || !steps || !owner || !rows || !impl_->use_uva || !c.fit_int8_scale ||
+            c.host_quant != BasinHostQuant::kInt8 || c.head_dim != 256 || c.n_head_kv != 2 || c.block_size != 16)
+            throw std::logic_error("incompatible Q8_0 QSA tree");
+        const int width = c.n_head_kv * c.head_dim;
+        const auto ms = to_stream(stream);
+        copy_to_q8_rows_kernel<float, false, true><<<n * width / 256, 256, 0, ms>>>(
+            k, v, nullptr, nullptr, nullptr, nullptr, 0, 0, n, width, at, 0, 0,
+            reinterpret_cast<half*>(keys), reinterpret_cast<half*>(values));
+        bck(cudaGetLastError(), "preview Q8_0 QSA branches");
+        materialize_range_int8_q8_kernel<true, true><<<dim3(2052, c.n_head_kv, n), 128, 0, ms>>>(
+            a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv,
+            a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale,
+            reinterpret_cast<half*>(keys), reinterpret_cast<half*>(values), c.n_head_kv, c.max_blocks(),
+            c.block_size, c.head_dim, 0, 0, 0, 0, rows, 0, at, c.resident_blocks(), impl_->mirror(layer), steps, owner);
+        bck(cudaGetLastError(), "stage Q8_0 QSA tree history");
+        return;
+    }
     materialize_range_int8_kernel<true, true><<<dim3(513, c.n_head_kv, n), 128, 0, to_stream(stream)>>>(
         a.dev_host_k_i8, a.dev_host_v_i8, a.dev_host_sk, a.dev_host_sv, a.hot_k, a.hot_v,
         reinterpret_cast<half*>(keys), reinterpret_cast<half*>(values), c.n_head_kv, c.max_blocks(),
@@ -5289,11 +5329,18 @@ void BasinKvPool::qsa_finish_window(int layer, const long long* at, int n, const
 }
 
 void BasinKvPool::qsa_open_row(int layer, const float* k, const float* v, int pos, void* stream) {
-    if (impl_->cfg.hot_is_q8()) throw std::logic_error("BasinKV device QSA requires FP16 hot rows");
     const auto& c = impl_->cfg;
     if ((pos + 1) % c.block_size == 0) throw std::logic_error("tree cannot seal QSA block");
     auto& a = impl_->layers.at(layer);
     a.archive_prefix_valid = false;
+    if (c.hot_is_q8()) {
+        const int width = c.n_head_kv * c.head_dim;
+        copy_to_q8_rows_kernel<float, true><<<(width + 255) / 256, 256, 0, to_stream(stream)>>>(
+            k, v, a.hot_k_q8, a.hot_v_q8, a.hot_k_scale, a.hot_v_scale, 0, pos, 1, width,
+            nullptr, c.block_size, c.resident_blocks());
+        bck(cudaGetLastError(), "publish Q8_0 QSA tree row");
+        return;
+    }
     qsa_write<<<1, 256, 0, to_stream(stream)>>>(a.hot_k, a.hot_v, k, v, pos, nullptr,
         c.n_head_kv * c.head_dim, c.block_size, c.resident_blocks());
     bck(cudaGetLastError(), "publish QSA tree row");

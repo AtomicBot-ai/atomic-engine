@@ -321,16 +321,21 @@ void Qwen4::load_geometry() {
     }
     const char* device = std::getenv("STRATA_BASINKV_DEVICE");
     const bool q8_qsa = qsa_hot_q8();
-    // Four-row MTP diverged on continuation. Linear DFlash2 is a separate
+    // Four-row MTP diverged on continuation. Native DFlash2 is a separate
     // one-shot mode. Above four rows the existing index rollback restores
     // the partial group. verification_limit() still protects the KV seal.
     const bool q8_mtp = q8_qsa && opt_.draft && opt_.qwen4_mtp && opt_.window >= 2 && opt_.window <= 3 &&
                         opt_.draft_model.empty() && !opt_.qwen4_tree;
     const bool q8_df = q8_qsa && !opt_.qwen4_dflash.empty() && opt_.window >= 2 && opt_.window <= 8 &&
-                       !opt_.qwen4_tree && !opt_.draft && opt_.draft_model.empty();
+                       (!opt_.qwen4_tree || opt_.window == 8) && !opt_.draft && opt_.draft_model.empty();
     if (q8_qsa && (((opt_.draft || opt_.qwen4_mtp) && !q8_mtp) || opt_.batch ||
                    (!opt_.qwen4_dflash.empty() && !q8_df) || opt_.qwen4_probe))
-        throw std::invalid_argument("Q8_0 QSA requires one sequence with no draft, MTP window 2 or 3 or linear DFlash2 window 2 to 8");
+        throw std::invalid_argument("Q8_0 QSA requires one sequence with no draft, MTP window 2 or 3 or DFlash2 window 2 to 8");
+    if (q8_df && opt_.qwen4_tree) {
+        const char* direct = std::getenv("STRATA_QSA_V3_VERIFY_Q8");
+        if (!opt_.graphs || (direct && !std::strcmp(direct, "1")))
+            throw std::invalid_argument("Q8_0 tree8 requires CUDA graphs and staged QSA verification");
+    }
     if (q8_df && opt_.window >= 3) {
         // Keep the ordered qsa_row writer. Union writes and the fast
         // proposal path have separate assumptions about the FP16 tail.
@@ -2536,7 +2541,7 @@ void Qwen4::basin_attention(int il, int pos, int n) {
 
 #ifdef STRATA_ARV_CUDA
 bool Qwen4::dflash_tree(DFlashTree& out, int limit, DFlashBudget& budget, const int32_t* greedy, int linear) {
-    // All provisional paths stay in the open FP16 block. A regular window
+    // All provisional paths stay within the open block. A regular window
     // handles sealing. Sparse selection remains active at every depth.
     if (!opt_.qwen4_tree || !basin_decode_ || !all_cached() || !pass_replay_ ||
         pos_ < 2052 || sparse_batch_ < limit || split_ || tree_shape_) return false;
@@ -2546,14 +2551,25 @@ bool Qwen4::dflash_tree(DFlashTree& out, int limit, DFlashBudget& budget, const 
     for (int i = 1; i < tree_.n; ++i)
         if (tree_.depth[i] + 1 >= 16 - pos_ % 16) { tree_.n = i; break; }
     if (tree_.n < 3) return false;
-    tree_.n = budget.tree_width(tree_, df_->confidence, greedy, rows, linear);
-    if (!tree_.n) return false;
+    const int chosen = budget.tree_width(tree_, df_->confidence, greedy, rows, linear);
+    const char* check = std::getenv("STRATA_DF2_TREE_CHECK");
+    // A real candidate may lose to the linear plan on cost alone. In the
+    // diagnostic, compare its leaves too, without committing any of them
+    // or changing the window selected by the controller.
+    if (!chosen) {
+        if (check && !std::strcmp(check, "all") && tree_.n < 16 - pos_ % 16) {
+            tree_shape_ = tree_.shape();
+            check_tree_paths();
+            tree_shape_ = 0;
+        }
+        return false;
+    }
+    tree_.n = chosen;
     out = tree_;
     tree_shape_ = tree_.shape();
-    // Optional parity diagnostic. Padding keeps the linear launch width
-    // identical. Never let a padding row seal the current KV block.
-    if (std::getenv("STRATA_DF2_TREE_CHECK") && tree_.n < 16 - pos_ % 16)
-        check_tree_paths();
+    // Padding keeps the linear launch width identical. Never let a padding
+    // row seal the current KV block.
+    if (check && tree_.n < 16 - pos_ % 16) check_tree_paths();
     return true;
 }
 
@@ -2607,7 +2623,9 @@ void Qwen4::check_tree_paths() {
             if (std::memcmp(linear.data() + j * 5 * E, taps.data() + path[j] * 5 * E, 5 * E * sizeof(float)))
                 throw std::runtime_error("tree check: target taps differ");
         }
-        const auto state = read(snap_ + rec_n_ * (rows - 1), rec_n_);
+        // A block boundary can trim the tree to one chain. The last
+        // linear row lives in state_, only earlier rows have snapshots.
+        const auto state = read(rows == n ? state_ : snap_ + rec_n_ * (rows - 1), rec_n_);
         if (std::memcmp(state.data(), states[leaf].data(), rec_n_ * sizeof(float)))
             throw std::runtime_error("tree check: recurrent state differs");
         std::fprintf(stderr, "DF2_TREE_CHECK pos=%lld leaf=%d rows=%d picks+taps+state match\n",
@@ -2631,7 +2649,7 @@ void Qwen4::tree_attention(int il, int n) {
                         rms_eps_, st_, sections_, at_);
     q4_tree_select(st_, at_, idx.rows, fp(idx.kn), low_, gate_, k_, v_, width, theta_scale_, rms_eps_,
                    idx.branches, basin_stage_k_, basin_stage_v_, selection_, pools, cells_, steps_, tree_owner_, n);
-    basin_->qsa_tree(basin_layers_[il], at_, cells_, steps_, tree_owner_, n, basin_stage_k_, basin_stage_v_, st_);
+    basin_->qsa_tree(basin_layers_[il], at_, cells_, steps_, tree_owner_, n, basin_stage_k_, basin_stage_v_, st_, k_, v_);
     auto shape = core::qsa_shapes(core::kQwen4Geometry);
     shape.page_size = 1;
     kernels::QsaAttnPools kv{};
