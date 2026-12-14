@@ -80,18 +80,22 @@ if [ "${BUILD_VISION:-1}" = 1 ] && [ -f "$vision_dir/bin/strata-vision" ]; then
 fi
 echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_cuda_linux.sh\", \"archs\": \"$archs\", \"cuda\": \"$cudafull\", \"portable\": true$vision_json}" > "$stage/BUILD.json"
 set -- --binary "$build/$entry"
+if [ "$variant" = cuda13 ] && [ "${ATOMIC_MAYA:-0}" = 1 ]; then
+  "$py" tools/maya/build.py "$build/maya" "$stage" "$archs" "$jobs"
+  set -- "$@" --binary "$stage/maya-ds4"
+fi
 if [ "$entry" = strata ] && [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then
   cp "$build/strata-poly" "$stage/"
   set -- "$@" --binary "$build/strata-poly"
 fi
 if [ -f "$stage/strata-vision" ]; then set -- "$@" --binary "$stage/strata-vision"; fi
-"$py" tools/packaging/collect_libs.py "$@" --search /usr/local/cuda/lib64 --out "$stage" --also 'libcublasLt.so*'
+"$py" tools/packaging/collect_libs.py "$@" --search "${CUDA_HOME:-/usr/local/cuda}/lib64" --out "$stage" --also 'libcublasLt.so*'
 if [ "$entry" = strata ]; then shape_check env LD_LIBRARY_PATH="$stage" "$stage/strata"; fi
 arch_args=""; for a in $(echo "$archs" | tr ';,' '  '); do arch_args="$arch_args --arch sm_$a"; done
 mkdir -p "$out"
 # shellcheck disable=SC2086
 "$py" tools/packaging/package_engine.py --src "$stage" --entrypoint "$entry" --backend cuda --version "$ver" --out "$out" $arch_args --arch "compute_$last" \
     --min-driver nvidia=$mindriver --variant "$variant" --platform linux-x86_64 --build-id "release-${ver}-${variant}-${cudafull}" \
-    --include 'licenses/*' --include strata-poly --include SYSTEM-LIBS.txt --include 'libstrata_kq*' $shape_pkg
+    --include 'licenses/*' --include strata-poly --include maya-ds4 --include data/expert-profile-ds4.bin --include SYSTEM-LIBS.txt --include 'libstrata_kq*' $shape_pkg
 for d in "$out"/*/; do "$py" tools/packaging/package_engine.py --verify "$d"; "$py" tools/packaging/binary_deps.py "$d"; done
 echo "built: $out"

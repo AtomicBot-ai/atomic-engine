@@ -1,9 +1,9 @@
 param([Parameter(Mandatory)][string]$Folder, [switch]$VerifyOnly)
 $ErrorActionPreference = 'Stop'
 $files = @(Get-ChildItem -LiteralPath $Folder -File | Where-Object {
-    $_.Name -eq 'strata-poly.exe'
+    $_.Name -in @('strata-poly.exe', 'maya-ds4.exe')
 })
-if (!$files) { throw 'No project executables to sign' }
+if ($files.Count -ne 2) { throw 'Missing project executable' }
 $expected = az keyvault certificate show --vault-name $env:AZURE_KEY_VAULT --name $env:AZURE_CODESIGN_CERT --query x509ThumbprintHex -o tsv
 if ($LASTEXITCODE -ne 0 -or !$expected) { throw 'Cannot identify the Atomic certificate' }
 if (!$VerifyOnly) {

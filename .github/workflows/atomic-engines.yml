@@ -8,6 +8,7 @@ on:
       - '.github/workflows/atomic-engines.yml'
       - '.github/scripts/*atomic*'
       - 'engine/**'
+      - 'tools/maya/**'
       - 'tools/packaging/**'
       - 'terminal/data/**'
       - 'terminal/strata_control/**'
@@ -28,6 +29,7 @@ env:
   CMAKE_CUDA_COMPILER_LAUNCHER: sccache
   CMAKE_OBJCXX_COMPILER_LAUNCHER: sccache
   STRATA_POLY_ONLY: '1'
+  ATOMIC_MAYA: '1'
   SCCACHE_GHA_ENABLED: 'on'
   # Keep the general kernels. CUDA 13 also links the Qwen4 specializations
   # into strata-poly. atomic_release.py checks the unpacked worker.
