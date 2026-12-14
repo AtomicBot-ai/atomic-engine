@@ -14517,9 +14517,28 @@ void Engine::window(const int32_t* tokens, int t) {
     };
     if (picks && (draft_card_picks() || (native_dflash() && paired_bells())) && opt_.graphs && !opt_.dump && !prompt_scratch_) {
         // Positive lengths are trunk passes. {0, nonnegative} is the draft.
-        void*& graph = passes_[{0, -t}];
-        if (!graph) graph = record(tail);
-        if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "verification logits graph");
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4) && !defined(STRATA_USE_HIP)
+        // The trunk has already queued all five taps on st_. A distinct
+        // logits graph forks and rejoins the private draft projection.
+        auto* q4 = !opt_.qwen4_dflash.empty() ? dynamic_cast<Qwen4*>(this) : nullptr;
+        if (q4 && q4->can_stage_dflash(t)) {
+            void*& graph = passes_[{0, -t, 2}];
+            if (!graph) graph = record([&] { q4->stage_dflash(t, tail); }, false);
+            if (graph) {
+                ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "DFlash2 verification and K/V graph");
+                q4->staged_dflash(t);
+            } else {
+                // Allocation failed. Never publish a projection from an
+                // unlaunched graph. keep() will compute the retained rows.
+                tail();
+            }
+        } else
+#endif
+        {
+            void*& graph = passes_[{0, -t}];
+            if (!graph) graph = record(tail);
+            if (graph) ck(cudaGraphLaunch((cudaGraphExec_t) graph, cs(st_)), "verification logits graph");
+        }
     } else tail();
     if (picks && want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     wait_decode("window", draft_);

@@ -32,6 +32,13 @@ class Qwen4KernelSettings(unittest.TestCase):
         self.assertEqual(entry["backends"], ["cuda"])
         self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
 
+    def test_df2_early_commit_cuda_opt_in(self):
+        name = "STRATA_POLY_DF2_EARLY_COMMIT"
+        entry = next(e for e in _register() if e["name"] == name)
+        self.assertEqual({s["backend"] for s in sr.scan_engine()[0][name]}, {"cuda"})
+        self.assertEqual(entry["backends"], ["cuda"])
+        self.assertEqual((entry["status"], entry["default_state"]), ("opt-in", "off"))
+
     def test_pcie_swaps_cuda_opt_in(self):
         name = "STRATA_POLY_PCIE_SWAPS"
         entry = next(e for e in _register() if e["name"] == name)

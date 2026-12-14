@@ -37107,6 +37107,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DF2_EARLY_COMMIT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen4_dflash2.inc",
+     "line": 291,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_DFLASH2_TAPS.md:286"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Project DFlash2 K/V alongside verification logits for fully resident linear CUDA QSA windows. Only retained rows enter the ring.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DF2_FUSED_TOPK",
    "backends": [
     "cuda"
@@ -37114,7 +37144,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_dflash2.inc",
-     "line": 216,
+     "line": 230,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -37144,7 +37174,7 @@
    "reads": [
     {
      "file": "engine/src/poly/qwen4_dflash2.inc",
-     "line": 191,
+     "line": 200,
      "backend": "cuda",
      "fn": "getenv"
     }

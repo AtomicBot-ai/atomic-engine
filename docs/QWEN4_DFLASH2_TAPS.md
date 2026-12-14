@@ -282,6 +282,17 @@ proposal graphs. With the second variable set to 1, run
 `poly_qwen4_cells_test --draft-ring-pdl` to check the dependency and
 the attention result through ring wrap.
 
+For one greedy CUDA request with all experts on the GPU and device
+BasinKV QSA, `STRATA_POLY_DF2_EARLY_COMMIT=1` prepares draft keys and
+values while the target computes its verification scores. This needs
+linear verification windows, GPU picks and pass replay. The logits graph
+waits for all five target taps, uses the eight temporary draft slots and
+joins both streams before returning. Only the retained prefix goes into
+the ring. If graph allocation fails, the worker projects that prefix
+after verification as usual. Check the `DF2_EARLY` line at exit for
+the window count and the numbers of retained and discarded rows.
+Tree mode and profiling keep the ordinary commit path.
+
 Set STRATA_DF2_PROFILE=1 for diagnostic timings on CUDA. This disables
 proposal graph replay and synchronizes commit timing. Leave it unset for
 throughput comparisons. DF2_MS lines report the stage, row count and

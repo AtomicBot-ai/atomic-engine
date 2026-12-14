@@ -2238,6 +2238,9 @@ void Qwen4::reset_archive() {
     if (df_) {
         df_->position = 0;
         df_->last_count = 0;
+#if !defined(STRATA_USE_HIP)
+        df_->staged = 0;
+#endif
     }
     basin_decode_ = false;
     if (basin_) basin_->reset_all(st_);

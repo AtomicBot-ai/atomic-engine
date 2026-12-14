@@ -17,6 +17,9 @@ class Qwen4 final : public Qwen35 {
     void start_ple_warmer();
     void prepare_lm_head();
     bool prepare_graph_input();
+    bool can_stage_dflash(int rows) const;
+    void stage_dflash(int rows, const std::function<void()>& logits);
+    void staged_dflash(int rows);
     void upload_graph_input();
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out);
 #endif

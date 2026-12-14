@@ -1,5 +1,5 @@
 // Included by qwen4.cpp inside strata::poly. One request owns the ring.
-// Pending target rows are projected only after the verifier has chosen its prefix.
+// Only the retained target prefix may enter the committed ring.
 struct Qwen4::DFlash {
     static constexpr int width = 2048, vocab = 248320, ring = 2048, batch = 8, tiles = (vocab + 1023) / 1024;
     static constexpr int proposals = batch - 1, output_words = proposals * (2 + 32);
@@ -53,10 +53,19 @@ struct Qwen4::DFlash {
     // Diagnostic only. Stream intervals include any gaps between launches.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     bool proposal_pdl = false;
+    cudaStream_t projection = nullptr;
+    cudaEvent_t fork = nullptr, joined = nullptr;
+    int staged = 0;
+    int early_calls = 0, early_rows = 0, skipped_rows = 0;
     bool profile = std::getenv("STRATA_DF2_PROFILE") != nullptr;
     cudaEvent_t events[24] = {};
     int marks = 0;
     ~DFlash() {
+        if (early_calls)
+            std::fprintf(stderr, "DF2_EARLY windows=%d retained=%d discarded=%d\n", early_calls, early_rows, skipped_rows);
+        if (projection) cudaStreamDestroy(projection);
+        if (fork) cudaEventDestroy(fork);
+        if (joined) cudaEventDestroy(joined);
         if (ranked) std::fprintf(stderr, "DF2_RANK_STATS calls=%d changed=%d\n", ranked, changed);
         for (auto event : events)
             if (event) cudaEventDestroy(event);
@@ -278,6 +287,25 @@ struct Qwen4::DFlash {
         std::fprintf(stderr, "Qwen4 native DFlash2: %s selector, GPU ring=%d, allocated=%zu bytes, %s\n",
                      predecessor.type == bf16 ? "BF16" : "Q4_K", ring, bytes,
                      e.opt_.draft_head_q4 ? "Q4_0 proposal head requested" : "shared target head");
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        const char* early = std::getenv("STRATA_POLY_DF2_EARLY_COMMIT");
+        if (early && !std::strcmp(early, "1") && !profile && e.opt_.graphs && !e.opt_.qwen4_tree &&
+            e.basin_device_ && !e.opt_.batch && !e.split_) {
+            auto rc = cudaStreamCreateWithFlags(&projection, cudaStreamNonBlocking);
+            if (rc == cudaSuccess) rc = cudaEventCreateWithFlags(&fork, cudaEventDisableTiming);
+            if (rc == cudaSuccess) rc = cudaEventCreateWithFlags(&joined, cudaEventDisableTiming);
+            if (rc != cudaSuccess) {
+                if (projection) cudaStreamDestroy(projection);
+                if (fork) cudaEventDestroy(fork);
+                if (joined) cudaEventDestroy(joined);
+                projection = nullptr;
+                fork = joined = nullptr;
+                if (rc != cudaErrorMemoryAllocation) ck(rc, "DFlash2 projection resources");
+                cudaGetLastError();
+                std::fprintf(stderr, "DFlash2 early projection unavailable, using retained rows only\n");
+            }
+        }
+#endif
     }
 
     const int joint = [] {
@@ -290,27 +318,31 @@ struct Qwen4::DFlash {
     const bool trace_top = std::getenv("STRATA_DF2_TOPK") != nullptr;
     bool live = false;
     int metadata[2] = {};
+    // During graph construction the draft kernels use a private stream.
+    // The target always keeps e.st_, including while computing logits.
+    void* projection_stream = nullptr;
+    void* work_stream() const { return projection_stream ? projection_stream : e.st_; }
     void run(unsigned groups, Q4Args args) {
         if (args.op == Q4Op::DfSelect && predecessor.type == uint32_t(quant::Type::BF16))
             args.stride |= kDFlashBf16Codes;
         if (live && ((args.op >= Q4Op::DfRope && args.op <= Q4Op::DfValues) || args.op == Q4Op::DfSelect)) {
             args.pos = -1;
-            args.p[5] = live_inputs;
+            args.p[5] = projection_stream ? static_cast<const void*>(e.at_) : live_inputs;
         }
-        strata::poly::q4_run(e.st_, groups, args);
+        strata::poly::q4_run(work_stream(), groups, args);
     }
     // Projections on this stream can share the scratch buffer until the next quantization.
     const void* quantize(const float* x, int cols, int n) {
-        kernels::native_quantize_q8_1(x, quantized, n * cols, 1, e.st_);
+        kernels::native_quantize_q8_1(x, quantized, n * cols, 1, work_stream());
         return quantized;
     }
     void project(const Dev& w, const void* xq, float* y, int n) {
-        kernels::native_mmvq(w.type, w.p, xq, y, w.n_in, w.n_out, n, e.st_);
+        kernels::native_mmvq(w.type, w.p, xq, y, w.n_in, w.n_out, n, work_stream());
     }
     void linear(const Dev& w, const float* x, float* y, int n) {
         project(w, quantize(x, w.n_in, n), y, n);
     }
-    void normalize(const float* x, const Dev& w, float* y, int n) { rms_norm(x, fp(w), y, w.n_in, n, 1.e-6f, e.st_); }
+    void normalize(const float* x, const Dev& w, float* y, int n) { rms_norm(x, fp(w), y, w.n_in, n, 1.e-6f, work_stream()); }
     void kv(Layer& l, const void* xq, int n, bool temporary) {
         project(l.k, xq, k, n);
         project(l.v, xq, v, n);
@@ -342,9 +374,33 @@ struct Qwen4::DFlash {
         }
     }
 #endif
+    void project_rows(const float* taps, int n, bool temporary) {
+        linear(fc, taps, hidden, n);
+        normalize(hidden, context_norm, normalized, n);
+        const void* context = quantize(normalized, width, n);
+        for (auto& l : layers)
+            kv(l, context, n, temporary);
+    }
     void commit(int keep) {
         if (keep < 1 || position + keep != e.pos_)
             throw std::logic_error("DFlash2 invalid retained prefix");
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+        if (staged) {
+            if (staged != e.win_ || keep > staged || e.dflash_read_end_)
+                throw std::logic_error("DFlash2 staged window mismatch");
+            // The verification graph joined both streams. Reuse DfStore
+            // for wraparound, leaving rejected slots out of the ring.
+            for (auto& l : layers)
+                run(keep, {{l.keys + ring * 256, l.values + ring * 256, l.keys, l.values},
+                           Q4Op::DfStore, keep, position, 0});
+            ++early_calls;
+            early_rows += keep;
+            skipped_rows += staged - keep;
+            position += keep;
+            staged = 0;
+            return;
+        }
+#endif
         // Prompt K/V depend only on each target row. Earlier rows of a long
         // read will already have expired when the first proposal can see them.
         if (e.dflash_read_end_ && keep > ring) {
@@ -375,11 +431,7 @@ struct Qwen4::DFlash {
             }
 #endif
             const int n = std::min(batch, keep - j);
-            linear(fc, retained + size_t(j) * 5 * width, hidden, n);
-            normalize(hidden, context_norm, normalized, n);
-            const void* context = quantize(normalized, width, n);
-            for (auto& l : layers)
-                kv(l, context, n, false);
+            project_rows(retained + size_t(j) * 5 * width, n, false);
             position += n;
             j += n;
         }
@@ -568,6 +620,40 @@ struct Qwen4::DFlash {
         }
     }
 };
+
+#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
+bool Qwen4::can_stage_dflash(int n) const {
+    // All prefix checkpoints must exist, otherwise keep() can rerun a
+    // suffix. A replayable text window uploads its live position to at_.
+    return df_ && df_->projection && n >= 2 && n <= DFlash::batch && n - 1 <= snap_places_ &&
+           !tree_shape_ && !in_read_ && !dflash_read_end_ && images_.empty() && df_->position == pos_ &&
+           !df_->staged && df_replay() && all_cached() && !draft_ && !split_;
+}
+
+void Qwen4::stage_dflash(int n, const std::function<void()>& logits) {
+    auto& d = *df_;
+    ck(cudaEventRecord(d.fork, cs(st_)), "DFlash2 tap fork");
+    ck(cudaStreamWaitEvent(d.projection, d.fork, 0), "DFlash2 wait for taps");
+    // The previous proposal has finished using the eight temporary
+    // slots. Never overwrite a historical key before acceptance.
+    d.projection_stream = d.projection;
+    d.live = true;
+    try {
+        d.project_rows(d.pending, n, true);
+    } catch (...) {
+        d.projection_stream = nullptr;
+        d.live = false;
+        throw;
+    }
+    d.projection_stream = nullptr;
+    d.live = false;
+    ck(cudaEventRecord(d.joined, d.projection), "DFlash2 projection done");
+    logits();
+    ck(cudaStreamWaitEvent(cs(st_), d.joined, 0), "DFlash2 projection join");
+}
+
+void Qwen4::staged_dflash(int rows) { df_->staged = rows; }
+#endif
 
 void Qwen4::dflash_propose(int anchor, int count, int32_t* ids) {
     df_->propose(anchor, count, ids);
