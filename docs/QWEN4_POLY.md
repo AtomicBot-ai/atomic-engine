@@ -1779,5 +1779,13 @@ and restoring the session. In one pair the first continuation took 131
 and 128 ms to start. After restore, generation ran at 162 and 132 tokens/s.
 These results do not show a consistent speedup.
 
-This is off by default. Drafting, batch serving, calls that need all scores
-and runs with experts in RAM keep the separate output step.
+Mode 2 can also return all scores for sampling. It keeps a separate
+graph for greedy token IDs. Look for `full logits graph active` when
+the sampler needs the scores. On the same GPU, both modes agreed on
+the eight highest probabilities printed by `--top-probs 8` at each
+of eight forced steps. They also matched on 114 tokens when switching
+between greedy and seeded sampling, including a restored continuation.
+
+This is off by default. Drafting, batch serving and runs with experts in
+RAM keep the separate output step. Mode 1 also keeps that step when the
+sampler needs all scores.

@@ -37274,7 +37274,7 @@
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Qwen4 with all experts in VRAM, no draft or BasinKV. 1 includes greedy output in the CUDA layer graph. 2 also records input transfers.",
+   "note": "Qwen4 with all experts in VRAM, no draft or BasinKV. 1 includes greedy output in the CUDA layer graph. 2 also records input transfers and has a separate graph for full logits.",
    "retire_after": "",
    "retired_in": ""
   },

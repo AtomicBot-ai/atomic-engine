@@ -1078,9 +1078,12 @@ protected:
     void stage_pins();   ///< h_stage_, once an expert is staged
     void start_swaps();
     void plan_ahead(Layer& L, int il);
-    // Only eval_picks can consume an ID in place of output logits. Set the
-    // flag when the entire pass (including that ID) ran in one recording.
-    void run(const int32_t* tokens, int n, bool* greedy_done = nullptr);
+    // Only eval_picks may consume an ID. Sampling needs every logit.
+    struct PassOutput {
+        bool picks;
+        bool done = false;
+    };
+    void run(const int32_t* tokens, int n, PassOutput* result = nullptr);
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
