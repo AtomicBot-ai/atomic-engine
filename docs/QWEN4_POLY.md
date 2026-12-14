@@ -564,7 +564,7 @@ a matching first reply does not guarantee a matching continuation.
 | `STRATA_BASINKV_QSA_FLASH` | Use flash attention for dense QSA prompts in resident Q8_0 or a single staged FP16 slice. Requires `STRATA_FATTN` support. |
 | `STRATA_BASINKV_Q8_WARP` | Unpack a 256-element key or value head with one warp in device QSA decode. |
 | `STRATA_QSA_SELECT_V2_RG` | Keep queries in registers while scoring QSA blocks during CUDA graph replay for one to eight rows. The block selector and prompt scorer stay unchanged. |
-| `STRATA_QSA_SELECT_V2_TOPK` | Select up to 512 complete blocks per row during CUDA device QSA replay. Use register selection up to 33,792 allocated blocks and stream larger tables. Ties keep the oldest blocks. |
+| `STRATA_QSA_SELECT_V2_TOPK` | Select up to 512 complete blocks per row during CUDA device QSA replay. Set 1 for register selection up to 33,792 allocated blocks and streaming above that. Set 2 to try eight cooperating thread blocks per query on SM90+ with CUDA 12 or later. If the GPU cannot run that cluster, mode 2 uses mode 1. Ties keep the oldest blocks. |
 | `STRATA_QSA_SELECT_V2_PROMPT` | On SM80 or later, select up to 512 blocks for each selective QSA prompt row in partitions of 4,096. Requires more than 16 rows. The tiled path takes priority. |
 | `STRATA_QSA_SELECT_V2_SCORE` | Experimental prompt scores on SM80+ with selective prefill, grouped scores enabled and more than 512 complete blocks. Set 1 for BF16 or 2 for three TF32 products. Off by default. Rounding can change block selection. |
 | `STRATA_QSA_V3` | After the dense prefix, use tensor cores on SM80 or later to verify one staged FP16 row at a time. The next proposal can change which keys are quantized. |

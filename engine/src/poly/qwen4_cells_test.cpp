@@ -1047,7 +1047,7 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--qsa-topk-live") {
         const auto* flag = std::getenv("STRATA_QSA_SELECT_V2_TOPK");
-        if (!flag || std::strcmp(flag, "1")) return 2;
+        if (!flag || (std::strcmp(flag, "1") && std::strcmp(flag, "2"))) return 2;
         check_live_topk();
         return 0;
     }

@@ -45484,12 +45484,12 @@
     },
     {
      "file": "engine/src/poly/qwen4_ops.cu",
-     "line": 1365,
+     "line": 1367,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -45502,7 +45502,7 @@
    ],
    "status": "research",
    "owner": "poly",
-   "note": "CUDA QSA graph replay uses per-warp histograms for top-k on one to sixteen rows.",
+   "note": "Select blocks for CUDA QSA replay. Use 1 for register or streaming selection and 2 to try an eight-block cluster on SM90 or later.",
    "retire_after": "",
    "retired_in": ""
   },

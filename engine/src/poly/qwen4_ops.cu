@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 #if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
 #include "draft_head_q4.cuh"
@@ -1121,6 +1122,7 @@ void q4_mark_selected(void* stream, const int* ids, const int* steps, int n, int
 // Both variants rank the nonnegative FP32 bit patterns used by select_groups.
 // The cutoff is shared, but the wider variant streams scores a warp at a time.
 namespace qsa_topk {
+#include "qwen4_qsa_cluster.cuh"
 constexpr int TK_T = 1024;
 constexpr int TK_PER = 33;
 
@@ -1361,12 +1363,20 @@ void q4_cells(void* stream, const float* scores, int stride, const long long* li
     // Decode has only one or two blocks. Spread the long scan over more
     // warps while retaining contiguous ranges for chronological tie breaks.
     auto st = static_cast<cudaStream_t>(stream);
-    static const bool topk = [] {
+    static const int topk = [] {
         const char* v = std::getenv("STRATA_QSA_SELECT_V2_TOPK");
-        return v && !std::strcmp(v, "1");
+        if (v && !std::strcmp(v, "2")) return 2;
+        return v && !std::strcmp(v, "1") ? 1 : 0;
     }();
     if (topk && live && complete && n > 0 && n <= 16) {
         using namespace qsa_topk;
+#if CUDART_VERSION >= 12000
+        if (topk == 2 && launch_cluster_topk(scores, stride, live, n, ids, steps, st)) {
+            static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA cluster top-k active\n");
+            (void) logged;
+            return;
+        }
+#endif
         if (stride <= TK_T * TK_PER) {
             select_live<false><<<n, TK_T, 0, st>>>(scores, stride, live, ids, steps);
             static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA register top-k active\n");
