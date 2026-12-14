@@ -3174,6 +3174,17 @@ std::unique_ptr<Engine> Engine::open(const Options& requested, bool auto_basin) 
     const Shards file(o.model, false, o.model_shards, !o.ple_gguf.empty());
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
+    if (o.kv_format == KvFmt::kNvfp4) {
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4) && !defined(STRATA_USE_HIP)
+        if (name != "qwen4exp" || o.batch || o.batch_mtp || o.basinkv || auto_basin || o.kv_resident ||
+            o.draft || o.qwen4_mtp || o.qwen4_probe || !o.qwen4_dflash.empty() || !o.draft_model.empty() ||
+            !o.layer_split.empty())
+            throw std::invalid_argument("--kv nvfp4 requires single-card, single-sequence Qwen4 with --no-draft "
+                                        "and native resident KV (--no-basinkv)");
+#else
+        throw std::invalid_argument("--kv nvfp4 requires CUDA Qwen4");
+#endif
+    }
     // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
     const bool inkling = name == "inkling2_loop" || name == "inkling2";
     if (name == "qwen4exp") {

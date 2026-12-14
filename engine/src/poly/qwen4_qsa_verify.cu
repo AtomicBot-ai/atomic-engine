@@ -6,6 +6,7 @@
 
 #include "qwen4_qsa_verify.hpp"
 #include "qwen4_kv_nvfp4.cuh"
+#include "qwen4_kv_nvfp4_store.cuh"
 #include "strata/kernels/pdl.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -532,6 +533,13 @@ void q4_qsa_verify_q8_tc(const float* q, const QsaQ8View& view, const int* ids,
     (void) logged;
 }
 
+void q4_append_nvfp4(const float* k, const float* v, uint8_t* keys, uint8_t* vals, int64_t pos,
+                     int rows, const long long* live, void* stream) {
+    q4_kv_store_nvfp4_kernel<<<dim3(rows, 2, 2), 256, 0, cs(stream)>>>(
+        k, v, keys, vals, 2, 256, pos, live, 0, 0);
+    checked_launch("Qwen4 NVFP4 append");
+}
+
 template <class T>
 bool q4_qsa_verify_impl(const float* q, const T* keys, const T* values,
                       const int* ids, const int* steps, float* out, float* scratch,
@@ -545,7 +553,7 @@ bool q4_qsa_verify_impl(const float* q, const T* keys, const T* values,
     constexpr size_t stride = spans * heads * (HD + 2);
     constexpr bool nv = std::is_same_v<T, uint8_t>;
     int dev = 0;
-    if (!enabled || !q || !keys || !values || !ids || !steps || !out || !scratch ||
+    if ((!enabled && !nv) || !q || !keys || !values || !ids || !steps || !out || !scratch ||
         scratch_floats < stride || !a16(q) || !a16(keys) || !a16(values) || !device_is_sm80(dev))
         return false;
     static std::atomic<bool> done[64];
@@ -984,7 +992,7 @@ bool q4_qsa_prompt_impl(const float* q, const T* keys, const T* values,
     }();
     constexpr bool nv = std::is_same_v<T, uint8_t>;
     int dev = 0;
-    if (!enabled || rows <= 0 || pos < 0 || pos > INT32_MAX - rows - TILE ||
+    if ((!enabled && !nv) || rows <= 0 || pos < 0 || pos > INT32_MAX - rows - TILE ||
         !q || !keys || !values || !out || !a16(q) || !a16(keys) || !a16(values) || !a16(out) ||
         !device_is_sm80(dev)) return false;
     static std::atomic<bool> done[64];

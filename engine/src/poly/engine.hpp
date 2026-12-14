@@ -64,7 +64,7 @@ struct KvFull : std::runtime_error {
 /// so a model has one or the other rather than a choice between them.  Auto is resolved from model
 /// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
 /// 2's: E4M3 codes and a float scale a head and row.
-enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5 };
+enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
 
 enum class Qwen4MtpHnorm { Auto, Stream, Pooled };
 

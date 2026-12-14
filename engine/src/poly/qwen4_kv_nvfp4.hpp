@@ -1,7 +1,7 @@
 // src/poly/qwen4_kv_nvfp4.hpp - native unrotated NVFP4-G16 KV cache codec & layout for Qwen4.
 //
 // Ported from upstream Niko1221/Strata#7983 (EscobozaEstrada) into strata-poly (`engine/src/poly/`):
-// Isolated storage tests only. The G16 format stores E2M1 4-bit values with one
+// The G16 format stores E2M1 4-bit values with one
 // unsigned E4M3FN scale per 16 values, dynamic scale = amax / 6.0f, without rotation.
 //
 // Per-head layout (144 bytes/head at head_dim = 256, 576 bytes/cell across 2 KV heads x K+V):

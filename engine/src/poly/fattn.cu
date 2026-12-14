@@ -1023,7 +1023,9 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
     float* ml = scratch + (size_t) splits * kv_heads * kDecRows * kD;
     const cudaStream_t s = (cudaStream_t) stream;
     constexpr int kDecTokens = kDecRows / Group;
-    const int mode = fdec_xor_mode();
+    // Explicit native NVFP4 has no legacy kernel. Use ordinary XOR launches
+    // unless dependent launches were requested.
+    const int mode = Nv4 ? std::max(1, fdec_xor_mode()) : fdec_xor_mode();
     const bool pdl = mode == 2 && strata::kernels::pdl_scope() && ensure_fdec_xor_attr<F16, Group, true, Nv4>();
     if (pdl || (mode && ensure_fdec_xor_attr<F16, Group, false, Nv4>())) {
         for (int first = 0; first < n; first += kDecTokens) {

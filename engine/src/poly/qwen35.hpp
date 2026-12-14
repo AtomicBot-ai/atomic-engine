@@ -91,6 +91,9 @@ protected:
         Dev wq, wk, wv, q_norm, k_norm;
         uint16_t* keys = nullptr;   ///< max_context * n_kv * head_dim, fp16
         uint16_t* vals = nullptr;
+        // Native Qwen4 G16. Keep these out of the half and Q8 fallback paths.
+        uint8_t* k_nvfp4 = nullptr;
+        uint8_t* v_nvfp4 = nullptr;
         // q8_0 cache (opt-in): codes are n_kv*head_dim int8 a row; scales are one fp16 per 32-value block
         // (n_kv*(head_dim/32) a row).  Used instead of keys/vals when Options::kv_format == kQ8_0.  With kv_rs_ the
         // four point into a sequence's one array of codes and one of scales, kv_rs_ codes a row.

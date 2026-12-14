@@ -3109,6 +3109,10 @@ void usage() {
                  "                         reader takes four codes to a load; int8k keeps the keys' side\n"
                  "                         quantized and the values' in fp16); fp8 (Inkling 2's: the caches in\n"
                  "                         8 bits, about 0.7 GB less VRAM at a 32K context)\n"
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4) && !defined(STRATA_USE_HIP)
+                 "                         nvfp4 (fp4): experimental Qwen4 G16 on one CUDA SM80+ GPU with\n"
+                 "                         --no-draft --no-basinkv, one sequence. Answers may change.\n"
+#endif
 #if defined(STRATA_GPU_METAL)
                  "                         Qwen4 on Metal accepts explicit q8_0 for both main and MTP attention.\n"
                  "                         Metal default: q8_0 for a compatible Qwen35MoE geometry, else fp16\n"
@@ -3466,8 +3470,9 @@ int main(int argc, char** argv) {
             else if (fmt == "int8") o.kv_format = KvFmt::kInt8;
             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
             else if (fmt == "fp8") o.kv_format = KvFmt::kFp8;
+            else if (fmt == "nvfp4" || fmt == "fp4") o.kv_format = KvFmt::kNvfp4;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, int8, int8k or fp8)\n",
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, int8, int8k, fp8 or nvfp4)\n",
                              fmt.c_str());
                 std::exit(2);
             }

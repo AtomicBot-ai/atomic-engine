@@ -1,11 +1,13 @@
 // src/poly/qwen35.cpp - the layers of Qwen3.5 and Qwen3.6 with routed experts.  The reference for the math is
 // llama.cpp's qwen35moe graph.
 #include "qwen35.hpp"
+#include "qwen4_kv_nvfp4.hpp"
 #ifdef STRATA_ARV_CUDA
 #include "qwen4_gdn_prompt.hpp"
 #ifdef STRATA_POLY_QWEN4
 #include "qwen4.hpp"
 #include "qwen4_ops.hpp"
+#include "qwen4_qsa_verify.hpp"
 #endif
 #endif
 
@@ -275,6 +277,10 @@ void Qwen35::alloc_caches() {
         } else if (opt_.basinkv) {
             // The archive owns full-attention slots. GDN state stays in the sequence.
             continue;
+        } else if (opt_.kv_format == KvFmt::kNvfp4) {
+            const size_t bytes = kv_nvfp4_bytes_per_row(n_kv_, head_dim_);
+            B.k_nvfp4 = static_cast<uint8_t*>(kv_alloc(bytes, 1));
+            B.v_nvfp4 = static_cast<uint8_t*>(kv_alloc(bytes, 1));
         } else if (codes) {
             B.k_codes = codes;
             B.v_codes = codes + width;
@@ -575,6 +581,8 @@ size_t Qwen35::card_row_bytes() const {
 #if defined(STRATA_ARV_CUDA) || defined(STRATA_GPU_METAL)
     if (archive_) return 0;
 #endif
+    if (opt_.kv_format == KvFmt::kNvfp4)
+        return size_t(n_attn_) * 2 * kv_nvfp4_bytes_per_row(n_kv_, head_dim_);
     if (opt_.kv_format == KvFmt::kQ4_0) return (size_t) n_attn_ * 2 * (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
     if (opt_.kv_format == KvFmt::kQ8_0)
         return (size_t) n_attn_ * 2 *
@@ -591,6 +599,17 @@ void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "save rows kv_stream");
     const int ring = kv_ring();   // a streamed cache's rows are in its host copy
+    if (opt_.kv_format == KvFmt::kNvfp4) {
+        const size_t row = kv_nvfp4_bytes_per_row(n_kv_, head_dim_), bytes = size_t(n) * row;
+        for (const Block& B : blocks_) {
+            if (!B.k_nvfp4 || !bytes) continue;
+            for (auto* plane : {B.k_nvfp4, B.v_nvfp4}) {
+                ck(cudaMemcpy(dst, plane + size_t(first) * row, bytes, cudaMemcpyDeviceToHost), "save NVFP4 KV");
+                dst += bytes;
+            }
+        }
+        return;
+    }
     if (opt_.kv_format == KvFmt::kQ4_0) {
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
@@ -745,6 +764,18 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
     if (kv_stream_) ck(cudaStreamSynchronize(cs(kv_stream_)), "load rows kv_stream");
     prefetched_il_ = -1;
     const int ring = kv_ring();
+    if (opt_.kv_format == KvFmt::kNvfp4) {
+        const size_t row = kv_nvfp4_bytes_per_row(n_kv_, head_dim_), bytes = size_t(n) * row;
+        for (const Block& B : blocks_) {
+            if (!B.k_nvfp4 || !bytes) continue;
+            for (auto* plane : {B.k_nvfp4, B.v_nvfp4}) {
+                ck(cudaMemcpy(plane + size_t(first) * row, src + size_t(first - from) * row, bytes,
+                              cudaMemcpyHostToDevice), "load NVFP4 KV");
+                src += size_t(count) * row;
+            }
+        }
+        return;
+    }
     if (opt_.kv_format == KvFmt::kQ4_0) {
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
@@ -962,6 +993,10 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
         else archive_->append_prefill_chunk_f32(B.archive_layer, k_, v_, (int32_t) pos, n, st_);
         return;
     }
+#endif
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+    if (opt_.kv_format == KvFmt::kNvfp4)
+        return q4_append_nvfp4(k_, v_, B.k_nvfp4, B.v_nvfp4, pos, n, at, st_);
 #endif
     if (kv_ring() > 0) {
         store_ring(B, pos, n, k_, v_);
@@ -1437,6 +1472,17 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = codes_read();
     // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+    if (opt_.kv_format == KvFmt::kNvfp4) {
+        // Prompt positions are host constants. Recorded decode must follow
+        // the live position, including when a session rewinds the graph.
+        const bool ok = !at && n >= kStageRows
+            ? q4_qsa_prompt_nvfp4_tc(q_, B.k_nvfp4, B.v_nvfp4, pos, n, att_, st_)
+            : fdec_nvfp4(q_, B.k_nvfp4, B.v_nvfp4, pos, n, at, at ? room(n) : 0, att_,
+                         head_dim_, n_head_, n_kv_, scale, score_, size_t(chunk_) * n_head_ * opt_.max_context, st_);
+        if (!ok) throw std::runtime_error("Qwen4 NVFP4 dense attention requires SM80+ and sufficient scratch");
+    } else
+#endif
     if (n >= kStageRows) {
         // a prompt batch: the fp16 path passes the caches where they lie (null caches and no workspace under q8);
         // under q8 each block of K and V the products read is dequantized into q8w_ (kwork then vwork)

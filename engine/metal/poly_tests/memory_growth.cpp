@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "qwen35.hpp"
 #include "runtime.hpp"
 #include "strata/gpu/metal.hpp"
 #include <algorithm>
@@ -13,6 +14,41 @@ namespace g = strata::gpu;
 using strata::poly::Layer;
 static void ck(g::Error e) { if (e != g::kSuccess) throw std::runtime_error(g::error_string(e)); }
 static void require(bool ok, const char* what) { if (!ok) throw std::runtime_error(what); }
+
+// The native Qwen4 session delegates K/V storage to Qwen35. Exercise
+// that common byte-copy path only, without enabling NVFP4 inference on Metal.
+class PackedRows final : public strata::poly::Qwen35 {
+public:
+    void check_slice() {
+        opt_.kv_format = strata::poly::KvFmt::kNvfp4;
+        opt_.max_context = 32;
+        opt_.kv_grow = false;
+        n_head_ = 16;
+        n_kv_ = 2;
+        head_dim_ = 256;
+        n_attn_ = 2;
+        n_layer_ = hi_ = 3;
+        blocks_.resize(n_layer_);
+        blocks_[1].gdn = true;
+        g::Stream stream;
+        ck(g::stream_create(&stream));
+        st_ = stream;
+        state_ = static_cast<float*>(dmalloc(sizeof(float), "packed rows test"));
+        alloc_caches();
+        constexpr size_t plane = 288, count = 19, skip = 4, take = 9;
+        require(card_row_bytes() == 4 * plane, "two K/V pairs");
+        require(!blocks_[1].k_nvfp4 && !blocks_[0].keys, "unexpected GDN or FP16 allocation");
+        std::vector<uint8_t> data(count * card_row_bytes()), got(data.size(), 0);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t((37 * i + i / plane) % 251);
+        load_card_rows(got.data(), 3, count, 3, count);
+        load_card_rows(data.data(), 3, count, 3 + skip, take);
+        save_card_rows(3, count, got.data());
+        for (size_t i = 0; i < data.size(); ++i) {
+            const size_t row = i / plane % count;
+            require(got[i] == (row >= skip && row < skip + take ? data[i] : 0), "partial KV restore");
+        }
+    }
+};
 
 // Exercise the real engine allocation, sequence and graph machinery without a model or memory-pressure
 // dependency. Only the host-memory reading and architecture-specific operations are replaced.
@@ -258,6 +294,12 @@ static void check_cache_resize() {
 int main(int argc, char** argv) {
     try {
         g::metal::set_scoped_residency(true);
+        if (argc == 2 && std::string(argv[1]) == "nvfp4-rows") {
+            PackedRows rows;
+            rows.check_slice();
+            std::puts("Qwen4 NVFP4 session slice: OK");
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "auto-window") {
             MemoryEngine e;
             e.check_auto_window();

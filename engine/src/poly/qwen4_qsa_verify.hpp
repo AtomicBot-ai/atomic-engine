@@ -5,6 +5,11 @@
 
 namespace strata::poly {
 
+// Append Qwen4 HD256 K and V from the projected floats, using the live
+// position on graph replay. Contiguous cache only.
+void q4_append_nvfp4(const float* k, const float* v, uint8_t* keys, uint8_t* vals, int64_t pos,
+                     int rows, const long long* live, void* stream);
+
 // Optional reduced-precision scoring for selective prefill. False leaves scores untouched.
 bool q4_qsa_prompt_score(const float* query, const float* index, float* scores, int pools,
                          int pos, int rows, void* stream);

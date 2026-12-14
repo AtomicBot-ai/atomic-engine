@@ -407,13 +407,16 @@ void Qwen4::load_geometry() {
     const bool fast = compatible && down && (q5_mix || down->type == q8);
     // Native kernels cache environment switches process-wide. Leave multi-model
     // library callers alone and respect explicit overrides in the single-model CLI.
-    if (fast && opt_.cli_kernel_defaults) {
+    if ((fast && opt_.cli_kernel_defaults) || opt_.kv_format == KvFmt::kNvfp4) {
         int device;
         cudaDeviceProp prop{};
         ck(cudaGetDevice(&device), "Qwen4 device");
         ck(cudaGetDeviceProperties(&prop, device), "Qwen4 device properties");
-        if (opt_.qwen4_cuda_fast || (qwen4_auto_cuda_ && prop.major == 8 && prop.minor == 9) ||
-            (prop.major == 12 && prop.minor == 0)) {
+        if (opt_.kv_format == KvFmt::kNvfp4 && prop.major < 8)
+            throw std::invalid_argument("--kv nvfp4 requires CUDA SM80 or later");
+        if (fast && opt_.cli_kernel_defaults &&
+            (opt_.qwen4_cuda_fast || (qwen4_auto_cuda_ && prop.major == 8 && prop.minor == 9) ||
+             (prop.major == 12 && prop.minor == 0))) {
             auto set_default = [](const char* key, const char* value) {
                 if (std::getenv(key)) return;
 #ifdef _WIN32
@@ -471,6 +474,8 @@ void Qwen4::load_geometry() {
     parallel_ple_ = parallel ? std::strcmp(parallel, "1") == 0 : qwen4_auto_cuda_;
     if (parallel && !parallel_ple_) batch_ple_ = false;
     Qwen35::load_geometry();
+    if (opt_.kv_format == KvFmt::kNvfp4 && (n_head_ != 16 || n_kv_ != 2 || head_dim_ != 256 || draft_))
+        throw std::invalid_argument("NVFP4 needs Qwen4 HD256, 16 query heads, 2 KV heads and no draft");
 #if defined(STRATA_GPU_METAL) || (defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP))
     if ((opt_.draft_head_q4 || !opt_.draft_vocab_file.empty()) && opt_.qwen4_dflash.empty() &&
         (!draft_ || !opt_.qwen4_mtp))
@@ -2010,7 +2015,8 @@ void Qwen4::alloc_caches() {
     const auto shape = core::qsa_shapes(core::kQwen4Geometry);
     const char* sparse = std::getenv("STRATA_POLY_QWEN4_CUDA_SPARSE");
     const bool basin_qsa = opt_.basinkv && opt_.basin_index == "qsa";
-    if ((cuda_attention_ || basin_qsa) && (!sparse || std::strcmp(sparse, "0")) &&
+    const bool nv4 = opt_.kv_format == KvFmt::kNvfp4;
+    if ((cuda_attention_ || basin_qsa || nv4) && (!sparse || std::strcmp(sparse, "0")) &&
         opt_.max_context > (basin_qsa ? 2051 : 2052) &&
         !kv_ring() && !codes_read() && shape.n_head == 16 && shape.n_head_kv == 2 && shape.head_dim == 256) {
         const size_t capacity = size_t(chunk_) * 16 * opt_.max_context;
@@ -2023,6 +2029,11 @@ void Qwen4::alloc_caches() {
             q4_pages(st_, pages_, int(opt_.max_context));
             std::fprintf(stderr, "Qwen4 CUDA sparse attention: live positions, %d scratch rows\n", sparse_batch_);
         }
+    }
+    if (nv4) {
+        if (opt_.max_context > 2052 && !sparse_batch_)
+            throw std::invalid_argument("NVFP4 needs CUDA sparse attention beyond 2052 tokens");
+        std::fprintf(stderr, "Qwen4 CUDA: native NVFP4 G16, 576 KV bytes per token per attention layer\n");
     }
 #endif
     if (draft_card_picks() || df_replay()
@@ -2883,6 +2894,16 @@ void Qwen4::sparse_attention(int il, int pos, int n, bool store_only) {
                              pos + at, m, ids, steps, complete);
             }
 #ifdef STRATA_ARV_CUDA
+            if (opt_.kv_format == KvFmt::kNvfp4) {
+                const auto* q = q_ + size_t(at) * 4096;
+                auto* out = att_ + size_t(at) * 4096;
+                const bool ok = m == 1
+                    ? q4_qsa_verify_nvfp4_tc(q, b.k_nvfp4, b.v_nvfp4, ids, steps, out, score_,
+                                             size_t(chunk_) * n_head_ * opt_.max_context, st_)
+                    : q4_qsa_selected_nvfp4_tc(q, b.k_nvfp4, b.v_nvfp4, ids, steps, m, out, st_);
+                if (!ok) throw std::runtime_error("Qwen4 NVFP4 sparse attention unavailable");
+                continue;
+            }
             if (archive && basin_decode_) {
                 if (tree_owner_ && position && windowed_ && m == n && n >= 3 && head_dim_ == 256 &&
                     !basin_->config().hot_is_q8()) {
