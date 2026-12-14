@@ -2,6 +2,9 @@
 
 Back to [README.md](../../README.md)
 
+For **DeepSeek V4.1 Flash 1214** on NVIDIA, use the [Maya worker guide](../../tools/maya/README.md).
+The sizes and measurements below apply to V4 Flash.
+
 **DeepSeek V4 Flash**, a file of 91 GB, most of which stays in RAM too. Its memory of a conversation is small: a 128K context takes 0.7 GB more VRAM than 32K.
 
 ## How fast is it?

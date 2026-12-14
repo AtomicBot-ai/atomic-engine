@@ -23,6 +23,9 @@ The engine is under active development. Qwen4-35B-A3B is the primary integration
 
 ## Quick start
 
+**DeepSeek V4.1 Flash 1214 on NVIDIA?** Use the [Maya setup guide](tools/maya/README.md).
+The Qwen4 commands below use a different worker.
+
 Clone this repository:
 
 ```sh
@@ -240,6 +243,13 @@ The catalog also includes IQ4_XS, Q4_K_M, Q5_K_M, Q6_K and Q8_0. Their presence 
 
 The stable [Atomic Engine release](https://github.com/AtomicBot-ai/atomic-engine/releases/latest) packages the native `strata-poly` worker for Apple Silicon Metal and NVIDIA CUDA 13 on Windows and Linux. The CUDA build includes the general model kernels and the Qwen4 35B kernels. The table links the model guides and the available Metal evidence. Measurements refer to the hardware, weights and revision in each report.
 
+**DeepSeek V4.1 Flash 1214** runs through a second worker, `maya-ds4`, in the
+Windows and Linux x86-64 CUDA 13 build starting with `atomic-v0.1.66-r6`. The
+archive includes the initial expert profile. Atomic Chat Core checks the model
+against a compatible manifest and handles the chat API, tools, optional DSpark
+drafting and PNG/JPEG input. See [tested GGUFs and setup](tools/maya/README.md).
+The [V4 Flash guide](docs/models/deepseek.md) covers the earlier model.
+
 | Model | Apple Silicon Metal evidence |
 | --- | --- |
 | [Qwen4-35B-A3B](docs/models/qwen4.md) | AtomicChat AD-IQ3_S on M4 Max 48 GB. [Measurements](#qwen4-35b-a3b--apple-silicon-metal) |
@@ -288,6 +298,7 @@ See [Qwen4 technical notes](docs/QWEN4_POLY.md), [engine internals](docs/BACKEND
 
 | Topic | Guide |
 | --- | --- |
+| DeepSeek V4.1 Flash 1214, CUDA 13 and expert caching | [Maya worker](tools/maya/README.md) |
 | Qwen4 runtime, options and measurements | [QWEN4_POLY.md](docs/QWEN4_POLY.md) |
 | Installation and source builds | [Installation](docs/INSTALL.md) · [Source builds](docs/SOURCE_INSTALL.md) |
 | Model formats and quantization | [QUANTS.md](docs/QUANTS.md) |
