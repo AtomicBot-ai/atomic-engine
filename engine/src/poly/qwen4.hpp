@@ -16,6 +16,8 @@ class Qwen4 final : public Qwen35 {
 #ifdef STRATA_ARV_CUDA
     void start_ple_warmer();
     void prepare_lm_head();
+    bool prepare_graph_input();
+    void upload_graph_input();
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out);
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -223,6 +225,7 @@ class Qwen4 final : public Qwen35 {
     bool batch_ple_ = false;
     bool df_fast_ = false;
     bool basin_device_ = false, basin_decode_ = false;
+    bool can_replay_pass(int n);
     bool prepare_dynamic_pass(int n) override;
     bool bells() const override { return pass_replay_; }
     bool draft_card_picks() const override {

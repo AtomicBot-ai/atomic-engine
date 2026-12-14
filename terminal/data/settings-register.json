@@ -37255,12 +37255,12 @@
    "reads": [
     {
      "file": "engine/src/poly/engine.cpp",
-     "line": 12334,
+     "line": 12108,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": "off",
    "code_default": null,
    "engine_sets": [],
@@ -37269,11 +37269,12 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:1754"
+    "docs/QWEN4_POLY.md:1764",
+    "docs/QWEN4_POLY.md:1770"
    ],
    "status": "opt-in",
    "owner": "poly",
-   "note": "Include the Qwen4 greedy output step in the CUDA layer graph with all experts in VRAM and no drafting or BasinKV.",
+   "note": "Qwen4 with all experts in VRAM, no draft or BasinKV. 1 includes greedy output in the CUDA layer graph. 2 also records input transfers.",
    "retire_after": "",
    "retired_in": ""
   },

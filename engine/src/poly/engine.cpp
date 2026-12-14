@@ -12101,10 +12101,26 @@ void Engine::run(const int32_t* tokens, int n, bool* greedy_done) {
         else
             embed_rows(tokens, pos_, n, h_r_);
     }
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+    // PolyStrata 6acc9b4dad61. Defer the two input launches only until
+    // card routing and dynamic pass eligibility are known below.
+    static const int full_graph = [] {
+        const char* v = std::getenv("STRATA_POLY_FULL_GRAPH");
+        return v && !std::strcmp(v, "2") ? 2 : v && !std::strcmp(v, "1") ? 1 : 0;
+    }();
+    auto* const greedy_q4 = full_graph && greedy_done && n == 1 && !draft_ && !block_pass_ && !tree_shape_ &&
+        !split_ && !opt_.batch && !opt_.basinkv && !opt_.dump && opt_.qwen4_dflash.empty() &&
+        !prompt_scratch_ && all_cached() ? dynamic_cast<Qwen4*>(this) : nullptr;
+    const bool defer_input = full_graph == 2 && greedy_q4 && !pass_ && opt_.graphs && images_.empty();
+#else
+    constexpr bool defer_input = false;
+#endif
 #if defined(STRATA_GPU_METAL)
     // The previous evaluation is synchronized and no layer has been submitted.
     if (opt_.metal_optimize) metal_prepare_tokens(tokens, n);
     if (!gpu_input)
+#else
+    if (!defer_input)
 #endif
     {
         if (n < kStageRows) copy2(h_r_, r_, n * (int) r_row, nullptr, nullptr, 0, st_);
@@ -12159,7 +12175,8 @@ void Engine::run(const int32_t* tokens, int n, bool* greedy_done) {
                 h_at_[2 * t + 1] = tree_shape_;
             }
         }
-        copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
+        if (!defer_input)
+            copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
     }
     // A layer's launches around its routed experts.  up(): to its router's copy, with the shared expert behind it.
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
@@ -12353,6 +12370,16 @@ void Engine::run(const int32_t* tokens, int n, bool* greedy_done) {
         const Layer& L = layers_[(size_t) il];
         whole = L.fixed && (!L.moe || L.card == 1);
     }
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+    const bool capture_input = defer_input && !whole && card && replay && !bell_ &&
+                               whole_first_layers() == 0 && greedy_q4->prepare_graph_input();
+    if (capture_input) {
+        whole = true;
+    } else if (defer_input) {
+        // Cold layer routing or an unsupported position still needs live inputs.
+        copy2(h_r_, r_, (int) r_row, h_at_, at_, replay ? 2 * int(sizeof(long long) / 4) : 0, st_);
+    }
+#endif
     // Some architectures can move their host work ahead of a short pass.
     // They must also check that every routed layer can use the card path.
     if (!whole && card && replay && !block_pass_) whole = prepare_dynamic_pass(n);
@@ -12366,17 +12393,8 @@ void Engine::run(const int32_t* tokens, int n, bool* greedy_done) {
         // still hands it the rest (a launch takes this thread about 0.1 us a kernel).
         const int first = whole_first_layers();
 #if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
-        // Adapt PolyStrata 6acc9b4dad61 to the existing pass cache. Keep
-        // live PLE staging outside capture. Cache drops, room changes and
-        // replay at a restored position use the same keys as the trunk.
-        static const bool full_graph = [] {
-            const char* v = std::getenv("STRATA_POLY_FULL_GRAPH");
-            return v && !std::strcmp(v, "1");
-        }();
-        const bool include_pick = full_graph && greedy_done && n == 1 && first == 0 && !draft_ &&
-            !block_pass_ && !tree_shape_ && !split_ && !opt_.batch && !opt_.basinkv && !opt_.dump &&
-            opt_.qwen4_dflash.empty() && !prompt_scratch_ && !bell_ && all_cached() && dynamic_cast<Qwen4*>(this);
-        if (include_pick) key[1] = 4;  // 0..3 name trunk-only recordings
+        const bool include_pick = greedy_q4 && first == 0 && !bell_;
+        if (include_pick) key[1] = capture_input ? 5 : 4;  // 0..3 name trunk-only recordings
 #else
         (void) greedy_done;
 #endif
@@ -12397,6 +12415,9 @@ void Engine::run(const int32_t* tokens, int n, bool* greedy_done) {
                 } whole_rec{whole_rec_, whole_early_, whole_pdl_scope()};
                 whole_rec_ = true;
                 whole_early_ = early_pass;
+#if defined(STRATA_ARV_CUDA) && defined(STRATA_POLY_QWEN4)
+                if (capture_input) greedy_q4->upload_graph_input();
+#endif
                 whole_pdl_scope() = whole_pdl();
                 for (int done = 0; il < hi_ && done < count; il = next_layer(il), ++done) {
                     Layer& L = layers_[(size_t) il];
@@ -12509,6 +12530,11 @@ void Engine::run(const int32_t* tokens, int n, bool* greedy_done) {
                 static const int logged = std::fprintf(stderr, "Qwen4 CUDA: full greedy graph active pos=%lld\n",
                                                         (long long) pos_);
                 (void) logged;
+                if (capture_input) {
+                    static const int inputs = std::fprintf(stderr, "Qwen4 CUDA: graph input active pos=%lld\n",
+                                                           (long long) pos_);
+                    (void) inputs;
+                }
             }
         }
 #endif

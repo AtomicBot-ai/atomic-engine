@@ -1767,5 +1767,17 @@ engine can replay the layers together, it can also compute and copy the
 winning token in that graph. Input preparation still runs separately.
 Look for `full greedy graph active` in the log.
 
+Set `STRATA_POLY_FULL_GRAPH=2` to include transfers of the input embedding,
+position and PLE data in the same graph. The CPU still prepares fresh data
+for each token from the current session. Until the graph is ready, the
+engine sends the inputs separately. Look for `graph input active`.
+
+On an RTX 5090 Laptop GPU with Qwen4 AD-IQ2_XS and FP16 KV, modes 1 and 2
+matched on 114 tokens and produced identical session files at 2,071 tokens.
+Both reproduced the same 24-token continuation after replacing the cache
+and restoring the session. In one pair the first continuation took 131
+and 128 ms to start. After restore, generation ran at 162 and 132 tokens/s.
+These results do not show a consistent speedup.
+
 This is off by default. Drafting, batch serving, calls that need all scores
 and runs with experts in RAM keep the separate output step.

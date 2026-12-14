@@ -1358,7 +1358,7 @@ float* Qwen4::prepare_ple(int n, float* ids, float* staging) {
     return tail;
 }
 
-bool Qwen4::prepare_dynamic_pass(int n) {
+bool Qwen4::can_replay_pass(int n) {
     // A replay must use the same checkpoint addresses and mask.
     const bool verify = n >= 2 && n <= opt_.window && n <= 8 && staged_ids_ &&
                         snap_bits_ == ((1u << (n - 1)) - 1) && snap_at_ == snap_;
@@ -1369,6 +1369,30 @@ bool Qwen4::prepare_dynamic_pass(int n) {
     for (int il = 0; il < n_layer_; ++il)
         if (layers_[il].moe && layers_[il].card != 1)
             return false;
+    return true;
+}
+
+#ifdef STRATA_ARV_CUDA
+// begin_eval waits for the last use of the pinned inputs and retrieves the
+// current PLE history, including after a session restore. Only the transfers
+// are recorded. Gather the next row on every call, even on a graph hit.
+bool Qwen4::prepare_graph_input() {
+    if (!can_replay_pass(1) || !staged_) return false;
+    prepare_ple(1, state_ + Qwen35::recurrent_floats() + 9 * H, history_ + 2);
+    return true;
+}
+
+void Qwen4::upload_graph_input() {
+    float* rows = history_ + 2;
+    float* ids = state_ + Qwen35::recurrent_floats() + 9 * H;
+    copy2(h_r_, r_, streams() * n_embd_, h_at_, at_, 2 * int(sizeof(long long) / 4), st_);
+    copy2(rows, emb_, E, rows + E, ids, 2, st_);
+}
+#endif
+
+bool Qwen4::prepare_dynamic_pass(int n) {
+    if (!can_replay_pass(n)) return false;
+    const bool verify = n > 1;
     // Each verified prefix needs its own history for rollback.
     // Stage them on device so replay never captures a host buffer address.
     float* ids = state_ + Qwen35::recurrent_floats() + 9 * H;
