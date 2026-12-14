@@ -13,6 +13,16 @@ bool q4_qsa_prompt_score(const float* query, const float* index, float* scores, 
 bool q4_qsa_prompt_topk(const float* scores, int pools, int pos, int rows, int* ids, int* steps,
                         void* workspace, size_t bytes, void* stream);
 
+// Same HD256 geometry and ID contracts as FP16 below, with two resident
+// unrotated G16 heads per row (288 bytes per plane). No ring or archive.
+bool q4_qsa_verify_nvfp4_tc(const float* q, const uint8_t* keys, const uint8_t* values,
+                      const int* ids, const int* steps, float* out, float* scratch,
+                      size_t scratch_floats, void* stream);
+bool q4_qsa_prompt_nvfp4_tc(const float* q, const uint8_t* keys, const uint8_t* values,
+                      int64_t pos, int rows, float* out, void* stream);
+bool q4_qsa_selected_nvfp4_tc(const float* q, const uint8_t* keys, const uint8_t* values,
+                        const int* ids, const int* steps, int rows, float* out, void* stream);
+
 // Contiguous prefix [0, pos + rows), 16 query heads, 2 KV heads, HD256.
 // The i-th query sees keys through pos + i, inclusive.
 bool q4_qsa_prompt_tc(const float* q, const uint16_t* keys, const uint16_t* values,

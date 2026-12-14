@@ -23,6 +23,7 @@
 //                              to 170,000 rows; a token alone and with others, and from a position on the card,
 //                              to the bit; in Qwen35's scratch and in a quarter of it (the splits of 1,024 keys)
 #include "fattn.hpp"
+#include "qwen4_kv_nvfp4_fixture.hpp"
 #if !defined(__HIPCC__)
 #include "strata/kernels/pdl.hpp"
 #endif
@@ -206,7 +207,7 @@ __global__ void set_live_position(const long long* src, long long* dst) {
 }
 #endif
 
-int decode_main(bool short_window, bool test_pdl) {
+int decode_main(bool short_window, bool test_pdl, bool test_nv4) {
     const int kRows = short_window ? 2048 : 172032;
     constexpr int kMaxN = 9;
     std::mt19937 rng(11);
@@ -222,6 +223,14 @@ int decode_main(bool short_window, bool test_pdl) {
     for (size_t i = 0; i < kf.size(); ++i) {
         kf[i] = __half_as_ushort(__float2half(K.at(i / kWidth, int(i % kWidth))));
         vf[i] = __half_as_ushort(__float2half(V.at(i / kWidth, int(i % kWidth))));
+    }
+    uint8_t *kn = nullptr, *vn = nullptr;
+    if (test_nv4) {
+        std::vector<uint8_t> bytes(kRows * kv_nvfp4_bytes_per_row(kKvHeads, kDim));
+        nvfp4_fixture(bytes.data(), kf.data(), kRows * kKvHeads, 17);
+        kn = upload(bytes);
+        nvfp4_fixture(bytes.data(), vf.data(), kRows * kKvHeads, 91);
+        vn = upload(bytes);
     }
     uint16_t *kh = upload(kf), *vh = upload(vf);
     bool f16 = false;
@@ -265,6 +274,7 @@ int decode_main(bool short_window, bool test_pdl) {
         long long* live;
         good(cudaMalloc(&live, sizeof(long long)));
         for (bool half_cache : {false, true}) {
+            if (test_nv4 && !half_cache) continue;
             f16 = half_cache;
             constexpr int n = 2;
             if (!dec(1536, n, true)) return 1;
@@ -274,7 +284,8 @@ int decode_main(bool short_window, bool test_pdl) {
             good(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
             set_live_position<<<1, 1, 0, stream>>>(live, at);
             strata::kernels::pdl_scope() = true;
-            const bool used = f16 ?
+            const bool used = test_nv4 ?
+                fdec_nvfp4(dq, kn, vn, 0, n, at, kRows, out, kDim, kHeads, kKvHeads, scale, score, floats, stream) : f16 ?
                 fdec_f16(dq, kh, vh, 0, n, at, kRows, out, kDim, kHeads, kKvHeads, scale, score, floats, stream) :
                 fdec_q8(dq, kq, vq, 0, n, at, kRows, out, kDim, kHeads, kKvHeads, scale, score, floats, stream);
             strata::kernels::pdl_scope() = false;
@@ -309,7 +320,11 @@ int decode_main(bool short_window, bool test_pdl) {
             }
             good(cudaGraphExecDestroy(exec));
             good(cudaGraphDestroy(graph));
-            std::printf("FDEC %s: two programmatic edges, replay and rewind exact\n", f16 ? "FP16" : "Q8_0");
+            std::printf("FDEC %s: two programmatic edges, replay and rewind exact\n", test_nv4 ? "NVFP4" : f16 ? "FP16" : "Q8_0");
+        }
+        if (test_nv4) {
+            good(cudaFree(kn));
+            good(cudaFree(vn));
         }
         good(cudaFree(live));
         good(cudaStreamDestroy(stream));
@@ -397,15 +412,16 @@ int decode_main(bool short_window, bool test_pdl) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool decode = false, short_window = false, test_pdl = false;
+    bool decode = false, short_window = false, test_pdl = false, test_nv4 = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg(argv[i]);
         if (arg == "dec") decode = true;
+        else if (arg == "dec-nvfp4") test_nv4 = test_pdl = short_window = decode = true;
         else if (arg == "dec-pdl") test_pdl = short_window = decode = true;
         else if (arg == "dec-window") short_window = decode = true;
         else if (arg == "gqa16") kHeads = 32;
         else {
-            std::fprintf(stderr, "usage: poly_fattn_test [dec|dec-window|dec-pdl] [gqa16]\n");
+            std::fprintf(stderr, "usage: poly_fattn_test [dec|dec-window|dec-pdl|dec-nvfp4] [gqa16]\n");
             return 2;
         }
     }
@@ -426,7 +442,7 @@ int main(int argc, char** argv) {
             std::printf("no decode kernel for this card\n");
             return 1;
         }
-        return decode_main(short_window, test_pdl);
+        return decode_main(short_window, test_pdl, test_nv4);
     }
     if (!fattn_fits(kDim, kHeads, kKvHeads, kBatch, kScore)) {
         std::printf("no kernel for this card\n");

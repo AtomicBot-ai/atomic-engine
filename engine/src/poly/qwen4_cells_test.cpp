@@ -1,6 +1,7 @@
 // Compare the CUDA selector with Qwen4's chronological, stable pool rule.
 #include "qwen4_ops.hpp"
 #include "qwen4_qsa_verify.hpp"
+#include "qwen4_kv_nvfp4_fixture.hpp"
 #include "qwen4_df_vocab_test.hpp"
 #include "draft_head_q4.hpp"
 #include "strata/poly/kernels.hpp"
@@ -281,6 +282,64 @@ static void check_hot_q8(int pos, int n, bool selected = false) {
     check(cudaFree(q)); check(cudaFree(out));
     check(cudaFree(k)); check(cudaFree(v));
     check(cudaFree(ks)); check(cudaFree(vs));
+}
+
+static void check_qsa_nvfp4() {
+    using namespace strata::poly;
+    constexpr int pitch = 4112, cap = 2052, rows = 7, width = 4096;
+    constexpr int lengths[rows] = {1, 15, 16, 17, 129, cap, 31};
+    constexpr size_t floats = 17 * 16 * 258;
+    auto alloc = [](auto** ptr, size_t n) { check(cudaMallocManaged(ptr, n * sizeof(**ptr))); };
+    uint8_t *k, *v;
+    uint16_t *kh, *vh;
+    float *q, *out, *tmp;
+    int *ids, *meta;
+    alloc(&k, pitch * 288);
+    alloc(&v, pitch * 288);
+    alloc(&kh, pitch * 512);
+    alloc(&vh, pitch * 512);
+    alloc(&q, rows * width);
+    alloc(&out, 2 * rows * width);
+    alloc(&tmp, floats);
+    alloc(&ids, rows * cap);
+    alloc(&meta, rows * 4);
+    nvfp4_fixture(k, kh, pitch * 2, 17);
+    nvfp4_fixture(v, vh, pitch * 2, 91);
+    for (int i = 0; i < rows * width; ++i) q[i] = float(i % 17 - 8) / 8;
+    for (int i = 0; i < rows; ++i) {
+        meta[4 * i + 3] = lengths[i];
+        for (int j = 0; j < cap; ++j)
+            ids[i * cap + j] = j < lengths[i] ? j * 2 + i : pitch - 1;
+    }
+    auto* got = out + rows * width;
+    auto compare = [&](const char* name) {
+        check(cudaDeviceSynchronize());
+        for (int i = 0; i < rows * width; ++i)
+            if (!std::isfinite(out[i]) || std::memcmp(out + i, got + i, sizeof(float)))
+                throw std::runtime_error(std::string(name) + " mismatch at " + std::to_string(i));
+        std::printf("NVFP4 %s: %d floats exact\n", name, rows * width);
+        check(cudaMemset(out, 0xff, 2 * rows * width * sizeof(float)));
+    };
+    check(cudaMemset(out, 0xff, 2 * rows * width * sizeof(float)));
+    if (!q4_qsa_prompt_tc(q, kh, vh, 2045, rows, out, nullptr) ||
+        !q4_qsa_prompt_nvfp4_tc(q, k, v, 2045, rows, got, nullptr))
+        throw std::runtime_error("dense dispatch");
+    compare("dense");
+    if (!q4_qsa_selected_tc(q, kh, vh, ids, meta, rows, out, nullptr) ||
+        !q4_qsa_selected_nvfp4_tc(q, k, v, ids, meta, rows, got, nullptr))
+        throw std::runtime_error("selected dispatch");
+    compare("selected");
+    if (q4_qsa_verify_nvfp4_tc(q, k, v, ids, meta, out, tmp, floats - 1, nullptr))
+        throw std::runtime_error("accepted undersized scratch");
+    for (int i = 0; i < rows; ++i) {
+        if (!q4_qsa_verify_tc(q + i * width, kh, vh, ids + i * cap, meta + i * 4, out + i * width,
+                              tmp, floats, nullptr) ||
+            !q4_qsa_verify_nvfp4_tc(q + i * width, k, v, ids + i * cap, meta + i * 4, got + i * width,
+                                     tmp, floats, nullptr))
+            throw std::runtime_error("verify dispatch");
+    }
+    compare("verify");
+    for (void* p : std::vector<void*>{k, v, kh, vh, q, out, tmp, ids, meta}) check(cudaFree(p));
 }
 
 // Compare direct Q8 verification with the same tensor-core reduction on
@@ -1054,6 +1113,10 @@ static void check_prompt_topk() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--qsa-nvfp4") {
+        check_qsa_nvfp4();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--horizon-g8-bits") {
         try {
             check_prefill_g8(true, false, -1, true);

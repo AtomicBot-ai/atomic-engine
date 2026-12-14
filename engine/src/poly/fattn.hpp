@@ -53,4 +53,10 @@ bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
               size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr);
 
+/// HD256 unrotated G16, 144 bytes per head per plane in token-major order.
+/// Requires XOR decode. False if disabled or unavailable, with no FP16/Q8 fallback.
+bool fdec_nvfp4(const float* q, const uint8_t* keys, const uint8_t* vals, int64_t pos, int n, const long long* at,
+              int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
+              size_t scratch_floats, void* stream, bool whole = false, float* ml_out = nullptr);
+
 }  // namespace strata::poly

@@ -5,6 +5,7 @@
 // Basalt / Infernix (NInfer) under the Apache-2.0 license.
 
 #include "qwen4_qsa_verify.hpp"
+#include "qwen4_kv_nvfp4.cuh"
 #include "strata/kernels/pdl.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -221,6 +222,7 @@ struct VCombine {
 // PolyStrata 71ceb110f973 Q8 verification adapted to Atomic's two layouts.
 // Resolve the live bounds inside the kernel: graph replay can follow a rewind.
 struct DirectArgs : DecV3Args { QsaQ8View view; };
+struct Nv4Args : DecV3Args { const uint8_t *keys, *values; };
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint4 load_q8(const QsaQ8View& v, int r, int h, int lane, bool key) {
@@ -306,6 +308,9 @@ verify_attn_kernel(Args a) {
             const long long r = rr[c];
             if constexpr (std::is_same_v<Args, DirectArgs>) {
                 reinterpret_cast<uint4*>(dst[c])[o] = load_q8(a.view, int(r), kvh, o, key);
+            } else if constexpr (std::is_same_v<Args, Nv4Args>) {
+                reinterpret_cast<uint4*>(dst[c])[o] = r < 0 ? make_uint4(0, 0, 0, 0) :
+                    nv4::load(key ? a.keys : a.values, size_t(r) * n_kv + kvh, o);
             } else if (r >= 0) {
                 const size_t off = ((size_t) r * n_kv + kvh) * HD + o * 8;
                 cp_async16(&dst[c][o * 8], src + off);
@@ -527,7 +532,8 @@ void q4_qsa_verify_q8_tc(const float* q, const QsaQ8View& view, const int* ids,
     (void) logged;
 }
 
-bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* values,
+template <class T>
+bool q4_qsa_verify_impl(const float* q, const T* keys, const T* values,
                       const int* ids, const int* steps, float* out, float* scratch,
                       size_t scratch_floats, void* stream) {
     static const bool enabled = [] {
@@ -537,20 +543,42 @@ bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* valu
     constexpr int cap = 2052, spans = (cap + VSPAN - 1) / VSPAN;
     constexpr int heads = 16, kv_heads = 2, stages = 2, warps = 8;
     constexpr size_t stride = spans * heads * (HD + 2);
+    constexpr bool nv = std::is_same_v<T, uint8_t>;
     int dev = 0;
     if (!enabled || !q || !keys || !values || !ids || !steps || !out || !scratch ||
         scratch_floats < stride || !a16(q) || !a16(keys) || !a16(values) || !device_is_sm80(dev))
         return false;
     static std::atomic<bool> done[64];
+    using Args = std::conditional_t<nv, Nv4Args, DecV3Args>;
     constexpr size_t bytes = sizeof(VSmem<stages>);
-    if (!opt_in_smem_once(dev, done, verify_attn_kernel<1, warps, stages, DecV3Args>, bytes)) return false;
-    DecV3Args a{q, keys, values, ids, steps + 3, cap, heads, kv_heads, 8, spans, stride, 1.f / 16, scratch, out};
-    launch_pdl(verify_attn_kernel<1, warps, stages, DecV3Args>, dim3(spans, kv_heads), dim3(32 * warps), bytes, cs(stream), a);
-    launch_pdl(qsa_merge_v2_kernel, dim3(heads), dim3(DEC_THREADS), 2 * spans * sizeof(float), cs(stream), a, VSPAN);
+    if (!opt_in_smem_once(dev, done, verify_attn_kernel<1, warps, stages, Args>, bytes)) return false;
+    Args a{};
+    static_cast<DecV3Args&>(a) = {q, nullptr, nullptr, ids, steps + 3, cap, heads, kv_heads, 8, spans, stride, 1.f / 16, scratch, out};
+    if constexpr (nv) {
+        a.keys = keys;
+        a.values = values;
+    } else {
+        a.k_f16 = keys;
+        a.v_f16 = values;
+    }
+    launch_pdl(verify_attn_kernel<1, warps, stages, Args>, dim3(spans, kv_heads), dim3(32 * warps), bytes, cs(stream), a);
+    launch_pdl(qsa_merge_v2_kernel, dim3(heads), dim3(DEC_THREADS), 2 * spans * sizeof(float), cs(stream), static_cast<DecV3Args>(a), VSPAN);
     checked_launch("QSA v3 verify");
-    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 verify FP16 active\n");
+    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 verify %s active\n", nv ? "NVFP4" : "FP16");
     (void) logged;
     return true;
+}
+
+bool q4_qsa_verify_tc(const float* q, const uint16_t* keys, const uint16_t* values,
+                      const int* ids, const int* steps, float* out, float* scratch,
+                      size_t scratch_floats, void* stream) {
+    return q4_qsa_verify_impl(q, keys, values, ids, steps, out, scratch, scratch_floats, stream);
+}
+
+bool q4_qsa_verify_nvfp4_tc(const float* q, const uint8_t* keys, const uint8_t* values,
+                      const int* ids, const int* steps, float* out, float* scratch,
+                      size_t scratch_floats, void* stream) {
+    return q4_qsa_verify_impl(q, keys, values, ids, steps, out, scratch, scratch_floats, stream);
 }
 
 namespace {
@@ -619,7 +647,7 @@ __device__ __forceinline__ void cp_async_zfill(void* smem, const void* gmem, boo
 }
 #endif
 
-template <bool Selected, bool Q8 = false>
+template <bool Selected, bool Q8 = false, bool Nv4 = false>
 __global__ void __launch_bounds__(THREADS, 1)
 prompt_kernel(const float* queries, const void* keys, const void* values, int pos, float* out,
               const int* ids, const int* steps, const uint16_t* k_scales, const uint16_t* v_scales) {
@@ -702,8 +730,14 @@ prompt_kernel(const float* queries, const void* keys, const void* values, int po
                 const int r = tile * TILE + row;
                 const int idx = Selected ? __shfl_sync(0xffffffffu, cell, row) : r;
                 const bool valid = Selected ? idx >= 0 : r < n;
-                const size_t off = valid ? (((size_t) idx * n_kv + kvh) * HD + lane * 8) : 0;
-                cp_async_zfill(dst + swz16(row, F16_ROW, lane), pool + off, valid);
+                auto* target = dst + swz16(row, F16_ROW, lane);
+                if constexpr (Nv4) {
+                    *reinterpret_cast<uint4*>(target) = valid ? nv4::load(data, size_t(idx) * n_kv + kvh, lane)
+                                                              : make_uint4(0, 0, 0, 0);
+                } else {
+                    const size_t off = valid ? (((size_t) idx * n_kv + kvh) * HD + lane * 8) : 0;
+                    cp_async_zfill(target, pool + off, valid);
+                }
             }
         }
     };
@@ -941,37 +975,61 @@ prompt_kernel(const float* queries, const void* keys, const void* values, int po
 
 }  // namespace
 
-bool q4_qsa_prompt_tc(const float* q, const uint16_t* keys, const uint16_t* values,
+template <class T>
+bool q4_qsa_prompt_impl(const float* q, const T* keys, const T* values,
                       int64_t pos, int rows, float* out, void* stream) {
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_QSA_V3_PROMPT");
         return v && !std::strcmp(v, "1");
     }();
+    constexpr bool nv = std::is_same_v<T, uint8_t>;
     int dev = 0;
     if (!enabled || rows <= 0 || pos < 0 || pos > INT32_MAX - rows - TILE ||
         !q || !keys || !values || !out || !a16(q) || !a16(keys) || !a16(values) || !a16(out) ||
         !device_is_sm80(dev)) return false;
     static std::atomic<bool> done[64];
-    if (!opt_in_smem_once(dev, done, prompt_kernel<false>, sizeof(PromptSmem<false>))) return false;
-    prompt_kernel<false><<<dim3(rows, 2), THREADS, sizeof(PromptSmem<false>), cs(stream)>>>(
+    if (!opt_in_smem_once(dev, done, prompt_kernel<false, false, nv>, sizeof(PromptSmem<false>))) return false;
+    prompt_kernel<false, false, nv><<<dim3(rows, 2), THREADS, sizeof(PromptSmem<false>), cs(stream)>>>(
         q, keys, values, (int) pos, out, nullptr, nullptr, nullptr, nullptr);
     checked_launch("QSA v3 prompt");
-    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 staged FP16 prompt active rows=%d\n", rows);
+    static const int logged = std::fprintf(stderr, "Qwen4 CUDA: QSA v3 %s prompt active rows=%d\n", nv ? "NVFP4" : "staged FP16", rows);
     (void) logged;
+    return true;
+}
+
+bool q4_qsa_prompt_tc(const float* q, const uint16_t* keys, const uint16_t* values,
+                      int64_t pos, int rows, float* out, void* stream) {
+    return q4_qsa_prompt_impl(q, keys, values, pos, rows, out, stream);
+}
+
+bool q4_qsa_prompt_nvfp4_tc(const float* q, const uint8_t* keys, const uint8_t* values,
+                      int64_t pos, int rows, float* out, void* stream) {
+    return q4_qsa_prompt_impl(q, keys, values, pos, rows, out, stream);
+}
+
+template <class T>
+bool q4_qsa_selected_impl(const float* q, const T* keys, const T* values,
+                        const int* ids, const int* steps, int rows, float* out, void* stream) {
+    constexpr bool nv = std::is_same_v<T, uint8_t>;
+    int dev = 0;
+    if (rows <= 0 || rows > INT32_MAX / 4 || !ids || !steps || !q || !keys || !values || !out ||
+        !a16(q) || !a16(keys) || !a16(values) || !a16(out) || !device_is_sm80(dev)) return false;
+    static std::atomic<bool> done[64];
+    if (!opt_in_smem_once(dev, done, prompt_kernel<true, false, nv>, sizeof(PromptSmem<false>))) return false;
+    prompt_kernel<true, false, nv><<<dim3(rows, 2), THREADS, sizeof(PromptSmem<false>), cs(stream)>>>(
+        q, keys, values, 0, out, ids, steps, nullptr, nullptr);
+    checked_launch("QSA v3 selective prompt");
     return true;
 }
 
 bool q4_qsa_selected_tc(const float* q, const uint16_t* keys, const uint16_t* values,
                         const int* ids, const int* steps, int rows, float* out, void* stream) {
-    int dev = 0;
-    if (rows <= 0 || rows > INT32_MAX / 4 || !ids || !steps || !q || !keys || !values || !out ||
-        !a16(q) || !a16(keys) || !a16(values) || !a16(out) || !device_is_sm80(dev)) return false;
-    static std::atomic<bool> done[64];
-    if (!opt_in_smem_once(dev, done, prompt_kernel<true>, sizeof(PromptSmem<false>))) return false;
-    prompt_kernel<true><<<dim3(rows, 2), THREADS, sizeof(PromptSmem<false>), cs(stream)>>>(
-        q, keys, values, 0, out, ids, steps, nullptr, nullptr);
-    checked_launch("QSA v3 selective prompt");
-    return true;
+    return q4_qsa_selected_impl(q, keys, values, ids, steps, rows, out, stream);
+}
+
+bool q4_qsa_selected_nvfp4_tc(const float* q, const uint8_t* keys, const uint8_t* values,
+                        const int* ids, const int* steps, int rows, float* out, void* stream) {
+    return q4_qsa_selected_impl(q, keys, values, ids, steps, rows, out, stream);
 }
 
 bool q4_qsa_selected_q8_tc(const float* q, const int8_t* keys, const uint16_t* ks, const int8_t* values,

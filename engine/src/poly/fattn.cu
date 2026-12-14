@@ -6,6 +6,7 @@
 #include "fattn.hpp"
 #if !defined(GGML_USE_HIP)
 #include "strata/kernels/pdl.hpp"
+#include "qwen4_kv_nvfp4.cuh"
 #endif
 
 #if !defined(GGML_USE_HIP) && !defined(STRATA_POLY_OWN)
@@ -705,7 +706,7 @@ __device__ __forceinline__ uint4 xor_decode_q8_8(uint2 raw, uint16_t sc_bits) {
 }
 
 
-template <bool F16, int Group, bool Pdl>
+template <bool F16, int Group, bool Pdl, bool Nv4>
 __global__ void __launch_bounds__(128, 2)
 fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const void* vc, const uint16_t* vs_ptr,
                 long long pos, const long long* at, int first, int tokens, int total_tokens, bool whole, int n_head,
@@ -759,8 +760,8 @@ fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const vo
     const size_t swidth = rs >> 5;
 
     constexpr int NI = (kXorChunk * kD / 8) / 128;   // 8 items per thread
-    using Word = std::conditional_t<F16, uint4, uint2>;
-    using ScType = uint16_t;
+    using Word = std::conditional_t<Nv4, uint32_t, std::conditional_t<F16, uint4, uint2>>;
+    using ScType = std::conditional_t<Nv4, uint8_t, uint16_t>;
     Word pk[NI], pv[NI];
     ScType psk[NI], psv[NI];
     unsigned pmask = 0;
@@ -774,7 +775,15 @@ fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const vo
             const int d8 = (idx & 31) << 3;
             const long long key = c0 + cell;
             if (key < r1) {
-                if constexpr (F16) {
+                if constexpr (Nv4) {
+                    const size_t off = (size_t(key) * kv_heads + grp) * nv4::stride;
+                    const auto* k = static_cast<const uint8_t*>(kc) + off;
+                    const auto* v = static_cast<const uint8_t*>(vc) + off;
+                    pk[j] = reinterpret_cast<const uint32_t*>(k)[d8 / 8];
+                    pv[j] = reinterpret_cast<const uint32_t*>(v)[d8 / 8];
+                    psk[j] = k[128 + d8 / 16];
+                    psv[j] = v[128 + d8 / 16];
+                } else if constexpr (F16) {
                     const size_t off = (size_t) key * width + (size_t) grp * kD + d8;
                     pk[j] = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(kc) + off);
                     pv[j] = *reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(vc) + off);
@@ -799,7 +808,10 @@ fdec_xor_kernel(const float* q, const void* kc, const uint16_t* ks_ptr, const vo
             const int d8 = (idx & 31) << 3;
             uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
             if ((pmask >> j) & 1u) {
-                if constexpr (F16) {
+                if constexpr (Nv4) {
+                    kw = nv4::expand(pk[j], psk[j]);
+                    vw = nv4::expand(pv[j], psv[j]);
+                } else if constexpr (F16) {
                     kw = pk[j];
                     vw = pv[j];
                 } else {
@@ -980,7 +992,7 @@ __global__ void fdec_xor_merge_kernel(const float* part, const float* ml, float*
     out[out_row * kD + d] = sum > 0.0f ? acc / sum : 0.0f;
 }
 
-template <bool F16, int Group, bool Pdl>
+template <bool F16, int Group, bool Pdl, bool Nv4>
 bool ensure_fdec_xor_attr() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -990,17 +1002,17 @@ bool ensure_fdec_xor_attr() {
     constexpr int bytes = sizeof(FdecXorDynSmem);
     int optin = 0;
     if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-        optin < bytes || cudaFuncSetAttribute(fdec_xor_kernel<F16, Group, Pdl>,
+        optin < bytes || cudaFuncSetAttribute(fdec_xor_kernel<F16, Group, Pdl, Nv4>,
                                              cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
         cudaGetLastError();
         return false;
     }
     state[dev].store(1, std::memory_order_release);
-    std::fprintf(stderr, "strata-poly: FDEC XOR NTL=2 %s G=%d active\n", F16 ? "FP16" : "Q8_0", Group);
+    std::fprintf(stderr, "strata-poly: FDEC XOR NTL=2 %s G=%d active\n", Nv4 ? "NVFP4" : F16 ? "FP16" : "Q8_0", Group);
     return true;
 }
 
-template <bool F16, int Group>
+template <bool F16, int Group, bool Nv4 = false>
 bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc, const uint16_t* vs, int64_t pos, int n,
              const long long* at, int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
              size_t scratch_floats, void* stream, bool whole, float* ml_out, size_t rs = 0) {
@@ -1012,12 +1024,12 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
     const cudaStream_t s = (cudaStream_t) stream;
     constexpr int kDecTokens = kDecRows / Group;
     const int mode = fdec_xor_mode();
-    const bool pdl = mode == 2 && strata::kernels::pdl_scope() && ensure_fdec_xor_attr<F16, Group, true>();
-    if (pdl || (mode && ensure_fdec_xor_attr<F16, Group, false>())) {
+    const bool pdl = mode == 2 && strata::kernels::pdl_scope() && ensure_fdec_xor_attr<F16, Group, true, Nv4>();
+    if (pdl || (mode && ensure_fdec_xor_attr<F16, Group, false, Nv4>())) {
         for (int first = 0; first < n; first += kDecTokens) {
             const int c = std::min(kDecTokens, n - first);
             if (pdl) {
-                strata::kernels::launch_pdl(fdec_xor_kernel<F16, Group, true>, dim3(splits, kv_heads), dim3(128),
+                strata::kernels::launch_pdl(fdec_xor_kernel<F16, Group, true, Nv4>, dim3(splits, kv_heads), dim3(128),
                     sizeof(FdecXorDynSmem), s, q, kc, ks, vc, vs, (long long) pos, at, first, c, n, whole,
                     n_head, kv_heads, scale * 1.4426950408889634f, scratch, ml, rs, keys);
                 strata::kernels::launch_pdl(fdec_xor_merge_kernel<Group, true>, dim3(n_head, c), dim3(kD), 0, s,
@@ -1026,7 +1038,7 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
                 (void) logged;
                 continue;
             }
-            fdec_xor_kernel<F16, Group, false><<<dim3(splits, kv_heads), 128, sizeof(FdecXorDynSmem), s>>>(
+            fdec_xor_kernel<F16, Group, false, Nv4><<<dim3(splits, kv_heads), 128, sizeof(FdecXorDynSmem), s>>>(
                 q, kc, ks, vc, vs, pos, at, first, c, n, whole, n_head, kv_heads,
                 scale * 1.4426950408889634f, scratch, ml, rs, keys);
             fdec_xor_merge_kernel<Group, false><<<dim3(n_head, c), kD, 0, s>>>(
@@ -1035,6 +1047,8 @@ bool run_dec(const float* q, const void* kc, const uint16_t* ks, const void* vc,
         ck("decode attention xor");
         return true;
     }
+    // The older kernel would interpret these planes as Q8 plus null scales.
+    if constexpr (Nv4) return false;
     for (int first = 0; first < n; first += kDecTokens) {
         const int c = std::min(kDecTokens, n - first);
         const dim3 blocks(splits, kv_heads);
@@ -1062,6 +1076,18 @@ bool fdec_q8(const float* q, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n, const long 
                                     n_head, kv_heads, scale, scratch, scratch_floats, stream, whole, ml_out, kq8.rs));
 }
 
+bool fdec_nvfp4(const float* q, const uint8_t* keys, const uint8_t* vals, int64_t pos, int n, const long long* at,
+              int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
+              size_t scratch_floats, void* stream, bool whole, float* ml_out) {
+    if (!q || !out || !scratch || ((uintptr_t(keys) | uintptr_t(vals)) & 3) ||
+        (!at && (pos < 0 || pos > INT32_MAX - int64_t(n)))) return false;
+    return n_head == 16 * kv_heads
+               ? run_dec<false, 16, true>(q, keys, nullptr, vals, nullptr, pos, n, at, room, out, dim, n_head, kv_heads,
+                                          scale, scratch, scratch_floats, stream, whole, ml_out)
+               : run_dec<false, 8, true>(q, keys, nullptr, vals, nullptr, pos, n, at, room, out, dim, n_head, kv_heads,
+                                         scale, scratch, scratch_floats, stream, whole, ml_out);
+}
+
 bool fdec_f16(const float* q, const uint16_t* keys, const uint16_t* vals, int64_t pos, int n, const long long* at,
               int room, float* out, int dim, int n_head, int kv_heads, float scale, float* scratch,
               size_t scratch_floats, void* stream, bool whole, float* ml_out) {
@@ -1080,6 +1106,11 @@ bool fdec_fits(int, int, int, int, size_t) { return false; }
 
 bool fdec_q8(const float*, Kvq8, Kvq8, int64_t, int, const long long*, int, float*, int, int, int, float, float*, size_t,
              void*, bool, float*) {
+    return false;
+}
+
+bool fdec_nvfp4(const float*, const uint8_t*, const uint8_t*, int64_t, int, const long long*, int, float*, int, int, int,
+              float, float*, size_t, void*, bool, float*) {
     return false;
 }
 
