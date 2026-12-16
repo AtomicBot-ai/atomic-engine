@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 namespace strata::poly::detail {
@@ -90,6 +91,22 @@ inline float hsum8(__m256 v) noexcept {
     s = _mm_hadd_ps(s, s);
     s = _mm_hadd_ps(s, s);
     return _mm_cvtss_f32(s);
+}
+
+// Keep the single-row AVX2 reduction order when a later draft happens to
+// share the same expert. Two horizontal adds pair adjacent lanes instead.
+inline bool exact_iq2xs_order() noexcept {
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ2XS_EXACT");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+inline float hsum_iq2xs(__m256 v) noexcept {
+    __m128 s = _mm_add_ps(_mm256_extractf128_ps(v, 1), _mm256_castps256_ps128(v));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
 }
 
 inline __m256i iq_acc(__m256i acc, __m256i prod16, __m256i scale16) noexcept {
@@ -253,6 +270,8 @@ static constexpr uint8_t kIq2xsScShuffle[128] = {
 
 template <int NT>
 inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) noexcept {
+    const bool exact = exact_iq2xs_order();
+    const float scale = exact ? 1.0f : 0.125f;
     const __m256i bsel = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2xsBitSel));
     const __m256i shev = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2xsShufEven));
     const __m256i shod = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kIq2xsShufOdd));
@@ -305,13 +324,17 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
                 }
             }
         }
-        const float dx = h2f(u16_le(blk)) * 0.125f;
+        const float dx = h2f(u16_le(blk)) * scale;
         for (int t = 0; t < NT; ++t) {
             const __m256i tot = (kAccs == 2) ? _mm256_add_epi32(acc[t][0], acc[t][1]) : acc[t][0];
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(tot), accf[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    if (exact) {
+        for (int t = 0; t < NT; ++t) res[t] = 0.125f * hsum_iq2xs(accf[t]);
+    } else {
+        for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    }
 }
 
 // Q3_K (11, 110 B) & Q4_K (12, 144 B) 8-token weight-reuse kernels (1 DDR5 weight read for up to 8 tokens + AVX-VNNI).
