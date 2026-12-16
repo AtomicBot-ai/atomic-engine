@@ -199,7 +199,9 @@ public:
     /// AngelSpec D-cut: given an at-once block drafter's n draft probabilities p[0..n-1] (computed in `ask_ms` ms, or
     /// 0 when fused into the prior verify pass), choose the verification depth k in [0, n] maximizing expected
     /// tokens / ms using online per-position confidence calibration and measured verify latencies.
-    int choose_block(const float* p, int n, double ask_ms) {
+    // A nonzero base_rows restricts D-cut to the short window (anchor included). Only a full short
+    // window can grow, using the same draft already computed. A negative extend_p disables growth.
+    int choose_block(const float* p, int n, double ask_ms, int base_rows = 0, double extend_p = -1.0) {
         n = std::clamp(n, 0, kMaxD);
         round_ask_ms_ += ask_ms;
         if (!fixed_) {
@@ -218,10 +220,11 @@ public:
             const char* v = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
             return v && v[0] == '1';
         }();
-        if (force_max) return n;
+        const int base = base_rows > 0 ? std::min(n, base_rows - 1) : n;
+        if (force_max) return base;
 
         // Estimate marginal verify cost per extra token from fresh measured latencies
-        const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(n + 1);
+        const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(base + 1);
         const double ask_base = (!fixed_ && fresh(asked_at_)) ? ask_ms_ : 0.0;
         auto cost_for = [&](int t) -> double {
             if (t <= 1) return ask_base + one_;
@@ -255,13 +258,23 @@ public:
         double best_rate = 1.0 / std::max(1e-6, cost_for(1));
         double joint = 1.0;
         double exp_tok = 1.0;
-        for (int k = 1; k <= n; ++k) {
+        for (int k = 1; k <= base; ++k) {
             const double pk = std::clamp(double(p[k - 1]) * cal(k - 1), 0.0, 0.995);
             joint *= pk;
             exp_tok += joint;
             const double rate = exp_tok / std::max(1e-6, cost_for(1 + k));
             if (rate > best_rate) {
                 best_rate = rate;
+                best_k = k;
+            }
+        }
+        if (best_k == base && base > 0 && extend_p >= 0.0) {
+            // Only count an additional ID if the entire prefix survives. At 100 tok/s an expected
+            // extra ID pays for at most 10 ms. Use a probability floor until both costs are measured.
+            for (int k = base + 1; k <= n; ++k) {
+                joint *= std::clamp(double(p[k - 1]) * cal(k - 1), 0.0, 0.995);
+                if (!(joint >= extend_p)) break;
+                if (!fixed_ && knows(k) && knows(k + 1) && ms_[k + 1] - ms_[k] >= 10.0 * joint) break;
                 best_k = k;
             }
         }

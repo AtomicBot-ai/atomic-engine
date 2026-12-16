@@ -1327,6 +1327,14 @@ struct Session {
             return r;
         }
 
+        // Optional per-round measurements are buffered to avoid writing to stderr while generating.
+        struct DraftTrace {
+            int64_t anchor;
+            int count, selected;
+            int32_t ids[7];
+            double joint[7];
+        };
+        std::vector<DraftTrace> draft_trace;
         t0 = Clock::now();
         Clock::time_point dec_win_t0 = t0;
         strata::poly::Stats dec_win_st = trace_events ? engine.stats() : strata::poly::Stats{};
@@ -1457,6 +1465,30 @@ struct Session {
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
             const bool use_dcut = engine.guesses_at_once() && !engine.is_dmtp_active() && !use_leviathan &&
                                   Guesses::dcut_enabled();
+            // --window reserves both buffers up front. Leave the DFlash2 head at this width and
+            // restrict only the rows submitted to the target. No mid-request CUDA graph invalidation.
+            int verify_base = 0;
+            double extend_p = -1.0;
+            bool trace_tail = false;
+            if (const char* v = std::getenv("STRATA_POLY_DF2_VERIFY_ROWS"); v && *v && use_dcut &&
+                engine.has_own_blocks() && engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0 &&
+                !look && !omni_tree_on && !follow && !external_probe && !wide.active() && !grammar &&
+                s.temperature <= 0.0f && !engine.tree_verify_supported() && most <= 8) {
+                char* end = nullptr;
+                const long rows = std::strtol(v, &end, 10);
+                if (*end || rows < 2 || rows > most) throw std::invalid_argument("DF2 verify rows must be in [2, window]");
+                verify_base = (int) rows;
+                const char* x = std::getenv("STRATA_POLY_DF2_EXTEND_P");
+                if (x && *x) {
+                    extend_p = std::strtod(x, &end);
+                    if (*end || !(extend_p >= 0.0 && extend_p <= 1.0))
+                        throw std::invalid_argument("DF2 extension probability must be in [0, 1]");
+                }
+                const char* trace = std::getenv("STRATA_POLY_DF2_TAIL_TRACE");
+                trace_tail = trace && std::strcmp(trace, "1") == 0;
+                if (trace_tail) draft_trace.reserve(128);
+                std::fprintf(stderr, "LTUNE df2 rows=%d base=%d extend_p=%.3f\n", most, verify_base, extend_p);
+            }
             static const bool chain_cascade_on = [] {
                 const char* v = std::getenv("STRATA_POLY_CHAIN_CASCADE");
                 return !(v != nullptr && v[0] == '0');
@@ -1804,7 +1836,20 @@ struct Session {
                                 dp[i] = engine.block_prob(i);
                             }
                         }
-                        n_d = guesses.choose_block(dp, avail, ask_ms);
+                        int usable = avail;
+                        if (verify_base && extend_p >= 0.0)
+                            usable = (int) std::min<int64_t>(avail, std::max<int64_t>(verify_base - 1, max_new - r.produced));
+                        n_d = guesses.choose_block(dp, usable, ask_ms, verify_base, extend_p);
+                        if (trace_tail && draft_trace.size() < 256) {
+                            DraftTrace row{r.produced - 1, avail, n_d, {}, {}};
+                            double joint = 1.0;
+                            for (int i = 0; i < avail; ++i) {
+                                row.ids[i] = d[i];
+                                joint *= std::clamp(double(dp[i]) * guesses.depth_cal(i), 0.0, 0.995);
+                                row.joint[i] = joint;
+                            }
+                            draft_trace.push_back(row);
+                        }
                         dcut_sent = n_d;
                     } else if (use_prefetched) {
                         engine.finish_fused_draft();
@@ -2357,6 +2402,12 @@ struct Session {
         }
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
+        for (const auto& row : draft_trace) {
+            std::fprintf(stderr, "DF2TAIL %lld %d", (long long) row.anchor, row.selected);
+            for (int i = 0; i < row.count; ++i)
+                std::fprintf(stderr, " %d:%.6f", row.ids[i], row.joint[i]);
+            std::fputc('\n', stderr);
+        }
         return r;
     }
 };
