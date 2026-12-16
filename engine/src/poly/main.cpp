@@ -1837,8 +1837,10 @@ struct Session {
                             }
                         }
                         int usable = avail;
-                        if (verify_base && extend_p >= 0.0)
-                            usable = (int) std::min<int64_t>(avail, std::max<int64_t>(verify_base - 1, max_new - r.produced));
+                        // The target contributes the last prediction. No draft row beyond
+                        // remaining - 1 can advance this response.
+                        if (verify_base)
+                            usable = (int) std::min<int64_t>(avail, std::max<int64_t>(0, max_new - r.produced - 1));
                         n_d = guesses.choose_block(dp, usable, ask_ms, verify_base, extend_p);
                         if (trace_tail && draft_trace.size() < 256) {
                             DraftTrace row{r.produced - 1, avail, n_d, {}, {}};

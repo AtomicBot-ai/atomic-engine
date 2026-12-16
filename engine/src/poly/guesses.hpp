@@ -223,6 +223,14 @@ public:
         const int base = base_rows > 0 ? std::min(n, base_rows - 1) : n;
         if (force_max) return base;
 
+        // A wide cold-cache sample can block the same width for most of a short answer.
+        // In split mode, relearn idle multi-row prices after eight rounds. Preserve the
+        // single-row reference and the probability calibration across cache warm-up.
+        if (base_rows > 0 && extend_p >= 0.0 && !fixed_) {
+            for (int t = 2; t <= spec::DraftPolicy::kMaxT; ++t)
+                if (round_ - at_[t] > 8) at_[t] = 0;
+        }
+
         // Estimate marginal verify cost per extra token from fresh measured latencies
         const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(base + 1);
         const double ask_base = (!fixed_ && fresh(asked_at_)) ? ask_ms_ : 0.0;
