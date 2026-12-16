@@ -10132,7 +10132,7 @@ def refresh_dflash2_vocab(data: Path | None, choice: str = "cjk") -> None:
 def refresh_draft_vocab(rt: Path, choice: str = "cjk") -> None:
     """The draft layer's token subset in the MTP folder: `cjk` (data/draft_vocab.bin, since 0.1.27, #137), `en`
     (data/draft_vocab_en.bin, the English/code subset before it: ~110 MiB less VRAM, English answers 1-2% faster) or
-    `cyrillic` (data/draft_vocab_cyrillic.bin: English/code and the whole Cyrillic script, for Ukrainian, Russian,
+    `cyrillic` (data/draft_vocab_cyrillic.bin: English/code and the whole Cyrillic script, for Ukrainian,
     Bulgarian, Serbian... answers) or `fr` (data/draft_vocab_fr.bin: English/code and the tokens of French text, #597) or `latin` (data/draft_vocab_latin.bin: English/code and
     the tokens of German, Spanish, French and Polish text).
     Copied when missing or when a shipped subset other than the chosen one is there; a subset made by hand is kept."""
@@ -10159,7 +10159,7 @@ def refresh_shared_draft_vocab(cfg: dict, done: set) -> None:
     order): an MTP folder already in `done` is left alone.  Several configs can name one MTP folder (a second config of
     the same model: another GPU mode, another context), each with its own "draft_vocab".  Refreshed once per config,
     the folder ended with the subset of the config used LONGEST ago: a config without the key (cjk) put the default
-    subset over the cyrillic one of the config in use, and its Russian answers were drafted without Cyrillic tokens.
+    subset over the cyrillic one of the config in use, and its Cyrillic answers were drafted without Cyrillic tokens.
     The folder takes the subset of the most recently used config that names it; a start still installs its own
     config's."""
     args = cfg.get("args") or []
@@ -13501,7 +13501,7 @@ def main() -> int:
     ap.add_argument("--draft-vocab", choices=list(DRAFT_VOCABS),
                     help="the draft layer's tokens: cjk = with Chinese, Japanese and Korean (default), en = English "
                          "and code only (~110 MiB less VRAM, English answers 1-2%% faster), cyrillic = English, code "
-                         "and the Cyrillic script (Russian: 26%% more tokens a second), fr = English, "
+                         "and the Cyrillic script, fr = English, "
                          "code and French (French answers: 18%% more drafts accepted), latin = English, code and "
                          "the Latin-script languages (German, Spanish, French, Polish: 8-12%% more tokens a "
                          "second). Without this setting PolyStrata picks cyrillic or latin by itself from the "

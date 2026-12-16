@@ -52,9 +52,9 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-10-03-community-2x-mi50](2026-10-03-community-2x-mi50/) | Community benchmark: 2x AMD Instinct MI50 16 GB (gfx906), Xeon E5-2666 v3 | 8 |
 | [2026-10-03-community-r9700-windows](2026-10-03-community-r9700-windows/) | Community benchmark: Radeon AI PRO R9700 (gfx1201), Windows 11, Ryzen 9 9950X | 21 |
 | [2026-10-03-community-rtx4090-iq3s-140k-code](2026-10-03-community-rtx4090-iq3s-140k-code/) | Community benchmark: NVIDIA GeForce RTX 4090 | 4 |
-| [2026-10-03-community-rtx4090-iq3s-140k-ru](2026-10-03-community-rtx4090-iq3s-140k-ru/) | Community benchmark: NVIDIA GeForce RTX 4090 | 4 |
+| [2026-10-03-community-rtx4090-iq3s-140k-prose](2026-10-03-community-rtx4090-iq3s-140k-prose/) | Community benchmark: NVIDIA GeForce RTX 4090 | 4 |
 | [2026-10-03-community-rtx4090-iq3xxs-200k-code](2026-10-03-community-rtx4090-iq3xxs-200k-code/) | Community benchmark: NVIDIA GeForce RTX 4090 | 5 |
-| [2026-10-03-community-rtx4090-iq3xxs-200k-ru](2026-10-03-community-rtx4090-iq3xxs-200k-ru/) | Community benchmark: NVIDIA GeForce RTX 4090 | 5 |
+| [2026-10-03-community-rtx4090-iq3xxs-200k-prose](2026-10-03-community-rtx4090-iq3xxs-200k-prose/) | Community benchmark: NVIDIA GeForce RTX 4090 | 5 |
 | [2026-10-03-community-rx7900xtx-rocm102-nightly](2026-10-03-community-rx7900xtx-rocm102-nightly/) | Community benchmark on AMD Radeon RX 7900 XTX 24 GB — ROCm 7.1.1 vs ROCm 10.2 nightly (serve path, Qwen3.8-Flash-Next IQ3_S) | 4 |
 | [2026-10-03-community-v100](2026-10-03-community-v100/) | 2026-10-03: Tesla V100-PCIE-32GB, dual Xeon E5-2696 v3, 128 GB RAM (Windows) | 1 |
 | [2026-10-03-community-z840-rtx3090ti](2026-10-03-community-z840-rtx3090ti/) | Community benchmark on RTX 3090 Ti + dual Xeon E5-2699 v3 (HP Z840) | 3 |
@@ -73,7 +73,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-10-04-community-rtx-5070ti-windows](2026-10-04-community-rtx-5070ti-windows/) | Community benchmark: RTX 5070 Ti, Ryzen 7 9800X3D, Windows 11 | 6 |
 | [2026-10-04-community-rtx-5090-9700x](2026-10-04-community-rtx-5090-9700x/) | Community benchmark: RTX 5090, Ryzen 7 9700X | 21 |
 | [2026-10-04-community-rtx4090-iq3xxs-200k-code](2026-10-04-community-rtx4090-iq3xxs-200k-code/) | Community benchmark: NVIDIA GeForce RTX 4090 | 5 |
-| [2026-10-04-community-rtx4090-iq3xxs-200k-ru](2026-10-04-community-rtx4090-iq3xxs-200k-ru/) | Community benchmark: NVIDIA GeForce RTX 4090 | 5 |
+| [2026-10-04-community-rtx4090-iq3xxs-200k-prose](2026-10-04-community-rtx4090-iq3xxs-200k-prose/) | Community benchmark: NVIDIA GeForce RTX 4090 | 5 |
 | [2026-10-04-community-rx-6800-windows](2026-10-04-community-rx-6800-windows/) | Community benchmark: RX 6800 (Windows), 0.1.39 against 0.1.38 | 10 |
 | [2026-10-04-community-rx-7900-gre](2026-10-04-community-rx-7900-gre/) | Community benchmark: RX 7900 GRE (gfx1100, 16 GB), Ryzen 7 5700X3D | 34 |
 | [2026-10-04-community-rx7900xtx-hipblaslt-100500](2026-10-04-community-rx7900xtx-hipblaslt-100500/) | Community benchmark on AMD Radeon RX 7900 XTX 24 GB — follow-up: a gfx1100 hipBLASLt 100500 table, the 128K prefill confound resolved | 6 |
@@ -130,7 +130,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-10-08-community-rtx-5090-laptop-engine-0.1.40.3](2026-10-08-community-rtx-5090-laptop-engine-0.1.40.3/) | Community benchmark: RTX 5090 Laptop GPU (24 GB), engine 0.1.40.3 | 13 |
 | [2026-10-08-community-rtx4070-iq2-xs](2026-10-08-community-rtx4070-iq2-xs/) | Community benchmark: Flash-Next IQ2_XS on RTX 4070 12 GB / 32 GB DDR4 | 6 |
 | [2026-10-08-community-rtx4090-iq3xxs-200k-code](2026-10-08-community-rtx4090-iq3xxs-200k-code/) | Community benchmark: NVIDIA GeForce RTX 4090 | 8 |
-| [2026-10-08-community-rtx4090-iq3xxs-200k-ru](2026-10-08-community-rtx4090-iq3xxs-200k-ru/) | Community benchmark: NVIDIA GeForce RTX 4090 (Russian prompts) | 8 |
+| [2026-10-08-community-rtx4090-iq3xxs-200k-prose](2026-10-08-community-rtx4090-iq3xxs-200k-prose/) | Community benchmark: NVIDIA GeForce RTX 4090 (prose prompts) | 8 |
 | [2026-10-08-community-v100-sm70-table](2026-10-08-community-v100-sm70-table/) | Community benchmark on Tesla V100-SXM2-32GB (sm_70): the opt-in Volta decode kernels | 3 |
 | [2026-10-08-gfx906-qsa-query-swizzle](2026-10-08-gfx906-qsa-query-swizzle/) | QSA query LDS swizzle qualification | 3 |
 | [2026-10-09-community-2x-rx-6900xt-0.1.41](2026-10-09-community-2x-rx-6900xt-0.1.41/) | Community benchmark: 2x AMD Radeon RX 6900 XT 16 GB (gfx1030), Ryzen 5 5600X, 128 GB RAM - Strata 0.1.41: one card, layer split, expert helper, and... | 47 |

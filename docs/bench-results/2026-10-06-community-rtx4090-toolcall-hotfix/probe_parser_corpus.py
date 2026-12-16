@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Повтор корпуса `serve/fixtures/rcall_specimens.json` на этой машине (0.1.40.1, #804 / #1058).
+"""Replay serve/fixtures/rcall_specimens.json on this host (0.1.40.1, #804 and #1058).
 
-Корпус автора: 37 образцов — 16 должны дать вызов инструмента, 21 должны остаться текстом.
-Прогоняем каждый образец через тот же `serve.frontend.OutputParser`, что использует сервер,
-шестью ширинами подачи (1, 2, 3, 7, случайная 1-9, целиком) и при двух режимах
-`stream_tools` — ровно как в `serve/test_reasoning_rescue.py`, но с результатом по каждому
-образцу в JSON, а не «зелёно/красно».
+Of the 37 cases, 16 should invoke tools and 21 should remain text.
+Feed each to the server's serve.frontend.OutputParser in chunks of 1, 2, 3,
+7, a random 1-9, or the entire input, with stream_tools on and off.
+Like serve/test_reasoning_rescue.py, record mismatches for each case here in JSON.
 
 usage: probe_parser_corpus.py [--out corpus_results.json]
 """
@@ -66,12 +65,12 @@ def main():
     path = pathlib.Path(sys.argv[sys.argv.index("--out") + 1]) if "--out" in sys.argv \
         else pathlib.Path(__file__).parent / "corpus_results.json"
     path.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"образцов {len(SPECIMENS)}, должны дать вызов: {out['totals']['expected_to_act']}, "
-          f"должны остаться текстом: {out['totals']['expected_to_stay_text']}, провалились: {bad}")
+    print(f"{len(SPECIMENS)} cases, {out['totals']['expected_to_act']} expected calls, "
+          f"{out['totals']['expected_to_stay_text']} expected text, {bad} failed")
     for c in out["cases"]:
         if not c["pass"]:
-            print("ПРОВАЛ:", c["name"], c["mismatches"][:2])
-    print("записано:", path)
+            print("FAILED", c["name"], c["mismatches"][:2])
+    print("Wrote", path)
 
 
 if __name__ == "__main__":

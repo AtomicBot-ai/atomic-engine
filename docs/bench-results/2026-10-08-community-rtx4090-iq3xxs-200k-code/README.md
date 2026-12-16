@@ -1,8 +1,8 @@
 # Community benchmark: NVIDIA GeForce RTX 4090
 
-Measured on 2026-10-08 by [Dmitry-B](https://github.com/Dmitry-B). This tests Strata 0.1.40.3 with qwen3.8-flash-next-iq3_xxs and a 204800-token context. Prompts are code-explanation text; greedy decoding, a 256-token output cap, three runs per configuration; TTFT measured over streaming. These are synthetic workloads; they do not establish general answer quality. The same sweep with Russian-language prompts is in [2026-10-08-community-rtx4090-iq3xxs-200k-ru](../2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md).
+Measured on 2026-10-08 by [Dmitry-B](https://github.com/Dmitry-B). This tests Strata 0.1.40.3 with qwen3.8-flash-next-iq3_xxs and a 204800-token context. Prompts are code-explanation text; greedy decoding, a 256-token output cap, three runs per configuration; TTFT measured over streaming. These are synthetic workloads; they do not establish general answer quality. The same sweep with prose prompts is in [2026-10-08-community-rtx4090-iq3xxs-200k-prose](../2026-10-08-community-rtx4090-iq3xxs-200k-prose/README.md).
 
-This is the follow-up of [2026-10-07-community-rtx4090-iq3xxs-200k-code](../2026-10-07-community-rtx4090-iq3xxs-200k-code/README.md) (0.1.40.2 on the same PC and the same config). Its short answer: **0.1.40.3 is not measurable on this machine** - every case lands inside the noise band of this method, which is what the release's own change list predicts for a Linux/NVIDIA build.
+This is the follow-up of 2026-10-07-community-rtx4090-iq3xxs-200k-code (0.1.40.2 on the same PC and the same config). Its short answer: **0.1.40.3 is not measurable on this machine** - every case lands inside the noise band of this method, which is what the release's own change list predicts for a Linux/NVIDIA build.
 
 ## Hardware and software
 
@@ -80,7 +80,7 @@ Three reference runs are included so the comparison is self-contained:
 - **Attribution of that gain, corrected.** The 0.1.40.2 report suggested the prompt stager's wait change (#1057) as the cause. The 0.1.40.3 docs give numbers in the opposite direction: sleeping stager waits read prompts 5-6% slower on a Ryzen 9 7940HS + RTX 4070 laptop (while whole-machine CPU use falls from 77-90% to 21-25%), and on a desktop RTX 5070 spinning is 1.2% faster. So #1057 is a CPU-load feature, not a speed feature, and the cause of the prompt gain in 0.1.40.2 is **not identified** here - it is uniform across lengths, which is all this data says about it.
 - Draft acceptance is unchanged in substance (71.7% -> 74.3% at 4096-prompt, 75.8% -> 76.3% at 32768-prompt, 78.5% -> 78.5% at gen-only). The 131072-prompt totals differ between runs only because the answers ended early at different points (163/142/142 tokens in 0.1.40.2, 142/256/256 here).
 - Recall: 6/6 at 32K and 128K in both versions.
-- Longer trend on this PC, same config and method: [2026-10-03](../2026-10-03-community-rtx4090-iq3xxs-200k-code/README.md) (0.1.38) -> [2026-10-04](../2026-10-04-community-rtx4090-iq3xxs-200k-code/README.md) (0.1.39) -> [2026-10-07](../2026-10-07-community-rtx4090-iq3xxs-200k-code/README.md) (0.1.40.2) -> this report (0.1.40.3). Prompt throughput at 131072 tokens: 2962 -> 3085 -> 3119 (0.1.40, in runs-0.1.40-baseline.json) -> 3313 -> 3292 tok/s. The last step is inside the noise band: the jump happened at 0.1.40.2 and 0.1.40.3 keeps it.
+- Longer trend on this PC, same config and method: [2026-10-03](../2026-10-03-community-rtx4090-iq3xxs-200k-code/README.md) (0.1.38) -> [2026-10-04](../2026-10-04-community-rtx4090-iq3xxs-200k-code/README.md) (0.1.39) -> 2026-10-07 (0.1.40.2) -> this report (0.1.40.3). Prompt throughput at 131072 tokens: 2962 -> 3085 -> 3119 (0.1.40, in runs-0.1.40-baseline.json) -> 3313 -> 3292 tok/s. The last step is inside the noise band: the jump happened at 0.1.40.2 and 0.1.40.3 keeps it.
 
 ## Correctness and limitations
 

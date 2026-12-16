@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
-"""Замер параллельности Strata: сколько запросов одновременно и что с скоростью.
+"""Measure single-client and concurrent Strata performance.
 
-Нужен для проверки `"parallel": N` / `--batch N` / `--batch-mtp` (docs/BATCHING.md):
-штатный strata-bench.py измеряет один запрос, а batching меняет именно картину
-нескольких клиентов. Здесь два режима:
-
-  solo  — по одному запросу (опора: что должно остаться на одном клиенте)
-  conc  — N запросов одновременно (2, 3, 4): что получает каждый и что — сервер в целом
-
-Каждый запрос содержит случайную метку -> кэш префиксов не переиспользуется.
-Скорость считаем из таймингов движка (поле timings в ответе без стриминга),
-TTFT и ожидание в очереди — из стриминга. Это два прохода на каждый размер:
-движковые тайминги и клиентские задержки в одном ответе не появляются.
+Exercise "parallel", --batch and --batch-mtp from docs/BATCHING.md.
+Compare a single request with 2, 3 or 4 simultaneous clients, recording
+per-client speed and total throughput. Each request uses a random marker
+to avoid prefix reuse. Each level needs two passes. Non-streaming responses
+provide engine timings. Streaming responses provide client-side time to
+first token and queue delay.
 
 usage: strata-conc-bench.py [--levels 1,2,3,4] [--prompt-tokens 8000] [--max-tokens 256]
                             [--repeats 2] [--json out.json] [--label TEXT]
@@ -36,12 +31,12 @@ PORT = int(os.environ.get("STRATA_PORT", "8080"))
 BASE = f"http://127.0.0.1:{PORT}"
 
 FILLERS = [
-    "В документе описывается модуль разбора конфигурации: он читает список секций, "
-    "проверяет обязательные поля и собирает структуру настроек, которую дальше использует планировщик.",
-    "Далее разбирается обработка ошибок: сбой на одной секции не должен останавливать остальные, "
-    "поэтому парсер собирает список замечаний и возвращает его вместе с частично прочитанными настройками.",
-    "Отдельно описан кэш: ключом служит хэш секции, запись живёт до изменения исходного файла, "
-    "а при несовпадении версии запись отбрасывается и секция читается заново.",
+    "The configuration parser reads the sections, checks the required fields and builds "
+    "the settings used by the scheduler.",
+    "If one section fails, the parser still processes the others and returns a list "
+    "of diagnostics alongside the partial settings.",
+    "The cache stores sections by key. If the version changes, the parser discards "
+    "the cached entry and reads the section again.",
 ]
 
 
@@ -59,7 +54,7 @@ def api_key():
 
 
 def server_cmdline():
-    """Аргументы движка, с которыми он сейчас запущен (для провенанса)."""
+    """Record the arguments of the running engine."""
     try:
         out = subprocess.run(["pgrep", "-f", "engine/strata --serve"], capture_output=True, text=True).stdout.split()
         for pid in out[:1]:
@@ -80,7 +75,7 @@ def engine_version():
 
 
 def batch_slots():
-    """Сколько слотов движок реально открыл (concurrency.serving из /v1/status)."""
+    """Read the actual slot count from concurrency.serving in /v1/status."""
     for path in ("/v1/status", "/metrics"):
         try:
             req = urllib.request.Request(BASE + path, headers={"Authorization": f"Bearer {api_key()}"})
@@ -100,10 +95,10 @@ def batch_slots():
 
 
 def make_prompt(tokens, ratio):
-    """Промпт нужной длины со случайной меткой.
+    """Generate an approximate token count with a random marker.
 
-    ratio — токенов на символ (у этой модели на русском ~0.28). Значит нужное число
-    символов = tokens / ratio. Фактическую длину в токенах видно по prompt_n в ответе.
+    The ratio estimates tokens per character. Check prompt_n in the response
+    for the actual token count.
     """
     marker = "".join(random.choices(string.ascii_uppercase + string.digits, k=10))
     body = []
@@ -124,9 +119,9 @@ def post(path, payload, stream=False, timeout=900):
 
 
 def one_request(prompt_tokens, max_tokens, ratio, stream_mode):
-    """Один запрос. Возвращает dict с движковыми таймингами и (если стрим) TTFT/wall."""
+    """Return engine timings or client TTFT and wall time for one request."""
     text, marker = make_prompt(prompt_tokens, ratio)
-    payload = {"messages": [{"role": "user", "content": text + "\nКратко перескажи, что здесь описано."}],
+    payload = {"messages": [{"role": "user", "content": text + "\nBriefly summarize this text."}],
                "max_tokens": max_tokens, "temperature": 0, "reasoning_effort": "none"}
     t0 = time.time()
     ttft = None
@@ -174,7 +169,7 @@ def one_request(prompt_tokens, max_tokens, ratio, stream_mode):
 
 
 def run_level(n, prompt_tokens, max_tokens, ratio, repeats):
-    """n одновременных запросов; repeats повторов уровня."""
+    """Repeat one load level with n simultaneous requests."""
     rows = []
     for _ in range(repeats):
         results = [None] * n
@@ -233,12 +228,12 @@ def main():
     ap.add_argument("--label", default="")
     a = ap.parse_args()
 
-    ratio = float(os.environ.get("STRATA_TOKENS_PER_CHAR", "0.28"))  # токенов на символ (русский текст)
+    ratio = float(os.environ.get("STRATA_TOKENS_PER_CHAR", "0.28"))  # original estimate
     ver = engine_version()
     slots = batch_slots()
-    print(f"сервер: {BASE}, движок: {ver}, слотов движка (concurrency.serving): {slots}")
-    print(f"аргументы движка: {server_cmdline()[:400]}")
-    print(f"прогрев ({a.warm_tokens} токенов)...")
+    print(f"Server {BASE}, engine {ver}, slots (concurrency.serving) {slots}")
+    print(f"Engine arguments {server_cmdline()[:400]}")
+    print(f"Warming up with {a.warm_tokens} tokens...")
     one_request(a.warm_tokens, 64, ratio, stream_mode=False)
 
     data = {"label": a.label, "engine": ver, "batch_slots": slots,
@@ -246,17 +241,17 @@ def main():
             "prompt_tokens": a.prompt_tokens, "max_tokens": a.max_tokens,
             "repeats": a.repeats, "levels": [], "ts": datetime.datetime.now().isoformat()}
     for n in [int(x) for x in a.levels.split(",")]:
-        print(f"\n=== уровень {n} одновременных запросов ({a.repeats} повтора) ===")
+        print(f"\n=== {n} concurrent requests ({a.repeats} repeats) ===")
         rows = run_level(n, a.prompt_tokens, a.max_tokens, ratio, a.repeats)
         summ = summarize(rows)
         for s in summ:
-            print(f"  n={s['n']} ок={s['clients_ok']} wall={s['wall_all_s']}с "
-                  f"токенов на клиента={s['gen_per_client']} всего={s['gen_total']} "
-                  f"TTFT мед={s['ttft_med_s']}с макс={s['ttft_max_s']}с "
-                  f"генерация на клиента={s['decode_client_med']} ток/с "
-                  f"итоговая скорость={s['throughput_total']} ток/с")
+            print(f"  n={s['n']} ok={s['clients_ok']} wall={s['wall_all_s']}s "
+                  f"tokens/client={s['gen_per_client']} total={s['gen_total']} "
+                  f"TTFT median={s['ttft_med_s']}s max={s['ttft_max_s']}s "
+                  f"decode/client={s['decode_client_med']} tok/s "
+                  f"throughput={s['throughput_total']} tok/s")
             if s["errors"]:
-                print("   ошибки:", s["errors"])
+                print("   errors", s["errors"])
         data["levels"].append({"n": n, "runs": rows, "summary": summ})
         time.sleep(3)
 

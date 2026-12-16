@@ -18600,7 +18600,7 @@
     "docs/DETAILS.md:328",
     "docs/DETAILS.md:1858",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
-    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99"
+    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-prose/README.md:99"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -18723,7 +18723,7 @@
     "docs/release-notes-0.2.0.md:60",
     "docs/release-notes-0.2.1.md:45",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
-    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99",
+    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-prose/README.md:99",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:126"
    ],
    "first_commit": "4058aa782b",
@@ -26594,7 +26594,7 @@
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:341",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:78",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
-    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99",
+    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-prose/README.md:99",
     "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:40"
    ],
    "first_commit": "4058aa782b",
@@ -40069,7 +40069,7 @@
     "docs/bench-results/2026-10-07-community-v100-p100-helper/README.md:150",
     "docs/bench-results/2026-10-07-rdna2-qsa-select-simt/README.md:13",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
-    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99",
+    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-prose/README.md:99",
     "docs/bench-results/2026-10-09-community-2x-rx-6900xt-0.1.41/README.md:79",
     "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:131",
     "docs/bench-results/2026-10-09-community-rtx-5060-ti-e5-2680-v4/README.md:44",
@@ -50730,7 +50730,7 @@
     "docs/DETAILS.md:654",
     "docs/DETAILS.md:1915",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
-    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99"
+    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-prose/README.md:99"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -52278,7 +52278,7 @@
     "docs/DETAILS.md:1917",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:341",
     "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md:92",
-    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md:99"
+    "docs/bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-prose/README.md:99"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",

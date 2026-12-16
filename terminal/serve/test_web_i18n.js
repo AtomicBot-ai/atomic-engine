@@ -22,7 +22,7 @@ globalThis.document = {
 };
 const catalogs = {
   de: {"a.text": "Hierher zurückspulen", "a.title": "Hell / Dunkel", "chat.hidden": {one: "{n} Nachricht ausgeblendet", other: "{n} Nachrichten ausgeblendet"}},
-  ru: {"chat.hidden": {one: "{n} сообщение скрыто", few: "{n} сообщения скрыто", many: "{n} сообщений скрыто", other: "{n} сообщения скрыто"}},
+  ar: {"chat.hidden": {zero: "zero", one: "one", two: "two", few: "few", many: "many", other: "other"}},
   ja: {"chat.hidden": {other: "{n} 件のメッセージを非表示"}},
 };
 let fetched = [];
@@ -59,11 +59,13 @@ const plural = {one: "{n} message hidden", other: "{n} messages hidden"};
   assert.equal(tr("chat.hidden", plural, {n: 2}), "2 Nachrichten ausgeblendet");
   assert.equal(tr("only.english", "Only English"), "Only English");
 
-  // plural forms of the language: Russian has few and many, Japanese only other
-  await i18n.setLanguage("ru");
-  assert.deepEqual([1, 2, 5, 21, 22].map((n) => tr("chat.hidden", plural, {n})),
-                   ["1 сообщение скрыто", "2 сообщения скрыто", "5 сообщений скрыто", "21 сообщение скрыто", "22 сообщения скрыто"]);
+  // Cover all six Arabic plural categories and the switch back to a single form.
+  await i18n.setLanguage("ar");
+  assert.equal(document.documentElement.dir, "rtl");
+  assert.deepEqual([0, 1, 2, 3, 11, 100].map((n) => tr("chat.hidden", plural, {n})),
+                   ["zero", "one", "two", "few", "many", "other"]);
   await i18n.setLanguage("ja");
+  assert.equal(document.documentElement.dir, "ltr");
   assert.equal(tr("chat.hidden", plural, {n: 1}), "1 件のメッセージを非表示");
 
   // switching back restores the English text that was in the page

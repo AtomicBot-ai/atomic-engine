@@ -41,7 +41,7 @@
  {"d":"es","p":"Dame una receta sencilla de tortilla española y explica los errores más comunes al hacerla."},
  {"d":"zh","p":"请用中文解释什么是区块链，并举一个日常生活中的例子。"},
  {"d":"ja","p":"日本語で、初心者向けにPythonのリスト内包表記を説明してください。"},
- {"d":"ru","p":"Объясни простыми словами, чем отличается процесс от потока в операционной системе."},
+ {"d":"uk","p":"Поясни простими словами, чим відрізняються процес і потік в операційній системі."},
  {"d":"trivia","p":"Who wrote 'The Master and Margarita', and what is the novel about? Answer in a short paragraph."},
  {"d":"essay","p":"Write a balanced essay of about 350 words on whether remote work is better than office work for software teams."}
 ]

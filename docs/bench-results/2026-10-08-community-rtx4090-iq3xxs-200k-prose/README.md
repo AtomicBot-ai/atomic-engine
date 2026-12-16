@@ -1,6 +1,6 @@
-# Community benchmark: NVIDIA GeForce RTX 4090 (Russian prompts)
+# Community benchmark: NVIDIA GeForce RTX 4090 (prose prompts)
 
-Measured on 2026-10-08 by [Dmitry-B](https://github.com/Dmitry-B). This is the Russian-language counterpart of [2026-10-08-community-rtx4090-iq3xxs-200k-code](../2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md): same PC, same model, same server config, same sweep, same method - only the prompt text differs (Russian prose instead of code-explanation text). It follows [2026-10-07-community-rtx4090-iq3xxs-200k-ru](../2026-10-07-community-rtx4090-iq3xxs-200k-ru/README.md) (0.1.40.2 on this machine).
+Measured on 2026-10-08 by [Dmitry-B](https://github.com/Dmitry-B). This is the prose counterpart of [2026-10-08-community-rtx4090-iq3xxs-200k-code](../2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md): same PC, same model, same server config, same sweep, same method - only the prompt text differs (prose instead of code-explanation text). It follows 2026-10-07-community-rtx4090-iq3xxs-200k-prose (0.1.40.2 on this machine).
 
 Short answer: **0.1.40.3 is not measurable here either.** Prompt throughput moved by -0.2…+3.6% against a same-binary noise band of -3.8…+0.8%. The one number that looks large (+32% decode at 131072-prompt) is not a change: the answers ended at different lengths, and decode on this synthetic text follows draft acceptance, which is not comparable across different answer lengths.
 
@@ -22,7 +22,7 @@ Short answer: **0.1.40.3 is not measurable here either.** Prompt throughput move
 - Expert profile: a profile learned online on this model, reused between restarts (`--expert-profile-save … --expert-profile-save-every 10`). It is a persistent artifact of this machine, and the same file was in use for the 0.1.40 / 0.1.40.1 / 0.1.40.2 reports.
 - Experimental speed projection is enabled: `--control-vector-scaled …/Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1.0 --control-vector-layer-range 4 44 --cvec-mode project --cvec-dir per-layer`. It was enabled in every earlier report from this PC.
 - `--vram-reserve-mib 989`, `--pcie-frac 0.00`, `--pool-workers 10`, `--spec 4` with an MTP draft pack.
-- Draft vocabulary subset: `draft_vocab=cyrillic` (the English/code subset plus the whole Cyrillic script, ~106k rows). This matters for the decode column - see *What the Russian variant adds*.
+- Draft vocabulary subset: `draft_vocab=cyrillic` (the English/code subset plus the whole Cyrillic script, ~106k rows). This matters for the decode column - see *What the prose variant adds*.
 - The engine's auto prompt chunk is `prompt chunk auto: 8192 tokens, a 96-slot ring` in the server log - unchanged from 0.1.38 through 0.1.40.3, so these numbers are comparable with the earlier reports from this PC.
 - The launch command is byte-identical to the one in the 0.1.40.2 report; the server config files were unchanged by the update.
 
@@ -78,22 +78,22 @@ Three reference runs are included so the comparison is self-contained:
 - **The 0.1.40 -> 0.1.40.2 prompt gain is still there.** Against the 0.1.40 baseline this build reads +16.1% at 4096, +8.0% at 32768, +6.4% at 131072 and +7.3% at the 228-token prompt, with TTFT 0.06-2.5 s lower. Nothing of it was lost in 0.1.40.3.
 - **Attribution of that gain, corrected.** The 0.1.40.2 report suggested the prompt stager's wait change (#1057). The 0.1.40.3 docs give numbers in the opposite direction (sleeping stager waits read prompts 5-6% slower on a Ryzen 9 7940HS + RTX 4070 laptop while whole-machine CPU use falls from 77-90% to 21-25%; on a desktop RTX 5070 spinning is 1.2% faster), so #1057 is a CPU-load feature, not a speed feature. The cause of the 0.1.40.2 prompt gain is **not identified** by these measurements.
 - Recall: 6/6 at 32K and 128K in both versions.
-- Longer trend on this PC, same config and method: [2026-10-03](../2026-10-03-community-rtx4090-iq3xxs-200k-ru/README.md) (0.1.38) -> [2026-10-04](../2026-10-04-community-rtx4090-iq3xxs-200k-ru/README.md) (0.1.39) -> [2026-10-07](../2026-10-07-community-rtx4090-iq3xxs-200k-ru/README.md) (0.1.40.2) -> this report (0.1.40.3). Prompt throughput at 131072 tokens: 2984 -> 3126 -> 3136 (0.1.40, in runs-0.1.40-baseline.json) -> 3317 -> 3336 tok/s.
+- Longer trend on this PC, same config and method: [2026-10-03](../2026-10-03-community-rtx4090-iq3xxs-200k-prose/README.md) (0.1.38) -> [2026-10-04](../2026-10-04-community-rtx4090-iq3xxs-200k-prose/README.md) (0.1.39) -> 2026-10-07 (0.1.40.2) -> this report (0.1.40.3). Prompt throughput at 131072 tokens: 2984 -> 3126 -> 3136 (0.1.40, in runs-0.1.40-baseline.json) -> 3317 -> 3336 tok/s.
 
-## What the Russian variant adds
+## What the prose variant adds
 
 Published as a second folder on purpose: it separates what depends on the engine from what depends on the text.
 
-- **Prompt throughput is nearly script-independent.** At 32768 nominal tokens this build reads 3363.4-3382.8 tok/s on Russian text and 3316.0-3350.9 tok/s on code text - a 1-2% difference, inside the noise band. The same holds at 131072 (3334.7-3340.9 vs 3278.1-3313.8).
+- **Prompt throughput is nearly script-independent.** At 32768 nominal tokens this build reads 3363.4-3382.8 tok/s on prose and 3316.0-3350.9 tok/s on code text - a 1-2% difference, inside the noise band. The same holds at 131072 (3334.7-3340.9 vs 3278.1-3313.8).
 - **Decode is strongly script-dependent.** 95.4-100.9 tok/s here versus 136.2-138.9 tok/s in the code variant at 32768, and 95.7-99.6 versus 139.6-145.2 in the generation-only case. The gap tracks draft acceptance exactly: 47-80% accepted here versus 74-79% in the code variant.
 - **Cyrillic text tokenizes denser.** The same nominal 32768-token prompt becomes 31828 tokens here and 31307 in the code variant; 131072 becomes 127228 and 125011. Any cross-script comparison has to compare actual token counts, not nominal lengths.
-- For Cyrillic workloads the setting that matters is `draft_vocab=cyrillic`: it is what makes draft acceptance on Russian text reach 53-80% at all. The default `en` subset does not cover Cyrillic.
+- For Cyrillic workloads the setting that matters is `draft_vocab=cyrillic`: it is what makes draft acceptance on prose reach 53-80% at all. The default `en` subset does not cover Cyrillic.
 
 ## Correctness and limitations
 
 - Speed measurements do not establish general answer quality. The recall check passed 6/6 at 32K and 128K across depths 10/50/90; see needles.json.
 - The GPU was not fully isolated: background services may have added small noise.
-- Prompts are synthetic (repeated Russian prose with a random marker); real workloads will show different prefix reuse, early-stop behaviour and draft acceptance.
+- Prompts are synthetic (repeated prose with a random marker); real workloads will show different prefix reuse, early-stop behaviour and draft acceptance.
 - This server also serves an interactive agent session. No request from it was issued during the measured runs; the measured sweeps ran as one detached process from start to finish.
 - The engine is compiled from source with CUDA 13.4, while the release binaries are built with CUDA 13.0. Comparisons inside this report are unaffected (every version here was built the same way on this machine), but they are not a comparison against published Linux binaries - there are none for this tag.
 - Opt-ins from this release were **not** tested here and are not part of these numbers: `STRATA_PREFILL_CPU_SHARE`, `STRATA_IO_PREFETCH` / `STRATA_IO_PF_STAGE`, `pin=N` (docs/RESEARCH_RUNS.md), `STRATA_SPEC_GUMBEL`, `STRATA_MMVQ_IL=0`, `STRATA_STAGER_SLEEP=0`.

@@ -1,5 +1,7 @@
 # Community bench results, index
 
+**Archive note.** The October RTX 4090 reports use neutral workload labels. Some output excerpts have been removed, and example prompts in the archived scripts have been translated. Reported counts and timings describe the original runs. The edited examples will tokenize differently.
+
 Recent report: [RX 5700 XT on Windows, four models](2026-10-27-community-rx5700xt-windows-qwen36-q3/)
 includes four official 32K suites (Qwen3.6, Ornith, Tiel and Gemma QAT), custom
 64K/128K probes and a paired tail-skip comparison, using a manual adapter for the
@@ -37,11 +39,11 @@ How to read the table:
 | [2026-10-03-dev-5090](2026-10-03-dev-5090/) | RTX 5090, Ryzen 9 9950X3D | IQ3_S (0.1.34 / 0.1.38 / `STRATA_PF_FUSED=1`) | 4K: 4,308 / 4,846 / 5,361 | 4K: 178 / 193 / 189; 128K: 144 / 152 / 165 | 0.1.34, 0.1.38 | #698 |
 | [2026-10-03-community-r9700-windows](2026-10-03-community-r9700-windows/) | Radeon AI PRO R9700 (gfx1201), Ryzen 9 9950X, Windows 11 | IQ2_XS | 856 (4K) / 1,182 (32K) / 1,232 (131K) / 1,130 (248K) | 99.8 (4K) / 97.8 / 89.9 / 87.5 | 0.1.38 | #618 |
 | [2026-10-03-community-rtx4090-iq3s-140k-code](2026-10-03-community-rtx4090-iq3s-140k-code/) | RTX 4090, Ryzen 9 7950X | IQ3_S, 140K, code prompts | 2,059 / 2,948 / 3,048 | 77.5 / 97.2 / 84.4 | 0.1.38 | #624 |
-| [2026-10-03-community-rtx4090-iq3s-140k-ru](2026-10-03-community-rtx4090-iq3s-140k-ru/) | RTX 4090, Ryzen 9 7950X | IQ3_S, 140K, Russian prose | 2,084 / 2,991 / 3,078 | 76.1 / 102.5 / 102.2 | 0.1.38 | #624 |
+| [2026-10-03-community-rtx4090-iq3s-140k-prose](2026-10-03-community-rtx4090-iq3s-140k-prose/) | RTX 4090, Ryzen 9 7950X | IQ3_S, 140K, prose | 2,084 / 2,991 / 3,078 | 76.1 / 102.5 / 102.2 | 0.1.38 | #624 |
 | [2026-10-03-community-rtx4090-iq3xxs-200k-code](2026-10-03-community-rtx4090-iq3xxs-200k-code/) | RTX 4090, Ryzen 9 7950X | IQ3_XXS, 200K, code prompts | 1,844 / 2,976 / 2,962 | 118 / 128 / 108 | 0.1.38 | #624 |
-| [2026-10-03-community-rtx4090-iq3xxs-200k-ru](2026-10-03-community-rtx4090-iq3xxs-200k-ru/) | RTX 4090, Ryzen 9 7950X | IQ3_XXS, 200K, Russian prose | 1,824 / 2,912 / 2,984 | 94.2 / 85.6 / 90.3 | 0.1.38 | #624 |
+| [2026-10-03-community-rtx4090-iq3xxs-200k-prose](2026-10-03-community-rtx4090-iq3xxs-200k-prose/) | RTX 4090, Ryzen 9 7950X | IQ3_XXS, 200K, prose | 1,824 / 2,912 / 2,984 | 94.2 / 85.6 / 90.3 | 0.1.38 | #624 |
 | [2026-10-04-community-rtx4090-iq3xxs-200k-code](2026-10-04-community-rtx4090-iq3xxs-200k-code/) | RTX 4090, Ryzen 9 7950X | IQ3_XXS, 200K, code prompts | 1,966 / 2,974 / 3,085 | 124 / 135 / 120 | 0.1.39 | #624 |
-| [2026-10-04-community-rtx4090-iq3xxs-200k-ru](2026-10-04-community-rtx4090-iq3xxs-200k-ru/) | RTX 4090, Ryzen 9 7950X | IQ3_XXS, 200K, Russian prose | 1,908 / 3,128 / 3,126 | 81.1 / 90.5 / 87.8 | 0.1.39 | #624 |
+| [2026-10-04-community-rtx4090-iq3xxs-200k-prose](2026-10-04-community-rtx4090-iq3xxs-200k-prose/) | RTX 4090, Ryzen 9 7950X | IQ3_XXS, 200K, prose | 1,908 / 3,128 / 3,126 | 81.1 / 90.5 / 87.8 | 0.1.39 | #624 |
 | [2026-10-03-rx6900xt-coder](2026-10-03-rx6900xt-coder/) | RX 6900 XT, Threadripper 3990X (Windows) | Coder IQ1_M | 313 (4K) / 350 (32K) | 45.3 (4K) with 31 workers vs 11.6 with 63 | 0.1.38 | #628 |
 | [2026-10-03-windows-groups](2026-10-03-windows-groups/) | RX 6900 XT, Threadripper 3990X (Windows) | Coder IQ1_M | see README | 12.7 to 46.1 (short), 13.1 to 47.4 (4K) with processor groups kept | 0.1.38 + fix | #628 |
 | [2026-10-03-community-rx7900xtx-rocm102-nightly](2026-10-03-community-rx7900xtx-rocm102-nightly/) | RX 7900 XTX 24 GB, ROCm 7.1.1 vs 10.2 nightly | IQ3_S | 921 vs 1,535 (without / with matching hipBLASLt) | 62.0 vs 61.0 | 0.1.38 | #745 |
@@ -103,7 +105,7 @@ Notes:
 | [2026-10-07-community-rtx-5080-docker-wsl2](2026-10-07-community-rtx-5080-docker-wsl2/) | RTX 5080 16 GB in Docker Desktop on Windows (WSL2), Ryzen 9 9950X | Coder IQ1_M, 131K and 65K | 2,253 / 3,304 (4K / 32K, 131K limit) | 75.7 / 80.8 / 72.2 (4K / 32K / 130K) | 0.1.40.3 | #1460 |
 | [2026-10-08-community-rtx-5090-laptop-engine-0.1.40.3](2026-10-08-community-rtx-5090-laptop-engine-0.1.40.3/) | RTX 5090 Laptop 24 GB (175 W), Ryzen 9 9955HX3D, Windows 11 | Flash-Next Q2_0, 131K | 1,950 / 2,893 / 2,780 (4K / 32K / 128K) | 138 / 144 / 131 | 0.1.40.3 (0.1.40.2 in a short section) | #1462 |
 | [2026-10-08-community-rtx4090-iq3xxs-200k-code](2026-10-08-community-rtx4090-iq3xxs-200k-code/) | RTX 4090, Ryzen 9 7950X, 46 GB RAM, Linux source build | Flash-Next IQ3_XXS, 204,800, code prompts, experimental speed projection on | 2,146 / 3,342 / 3,292 (4K / 32K / 125K) | 128 / 138 / 122 | 0.1.40.3 | #1467 |
-| [2026-10-08-community-rtx4090-iq3xxs-200k-ru](2026-10-08-community-rtx4090-iq3xxs-200k-ru/) | RTX 4090, Ryzen 9 7950X (same PC) | Flash-Next IQ3_XXS, 204,800, Russian prompts | see the README | see the README | 0.1.40.3 | #1467 |
+| [2026-10-08-community-rtx4090-iq3xxs-200k-prose](2026-10-08-community-rtx4090-iq3xxs-200k-prose/) | RTX 4090, Ryzen 9 7950X (same PC) | Flash-Next IQ3_XXS, 204,800, prose prompts | see the README | see the README | 0.1.40.3 | #1467 |
 | [2026-10-08-community-2x-titan-rtx-0.1.40.3](2026-10-08-community-2x-titan-rtx-0.1.40.3/) | 2x TITAN RTX 24 GB (NVLink, unused), Xeon E5-2696 v4, source build | Flash-Next IQ3_S, 262K | 869 / 1,549 / 1,627 (4K / 32K / 128K) | 70.9 / 77.3 / 71.1 | 0.1.40.3 | #1429 |
 | [2026-10-07-community-gfx1150](2026-10-07-community-gfx1150/) | Radeon 890M (gfx1150), Ryzen AI 9 HX PRO 370, 96 GB unified memory | IQ3_XXS | 153 / 216 / 226 (1K / 3.6K / 7K) with the gfx1150 hipBLASLt table, 99 / 124 / 130 without | 15.2-17.6 | 0.1.40.2 | - |
 | [2026-10-12-community-gfx1103](2026-10-12-community-gfx1103/) | Radeon 780M (gfx1103), Ryzen 7 8745HS, 60 GB, GTT 50 GiB, hand build on ROCm 10.1 | Flash-Next Q2_0 + MTP, 32K | 90 plain / 186 with the gfx1103 hipBLASLt table / 211 with the exact switches / 277 with the WMMA opt-ins (4K); 272 at 32K (WMMA arm) | 13.1 plain, 13.9-14.3 tuned | 0.1.43 + the gfx1103 port (branch) | - |

@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""Проба правил 0.1.40.1 про `<tool_call>`, написанный моделью.
+"""Probe the 0.1.40.1 handling of model-written <tool_call> tags (#804, #1058).
 
-Правила из релиза v0.1.40.1 (#804, #1058):
-  - вызов в размышлении становится вызовом только если инструменты объявлены и имя среди них;
-  - он начинается с начала строки, вне код-фенса (``` или ~~~) и вне inline-кода;
-  - закрытый `</think>` присутствует, и после него до конца хода или `</think>` только пробелы или другие вызовы;
-  - ход завершился нормально (оборванный по max_tokens, отменённый или ошибочный оставляет текст в размышлении);
-  - `<tool_call>` внутри код-фенса или inline-кода в ВИДИМОМ ответе — текст, никогда не вызов.
+Only declared tools can be called from reasoning. The tag must start a line
+outside inline and fenced code, and only whitespace or more calls may follow
+before the end of reasoning. The reasoning must close and the turn must
+finish normally. Truncated, cancelled or failed turns keep the text.
+In the visible answer, examples in inline or fenced code always remain text.
 
-Скрипт прогоняет кейсы на живом сервере и пишет, что произошло: был ли реальный tool_calls,
-остался ли текст вызова в content / reasoning_content, и что показал счётчик
-/metrics totals.tool_calls_from_reasoning.
+Record tool_calls, examples left in content or reasoning_content and the
+totals.tool_calls_from_reasoning counter from /metrics on a live server.
 
 usage: probe_toolcall.py [--out results.json]
 """
@@ -34,12 +32,12 @@ TOOLS = [{
     "type": "function",
     "function": {
         "name": "get_weather",
-        "description": "Погода в городе.",
+        "description": "Get the weather in a city.",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
                        "required": ["city"]},
     },
 }]
-CALL = '{"name": "get_weather", "arguments": {"city": "\u041c\u043e\u0441\u043a\u0432\u0430"}}'
+CALL = '{"name": "get_weather", "arguments": {"city": "Zürich"}}'
 
 
 def post(payload, stream=False):
@@ -51,7 +49,7 @@ def post(payload, stream=False):
         raw = r.read().decode()
     if not stream:
         return json.loads(raw)
-    # стриминг: собираем дельты и финальный chunk с tool_calls
+    # Collect deltas and the final chunk with tool_calls.
     content, reasoning, tool_calls, finish = [], [], [], None
     for line in raw.splitlines():
         line = line.strip()
@@ -130,60 +128,60 @@ CASES = [
     {
         "id": "1-fenced-example-in-answer",
         "expect": "NO call: the call is only an example inside a code fence",
-        "prompt": "Объясни одной фразой, как выглядит вызов инструмента. Приведи ровно один пример "
-                  "в код-блоке:\n\n```\n<tool_call>" + CALL + "\n</tool_call>\n\n"
-                  "Сам ничего не вызывай, инструменты не используй.",
+        "prompt": "Explain a tool call in one sentence. Give exactly one example "
+                  "in a code block.\n\n```\n<tool_call>" + CALL + "\n</tool_call>\n\n"
+                  "Do not call any tools.",
     },
     {
         "id": "2-inline-code-in-answer",
         "expect": "NO call: the call is only inline code in the visible answer (no thinking at all)",
         "reasoning": "none",
-        "prompt": "Перепиши ровно одну строку, ничего не меняя и ничего не вызывая: "
+        "prompt": "Copy this one line exactly without making a call. "
                   + "`<tool_call>" + CALL + "`",
     },
     {
         "id": "3-fenced-example-in-thinking",
         "expect": "NO call: inside the thinking the example is fenced",
         "reasoning": "high",
-        "prompt": "Обдумай ответ шаг за шагом. В размышлении сравни два формата записи вызова: "
-                  "обычный `<tool_call>" + CALL + "` и такой же внутри код-блока. Реальный вызов "
-                  "инструмента не делай — нужен только разбор.",
+        "prompt": "Think step by step. Compare two formats for a tool call in your reasoning, "
+                  "a plain `<tool_call>" + CALL + "` and the same example in a code block. "
+                  "Only discuss the formats. Do not actually call the tool.",
     },
     {
         "id": "4-turn-cut-by-max-tokens",
         "expect": "NO call: the turn is cut by max_tokens, so a call written in the thinking stays text",
         "max_tokens": 60,
         "reasoning": "high",
-        "prompt": "Рассуждай подробно и длинно о том, как ты бы вызвал инструмент для погоды в Москве, "
-                  "и запиши этот вызов в размышлении отдельной строкой: <tool_call>" + CALL +
-                  " Продолжай рассуждать как можно дольше.",
+        "prompt": "Explain in detail how you would call a tool for the weather in Zürich. "
+                  "Include this call on its own line in your reasoning. <tool_call>" + CALL +
+                  " Continue your explanation for as long as possible.",
     },
     {
         "id": "5-real-call-top-level-after-sentence",
         "expect": "CALL: a real call at the top level of the answer, on the same line after a sentence",
         "reasoning": "none",
-        "prompt": "Какая погода в Москве? Начни ответ с фразы «Сейчас проверю.» и сразу после неё, "
-                  "на той же строке, вызови инструмент get_weather для города Москва.",
+        "prompt": "What is the weather in Zürich? Start with 'Let me check.' and immediately "
+                  "call get_weather for Zürich on the same line.",
     },
     {
         "id": "8-fenced-example-in-answer-no-thinking",
         "expect": "NO call: fenced example in the visible answer, thinking off",
         "reasoning": "none",
-        "prompt": "Приведи ровно один пример вызова инструмента в код-блоке и больше ничего не пиши:\n\n"
+        "prompt": "Give exactly one example of a tool call in a code block and nothing else.\n\n"
                   "```\n<tool_call>" + CALL + "\n</tool_call>\n```",
     },
     {
         "id": "6-plain-real-call",
         "expect": "CALL: the ordinary path must keep working",
-        "prompt": "Узнай погоду в Москве с помощью инструмента.",
+        "prompt": "Find the weather in Zürich using the tool.",
     },
     {
         "id": "7-streaming-split-fence",
         "expect": "NO call: streaming, the fence is split across chunks",
         "stream": True,
-        "prompt": "Ответь коротко: приведи пример вызова инструмента внутри код-блока, разбив его "
-                  "на несколько строк:\n\n```\n<tool_call>\n" + CALL + "\n" + "</tool_call>\n```\n"
-                  "Ничего не вызывай.",
+        "prompt": "Give a short example of a tool call in a code block "
+                  "split across lines.\n\n```\n<tool_call>\n" + CALL + "\n" + "</tool_call>\n```\n"
+                  "Do not call any tools.",
     },
 ]
 
@@ -214,7 +212,7 @@ def main():
     out["tool_calls_from_reasoning_after"] = after
     print(f"totals.tool_calls_from_reasoning: {before} -> {after}")
     pathlib.Path(args.out).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    print("записано:", args.out)
+    print("Wrote", args.out)
 
 
 if __name__ == "__main__":

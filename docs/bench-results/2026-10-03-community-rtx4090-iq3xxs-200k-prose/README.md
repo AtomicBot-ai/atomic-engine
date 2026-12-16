@@ -1,6 +1,6 @@
 # Community benchmark: NVIDIA GeForce RTX 4090
 
-Measured on 2026-10-03 by [Dmitry-B](https://github.com/Dmitry-B). This tests Strata 0.1.38 with qwen3.8-flash-next-iq3_xxs and a 204800-token context. Prompts are Russian prose; greedy decoding, a 256-token output cap, three runs per configuration; TTFT measured over streaming. These are synthetic workloads; they do not establish general answer quality.
+Measured on 2026-10-03 by [Dmitry-B](https://github.com/Dmitry-B). This tests Strata 0.1.38 with qwen3.8-flash-next-iq3_xxs and a 204800-token context. Prompts are prose; greedy decoding, a 256-token output cap, three runs per configuration; TTFT measured over streaming. These are synthetic workloads; they do not establish general answer quality.
 
 ## Hardware and software
 
@@ -42,7 +42,7 @@ Full server config: [config.json](config.json) (was at /home/dgbox/Strata/strata
 | gen-only | 228 | 0 | 450 | 3 | 279.7 (range 274.0-297.8, n=3) | 82.9 (range 82.8-85.8, n=3) | 0.83 s (range 0.78-0.85, n=3) |
 
 - Total latency (client, wall): 4096-prompt - 3.75 s (range 3.73-3.86, n=3); 32768-prompt - 14.04 s (range 13.6-14.93, n=3); 131072-prompt - 44.52 s (range 44.26-44.86, n=3); gen-only - 6.27 s (range 5.08-9.74, n=3).
-- Memory: {"start_snapshot": {"vram_used_mib": 22022, "ram_used_kib": 5819728}, "peak_vram_used_mib": 22022, "peak_ram_used_kib": 6529600, "note": "пик — максимум опросов каждые 2 с во время замеров"}
+- Memory: {"start_snapshot": {"vram_used_mib": 22022, "ram_used_kib": 5819728}, "peak_vram_used_mib": 22022, "peak_ram_used_kib": 6529600, "note": "Peak sampled every 2 s during measurement"}
 - Every run with its draft statistics (accepted/total): [runs.json](runs.json).
 - Recall check (needle): [needles.json](needles.json).
 

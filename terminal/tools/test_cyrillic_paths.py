@@ -1,4 +1,4 @@
-"""#3202: a Windows 11 with Russian localization (cp1251 / cp866 code pages): a Cyrillic folder name must reach the engine,
+"""#3202: Windows 11 with a legacy system encoding (cp1251 / cp866 code pages): a Cyrillic folder name must reach the engine,
 the run config and the tools unchanged."""
 import json
 import os
@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-WORD = "".join(chr(c) for c in (0x414, 0x43e, 0x43a, 0x443, 0x43c, 0x435, 0x43d, 0x442, 0x44b))   # "Документы"
+WORD = "Зразки"
 
 
 class CyrillicFolder(unittest.TestCase):

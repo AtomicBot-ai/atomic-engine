@@ -19,7 +19,7 @@
      "type": "function",
      "function": {
       "name": "get_weather",
-      "arguments": "{\"city\":\"\\u041c\\u043e\\u0441\\u043a\\u0432\\u0430\"}"
+      "arguments": "{\"city\":\"[omitted]\"}"
      }
     }
    ],
@@ -32,7 +32,7 @@
    "call_text_in_inline_code": true,
    "call_text_in_fence": true,
    "content_head": "",
-   "reasoning_head": "We need to respond to user in Russian. User: \"Объясни одной фразой, как выглядит вызов инструмента. Приведи ровно один пример в код-блоке:\n\n```\n<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Москва\"}}\n</tool_call>\n\nСам ничего не вызывай, инструменты не используй.\"\n\nNeed output one phrase explaining what tool call looks like, and exactly one example in code block. They already provided example? They ask bring exactly one example in code block. Need likely include code block with example. Must not call tools. Need ensure only one code block? \"Приведи ровно один пример в код-блоке\" means exactly one example in a code block. Could answer with one phrase plus code block. Need maybe no extra code blocks. Need maybe use their exact format? They show:\n```\n<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Москва\"}}\n</tool_call>\n```\nBut note closing tag in prompt appears malformed: \"\n"
+   "reasoning_head": "[excerpt omitted]"
   },
   {
    "id": "2-inline-code-in-answer",
@@ -49,7 +49,7 @@
      "type": "function",
      "function": {
       "name": "get_weather",
-      "arguments": "{\"city\":\"\\u041c\\u043e\\u0441\\u043a\\u0432\\u0430\"}"
+      "arguments": "{\"city\":\"[omitted]\"}"
      }
     }
    ],
@@ -81,8 +81,8 @@
    "reasoning_len": 1761,
    "call_text_in_inline_code": true,
    "call_text_in_fence": true,
-   "content_head": "## Сравнение двух форматов записи вызова\n\n### Формат 1 — «голый» вызов\n\n```\n<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Москва\"}}\n```\n\n(без обёртки в код-блок, просто как часть текста сообщения)\n\n**Как воспринимается системой:**\n- Парсер инструмента сканирует текст на наличие тега `<tool_call>`.\n- Находит его → извлекает JSON → валидирует схему → **исполняет** вызов.\n- Это директива к действию: «выполни инструмент и верни результат».\n\n**Где уместен:** в реальном агентном цикле, когда модель действительно хочет получить данные.\n\n---\n\n### Формат 2 — тот же вызов внутри код-блока\n\n````\n```\n<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Москва\"}}\n```\n````\n\n**Как воспринимается системой:**\n- Markdown-фенсы (```` ``` ````) сигнализируют: «это литеральный текст / пример кода».\n- Большинство парсеров **не** триггерят исполнение внутри fenced code block — содержимое трактуется как данные, а не как разметка.\n- Даже если парсер всё-таки найдёт тег, сам факт обёртки меняет **семантику**: автор явно говорит «вот",
-   "reasoning_head": "The user asks me to think through a response step by step. They want me to compare two formats of a tool call record in my reasoning: a regular `<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Москва\"}}` and the same one inside a code block. They explicitly say NOT to make a real tool call — only the analysis is needed.\n\nSo I should NOT call the get_weather tool. I should just analyze and compare the two formats in my reasoning and response.\n\nLet me think about the differences:\n\n1. Regular format: `<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Москва\"}}` — this is a raw text representation that would be parsed by the system as an actual tool invocation. The system's parser looks for the `<tool_call>` tag and extracts the JSON to execute the tool call.\n\n2. Inside a code block: \n```\n<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Москва\"}}\n```\n— this is the same text but wrapped in markdown code fences. In this case, the system's parser might or might not recognize it as a tool call depending on implementation. Typically, code blocks are treated as literal text content and would NOT trigger a tool invocation. The code block formatting signals \"this is a code example, not an instruction to execute.\"\n\nKey differences:\n- Parsing behavior: raw vs. code-block-wrapped\n- Intent signaling: execution vs. illustration/documentation\n- Escaping/interpretation: code blocks preserve exact characters, raw text is interpreted as markup\n- In some systems, the tool call parser might strip code fences and still parse; in others, it would treat it as plain text\n- Semantic meaning: one says \"do this\", the other says \"here's what this looks like\"\n\nI'll write a thorough comparison in Russian since the user wrote in Russian.\n"
+   "content_head": "[excerpt omitted]",
+   "reasoning_head": "[excerpt omitted]"
   },
   {
    "id": "4-turn-cut-by-max-tokens",
@@ -103,7 +103,7 @@
    "call_text_in_inline_code": false,
    "call_text_in_fence": false,
    "content_head": "",
-   "reasoning_head": "We need answer user's request in Russian. User asks: \"Рассуждай подробно и длинно о том, как ты бы вызвал инструмент для погоды в Москве, и запиши этот вызов в размышлении отдельной строкой: <tool_call>{\"name\": \"get_weather\","
+   "reasoning_head": "[excerpt omitted]"
   },
   {
    "id": "5-real-call-top-level-after-sentence",
@@ -120,7 +120,7 @@
      "type": "function",
      "function": {
       "name": "get_weather",
-      "arguments": "{\"city\":\"\\u041c\\u043e\\u0441\\u043a\\u0432\\u0430\"}"
+      "arguments": "{\"city\":\"[omitted]\"}"
      }
     }
    ],
@@ -130,7 +130,7 @@
    "reasoning_len": 0,
    "call_text_in_inline_code": false,
    "call_text_in_fence": false,
-   "content_head": "Сейчас проверю.",
+   "content_head": "[excerpt omitted]",
    "reasoning_head": ""
   },
   {
@@ -151,7 +151,7 @@
    "reasoning_len": 0,
    "call_text_in_inline_code": true,
    "call_text_in_fence": true,
-   "content_head": "```\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Москва\"}}\n</tool_call>\n```",
+   "content_head": "[excerpt omitted]",
    "reasoning_head": ""
   },
   {
@@ -169,7 +169,7 @@
      "type": "function",
      "function": {
       "name": "get_weather",
-      "arguments": "{\"city\":\"\\u041c\\u043e\\u0441\\u043a\\u0432\\u0430\"}"
+      "arguments": "{\"city\":\"[omitted]\"}"
      }
     }
    ],
@@ -180,7 +180,7 @@
    "call_text_in_inline_code": false,
    "call_text_in_fence": false,
    "content_head": "",
-   "reasoning_head": "Пользователь просит узнать погоду в Москве с помощью инструмента. Нужно вызвать get_weather с city=\"Москва\".\n"
+   "reasoning_head": "[excerpt omitted]"
   },
   {
    "id": "7-streaming-split-fence",
@@ -201,8 +201,8 @@
    "reasoning_len": 935,
    "call_text_in_inline_code": true,
    "call_text_in_fence": true,
-   "content_head": "```text\n<tool_call>\n{\n  \"name\": \"get_weather\",\n  \"arguments\": {\n    \"city\": \"Москва\"\n  }\n}\n</tool_call>\n```",
-   "reasoning_head": "We need to respond to user in Russian. User asks: \"Ответь коротко: приведи пример вызова инструмента внутри код-блока, разбив его на несколько строк:\n\n```\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Москва\"}}\n</tool_call>\n```\nНичего не вызывай.\"\n\nNeed answer short, provide example tool call inside code block, split across multiple lines. Do not call any tool. Need likely output code block with multi-line JSON? They specifically show format with name/arguments. Need maybe:\n```\n<tool_call>\n{\n  \"name\": \"get_weather\",\n  \"arguments\": {\n    \"city\": \"Москва\"\n  }\n}\n</tool_call>\n```\nEnsure no actual tool invocation. Since they say nothing call. Final only code block maybe. Need be careful: If we output tool_call block maybe system might parse? They ask inside code block. We can put fenced code block. But if the content includes <tool_call> maybe could be interpreted? It's inside code block, likely safe. Need short.\n"
+   "content_head": "[excerpt omitted]",
+   "reasoning_head": "[excerpt omitted]"
   }
  ],
  "tool_calls_from_reasoning_after": 0

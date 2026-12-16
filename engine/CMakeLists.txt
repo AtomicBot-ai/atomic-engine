@@ -71,7 +71,7 @@ if(STRATA_PORTABLE AND MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 endif()
 
-# #3202: Windows hands a program its command line in the system's ANSI code page (cp1251 / cp866 on a Russian Windows, cp1252 on an
+# #3202: Windows hands a program its command line in the system's ANSI code page (cp1251 / cp866 on some Cyrillic systems, cp1252 on an
 # English one), but the engine reads every path as UTF-8 (the run configs and the server write UTF-8). A model folder with
 # Cyrillic letters arrived as other bytes, or as "?" where the page has no such letter, and the model did not open. This manifest
 # makes the process's ANSI code page UTF-8 (Windows 10 1903 and newer; older Windows ignores it and nothing changes), so the

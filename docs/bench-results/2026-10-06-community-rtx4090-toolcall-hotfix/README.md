@@ -23,7 +23,7 @@ fed to `serve.frontend.OutputParser` — the class the server itself uses — at
 `serve/test_reasoning_rescue.py`, but recorded per specimen instead of pass/fail.
 
 ```
-образцов 37, должны дать вызов: 16, должны остаться текстом: 21, провалились: 0
+37 cases, 16 expected calls, 21 expected text, 0 failed
 ```
 
 37/37, 444 parser runs, no mismatch, and for every specimen the streamed result equals the whole-text result.
@@ -106,3 +106,5 @@ serve.test_control_cancel serve.test_fatal_recovery                             
   already been opened, so the server could not answer 503 any more. Reported as measured.
 - One machine, one model, one engine restart. Cancellation mid-turn and the batch-window `ERR` reporting were not
   tested.
+
+The archived scripts now use translated prompts and a different example city. The JSON omits selected excerpts. The metrics above describe the original run.

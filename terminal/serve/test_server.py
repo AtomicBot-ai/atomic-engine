@@ -1087,8 +1087,8 @@ class ApiKeyForms(unittest.TestCase):
         self.assertFalse(key_matches("", "s3cret"))
         self.assertTrue(key_matches(as_read("clé", "utf-8"), "clé"))
         self.assertTrue(key_matches(as_read("clé", "latin-1"), "clé"))
-        self.assertTrue(key_matches(as_read("ключ", "utf-8"), "ключ"))
-        self.assertFalse(key_matches(as_read("ключ", "utf-8"), "ключx"))
+        self.assertTrue(key_matches(as_read("пароль-тестів", "utf-8"), "пароль-тестів"))
+        self.assertFalse(key_matches(as_read("пароль-тестів", "utf-8"), "пароль-тестівx"))
 
     def test_several_keys_1344(self):
         # llama.cpp's form: "k1,k2" is two keys, not one key with a comma; a config list is taken as it is
@@ -1112,7 +1112,7 @@ class ApiKeyForms(unittest.TestCase):
     def test_a_utf8_key_over_http(self):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.api_key = "ключ"
+        svc.api_key = "пароль-тестів"
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}/status"
         try:

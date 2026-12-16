@@ -1,8 +1,8 @@
 {
- "label": "rtx4090-iq3xxs-200k-ru",
- "style": "ru",
+ "label": "rtx4090-iq3xxs-200k-prose",
+ "style": "prose",
  "env": {
-  "collected_at": "2026-10-07T16:52:15",
+  "collected_at": "2026-10-06T10:47:13",
   "gpu": {
    "name": "NVIDIA GeForce RTX 4090",
    "vram_mib": "23028",
@@ -20,9 +20,9 @@
   "kernel": "7.0.0-38-generic",
   "cuda": "release 13.4, V13.4.92",
   "storage": "",
-  "strata_commit": "e8ca9afd03d839d4f8dbbe82dffce7f8a3bafd7a",
+  "strata_commit": "1735d6471df29b42c26170efaac1f1446a58640f",
   "strata_branch": "main",
-  "engine_version": "0.1.40.2",
+  "engine_version": "0.1.40",
   "model_name": "qwen3.8-flash-next-iq3_xxs",
   "context": {
    "native": 204800,
@@ -57,7 +57,7 @@
     "flag": "--expert-profile",
     "path": "/home/dgbox/Strata/data/expert-profile-learned.bin",
     "size_bytes": 196632,
-    "mtime": "2026-10-07T16:47:42"
+    "mtime": "2026-10-06T10:45:37"
    },
    {
     "flag": "--mtp",
@@ -74,7 +74,7 @@
     "flag": "--expert-profile-save",
     "path": "/home/dgbox/Strata/data/expert-profile-learned.bin",
     "size_bytes": 196632,
-    "mtime": "2026-10-07T16:47:42"
+    "mtime": "2026-10-06T10:45:37"
    }
   ],
   "server_config_path": "/home/dgbox/Strata/strata-200k.json",
@@ -173,11 +173,11 @@
  "memory": {
   "start_snapshot": {
    "vram_used_mib": 22026,
-   "ram_used_kib": 5918028
+   "ram_used_kib": 5841100
   },
   "peak_vram_used_mib": 22026,
-  "peak_ram_used_kib": 6610492,
-  "note": "peak = the maximum of the 2-second samples taken during the measured runs"
+  "peak_ram_used_kib": 6560156,
+  "note": "Peak sampled every 2 s during measurement"
  },
  "results": [
   {
@@ -185,67 +185,67 @@
    "target_prompt_tokens": 4096,
    "max_tokens": 256,
    "prompt_tok_s": {
-    "median": 2204.7,
-    "min": 2196.8,
-    "max": 2209.9,
+    "median": 1893.8,
+    "min": 1554.3,
+    "max": 1897.3,
     "n": 3
    },
    "gen_tok_s": {
-    "median": 108.1,
-    "min": 106.7,
-    "max": 108.6,
+    "median": 85.8,
+    "min": 78.1,
+    "max": 94.1,
     "n": 3
    },
    "ttft": {
-    "median": 1.86,
-    "min": 1.85,
-    "max": 1.86,
+    "median": 2.16,
+    "min": 2.15,
+    "max": 2.62,
     "n": 3
    },
    "wall": {
-    "median": 3.17,
-    "min": 3.15,
-    "max": 3.18,
+    "median": 5.42,
+    "min": 3.65,
+    "max": 5.59,
     "n": 3
    },
-   "draft_ok": 157,
-   "draft_n": 283,
+   "draft_ok": 190,
+   "draft_n": 481,
    "all": [
     {
      "prompt_n": 4028,
-     "prompt_s": 2209.9,
-     "gen_n": 144,
-     "gen_s": 108.1,
-     "draft_n": 96,
-     "draft_ok": 55,
+     "prompt_s": 1897.3,
+     "gen_n": 256,
+     "gen_s": 78.1,
+     "draft_n": 186,
+     "draft_ok": 69,
      "cached": 0,
-     "ttft_s": 1.851,
-     "wall_s": 3.17,
-     "text": "Это очень атмосферный и меланхоличный текст. Повторение одного и того же абзаца "
+     "ttft_s": 2.153,
+     "wall_s": 5.42,
+     "text": "[excerpt omitted]"
     },
     {
      "prompt_n": 4028,
-     "prompt_s": 2196.8,
-     "gen_n": 142,
-     "gen_s": 106.7,
-     "draft_n": 93,
-     "draft_ok": 51,
+     "prompt_s": 1554.3,
+     "gen_n": 256,
+     "gen_s": 85.8,
+     "draft_n": 198,
+     "draft_ok": 71,
      "cached": 0,
-     "ttft_s": 1.862,
-     "wall_s": 3.18,
-     "text": "Это очень атмосферный и меланхоличный текст. Повторение одного и того же абзаца "
+     "ttft_s": 2.622,
+     "wall_s": 5.59,
+     "text": "[excerpt omitted]"
     },
     {
      "prompt_n": 4028,
-     "prompt_s": 2204.7,
+     "prompt_s": 1893.8,
      "gen_n": 142,
-     "gen_s": 108.6,
-     "draft_n": 94,
-     "draft_ok": 51,
+     "gen_s": 94.1,
+     "draft_n": 97,
+     "draft_ok": 50,
      "cached": 0,
-     "ttft_s": 1.856,
-     "wall_s": 3.15,
-     "text": "Это очень атмосферный и меланхоличный текст. Повторение одного и того же абзаца "
+     "ttft_s": 2.157,
+     "wall_s": 3.65,
+     "text": "[excerpt omitted]"
     }
    ]
   },
@@ -254,67 +254,67 @@
    "target_prompt_tokens": 32768,
    "max_tokens": 256,
    "prompt_tok_s": {
-    "median": 3356.1,
-    "min": 3351.1,
-    "max": 3383.4,
+    "median": 3125.6,
+    "min": 2923.2,
+    "max": 3154.9,
     "n": 3
    },
    "gen_tok_s": {
-    "median": 93.7,
-    "min": 91.2,
-    "max": 98.7,
+    "median": 91.4,
+    "min": 85.1,
+    "max": 93.1,
     "n": 3
    },
    "ttft": {
-    "median": 9.61,
-    "min": 9.54,
-    "max": 9.63,
+    "median": 10.31,
+    "min": 10.22,
+    "max": 11.03,
     "n": 3
    },
    "wall": {
-    "median": 10.85,
-    "min": 10.64,
-    "max": 12.35,
+    "median": 12.96,
+    "min": 11.75,
+    "max": 13.82,
     "n": 3
    },
-   "draft_ok": 215,
-   "draft_n": 349,
+   "draft_ok": 269,
+   "draft_n": 486,
    "all": [
     {
      "prompt_n": 31828,
-     "prompt_s": 3383.4,
-     "gen_n": 102,
-     "gen_s": 91.2,
-     "draft_n": 72,
+     "prompt_s": 3125.6,
+     "gen_n": 123,
+     "gen_s": 85.1,
+     "draft_n": 90,
      "draft_ok": 54,
      "cached": 0,
-     "ttft_s": 9.536,
-     "wall_s": 10.64,
-     "text": "Зимний вечер медленно опускался на город, и фонари зажигались один за другим вдо"
+     "ttft_s": 10.311,
+     "wall_s": 11.75,
+     "text": "[excerpt omitted]"
     },
     {
      "prompt_n": 31828,
-     "prompt_s": 3351.1,
+     "prompt_s": 2923.2,
      "gen_n": 256,
-     "gen_s": 93.7,
-     "draft_n": 185,
-     "draft_ok": 104,
+     "gen_s": 91.4,
+     "draft_n": 199,
+     "draft_ok": 109,
      "cached": 0,
-     "ttft_s": 9.63,
-     "wall_s": 12.35,
-     "text": "Это текст представляет собой **повторяющийся фрагмент** (loop), который многокра"
+     "ttft_s": 11.029,
+     "wall_s": 13.82,
+     "text": "[excerpt omitted]"
     },
     {
      "prompt_n": 31828,
-     "prompt_s": 3356.1,
-     "gen_n": 123,
-     "gen_s": 98.7,
-     "draft_n": 92,
-     "draft_ok": 57,
+     "prompt_s": 3154.9,
+     "gen_n": 256,
+     "gen_s": 93.1,
+     "draft_n": 197,
+     "draft_ok": 106,
      "cached": 0,
-     "ttft_s": 9.614,
-     "wall_s": 10.85,
-     "text": "Это текст, который многократно повторяется. Вот его уникальная часть (без повтор"
+     "ttft_s": 10.219,
+     "wall_s": 12.96,
+     "text": "[excerpt omitted]"
     }
    ]
   },
@@ -323,67 +323,67 @@
    "target_prompt_tokens": 131072,
    "max_tokens": 256,
    "prompt_tok_s": {
-    "median": 3317.3,
-    "min": 3258.7,
-    "max": 3343.9,
+    "median": 3136.4,
+    "min": 3092.2,
+    "max": 3138.9,
     "n": 3
    },
    "gen_tok_s": {
     "median": 89.9,
-    "min": 83.0,
-    "max": 108.3,
+    "min": 89.3,
+    "max": 110.6,
     "n": 3
    },
    "ttft": {
-    "median": 38.82,
-    "min": 38.52,
-    "max": 39.52,
+    "median": 41.06,
+    "min": 41.03,
+    "max": 41.62,
     "n": 3
    },
    "wall": {
-    "median": 40.18,
-    "min": 39.64,
-    "max": 42.56,
+    "median": 42.4,
+    "min": 42.11,
+    "max": 43.23,
     "n": 3
    },
-   "draft_ok": 209,
-   "draft_n": 360,
+   "draft_ok": 163,
+   "draft_n": 265,
    "all": [
     {
      "prompt_n": 127228,
-     "prompt_s": 3258.7,
-     "gen_n": 254,
-     "gen_s": 83.0,
-     "draft_n": 181,
-     "draft_ok": 92,
+     "prompt_s": 3092.2,
+     "gen_n": 146,
+     "gen_s": 89.9,
+     "draft_n": 100,
+     "draft_ok": 48,
      "cached": 0,
-     "ttft_s": 39.515,
-     "wall_s": 42.56,
-     "text": "Это очень атмосферный и меланхоличный текст. Повторение одного и того же абзаца "
+     "ttft_s": 41.621,
+     "wall_s": 43.23,
+     "text": "[excerpt omitted]"
     },
     {
      "prompt_n": 127228,
-     "prompt_s": 3317.3,
+     "prompt_s": 3138.9,
      "gen_n": 123,
-     "gen_s": 89.9,
-     "draft_n": 88,
+     "gen_s": 89.3,
+     "draft_n": 89,
+     "draft_ok": 57,
+     "cached": 0,
+     "ttft_s": 41.03,
+     "wall_s": 42.4,
+     "text": "[excerpt omitted]"
+    },
+    {
+     "prompt_n": 127228,
+     "prompt_s": 3136.4,
+     "gen_n": 118,
+     "gen_s": 110.6,
+     "draft_n": 76,
      "draft_ok": 58,
      "cached": 0,
-     "ttft_s": 38.824,
-     "wall_s": 40.18,
-     "text": "Это текст, который многократно повторяется. Вот его уникальная часть (один цикл)"
-    },
-    {
-     "prompt_n": 127228,
-     "prompt_s": 3343.9,
-     "gen_n": 123,
-     "gen_s": 108.3,
-     "draft_n": 91,
-     "draft_ok": 59,
-     "cached": 0,
-     "ttft_s": 38.517,
-     "wall_s": 39.64,
-     "text": "Это текст, который многократно повторяется. Вот его уникальная часть (один цикл)"
+     "ttft_s": 41.057,
+     "wall_s": 42.11,
+     "text": "[excerpt omitted]"
     }
    ]
   },
@@ -392,67 +392,67 @@
    "target_prompt_tokens": 120,
    "max_tokens": 1024,
    "prompt_tok_s": {
-    "median": 309.2,
-    "min": 296.4,
-    "max": 320.4,
+    "median": 298.5,
+    "min": 290.6,
+    "max": 301.1,
     "n": 3
    },
    "gen_tok_s": {
-    "median": 94.0,
+    "median": 87.8,
     "min": 85.9,
-    "max": 96.2,
+    "max": 89.3,
     "n": 3
    },
    "ttft": {
-    "median": 0.75,
-    "min": 0.72,
-    "max": 0.78,
+    "median": 0.78,
+    "min": 0.77,
+    "max": 0.8,
     "n": 3
    },
    "wall": {
-    "median": 7.52,
-    "min": 4.07,
-    "max": 8.26,
+    "median": 6.21,
+    "min": 3.61,
+    "max": 7.44,
     "n": 3
    },
-   "draft_ok": 580,
-   "draft_n": 1335,
+   "draft_ok": 427,
+   "draft_n": 997,
    "all": [
     {
      "prompt_n": 228,
-     "prompt_s": 320.4,
-     "gen_n": 640,
-     "gen_s": 94.0,
-     "draft_n": 533,
-     "draft_ok": 227,
-     "cached": 0,
-     "ttft_s": 0.724,
-     "wall_s": 7.52,
-     "text": "Этот текст представляет собой атмосферную зарисовку зимнего города, написанную в"
-    },
-    {
-     "prompt_n": 228,
-     "prompt_s": 296.4,
-     "gen_n": 720,
-     "gen_s": 96.2,
-     "draft_n": 586,
-     "draft_ok": 259,
-     "cached": 0,
-     "ttft_s": 0.784,
-     "wall_s": 8.26,
-     "text": "Этот текст представляет собой атмосферную зарисовку зимнего города, написанную в"
-    },
-    {
-     "prompt_n": 228,
-     "prompt_s": 309.2,
-     "gen_n": 286,
+     "prompt_s": 301.1,
+     "gen_n": 468,
      "gen_s": 85.9,
-     "draft_n": 216,
-     "draft_ok": 94,
+     "draft_n": 331,
+     "draft_ok": 157,
      "cached": 0,
-     "ttft_s": 0.753,
-     "wall_s": 4.07,
-     "text": "Этот текст представляет собой атмосферную зарисовку зимнего города, написанную в"
+     "ttft_s": 0.77,
+     "wall_s": 6.21,
+     "text": "[excerpt omitted]"
+    },
+    {
+     "prompt_n": 228,
+     "prompt_s": 290.6,
+     "gen_n": 252,
+     "gen_s": 89.3,
+     "draft_n": 198,
+     "draft_ok": 81,
+     "cached": 0,
+     "ttft_s": 0.8,
+     "wall_s": 3.61,
+     "text": "[excerpt omitted]"
+    },
+    {
+     "prompt_n": 228,
+     "prompt_s": 298.5,
+     "gen_n": 586,
+     "gen_s": 87.8,
+     "draft_n": 468,
+     "draft_ok": 189,
+     "cached": 0,
+     "ttft_s": 0.778,
+     "wall_s": 7.44,
+     "text": "[excerpt omitted]"
     }
    ]
   }

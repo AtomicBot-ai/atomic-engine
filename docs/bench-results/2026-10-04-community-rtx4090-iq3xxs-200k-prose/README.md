@@ -1,6 +1,6 @@
 # Community benchmark: NVIDIA GeForce RTX 4090
 
-Measured on 2026-10-04 by [Dmitry-B](https://github.com/Dmitry-B). This tests Strata 0.1.39 with qwen3.8-flash-next-iq3_xxs and a 204800-token context. Prompts are Russian prose; greedy decoding, a 256-token output cap, three runs per configuration; TTFT measured over streaming. These are synthetic workloads; they do not establish general answer quality.
+Measured on 2026-10-04 by [Dmitry-B](https://github.com/Dmitry-B). This tests Strata 0.1.39 with qwen3.8-flash-next-iq3_xxs and a 204800-token context. Prompts are prose; greedy decoding, a 256-token output cap, three runs per configuration; TTFT measured over streaming. These are synthetic workloads; they do not establish general answer quality.
 
 ## Hardware and software
 
@@ -42,7 +42,7 @@ Full server config: [config.json](config.json) (was at /home/dgbox/Strata/strata
 | gen-only | 228 | 0 | 858 | 3 | 296.2 (range 291.7-306.6, n=3) | 93.6 (range 83.3-97.6, n=3) | 0.78 s (range 0.76-0.8, n=3) |
 
 - Total latency (client, wall): 4096-prompt - 5.19 s (range 5.02-5.3, n=3); 32768-prompt - 12.91 s (range 11.26-13.36, n=3); 131072-prompt - 42.54 s (range 42.5-44.95, n=3); gen-only - 9.92 s (range 4.09-10.24, n=3).
-- Memory: {"start_snapshot": {"vram_used_mib": 22030, "ram_used_kib": 5921064}, "peak_vram_used_mib": 22030, "peak_ram_used_kib": 6698492, "note": "пик — максимум опросов каждые 2 с во время замеров"}
+- Memory: {"start_snapshot": {"vram_used_mib": 22030, "ram_used_kib": 5921064}, "peak_vram_used_mib": 22030, "peak_ram_used_kib": 6698492, "note": "Peak sampled every 2 s during measurement"}
 - Every run with its draft statistics (accepted/total): [runs.json](runs.json).
 - Recall check (needle): [needles.json](needles.json).
 
@@ -60,7 +60,7 @@ Full server config: [config.json](config.json) (was at /home/dgbox/Strata/strata
 ## Comparison with engine 0.1.38
 
 The same PC, the same model and the same run configuration as
-[2026-10-03-community-rtx4090-iq3xxs-200k-ru](../2026-10-03-community-rtx4090-iq3xxs-200k-ru/README.md)
+[2026-10-03-community-rtx4090-iq3xxs-200k-prose](../2026-10-03-community-rtx4090-iq3xxs-200k-prose/README.md)
 (engine 0.1.38, Strata commit `1d5e1ea`). Only the Strata version changed: 0.1.38 -> 0.1.39, source build, same
 CUDA 13.4, same `sm_89`, same arguments, same `expert-profile-learned.bin`. The engine's auto prompt chunk is
 unchanged in both (`prompt chunk auto: 8192` in the server log), so the byte-budget ring of #583 does not apply to

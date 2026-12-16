@@ -155,7 +155,7 @@
   },
   "peak_vram_used_mib": 22022,
   "peak_ram_used_kib": 6581284,
-  "note": "пик — максимум опросов каждые 2 с во время замеров"
+  "note": "Peak sampled every 2 s during measurement"
  },
  "results": [
   {

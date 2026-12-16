@@ -32,7 +32,6 @@ static const std::unordered_map<std::string, std::string> tts_lang_codes = {
     { "ja", "japanese"   },
     { "ko", "korean"     },
     { "fr", "french"     },
-    { "ru", "russian"    },
 };
 
 static std::string tts_resolve_lang(const std::string & lang) {

@@ -9,7 +9,7 @@ int main() try {
     enum class Kind : uint8_t { generate = 7 };
     Packet p;
     write(p, Kind::generate); write(p, int64_t(-17)); write(p, -0.0); write(p, true);
-    const std::string text = std::string("Привет") + '\0' + "мир";
+    const std::string text = std::string("Вітаю") + '\0' + "світе";
     write(p, text);
     std::vector<int> ids(1048576 - 64);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = int(i % 248320);
