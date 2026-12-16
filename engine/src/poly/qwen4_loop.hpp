@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
-#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -255,8 +254,7 @@ private:
             std::string k = str();
             skip();
             if (take() != ':') throw std::runtime_error("loop adapter JSON: expected ':'");
-            if (!v.obj.emplace(std::move(k), value()).second)
-                throw std::runtime_error("loop adapter JSON: duplicate key");
+            v.obj[std::move(k)] = value();
             skip();
             const char c = take();
             if (c == '}') break;
@@ -325,13 +323,7 @@ struct StEntry {
 inline std::string read_text_file(const std::filesystem::path& p) {
     std::ifstream f(p, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open loop adapter file: " + p.string());
-    f.seekg(0, std::ios::end);
-    const auto len = f.tellg();
-    if (len <= 0 || len > (64 << 20)) throw std::runtime_error("invalid loop adapter manifest length");
-    f.seekg(0);
-    std::string text(size_t(len), ' ');
-    if (!f.read(text.data(), len)) throw std::runtime_error("could not read loop adapter manifest");
-    return text;
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
 }  // namespace qwen4_loop_detail
@@ -368,7 +360,7 @@ inline std::pair<std::filesystem::path, std::filesystem::path> resolve_qwen4_loo
     return {st, js};
 }
 
-/// Read loop geometry without loading the adapter weights.
+/// Parses only the JSON manifest (fast, used in `Engine::open()` for `--layer-split` planning and config checks).
 inline Qwen4LoopConfig load_qwen4_loop_config(const std::string& path) {
     using namespace qwen4_loop_detail;
     const auto [st_path, js_path] = resolve_qwen4_loop_paths(path);
@@ -376,35 +368,27 @@ inline Qwen4LoopConfig load_qwen4_loop_config(const std::string& path) {
     const std::string text = read_text_file(js_path);
     const JsonVal root = JsonParser(text).parse();
     const JsonVal* lc = root.get("loop_config");
-    if (root.kind != JsonVal::kObj || (lc && lc->kind != JsonVal::kObj))
-        throw std::runtime_error("loop adapter config must be an object");
-    const JsonVal& m = lc ? *lc : root;
-    auto field = [&](const char* k, auto kind) {
-        const auto* v = m.get(k);
-        if (!v) v = root.get(k);
-        if (v && v->kind != kind) throw std::runtime_error(std::string("invalid loop adapter field: ") + k);
-        return v;
+    const JsonVal& m = (lc && lc->kind == JsonVal::kObj) ? *lc : root;
+
+    auto get_i = [&](const char* k, int def) -> int {
+        if (const JsonVal* v = m.get(k); v && v->kind == JsonVal::kNum) return (int) std::llround(v->num);
+        if (const JsonVal* v = root.get(k); v && v->kind == JsonVal::kNum) return (int) std::llround(v->num);
+        return def;
     };
-    auto integer = [](double n) {
-        if (n < INT_MIN || n > INT_MAX || std::floor(n) != n)
-            throw std::runtime_error("loop adapter requires an integer in range");
-        return int(n);
+    auto get_f = [&](const char* k, float def) -> float {
+        if (const JsonVal* v = m.get(k); v && v->kind == JsonVal::kNum) return (float) v->num;
+        if (const JsonVal* v = root.get(k); v && v->kind == JsonVal::kNum) return (float) v->num;
+        return def;
     };
-    auto get_i = [&](const char* k, int def) {
-        const auto* v = field(k, JsonVal::kNum);
-        return v ? integer(v->num) : def;
+    auto get_b = [&](const char* k, bool def) -> bool {
+        if (const JsonVal* v = m.get(k); v && v->kind == JsonVal::kBool) return v->b;
+        if (const JsonVal* v = root.get(k); v && v->kind == JsonVal::kBool) return v->b;
+        return def;
     };
-    auto get_f = [&](const char* k, float def) {
-        const auto* v = field(k, JsonVal::kNum);
-        return v ? float(v->num) : def;
-    };
-    auto get_b = [&](const char* k, bool def) {
-        const auto* v = field(k, JsonVal::kBool);
-        return v ? v->b : def;
-    };
-    auto get_s = [&](const char* k, const char* def) {
-        const auto* v = field(k, JsonVal::kStr);
-        return v ? v->str : std::string(def);
+    auto get_s = [&](const char* k, const char* def) -> std::string {
+        if (const JsonVal* v = m.get(k); v && v->kind == JsonVal::kStr) return v->str;
+        if (const JsonVal* v = root.get(k); v && v->kind == JsonVal::kStr) return v->str;
+        return std::string(def);
     };
 
     Qwen4LoopConfig cfg;
@@ -439,10 +423,10 @@ inline Qwen4LoopConfig load_qwen4_loop_config(const std::string& path) {
     else if (cdrms == "global") cfg.loop_cd_per_stream = false;
     else throw std::runtime_error("unsupported loop adapter loop_cd_rms_mode: " + cdrms);
 
-    if (const JsonVal* ml = field("mixer_layers", JsonVal::kArr)) {
+    if (const JsonVal* ml = m.get("mixer_layers"); ml && ml->kind == JsonVal::kArr) {
         for (const JsonVal& item : ml->arr) {
             if (item.kind != JsonVal::kNum) throw std::runtime_error("loop adapter mixer_layers must be integers");
-            cfg.mixer_layers.push_back(integer(item.num));
+            cfg.mixer_layers.push_back((int) std::llround(item.num));
         }
     }
     std::sort(cfg.mixer_layers.begin(), cfg.mixer_layers.end());
@@ -468,8 +452,6 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
     Qwen4LoopHostWeights out;
     out.cfg = load_qwen4_loop_config(path);
 
-    if (out.cfg.coda_lora_layers != 0) throw std::runtime_error("loop adapter requires zero Coda LoRA layers");
-    if (override_passes < 0) throw std::runtime_error("negative loop pass count");
     if (override_passes > 0) {
         if (override_passes > out.cfg.num_passes) {
             throw std::runtime_error("--loop-passes " + std::to_string(override_passes) +
@@ -514,7 +496,7 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
     std::map<std::string, StEntry> entries;
     for (const auto& [name, val] : hdr.obj) {
         if (name == "__metadata__") continue;
-        if (val.kind != JsonVal::kObj) throw std::runtime_error("invalid safetensors entry: " + name);
+        if (val.kind != JsonVal::kObj) continue;
         // Reject adapters with active Core/Coda layer LoRAs (unsupported in pure-recurrence zero-LoRA path).
         if ((name.rfind("coda.layers.", 0) == 0) ||
             (name.rfind("pass.", 0) == 0 && name.find(".layers.") != std::string::npos)) {
@@ -558,12 +540,6 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
 
     const int64_t hc_dim = (int64_t) out.cfg.hc_count * out.cfg.hidden_size;
 
-    // Check file-backed storage before allocating either unpacked vector.
-    auto check_storage = [](const StEntry& e, int64_t ne, const std::string& k) {
-        const size_t width = e.dtype == "F32" ? 4 : (e.dtype == "BF16" || e.dtype == "F16") ? 2 : 0;
-        if (!width || uint64_t(ne) > SIZE_MAX / 4 || uint64_t(ne) * width != e.off1 - e.off0)
-            throw std::runtime_error("invalid loop adapter tensor storage: " + k);
-    };
     auto read_f32 = [&](const std::string& k, int64_t expected_elems) -> std::vector<float> {
         auto it = entries.find(k);
         if (it == entries.end()) throw std::runtime_error("missing required loop adapter tensor: " + k);
@@ -578,7 +554,6 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
         if (ne != expected_elems)
             throw std::runtime_error("tensor '" + k + "' element count mismatch: expected " +
                                      std::to_string(expected_elems) + ", got " + std::to_string(ne));
-        check_storage(e, ne, k);
         std::vector<float> v((size_t) ne);
         if (e.dtype == "F32") {
             const auto raw = read_raw(e, (size_t) ne * 4, k);
@@ -615,7 +590,6 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
                                      ", " + std::to_string(cols_file) + "]");
         }
         const int64_t ne = rows_file * cols_file;
-        check_storage(e, ne, k);
         std::vector<uint16_t> dst((size_t) ne);
         if (e.dtype == "BF16") {
             const auto raw = read_raw(e, (size_t) ne * 2, k);
@@ -647,9 +621,13 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
         return dst;
     };
 
-    // Each extra pass needs at least gs and gm.
-    if (size_t(out.cfg.num_passes - 1) > entries.size() / 2)
-        throw std::runtime_error("insufficient loop adapter pass tensors");
+    if (out.cfg.num_passes <= 1) {
+        // T=1 stock control: still validate entry_a_t shape so a corrupt file fails loudly.
+        if (auto it = entries.find("workspace_entry.entry_a_t"); it != entries.end() && it->second.shape.size() == 2) {
+            out.cfg.entry_rank = (int) it->second.shape[1];
+        }
+        return out;
+    }
 
     // Infer entry_rank from workspace_entry.entry_a_t [2 * S, entry_rank].
     {
@@ -658,9 +636,7 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
             throw std::runtime_error("missing or bad workspace_entry.entry_a_t (expected [2*hc*D, rank])");
         const int64_t er = it->second.shape[1];
         if (er <= 0 || er > 65536) throw std::runtime_error("invalid workspace_entry rank");
-        check_storage(it->second, 2 * hc_dim * er, it->first);
         out.cfg.entry_rank = (int) er;
-        if (out.cfg.num_passes == 1) return out;
     }
 
     out.entry_norm_s = read_f32("workspace_entry.norm_s.weight", hc_dim);

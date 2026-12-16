@@ -374,15 +374,15 @@ def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False, qwen4: bo
                 if number:
                     if not (value == value and 0 <= value <= 0.99):
                         raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
-                elif value not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+                elif value not in ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max"):
                     raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")
-            elif hy4:
-                if value not in ("none", "low", "medium", "high", "max"):
-                    raise ValueError("reasoning_effort: none, low, medium, high or max")
             elif qwen4:
                 if value not in ("none", "off", "low", "medium", "high", "xhigh"):
-                    raise ValueError("reasoning_effort: none, off, low, medium, high or xhigh")
-            elif value not in ("none", "low", "medium", "high", "xhigh"):
+                    raise ValueError("reasoning_effort: off, none, low, high or xhigh")
+            elif hy4:                                   # Hy4's template also has max
+                if value not in ("none", "off", "low", "medium", "high", "max"):
+                    raise ValueError("reasoning_effort: none, low, medium, high or max")
+            elif value not in ("none", "off", "low", "medium", "high", "xhigh"):    # xhigh: Qwen3.8's default level
                 raise ValueError("reasoning_effort: none, low, medium, high or xhigh")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:

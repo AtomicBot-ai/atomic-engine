@@ -1,8 +1,9 @@
 #pragma once
 // Adaptive low-jitter prefill-decode interleaving controller for strata-poly --batch.
 //
-// Opt-in via STRATA_POLY_MIXED_BATCH=1. If disabled or the expert cache is partial, the caller
-// keeps its regular piece limit and 0.5 * piece_ms decode share.
+// Opt-in via STRATA_POLY_MIXED_BATCH=1 (default 0 -> byte-identical 512-token piece cap and
+// 0.5 * piece_ms decode share). When !all_cached (e.g. 16 GB M4 partial expert cache), this
+// controller NEVER shrinks chunks below 512 because every chunk re-reads cold routed experts.
 //
 // NOTE ON NUMERICAL NON-DETERMINISM:
 // Changing prefill chunk boundaries (e.g. 512 vs 64/128/256) changes floating-point reduction
@@ -79,6 +80,8 @@ struct PrefillSliceConfig {
 
 class PrefillSliceController {
 public:
+    static constexpr int64_t kLegacyWritingChunk = 512;
+
     explicit PrefillSliceController(PrefillSliceConfig cfg = {}) : cfg_(cfg) {
         cfg_.min_chunk = PrefillSliceConfig::clamp_chunk_64(cfg_.min_chunk, 64, 512);
         cfg_.max_chunk = PrefillSliceConfig::clamp_chunk_64(cfg_.max_chunk, cfg_.min_chunk, 512);
@@ -88,14 +91,18 @@ public:
     }
 
     bool enabled() const { return cfg_.enabled; }
-    const PrefillSliceConfig& config() const { return cfg_; }
     bool active(bool all_cached) const { return cfg_.enabled && all_cached; }
+    const PrefillSliceConfig& config() const { return cfg_; }
     double ewma_chunk_ms() const { return ewma_chunk_ms_; }
+    int64_t current_chunk() const { return cur_chunk_; }
 
     // Next piece_max_tokens for Session::generate().
-    // Returns 0 when the regular piece limit should apply.
+    // Returns 0 when no decode slots are writing (full kPiece * max_rows solo prefill).
+    // Returns exact legacy min(max_rows, 512) whenever !enabled or !all_cached.
     int64_t next_chunk(int64_t max_rows, bool writing, bool all_cached) const {
-        if (!writing || !active(all_cached) || max_rows < 64) return 0;
+        if (!writing) return 0;
+        const int64_t legacy = std::min<int64_t>(max_rows, kLegacyWritingChunk);
+        if (!active(all_cached) || max_rows < 64) return legacy;
         const int64_t eff_max = PrefillSliceConfig::clamp_chunk_64(std::min(max_rows, cfg_.max_chunk), 64, 512);
         const int64_t eff_min = std::min(eff_max, cfg_.min_chunk);
         return PrefillSliceConfig::clamp_chunk_64(cur_chunk_, eff_min, eff_max);

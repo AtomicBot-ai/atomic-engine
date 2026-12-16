@@ -18,19 +18,20 @@ void require(bool ok, const char* msg) {
     }
 }
 
-void test_disabled_default_preserves_regular_scheduling() {
+void test_disabled_default_is_legacy_byte_identical() {
     PrefillSliceConfig cfg;  // enabled = false
     PrefillSliceController ctl(cfg);
     require(!ctl.enabled(), "default must be disabled (opt-in)");
     require(ctl.next_chunk(1024, false, true) == 0, "not writing -> 0");
-    require(ctl.next_chunk(1024, true, true) == 0, "disabled -> no extra cap");
+    require(ctl.next_chunk(1024, true, true) == 512, "disabled -> exact 512");
+    require(ctl.next_chunk(256, true, true) == 256, "disabled -> min(max_rows, 512)");
     require(std::fabs(ctl.decode_budget_ms(100.0, true) - 50.0) < 1e-9, "disabled -> 0.5 * piece_ms");
     require(!ctl.decode_burst_continue(0, 0.0, 0.0, true), "disabled -> strict < 0.5*piece_ms");
     ctl.observe_chunk(512, 120.0, 1024, true);
-    require(ctl.next_chunk(1024, true, true) == 0, "disabled ignores observations");
+    require(ctl.next_chunk(1024, true, true) == 512, "disabled ignores observations");
 }
 
-void test_partial_cache_keeps_regular_limit() {
+void test_partial_cache_m4_never_shrinks_below_512() {
     PrefillSliceConfig cfg;
     cfg.enabled = true;
     cfg.target_slice_ms = 20.0;
@@ -39,10 +40,11 @@ void test_partial_cache_keeps_regular_limit() {
     PrefillSliceController ctl(cfg);
 
     require(!ctl.active(/*all_cached=*/false), "!all_cached must keep controller inactive");
-    require(ctl.next_chunk(1024, true, false) == 0, "!all_cached -> no extra cap");
+    require(ctl.next_chunk(1024, true, false) == 512, "!all_cached must return exact 512");
+    require(ctl.next_chunk(256, true, false) == 256, "!all_cached respects max_rows < 512");
     require(std::fabs(ctl.decode_budget_ms(800.0, false) - 400.0) < 1e-9, "!all_cached keeps legacy 0.5*piece_ms");
     ctl.observe_chunk(512, 950.0, 1024, false);
-    require(ctl.next_chunk(1024, true, false) == 0, "!all_cached ignores observations");
+    require(ctl.next_chunk(1024, true, false) == 512, "!all_cached never shrinks below 512");
 }
 
 void test_all_cached_multiples_of_64_and_adaptation() {
@@ -56,7 +58,6 @@ void test_all_cached_multiples_of_64_and_adaptation() {
     // Cold start conservatively at 128 (multiple of 64 in [64, 512])
     const int64_t c0 = ctl.next_chunk(1024, true, true);
     require(c0 == 128 && (c0 % 64 == 0), "cold start chunk should be 128");
-    require(ctl.next_chunk(63, true, true) == 0, "an engine with fewer than 64 rows keeps its regular limit");
 
     // Slow chunk (>20 ms) shrinks to 64
     ctl.observe_chunk(128, 36.0, 1024, true);
@@ -153,8 +154,8 @@ void test_simulated_clock_room_a_tpot_under_25ms() {
 }  // namespace
 
 int main() {
-    test_disabled_default_preserves_regular_scheduling();
-    test_partial_cache_keeps_regular_limit();
+    test_disabled_default_is_legacy_byte_identical();
+    test_partial_cache_m4_never_shrinks_below_512();
     test_all_cached_multiples_of_64_and_adaptation();
     test_weight_floor_guard_prevents_collapse();
     test_simulated_clock_room_a_tpot_under_25ms();

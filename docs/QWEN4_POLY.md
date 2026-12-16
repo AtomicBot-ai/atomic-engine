@@ -21,8 +21,38 @@ AD-Q5_K_M, AD-Q6_K and Q8_0. Keep both numbered Q8 files together. Directory che
 eight. See the benchmark results for the files actually run.
 
 The local server accepts OpenAI chat requests at `/v1/chat/completions` and Anthropic requests at
-`/v1/messages`. It serves one request at a time. Image input, external draft models, HIP and
-multiple GPUs are outside this port.
+`/v1/messages`. The current `strata-poly` binary contains the integrated scheduler, Qwen4 kernels,
+grammar support, and conversation cache. Build it normally with `STRATA_BUILD_POLY=ON`
+or `STRATA_METAL_POLY=ON` on macOS. Run the server from the same checkout.
+
+## KV cache and prefix checkpoints
+
+For a single CUDA or HIP Qwen4 sequence, add these flags to the existing engine command.
+
+```sh
+--max-context 132096 --kv q8_0 --kv-block-cache 1024 --kv-block-stage-above 16384
+```
+
+The cache holds 1024 four-token blocks per layer alongside a 4096-row ring. History stays in pinned
+host memory. The engine can use full GPU attention storage while reading a long prompt, then release
+pages before decoding. This can lower decode memory while leaving the peak during prefill unchanged.
+The supported KV types are `fp16`, `q8_0`, `q4_0` and `nvfp4`. Avoid `--kv-resident`, `--kv-whole`,
+`--batch` and `--basinkv` with this cache. To use the blocks from the beginning set the threshold to 0.
+For sparse selection with the model's learned index use `--basinkv --basinkv-qsa` instead.
+`--horizon` requests selective prefill and `--no-horizon` requests exact prefill.
+
+On Windows CUDA, `--host-budget-mib` caps managed host allocations, including expert storage,
+pinned scratch and conversation blobs. System headroom may reduce the requested expert budget.
+The engine reports the resulting budget on stderr. Other allocations can increase total process memory.
+
+With `--serve`, `--radix-prefix` and `--radix-fork-min` enable reuse across prompt branches.
+Disk-backed conversation and shared prefix directories use a fixed control-vector identity.
+Switching a control vector per request requires an in-memory cache and idle batch slots.
+
+## Earlier Atomic measurements
+
+The following settings and results describe the earlier implementations. Use the current binary's
+`--help` for current options. Use `--draft-model` for inference and [the external probe](QWEN4_DFLASH2_TAPS.md) for short fixtures. Adaptive window aliases now select caps for the common scheduler.
 
 <a id="automatic-windows-cuda-settings-for-iq2"></a>
 

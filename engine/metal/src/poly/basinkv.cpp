@@ -3,8 +3,6 @@
 // Quest INT8 & SphereIndex INT4 indices, INT8 & WHT-INT4 host KV, Metal-graph-capturable decode).
 #include "basinkv.hpp"
 #include "launch.hpp"
-#include "strata/core/conversation_file.hpp"
-#include <array>
 
 #include <algorithm>
 #include <climits>
@@ -14,7 +12,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -406,6 +403,7 @@ struct LayerState {
     uint8_t*  admit_valid        = nullptr; // [H_kv, plan_cap]
     uint64_t* admitted_counter   = nullptr; // [1]
     float*    q_staging          = nullptr; // [H_q, D]
+    float*    ext_scores         = nullptr; // [H_kv, M] per-layer external scores (--basinkv-qsa)
 
     // Paged mode only (pool attached to a BasinKvBlockStore): logical-to-physical block table [M]
     // (device buffer + its UMA host view) and a one-block flush staging area in the static layout
@@ -422,76 +420,9 @@ struct LayerState {
     int32_t host_valid_rows    = 0;
     int64_t step               = 0;
     bool    device_state_dirty = false;
+    bool    tail_pre_rotated   = false;
+    bool    hot_slab_deferred  = false;
 };
-
-// Native snapshots (FP16 v1, Q8_0 v2): fixed geometry, then one record per layer, then a
-// checksum. Only sealed host planes are packed; active device slots and
-// summaries are authoritative and must not go through quantization again.
-using PackedHeader = std::array<uint64_t, 20>;
-using PackedLayer = std::array<uint64_t, 4>; // length, sealed blocks, selection step, reseed flags
-
-PackedHeader packed_header(const BasinKvConfig& c) {
-    const auto bits = [](float f) {
-        uint32_t v;
-        std::memcpy(&v, &f, sizeof v);
-        return uint64_t(v);
-    };
-    // Preserve the FP16 header byte for byte. A mismatched live format is rejected before staging.
-    const uint64_t magic = c.hot_is_q8() ? 0x32564b4e49534142ULL : 0x31564b4e49534142ULL;
-    return {magic, uint64_t(c.n_layers), uint64_t(c.n_head_q), uint64_t(c.n_head_kv),
-            uint64_t(c.head_dim), uint64_t(c.effective_rope_dim()), uint64_t(c.block_size),
-            uint64_t(c.sink_blocks), uint64_t(c.sparse_blocks), uint64_t(c.local_blocks), uint64_t(c.max_seq_len),
-            uint64_t(c.transfer_cap), uint64_t(c.index_mode), uint64_t(c.host_quant), uint64_t(c.gqa_reduce),
-            c.wht_seed, uint64_t(c.summary_first_layer), uint64_t(c.successor_cofetch),
-            bits(c.effective_alpha()), bits(c.sphere_beta)};
-}
-
-template<class Pool, class L, class Host, class Device>
-bool packed_planes(const Pool& pool, const BasinKvConfig& c, L& st, Host&& host, Device&& gpu, bool sizing = false) {
-    const size_t h = c.n_head_kv, d = c.head_dim, w = c.resident_blocks();
-    const size_t elements = h * d * std::min(st.seq_len, c.resident_tokens());
-    const size_t sealed = st.flushed_blks, b = c.block_size;
-    const size_t codes = b * c.host_kv_dim();
-    if (c.hot_is_q8()) {
-        const size_t scales = (elements / 32) * sizeof(uint16_t);
-        if (!gpu(st.hot_k_q8, elements) || !gpu(st.hot_v_q8, elements) ||
-            !gpu(st.hot_k_scale, scales) || !gpu(st.hot_v_scale, scales)) return false;
-    } else if (!gpu(st.hot_k, elements * sizeof(uint16_t)) || !gpu(st.hot_v, elements * sizeof(uint16_t))) {
-        return false;
-    }
-    if (!gpu(st.last_selected_step, h * w * sizeof(int64_t)) || !gpu(st.admitted_counter, sizeof(uint64_t)))
-        return false;
-    if (st.tail_k_min && (!gpu(st.tail_k_min, h * d * sizeof(float)) || !gpu(st.tail_k_max, h * d * sizeof(float))))
-        return false;
-    if (!sealed) return true;
-    for (size_t head = 0; head < h; ++head) {
-        const size_t base = head * c.max_blocks();
-        // The archive uses logical block order even when physical pages are scattered.
-        const auto plane = [&](auto* p, size_t stride) {
-            const size_t bytes = stride * sizeof(std::remove_pointer_t<decltype(p)>);
-            if (sizing) return host(nullptr, sealed * bytes);
-            if (!st.h_block_table) return host(p + base * stride, sealed * bytes);
-            for (size_t block = 0; block < sealed; ++block) {
-                const auto i = pool.cold_index_or_throw(st, int32_t(head), int32_t(block));
-                if (!host(p + i * stride, bytes)) return false;
-            }
-            return true;
-        };
-        if (!plane(pool.cold_k(st), codes) || !plane(pool.cold_v(st), codes) ||
-            !plane(pool.cold_sk(st), b) || !plane(pool.cold_sv(st), b)) return false;
-        if (st.sphere_packed) {
-            if (!gpu(st.sphere_packed + base * (d / 2), sealed * (d / 2)) ||
-                !gpu(st.sphere_scale + base, sealed * sizeof(float)) ||
-                !gpu(st.sphere_radii + base * 2, sealed * 2 * sizeof(uint16_t)))
-                return false;
-        } else if (st.idx_k_min) {
-            if (!gpu(st.idx_k_min + base * d, sealed * d) || !gpu(st.idx_k_max + base * d, sealed * d) ||
-                !gpu(st.idx_smin + base, sealed * sizeof(float)) || !gpu(st.idx_smax + base, sealed * sizeof(float)))
-                return false;
-        }
-    }
-    return true;
-}
 
 // One layer of a CoW prefix snapshot: everything copy_from() copies, with the cold tier held as
 // physical block references instead of bytes. Mounting it reproduces the captured sequence exactly.
@@ -844,6 +775,7 @@ struct BasinKvPool::Impl {
         a.p[12] = d_oom;
         a.p[13] = d_pos_ptr;
         a.p[14] = d_pos_ptr ? nullptr : d_seq_len_ptr;
+        a.p[15] = st.d_eff_pos;
         a.n[0]  = static_pos;
         a.n[1]  = cfg.block_size;
         a.n[2]  = cfg.max_blocks();
@@ -851,6 +783,7 @@ struct BasinKvPool::Impl {
         a.n[4]  = S->P;
         a.n[5]  = static_cast<int32_t>(S->blk_codes);
         a.n[6]  = static_cast<int32_t>(S->blk_scales);
+        a.n[7]  = cfg.resident_blocks();
         ResBuilder rb;
         rb.add(st.stg_k, gpu::metal::Access::R);
         rb.add(st.stg_v, gpu::metal::Access::R);
@@ -867,6 +800,7 @@ struct BasinKvPool::Impl {
         rb.add(d_oom, gpu::metal::Access::RW);
         rb.add(a.p[13], gpu::metal::Access::R);
         rb.add(a.p[14], gpu::metal::Access::R);
+        rb.add(st.d_eff_pos, gpu::metal::Access::R);
         // Test hook: this eager commit of an unmapped block sees an empty pool, as a device OOM would.
         // (A launched step's position is read back from the device; never with captured graphs.)
         if (S->test_fail_after > 0 && (S->test_fail_tag < 0 || S->test_fail_tag == seq_tag)) {
@@ -880,8 +814,15 @@ struct BasinKvPool::Impl {
                 const auto* hs = static_cast<const int32_t*>(gpu::host_view(const_cast<int32_t*>(d_seq_len_ptr)));
                 pos = hs ? *hs : -1;
             }
+            const int32_t W = cfg.resident_blocks();
+            bool skip_pre_rotated = false;
+            if (st.d_eff_pos && pos > W * cfg.block_size && (pos % cfg.block_size) == 0) {
+                const auto* heff = static_cast<const long long*>(gpu::host_view(st.d_eff_pos));
+                if (heff && *heff == static_cast<long long>(W - 1) * cfg.block_size - 1LL)
+                    skip_pre_rotated = true;
+            }
             const int32_t blk = pos / cfg.block_size - 1;   // the block the commit completes
-            const int32_t old = (pos > 0 && pos % cfg.block_size == 0 && blk < cfg.max_blocks())
+            const int32_t old = (!skip_pre_rotated && pos > 0 && pos % cfg.block_size == 0 && blk < cfg.max_blocks())
                                     ? st.h_block_table[blk] : -2;
             const bool takes = old == -1 || (old >= 0 && S->h_refcount[old] > 1);
             if (takes && --S->test_fail_after == 0) {
@@ -927,6 +868,7 @@ struct BasinKvPool::Impl {
                                      ? std::min(st.seq_len, std::max(st.host_valid_rows, min_valid))
                                      : min_valid;
         }
+        if (st.seq_len != prev_seq_len) st.tail_pre_rotated = false;
         st.device_state_dirty = false;
     }
 
@@ -1891,11 +1833,25 @@ struct BasinKvPool::Impl {
         st.seq_len = new_seq_len;
         st.flushed_blks = full_blks;
         st.host_valid_rows = std::max(full_blks * B, std::min(st.host_valid_rows, new_seq_len));
+        st.tail_pre_rotated = false;
+        st.hot_slab_deferred = false;
         const long long eff = new_seq_len > 0
             ? ((new_seq_len - 1 < W * B) ? static_cast<long long>(new_seq_len - 1)
                                          : static_cast<long long>((W - 1) * B + ((new_seq_len - 1) % B)))
             : 0LL;
         dispatch_set_scalars(st.d_seq_len, st.seq_len, st.d_step, st.step, st.d_eff_pos, eff, stream);
+    }
+
+    void settle_layer_if_needed(int32_t l, gpu::Stream stream, bool settle_pre_rotated) {
+        LayerState& st = layers[static_cast<size_t>(l)];
+        if (!st.hot_slab_deferred && !(settle_pre_rotated && st.tail_pre_rotated)) return;
+        const int32_t B = cfg.block_size;
+        const int32_t W = cfg.resident_blocks();
+        const int32_t open_valid = st.seq_len % B;
+        const int32_t tail_from = (open_valid > 0)
+            ? ((st.seq_len <= W * B) ? (st.seq_len / B) : cfg.tail_slot())
+            : -1;
+        rebuild_hot_slab_for_len(l, st.seq_len, /*preserve_sparse=*/true, tail_from, stream);
     }
 
     void launch_materialize(const int8_t* ck, const int8_t* cv, const float* csk, const float* csv,
@@ -2009,6 +1965,53 @@ struct BasinKvPool::Impl {
         }
     }
 
+    void launch_materialize_blocks(const int8_t* ck, const int8_t* cv, const float* csk, const float* csv,
+                                   const int32_t* block_ids_dev, uint16_t* dst_k, uint16_t* dst_v,
+                                   int32_t M_stride, int32_t n_blocks, int32_t flushed_blks,
+                                   gpu::Stream stream, const int32_t* blk_tbl = nullptr) {
+        const int32_t H = cfg.n_head_kv;
+        const int32_t B = cfg.block_size;
+        const int32_t D = cfg.head_dim;
+        BasinArgs a;
+        a.p[19] = blk_tbl;
+        a.n[15] = blk_tbl ? bt_cap() : 0;
+        a.p[0] = ck;
+        a.p[1] = cv;
+        a.p[2] = csk;
+        a.p[3] = csv;
+        a.p[4] = block_ids_dev;
+        a.p[6] = dst_k;
+        a.p[7] = dst_v;
+        a.p[8] = d_wht_signs;
+        a.n[0] = H;
+        a.n[1] = M_stride;
+        a.n[2] = B;
+        a.n[3] = D;
+        a.n[4] = n_blocks;
+        a.n[5] = flushed_blks;
+
+        ResBuilder rb;
+        rb.add(ck, gpu::metal::Access::R);
+        rb.add(cv, gpu::metal::Access::R);
+        rb.add(csk, gpu::metal::Access::R);
+        rb.add(csv, gpu::metal::Access::R);
+        rb.add(block_ids_dev, gpu::metal::Access::R);
+        rb.add(dst_k, gpu::metal::Access::W);
+        rb.add(dst_v, gpu::metal::Access::W);
+        rb.add(blk_tbl, gpu::metal::Access::R);
+        if (cfg.host_quant == BasinHostQuant::kWhtInt4) {
+            rb.add(d_wht_signs, gpu::metal::Access::R);
+            const char* kname = pick_wht_kernel(D,
+                "bkv_materialize_blocks_wht4_64", "bkv_materialize_blocks_wht4_128", "bkv_materialize_blocks_wht4_192",
+                "bkv_materialize_blocks_wht4_256", "bkv_materialize_blocks_wht4_320", "bkv_materialize_blocks_wht4_512");
+            const int64_t items = static_cast<int64_t>(n_blocks) * B * H;
+            run_kernel(kname, a, stream, {grid_div(items, 8), 1, 1}, 256, rb);
+        } else {
+            run_kernel("bkv_materialize_blocks_i8", a, stream,
+                       {static_cast<uint32_t>(n_blocks * B), static_cast<uint32_t>(H), 1}, 128, rb);
+        }
+    }
+
     // Dequantize [row0, row0 + count) from st's cold host KV and quantize into st's Q8_0 hot slab at dst_hot_row0.
     void materialize_from_host_to_hot_q8(LayerState& st, int32_t row0, int32_t count,
                                          int64_t dst_hot_row0, gpu::Stream ms) {
@@ -2098,8 +2101,6 @@ void BasinKvPool::init(const BasinKvConfig& cfg) { init(cfg, nullptr); }
 void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockStore> store) {
     destroy();
     basinkv_validate_config(cfg);
-    if (cfg.fit_int8_scale)
-        throw std::invalid_argument("Metal BasinKV does not support fitted INT8 scales");
     ScopedDevice dev(cfg.device_id);
     if (store) {
         const BasinKvConfig& g = store->impl()->geom;
@@ -2107,11 +2108,7 @@ void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockSto
             throw std::invalid_argument("BasinKV: the paged cold-block pool needs unified memory (disable_uva is not supported)");
         if (g.n_layers != cfg.n_layers || g.n_head_kv != cfg.n_head_kv || g.head_dim != cfg.head_dim ||
             g.block_size != cfg.block_size || g.host_quant != cfg.host_quant ||
-            g.max_seq_len != cfg.max_seq_len || g.device_id != cfg.device_id || g.wht_seed != cfg.wht_seed ||
-            g.n_head_q != cfg.n_head_q || g.effective_rope_dim() != cfg.effective_rope_dim() ||
-            g.hot_quant != cfg.hot_quant || g.index_mode != cfg.index_mode || g.sink_blocks != cfg.sink_blocks ||
-            g.sparse_blocks != cfg.sparse_blocks || g.local_blocks != cfg.local_blocks ||
-            g.summary_first_layer != cfg.summary_first_layer)
+            g.max_blocks() != cfg.max_blocks() || g.device_id != cfg.device_id)
             throw std::invalid_argument("BasinKV: pool geometry does not match its paged block store");
     }
 
@@ -2254,6 +2251,9 @@ void BasinKvPool::init(const BasinKvConfig& cfg, std::shared_ptr<BasinKvBlockSto
             bck(gpu::malloc_device(&st.admit_valid,        static_cast<size_t>(Hk) * static_cast<size_t>(plan_cap) * sizeof(uint8_t)), "admit_valid");
             bck(gpu::malloc_device(&st.admitted_counter,   sizeof(uint64_t)), "admitted_counter");
             bck(gpu::malloc_device(&st.q_staging,          static_cast<size_t>(Hq) * D * sizeof(float)), "q_staging");
+            if (cfg.external_scores) {
+                bck(gpu::malloc_device(&st.ext_scores, static_cast<size_t>(Hk) * M * sizeof(float)), "ext_scores");
+            }
         }
 
         if (!impl_->use_uva) {
@@ -2333,6 +2333,7 @@ void BasinKvPool::destroy() {
         if (st.admit_valid) gpu::free_device(st.admit_valid);
         if (st.admitted_counter) gpu::free_device(st.admitted_counter);
         if (st.q_staging) gpu::free_device(st.q_staging);
+        if (st.ext_scores) gpu::free_device(st.ext_scores);
     }
     impl_->layers.clear();
     if (impl_->stage_k_dev)  { gpu::free_device(impl_->stage_k_dev);  impl_->stage_k_dev = nullptr; }
@@ -2387,6 +2388,10 @@ const long long* BasinKvPool::d_eff_pos(int32_t layer) const noexcept {
 const int32_t* BasinKvPool::d_gpu_to_cpu(int32_t layer) const noexcept {
     return impl_->layers[static_cast<size_t>(layer)].gpu_to_cpu;
 }
+float* BasinKvPool::external_scores_buffer(int32_t layer) const noexcept {
+    if (!impl_ || !impl_->initialized || layer < 0 || layer >= impl_->cfg.n_layers) return nullptr;
+    return impl_->layers[static_cast<size_t>(layer)].ext_scores;
+}
 int64_t BasinKvPool::effective_pos(int64_t pos) const noexcept {
     const int32_t W = impl_->cfg.resident_blocks();
     const int32_t B = impl_->cfg.block_size;
@@ -2421,6 +2426,22 @@ void BasinKvPool::sync_host_state(void* main_stream) {
     if (!impl_->initialized) return;
     ScopedDevice dev(impl_->cfg.device_id);
     impl_->sync_all_if_dirty(to_stream(main_stream));
+}
+
+void BasinKvPool::prepare_for_graph(void* main_stream) {
+    if (!impl_ || !impl_->initialized) return;
+    bool any = false;
+    for (const LayerState& st : impl_->layers) {
+        if (st.hot_slab_deferred) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return;
+    ScopedDevice dev(impl_->cfg.device_id);
+    gpu::Stream ms = to_stream(main_stream);
+    for (int32_t l = 0; l < impl_->cfg.n_layers; ++l)
+        impl_->settle_layer_if_needed(l, ms, /*settle_pre_rotated=*/false);
 }
 
 void BasinKvPool::sync_background() {
@@ -2470,6 +2491,8 @@ void BasinKvPool::reset_layer(int32_t layer, void* main_stream) {
     st.host_valid_rows = 0;
     st.step = 0;
     st.device_state_dirty = false;
+    st.tail_pre_rotated = false;
+    st.hot_slab_deferred = false;
 }
 
 void BasinKvPool::reset_all(void* main_stream) {
@@ -2504,7 +2527,7 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
 
     // Fast path A: lossless short-context rollback (st.seq_len <= W * B)
     const bool is_q8_hot = impl_->cfg.hot_is_q8();
-    if (st.seq_len <= W * B) {
+    if (!st.hot_slab_deferred && st.seq_len <= W * B) {
         if (new_open > 0) {
             if (is_q8_hot) {
                 dispatch_zero_q8_rows(st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
@@ -2543,35 +2566,58 @@ void BasinKvPool::truncate_layer(int32_t layer, int32_t new_seq_len, void* main_
         st.seq_len = new_seq_len;
         st.flushed_blks = new_full_blks;
         st.host_valid_rows = std::max(new_full_blks * B, std::min(st.host_valid_rows, new_seq_len));
+        st.tail_pre_rotated = false;
         dispatch_set_scalars(st.d_seq_len, st.seq_len, st.d_step, st.step,
                              st.d_eff_pos, static_cast<long long>(new_seq_len - 1), ms);
         return;
     }
 
-    // Fast path B: long-context intra-tail rollback (same open block)
-    if (new_seq_len > W * B && new_full_blks == old_full_blks && new_open > 0) {
+    // Fast path B: long-context intra-tail rollback (same open block, including rollback to exact block boundary)
+    if (!st.hot_slab_deferred && new_seq_len > W * B && new_full_blks == old_full_blks) {
         const int32_t tslot = impl_->cfg.tail_slot();
+        if (new_open > 0) {
+            if (is_q8_hot) {
+                dispatch_zero_q8_rows(st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
+                                      static_cast<int64_t>(tslot) * B + new_open,
+                                      B - new_open, row_elems, ms);
+            } else {
+                dispatch_zero_f16_rows(st.hot_k, st.hot_v,
+                                       static_cast<int64_t>(tslot) * B + new_open,
+                                       B - new_open, row_elems, ms);
+            }
+            if (st.tail_k_min != nullptr) {
+                if (is_q8_hot) {
+                    dispatch_recompute_tail_extrema_q8(st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max,
+                                                       H, B, D, tslot, new_open, ms);
+                } else {
+                    dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
+                                                    H, B, D, tslot, new_open, ms);
+                }
+            }
+            st.seq_len = new_seq_len;
+            st.host_valid_rows = std::max(new_full_blks * B, std::min(st.host_valid_rows, new_seq_len));
+            st.tail_pre_rotated = false;
+            const long long eff = static_cast<long long>(W - 1) * B + (new_open - 1);
+            dispatch_set_scalars(st.d_seq_len, st.seq_len, st.d_step, st.step, st.d_eff_pos, eff, ms);
+            return;
+        }
+        // new_open == 0: block (new_full_blks - 1) was already flushed/sealed/rotated into its local ring slot
+        // when token (new_full_blks * B) was appended. Clear the entire open tail slot and mark tail_pre_rotated
+        // so the next append_decode_token_f32 at pos = new_seq_len skips redundant flush/rotate/commit with 0 syncs.
         if (is_q8_hot) {
             dispatch_zero_q8_rows(st.hot_k_q8, st.hot_v_q8, st.hot_k_scale, st.hot_v_scale,
-                                  static_cast<int64_t>(tslot) * B + new_open,
-                                  B - new_open, row_elems, ms);
+                                  static_cast<int64_t>(tslot) * B, B, row_elems, ms);
         } else {
-            dispatch_zero_f16_rows(st.hot_k, st.hot_v,
-                                   static_cast<int64_t>(tslot) * B + new_open,
-                                   B - new_open, row_elems, ms);
+            dispatch_zero_f16_rows(st.hot_k, st.hot_v, static_cast<int64_t>(tslot) * B, B, row_elems, ms);
         }
         if (st.tail_k_min != nullptr) {
-            if (is_q8_hot) {
-                dispatch_recompute_tail_extrema_q8(st.hot_k_q8, st.hot_k_scale, st.tail_k_min, st.tail_k_max,
-                                                   H, B, D, tslot, new_open, ms);
-            } else {
-                dispatch_recompute_tail_extrema(st.hot_k, st.tail_k_min, st.tail_k_max,
-                                                H, B, D, tslot, new_open, ms);
-            }
+            bck(gpu::memset_async(st.tail_k_min, 0, static_cast<size_t>(H) * D * sizeof(float), ms), "trunc0 tail_min");
+            bck(gpu::memset_async(st.tail_k_max, 0, static_cast<size_t>(H) * D * sizeof(float), ms), "trunc0 tail_max");
         }
         st.seq_len = new_seq_len;
         st.host_valid_rows = std::max(new_full_blks * B, std::min(st.host_valid_rows, new_seq_len));
-        const long long eff = static_cast<long long>(W - 1) * B + (new_open - 1);
+        st.tail_pre_rotated = true;
+        const long long eff = static_cast<long long>(W - 1) * B - 1;
         dispatch_set_scalars(st.d_seq_len, st.seq_len, st.d_step, st.step, st.d_eff_pos, eff, ms);
         return;
     }
@@ -2607,7 +2653,8 @@ void BasinKvPool::truncate_all(int32_t new_seq_len, void* main_stream) {
 }
 
 void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, const float* v_f32,
-                                           int32_t start_pos, int32_t n_tokens, void* main_stream) {
+                                           int32_t start_pos, int32_t n_tokens, void* main_stream,
+                                           bool defer_hot_rebuild) {
     impl_->validate_layer(layer);
     if (n_tokens <= 0) return;
     if (!k_f32 || !v_f32) throw std::invalid_argument("BasinKV: null prefill k/v pointer");
@@ -2730,8 +2777,18 @@ void BasinKvPool::append_prefill_chunk_f32(int32_t layer, const float* k_f32, co
             }
         }
         st.seq_len = end_pos;
+        st.tail_pre_rotated = false;
+        st.hot_slab_deferred = false;
         dispatch_set_scalars(st.d_seq_len, st.seq_len, st.d_step, st.step,
                              st.d_eff_pos, static_cast<long long>(end_pos - 1), ms);
+    } else if (defer_hot_rebuild) {
+        st.seq_len = end_pos;
+        st.flushed_blks = end_pos / B;
+        st.host_valid_rows = std::max(st.flushed_blks * B, std::min(st.host_valid_rows, end_pos));
+        st.tail_pre_rotated = false;
+        st.hot_slab_deferred = true;
+        const long long eff = static_cast<long long>((W - 1) * B + ((end_pos - 1) % B));
+        dispatch_set_scalars(st.d_seq_len, st.seq_len, st.d_step, st.step, st.d_eff_pos, eff, ms);
     } else {
         impl_->rebuild_hot_slab_for_len(layer, end_pos, /*preserve_sparse=*/true,
                                         (tail_rem > 0) ? open_slot : -1, ms);
@@ -2824,6 +2881,66 @@ void BasinKvPool::materialize_range_f16(int32_t layer, int32_t row0, int32_t cou
     }
 }
 
+void BasinKvPool::materialize_blocks_f16(int32_t layer, const int32_t* block_ids_dev, int32_t n_blocks,
+                                         uint16_t* dst_k_f16, uint16_t* dst_v_f16, void* main_stream) {
+    impl_->validate_layer(layer);
+    if (n_blocks <= 0) return;
+    if (!block_ids_dev || !dst_k_f16 || !dst_v_f16)
+        throw std::invalid_argument("BasinKV: null materialize_blocks_f16 argument");
+
+    ScopedDevice dev(impl_->cfg.device_id);
+    gpu::Stream ms = to_stream(main_stream);
+    impl_->sync_layer_if_dirty(layer, ms);
+
+    LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    impl_->ensure_completed_tail_flushed(st, ms);
+
+    const int32_t H = impl_->cfg.n_head_kv;
+    const int32_t M = impl_->cfg.max_blocks();
+    const int32_t B = impl_->cfg.block_size;
+    const int32_t D = impl_->cfg.head_dim;
+
+    if (impl_->use_uva) {
+        impl_->launch_materialize_blocks(impl_->cold_dk(st), impl_->cold_dv(st),
+                                         impl_->cold_dsk(st), impl_->cold_dsv(st),
+                                         block_ids_dev, dst_k_f16, dst_v_f16,
+                                         M, n_blocks, st.flushed_blks, ms, impl_->bt_arg(st));
+    } else {
+        std::vector<int32_t> h_ids(static_cast<size_t>(n_blocks));
+        bck(gpu::memcpy_async(h_ids.data(), block_ids_dev, static_cast<size_t>(n_blocks) * sizeof(int32_t),
+                              gpu::kDeviceToHost, ms), "non-uva mat_blocks ids");
+        bck(gpu::stream_synchronize(ms), "non-uva mat_blocks sync");
+        const size_t hd = static_cast<size_t>(impl_->cfg.host_kv_dim());
+        const size_t be = static_cast<size_t>(B) * hd;
+        const int32_t max_tile = std::max<int32_t>(1, impl_->stage_cap_blks / H);
+        const int32_t W = impl_->cfg.resident_blocks();
+        const int32_t tail_slot = (st.seq_len <= W * B) ? st.flushed_blks : impl_->cfg.tail_slot();
+        for (int32_t b_off = 0; b_off < n_blocks; b_off += max_tile) {
+            const int32_t nb = std::min(n_blocks - b_off, max_tile);
+            for (int32_t j = 0; j < nb; ++j) {
+                const int32_t blk = h_ids[static_cast<size_t>(b_off + j)];
+                if (blk < 0 || blk >= st.flushed_blks)
+                    throw std::out_of_range("BasinKV: materialize_blocks_f16 block ID out of flushed bounds");
+                for (int32_t h = 0; h < H; ++h) {
+                    const size_t src_off = static_cast<size_t>(h) * M + static_cast<size_t>(blk);
+                    const size_t dst_off = static_cast<size_t>(h) * nb + static_cast<size_t>(j);
+                    bck(gpu::memcpy_async(impl_->stage_k_dev + dst_off * be, st.host_k_i8 + src_off * be, be, gpu::kHostToDevice, ms), "non-uva mat_blks k");
+                    bck(gpu::memcpy_async(impl_->stage_v_dev + dst_off * be, st.host_v_i8 + src_off * be, be, gpu::kHostToDevice, ms), "non-uva mat_blks v");
+                    bck(gpu::memcpy_async(impl_->stage_sk_dev + dst_off * B, st.host_k_scale + src_off * B, static_cast<size_t>(B) * sizeof(float), gpu::kHostToDevice, ms), "non-uva mat_blks sk");
+                    bck(gpu::memcpy_async(impl_->stage_sv_dev + dst_off * B, st.host_v_scale + src_off * B, static_cast<size_t>(B) * sizeof(float), gpu::kHostToDevice, ms), "non-uva mat_blks sv");
+                }
+            }
+            const int64_t dst_row_off = static_cast<int64_t>(b_off) * B * H * D;
+            impl_->launch_materialize(impl_->stage_k_dev, impl_->stage_v_dev,
+                                      impl_->stage_sk_dev, impl_->stage_sv_dev,
+                                      nullptr, nullptr,
+                                      dst_k_f16 + dst_row_off, dst_v_f16 + dst_row_off,
+                                      nb, 0, nb * B, nb * B, tail_slot, ms);
+            bck(gpu::stream_synchronize(ms), "non-uva mat_blks tile sync");
+        }
+    }
+}
+
 void BasinKvPool::append_decode_token_f32(int32_t layer, const float* k_f32, const float* v_f32,
                                           int32_t pos, void* main_stream) {
     impl_->validate_layer(layer);
@@ -2841,38 +2958,45 @@ void BasinKvPool::append_decode_token_f32(int32_t layer, const float* k_f32, con
     } else if (pos > st.seq_len) {
         throw std::invalid_argument("BasinKV: non-contiguous decode append (pos > seq_len)");
     }
+    if (st.hot_slab_deferred) impl_->settle_layer_if_needed(layer, ms, /*settle_pre_rotated=*/false);
 
     const int32_t B = impl_->cfg.block_size;
     if (pos > 0 && (pos % B) == 0) {
-        const int32_t prev_blk = (pos / B) - 1;
-        if (impl_->S) {
-            // Paged: seal into the staging block, then allocate (CoW if shared) and copy on the GPU,
-            // so decode never syncs the host.
-            impl_->launch_flush_rotate_seal(st, 1, 0, st.stg_k, st.stg_v, st.stg_sk, st.stg_sv,
-                                            pos, st.step, nullptr, nullptr, nullptr, ms);
-            impl_->dispatch_commit(st, pos, nullptr, nullptr, ms);
-        } else if (impl_->use_uva) {
-            impl_->launch_flush_rotate_seal(st, impl_->cfg.max_blocks(), prev_blk,
-                                            st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
-                                            pos, st.step, nullptr, nullptr, nullptr, ms);
+        if (st.tail_pre_rotated) {
+            st.tail_pre_rotated = false;
         } else {
-            impl_->launch_flush_rotate_seal(st, 1, 0,
-                                            impl_->stage_k_dev, impl_->stage_v_dev, impl_->stage_sk_dev, impl_->stage_sv_dev,
-                                            pos, st.step, nullptr, nullptr, nullptr, ms);
-            const int32_t M  = impl_->cfg.max_blocks();
-            const size_t  hd = static_cast<size_t>(impl_->cfg.host_kv_dim());
-            const size_t  be = static_cast<size_t>(B) * hd;
-            for (int32_t h = 0; h < impl_->cfg.n_head_kv; ++h) {
-                const size_t dst_off = static_cast<size_t>(h) * M + static_cast<size_t>(prev_blk);
-                bck(gpu::memcpy_async(st.host_k_i8 + dst_off * be, impl_->stage_k_dev + static_cast<size_t>(h) * be, be, gpu::kDeviceToHost, ms), "non-uva flush k");
-                bck(gpu::memcpy_async(st.host_v_i8 + dst_off * be, impl_->stage_v_dev + static_cast<size_t>(h) * be, be, gpu::kDeviceToHost, ms), "non-uva flush v");
-                bck(gpu::memcpy_async(st.host_k_scale + dst_off * B, impl_->stage_sk_dev + static_cast<size_t>(h) * B, static_cast<size_t>(B) * sizeof(float), gpu::kDeviceToHost, ms), "non-uva flush sk");
-                bck(gpu::memcpy_async(st.host_v_scale + dst_off * B, impl_->stage_sv_dev + static_cast<size_t>(h) * B, static_cast<size_t>(B) * sizeof(float), gpu::kDeviceToHost, ms), "non-uva flush sv");
+            const int32_t prev_blk = (pos / B) - 1;
+            if (impl_->S) {
+                // Paged: seal into the staging block, then allocate (CoW if shared) and copy on the GPU,
+                // so decode never syncs the host.
+                impl_->launch_flush_rotate_seal(st, 1, 0, st.stg_k, st.stg_v, st.stg_sk, st.stg_sv,
+                                                pos, st.step, nullptr, nullptr, nullptr, ms);
+                impl_->dispatch_commit(st, pos, nullptr, nullptr, ms);
+            } else if (impl_->use_uva) {
+                impl_->launch_flush_rotate_seal(st, impl_->cfg.max_blocks(), prev_blk,
+                                                st.dev_host_k_i8, st.dev_host_v_i8, st.dev_host_sk, st.dev_host_sv,
+                                                pos, st.step, nullptr, nullptr, nullptr, ms);
+            } else {
+                impl_->launch_flush_rotate_seal(st, 1, 0,
+                                                impl_->stage_k_dev, impl_->stage_v_dev, impl_->stage_sk_dev, impl_->stage_sv_dev,
+                                                pos, st.step, nullptr, nullptr, nullptr, ms);
+                const int32_t M  = impl_->cfg.max_blocks();
+                const size_t  hd = static_cast<size_t>(impl_->cfg.host_kv_dim());
+                const size_t  be = static_cast<size_t>(B) * hd;
+                for (int32_t h = 0; h < impl_->cfg.n_head_kv; ++h) {
+                    const size_t dst_off = static_cast<size_t>(h) * M + static_cast<size_t>(prev_blk);
+                    bck(gpu::memcpy_async(st.host_k_i8 + dst_off * be, impl_->stage_k_dev + static_cast<size_t>(h) * be, be, gpu::kDeviceToHost, ms), "non-uva flush k");
+                    bck(gpu::memcpy_async(st.host_v_i8 + dst_off * be, impl_->stage_v_dev + static_cast<size_t>(h) * be, be, gpu::kDeviceToHost, ms), "non-uva flush v");
+                    bck(gpu::memcpy_async(st.host_k_scale + dst_off * B, impl_->stage_sk_dev + static_cast<size_t>(h) * B, static_cast<size_t>(B) * sizeof(float), gpu::kDeviceToHost, ms), "non-uva flush sk");
+                    bck(gpu::memcpy_async(st.host_v_scale + dst_off * B, impl_->stage_sv_dev + static_cast<size_t>(h) * B, static_cast<size_t>(B) * sizeof(float), gpu::kDeviceToHost, ms), "non-uva flush sv");
+                }
+                bck(gpu::stream_synchronize(ms), "non-uva flush sync");
             }
-            bck(gpu::stream_synchronize(ms), "non-uva flush sync");
+            st.flushed_blks = prev_blk + 1;
+            st.host_valid_rows = std::max(st.host_valid_rows, st.flushed_blks * B);
         }
-        st.flushed_blks = prev_blk + 1;
-        st.host_valid_rows = std::max(st.host_valid_rows, st.flushed_blks * B);
+    } else {
+        st.tail_pre_rotated = false;
     }
 
     impl_->launch_append_decode(st, k_f32, v_f32, nullptr, nullptr, pos, st.step, ms);
@@ -2887,6 +3011,7 @@ void BasinKvPool::submit_lookahead_f32(int32_t layer, const float* q_f32, void* 
     impl_->sync_layer_if_dirty(layer, ms);
 
     LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    if (st.hot_slab_deferred) impl_->settle_layer_if_needed(layer, ms, /*settle_pre_rotated=*/false);
     const int32_t eff_cap = (cap_override >= 0) ? std::min<int32_t>(cap_override, kMaxTransferCap)
                                                 : std::min<int32_t>(impl_->cfg.transfer_cap, kMaxTransferCap);
     const int32_t q_elems = impl_->cfg.n_head_q * impl_->cfg.head_dim;
@@ -2947,6 +3072,7 @@ void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_d
     impl_->sync_layer_if_dirty(layer, ms);
 
     LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    if (st.hot_slab_deferred) impl_->settle_layer_if_needed(layer, ms, /*settle_pre_rotated=*/false);
     const int32_t eff_cap = (cap_override >= 0) ? std::min<int32_t>(cap_override, kMaxTransferCap)
                                                 : std::min<int32_t>(impl_->cfg.transfer_cap, kMaxTransferCap);
     ++st.step;
@@ -2964,7 +3090,16 @@ void BasinKvPool::submit_select_from_scores(int32_t layer, const float* scores_d
     const int32_t elig_end = std::min<int32_t>(impl_->cfg.max_blocks(), std::max<int32_t>(0, nb - impl_->cfg.local_blocks));
     if (elig_end <= elig_start) return;
 
-    impl_->launch_topk_evict_rebind(st, scores_dev, elig_start, elig_end,
+    const size_t score_bytes =
+        static_cast<size_t>(impl_->cfg.n_head_kv) * static_cast<size_t>(impl_->cfg.max_blocks()) * sizeof(float);
+    if (!st.ext_scores) {
+        bck(gpu::malloc_device(&st.ext_scores, score_bytes), "ext_scores");
+    }
+    if (scores_dev != st.ext_scores) {
+        bck(gpu::memcpy_async(st.ext_scores, scores_dev, score_bytes, gpu::kDeviceToDevice, ms), "copy ext_scores");
+    }
+
+    impl_->launch_topk_evict_rebind(st, st.ext_scores, elig_start, elig_end,
                                     nullptr, nullptr, eff_cap, st.step, ms);
     if (impl_->use_uva) {
         impl_->launch_uva_gather(st, eff_cap, ms);
@@ -2981,6 +3116,9 @@ void BasinKvPool::append_decode_token_graph_f32(int32_t layer, const float* k_f3
     ScopedDevice dev(impl_->cfg.device_id);
     gpu::Stream ms = to_stream(main_stream);
     LayerState& st = impl_->layers[static_cast<size_t>(layer)];
+    // prepare_for_graph() settles deferred packs before capture. Graph encoding must never wait on the stream.
+    if (st.hot_slab_deferred)
+        throw std::logic_error("BasinKV: call prepare_for_graph before graph decode after deferred prefill");
 
     if (impl_->S) {
         impl_->launch_flush_rotate_seal(st, 1, 0, st.stg_k, st.stg_v, st.stg_sk, st.stg_sv,
@@ -3100,166 +3238,6 @@ void BasinKvPool::import_rows_f16(int32_t layer, const uint16_t* src_k_host, con
     gpu::free_device(hk);
 }
 
-size_t BasinKvPool::packed_bytes(int32_t pos) const {
-    if (!is_initialized() || impl_->cfg.summary_first_layer)
-        return 0;
-    const auto& c = impl_->cfg;
-    size_t bytes = sizeof(PackedHeader) + sizeof(uint64_t);
-    const auto account = [&](const void*, size_t n) { bytes += n; return true; };
-    for (const auto& st : impl_->layers) {
-        if (st.device_state_dirty || st.seq_len != pos) return 0;
-        bytes += sizeof(PackedLayer);
-        if (st.seq_len) {
-            bytes += size_t(c.n_head_kv) * c.resident_blocks() * sizeof(int32_t);
-            packed_planes(*impl_, c, st, account, account, true);
-        }
-    }
-    return bytes;
-}
-
-bool BasinKvPool::save_packed(const PackedWrite& put, void* main_stream) {
-    if (!is_initialized() || impl_->cfg.summary_first_layer ||
-        std::any_of(impl_->layers.begin(), impl_->layers.end(), [](const LayerState& st) { return st.device_state_dirty; }))
-        return false;
-    const auto& c = impl_->cfg;
-    ScopedDevice dev(c.device_id);
-    const auto ms = to_stream(main_stream);
-    join_all_pending(main_stream);
-    if (impl_->S) impl_->S->fence(ms);
-    else bck(gpu::stream_synchronize(ms), "packed snapshot wait");
-    core::SessionHasher hash;
-    std::vector<uint8_t> scratch;
-    const auto host = [&](const void* src, size_t n) {
-        hash.update(src, n);
-        return put(src, n);
-    };
-    const auto gpu = [&](const void* src, size_t n) {
-        if (scratch.size() < n) scratch.resize(n);
-        bck(gpu::memcpy_sync(scratch.data(), src, n, gpu::kDeviceToHost), "packed snapshot download");
-        return host(scratch.data(), n);
-    };
-    const PackedHeader header = packed_header(c);
-    if (!host(header.data(), sizeof header)) return false;
-    const size_t map_bytes = size_t(c.n_head_kv) * c.resident_blocks() * sizeof(int32_t);
-    for (const auto& st : impl_->layers) {
-        // Metal always rebuilds the sparse prefix. CUDA differential reseed flags stay clear.
-        const PackedLayer record{uint64_t(st.seq_len), uint64_t(st.flushed_blks), uint64_t(st.step), 0};
-        if (!host(record.data(), sizeof record)) return false;
-        if (st.seq_len && (!gpu(st.gpu_to_cpu, map_bytes) || !packed_planes(*impl_, c, st, host, gpu))) return false;
-    }
-    const uint64_t check = hash.digest();
-    return put(&check, sizeof check);
-}
-
-bool BasinKvPool::restore_packed(size_t bytes, const PackedRead& get, void* main_stream, int32_t pos) {
-    if (!is_initialized() || impl_->cfg.summary_first_layer ||
-        std::any_of(impl_->layers.begin(), impl_->layers.end(), [](const LayerState& st) { return st.device_state_dirty; }))
-        return false;
-    const auto& c = impl_->cfg;
-    if (bytes < sizeof(PackedHeader) + sizeof(PackedLayer) * size_t(c.n_layers) + sizeof(uint64_t)) return false;
-    core::SessionHasher hash;
-    const auto host = [&](void* dst, size_t n) {
-        if (n > bytes - sizeof(uint64_t) || !get(dst, n)) return false;
-        hash.update(dst, n);
-        bytes -= n;
-        return true;
-    };
-    PackedHeader header;
-    if (!host(header.data(), sizeof header) || header != packed_header(c)) return false;
-
-    ScopedDevice dev(c.device_id);
-    const auto ms = to_stream(main_stream);
-    bck(gpu::stream_synchronize(ms), "packed snapshot before staging");
-    BasinKvPool staged;
-    const bool shared = impl_->S && impl_->S->pools.size() > 1;
-    if (shared) {
-        // Stage in unused blocks of the same store. Each layer checks free_blocks
-        // before leasing, so a failed import cannot evict a live prefix or slot.
-        // The temporary pool releases its references on every early return.
-        staged.init(c, store());
-        staged.set_seq_tag(seq_tag());
-    } else if (impl_->S) {
-        if (!impl_->S->snaps.empty() && store().use_count() != 1) return false;
-        staged.init(c, BasinKvBlockStore::create(c, 1, 0, store()->capacity_blocks()));
-        staged.set_seq_tag(seq_tag());
-    } else {
-        staged.init(c);
-    }
-    std::vector<uint8_t> scratch;
-    const auto gpu = [&](void* dst, size_t n) {
-        if (scratch.size() < n) scratch.resize(n);
-        if (!host(scratch.data(), n)) return false;
-        bck(gpu::memcpy_sync(dst, scratch.data(), n, gpu::kHostToDevice), "packed snapshot upload");
-        return true;
-    };
-    const size_t heads = c.n_head_kv, slots = c.resident_blocks();
-    std::vector<int32_t> g2c(heads * slots), c2g;
-    for (auto& st : staged.impl_->layers) {
-        PackedLayer r;
-        if (!host(r.data(), sizeof r) || r[0] > uint64_t(c.max_seq_len) ||
-            (pos >= 0 && r[0] != uint64_t(pos)) ||
-            r[1] > r[0] / c.block_size || (r[0] && r[1] < (r[0] - 1) / c.block_size) ||
-            r[2] > uint64_t(INT64_MAX) || r[3] != 0)
-            return false;
-        st.seq_len = int32_t(r[0]);
-        st.flushed_blks = int32_t(r[1]);
-        st.host_valid_rows = st.flushed_blks * c.block_size;
-        st.step = int64_t(r[2]);
-        if (!st.seq_len) continue;
-
-        const size_t active_blocks = size_t((st.seq_len - 1) / c.block_size + 1);
-        if (!host(g2c.data(), g2c.size() * sizeof(int32_t))) return false;
-        c2g.assign(heads * active_blocks, -1);
-        for (size_t h = 0; h < heads; ++h) {
-            for (size_t s = 0; s < slots; ++s) {
-                const int32_t block = g2c[h * slots + s];
-                if (s >= active_blocks) {
-                    if (block != -1) return false;
-                    continue;
-                }
-                if (block < 0 || size_t(block) >= active_blocks) return false;
-                if ((active_blocks <= slots || s < size_t(c.sink_blocks)) && size_t(block) != s) return false;
-                if (s + 1 == slots && size_t(block) + 1 != active_blocks) return false;
-                auto& inverse = c2g[h * active_blocks + block];
-                if (inverse != -1) return false;
-                inverse = int32_t(s);
-            }
-        }
-        if (staged.is_paged()) {
-            if (st.flushed_blks > staged.store()->free_blocks(ms)) return false;
-            staged.impl_->prepare_write_range(st, 0, st.flushed_blks, 0, ms);
-        }
-        if (!packed_planes(*staged.impl_, c, st, host, gpu)) return false;
-        bck(gpu::memcpy_sync(st.gpu_to_cpu, g2c.data(), g2c.size() * sizeof(int32_t), gpu::kHostToDevice),
-            "packed snapshot page table");
-        const size_t width = active_blocks * sizeof(int32_t);
-        for (size_t h = 0; h < heads; ++h)
-            bck(gpu::memcpy_sync(st.cpu_to_gpu + h * c.max_blocks(), c2g.data() + h * active_blocks,
-                                 width, gpu::kHostToDevice), "packed snapshot inverse page table");
-    }
-    uint64_t check;
-    if (bytes != sizeof check || !get(&check, sizeof check) || check != hash.digest()) return false;
-    for (auto& st : staged.impl_->layers) {
-        dispatch_set_scalars(st.d_seq_len, st.seq_len, st.d_step, st.step, st.d_eff_pos,
-                             st.seq_len ? staged.effective_pos(st.seq_len - 1) : 0, ms);
-    }
-    join_all_pending(main_stream);
-    bck(gpu::stream_synchronize(ms), "packed snapshot commit");
-    impl_.swap(staged.impl_);
-    if (shared) {
-        // Each registration's flag and sequence tag follow its Impl. Only
-        // the owner pointer changes. Neighbours may precede us in pools.
-        for (auto& ref : impl_->S->pools) {
-            if (ref.pool == this) ref.pool = &staged;
-            else if (ref.pool == &staged) ref.pool = this;
-        }
-    } else if (impl_->S) {
-        impl_->S->pools.front().pool = this;
-        staged.impl_->S->pools.front().pool = &staged;
-    }
-    return true;
-}
-
 void BasinKvPool::pad_zeros_to(int32_t layer, int32_t target_seq_len, void* main_stream) {
     impl_->validate_layer(layer);
     if (target_seq_len < 0 || target_seq_len > impl_->cfg.max_seq_len)
@@ -3294,33 +3272,31 @@ void BasinKvPool::pad_zeros_to(int32_t layer, int32_t target_seq_len, void* main
     gpu::free_device(z);
 }
 
-void BasinKvPool::copy_from(BasinKvPool& src, void* main_stream) {
+void BasinKvPool::copy_from(const BasinKvPool& src, void* main_stream) {
     if (&src == this) return;
     if (!impl_->initialized || !src.impl_->initialized)
         throw std::logic_error("BasinKV: copy_from called on uninitialized pool");
     const BasinKvConfig& c = impl_->cfg;
     const BasinKvConfig& sc = src.impl_->cfg;
     if (c.n_layers != sc.n_layers || c.n_head_q != sc.n_head_q || c.n_head_kv != sc.n_head_kv ||
-        c.head_dim != sc.head_dim || c.effective_rope_dim() != sc.effective_rope_dim() ||
-        c.block_size != sc.block_size || c.sink_blocks != sc.sink_blocks ||
-        c.sparse_blocks != sc.sparse_blocks || c.local_blocks != sc.local_blocks ||
-        c.max_seq_len != sc.max_seq_len || c.wht_seed != sc.wht_seed ||
+        c.head_dim != sc.head_dim || c.block_size != sc.block_size ||
+        c.resident_blocks() != sc.resident_blocks() || c.max_blocks() != sc.max_blocks() ||
         c.index_mode != sc.index_mode || c.host_quant != sc.host_quant || c.hot_quant != sc.hot_quant ||
-        c.device_id != sc.device_id ||
-        c.summary_first_layer != sc.summary_first_layer) {
+        c.device_id != sc.device_id || c.summary_first_layer != sc.summary_first_layer) {
         throw std::invalid_argument("BasinKV: copy_from geometry/mode mismatch");
     }
-
     if (impl_->S != src.impl_->S)
         throw std::logic_error("BasinKV: copy_from between pools of different paged block stores");
 
     ScopedDevice dev(c.device_id);
     gpu::Stream ms = to_stream(main_stream);
-    src.join_all_pending(main_stream);
+    const_cast<BasinKvPool&>(src).join_all_pending(main_stream);
     join_all_pending(main_stream);
     if (ms) bck(gpu::stream_synchronize(ms), "copy_from pre-sync main");
     else    bck(gpu::device_synchronize(), "copy_from pre-sync device");
     src.impl_->read_dirty_scalars_after_sync(ms);
+    for (int32_t l = 0; l < c.n_layers; ++l)
+        src.impl_->settle_layer_if_needed(l, ms, /*settle_pre_rotated=*/false);
     if (impl_->S) impl_->S->fence(ms);
 
     const size_t Hq = static_cast<size_t>(c.n_head_q);
@@ -3390,6 +3366,13 @@ void BasinKvPool::copy_from(BasinKvPool& src, void* main_stream) {
             "copy_from admitted");
         bck(gpu::memcpy_async(d.q_staging, s.q_staging, Hq * D * sizeof(float), gpu::kDeviceToDevice, ms),
             "copy_from q_staging");
+        if (s.ext_scores && d.ext_scores) {
+            bck(gpu::memcpy_async(d.ext_scores, s.ext_scores, hm * sizeof(float), gpu::kDeviceToDevice, ms),
+                "copy_from ext_scores");
+        } else if (d.ext_scores) {
+            bck(gpu::memset_async(d.ext_scores, 0, hm * sizeof(float), ms), "copy_from zero ext_scores");
+        }
+
         const int32_t fb = std::clamp<int32_t>(s.flushed_blks, 0, c.max_blocks());
         const int32_t host_blks = std::clamp<int32_t>(
             std::max(fb, (s.host_valid_rows + c.block_size - 1) / c.block_size), 0, c.max_blocks());
@@ -3417,6 +3400,8 @@ void BasinKvPool::copy_from(BasinKvPool& src, void* main_stream) {
         d.host_valid_rows = s.host_valid_rows;
         d.step = s.step;
         d.device_state_dirty = false;
+        d.tail_pre_rotated = s.tail_pre_rotated;
+        d.hot_slab_deferred = false;
     }
     bck(gpu::stream_synchronize(ms), "copy_from post-sync");
 }
@@ -3747,7 +3732,7 @@ void BasinKvPool::import_rows_packed(int32_t layer, const uint8_t* src_host,
         st.seq_len = end_pos;
         st.flushed_blks = end_full_blks;
         st.host_valid_rows = end_pos;
-    } else if (st.seq_len > W * B && (first % B) != 0 && start_blk == end_full_blks && open_rem > 0) {
+    } else if (!st.hot_slab_deferred && st.seq_len > W * B && (first % B) != 0 && start_blk == end_full_blks && open_rem > 0) {
         // Case B: intra-tail sparse extension without completing the open block
         const int32_t tslot = impl_->cfg.tail_slot();
         const int64_t dst_row0 = static_cast<int64_t>(tslot) * B + (first % B);
@@ -3976,7 +3961,10 @@ uint64_t BasinKvPool::capture_raw_cow(int32_t prefix_len, void* main_stream) {
     gpu::Stream ms = to_stream(main_stream);
     BasinKvBlockStore::Impl* S = impl_->S;
     impl_->sync_all_if_dirty(ms);
-    for (LayerState& st : impl_->layers) impl_->ensure_completed_tail_flushed(st, ms);
+    for (int32_t l = 0; l < impl_->cfg.n_layers; ++l) {
+        impl_->settle_layer_if_needed(l, ms, /*settle_pre_rotated=*/true);
+        impl_->ensure_completed_tail_flushed(impl_->layers[static_cast<size_t>(l)], ms);
+    }
     S->fence(ms);
 
     const BasinKvConfig& c = impl_->cfg;
@@ -4150,6 +4138,7 @@ bool BasinKvPool::mount_prefix_cow(uint64_t id, int32_t target_len, void* main_s
             bck(gpu::memcpy_async(st.tail_k_min, ls.tail_min.data(), H * D * sizeof(float), gpu::kHostToDevice, ms), "cow mount tail_min");
             bck(gpu::memcpy_async(st.tail_k_max, ls.tail_max.data(), H * D * sizeof(float), gpu::kHostToDevice, ms), "cow mount tail_max");
         }
+        if (st.ext_scores) bck(gpu::memset_async(st.ext_scores, 0, H * M * sizeof(float), ms), "cow mount ext_scores");
         const int64_t wb = static_cast<int64_t>(W) * B;
         const long long eff = (ls.seq_len <= wb) ? static_cast<long long>(ls.seq_len - 1)
                                                  : static_cast<long long>((W - 1) * B + ((ls.seq_len - 1) % B));
@@ -4159,6 +4148,8 @@ bool BasinKvPool::mount_prefix_cow(uint64_t id, int32_t target_len, void* main_s
         st.host_valid_rows = ls.host_valid_rows;
         st.step = ls.step;
         st.device_state_dirty = false;
+        st.tail_pre_rotated = false;
+        st.hot_slab_deferred = false;
     }
     if (ms) bck(gpu::stream_synchronize(ms), "cow mount sync");
     else    bck(gpu::device_synchronize(), "cow mount sync");

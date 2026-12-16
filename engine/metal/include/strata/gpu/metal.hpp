@@ -20,9 +20,6 @@ class ComputePipelineState;
 namespace strata::gpu::metal {
 
 MTL::Device* device();
-/// A page-aligned GGUF view for device reads only. Release the returned GPU base
-/// with host_unregister before unmapping the file. CPU pointers stay ordinary host memory.
-Error register_file_view(void** gpu_base, const void* mapping, size_t bytes);
 void set_optimize(bool enabled);
 bool optimize();
 /// Submit pending commands without a host wait; graph capture records the boundary.
@@ -77,9 +74,17 @@ Error register_indirect(const void* table, const void* const* pointers, size_t c
 
 
 /// Compile MSL source at run time (the Command Line Tools have no offline `metal` compiler) and return the pipeline
-/// of `function`.  Cached by (source name, function name); nullptr and `err` on failure.
-MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function, std::string& err);
+/// of `function`.  Cached by (source name, fast_math, function name); nullptr and `err` on failure.
+/// `fast_math=false` (default) forces `MTL::MathModeSafe`; `fast_math=true` compiles a separate `MTL::MathModeFast`
+/// library and must only be used by parity-verified linear GEMV/GEMM kernels.
+MTL::ComputePipelineState* pipeline(const char* source_name, const char* source, const char* function, std::string& err,
+                                    bool fast_math = false);
 uint32_t max_threads(MTL::ComputePipelineState* p);
+
+/// Live and peak device/host buffer bytes tracked by the Metal runtime (for zero-overhead repack assertions).
+size_t current_allocated_bytes();
+size_t peak_allocated_bytes();
+void reset_peak_allocated_bytes();
 
 struct Grid {
     uint32_t x = 1, y = 1, z = 1;
@@ -120,9 +125,15 @@ struct ProfHint {
     uint64_t flops = 0;
 };
 
-// Poll the normal completion timeline for up to 20 ms before blocking.
-Error synchronize_decode(Stream);
+struct ProfCounts {
+    uint64_t dispatches = 0;
+    uint64_t barriers = 0;
+    uint64_t parallel_begins = 0;
+    uint64_t parallel_skipped_barriers = 0;
+};
+
 int prof_level();
+ProfCounts prof_counts();
 void prof_push_hint(ProfHint h);
 void prof_reset();
 void prof_report(FILE* out = nullptr);

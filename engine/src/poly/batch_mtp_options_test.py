@@ -4,12 +4,23 @@ import subprocess
 import sys
 
 
-def main(exe):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_BATCH_MTP")}
+def main(exe, cap_only=False):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("STRATA_BATCH_MTP", "STRATA_POLY_BATCH_MTP_CAP"))}
 
     def run(*args, **settings):
         return subprocess.run([exe, *args, "--help"], env={**env, **settings}, timeout=15,
                               capture_output=True, text=True)
+
+    for value in ("0", "16", "-1", "17", "1x", "99999999999999999999"):
+        for proc in (run("--batch-mtp-cap", value), run(STRATA_POLY_BATCH_MTP_CAP=value)):
+            assert proc.returncode == 2, proc.stderr
+            if value in ("0", "16"):
+                assert "usage: strata-poly" in proc.stderr, proc.stderr
+            else:
+                assert "--batch-mtp-cap expects" in proc.stderr and "usage:" not in proc.stderr, proc.stderr
+    if cap_only:
+        print("batch MTP cap CLI and environment bounds passed")
+        return
 
     for mode in ("on", "off", "auto"):
         for args in (["--batch-mtp", mode], ["--batch-mtp=" + mode]):
@@ -29,4 +40,4 @@ def main(exe):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    main(sys.argv[1], cap_only=sys.argv[2:] == ["--cap"])

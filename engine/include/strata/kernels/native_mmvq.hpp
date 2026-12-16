@@ -179,13 +179,7 @@ bool native_mmvq_slots_wide();
 // step's routed experts when every one of them is in VRAM): matrix j is table[ids[j]] + offset bytes, times the
 // Q8_1 column x + (j / x_every) * x_stride bytes, into y + j * y_stride floats.  count may pass 8.  False, with
 // nothing launched: there is no kernel for the format (native_mmvq_ids_supported() says so beforehand).
-#ifdef STRATA_GPU_METAL
 constexpr std::size_t kMmvqIdsGroupBytes = 4096;
-bool metal_group_ids_enabled();
-bool metal_group_ids_supports(int type);
-#else
-constexpr std::size_t kMmvqIdsGroupBytes = 1024;
-#endif
 struct MmvqIds {
     const void* const* table;
     const int32_t* ids;
@@ -196,14 +190,9 @@ struct MmvqIds {
     float* y;
     std::size_t y_stride;
     bool lanes = false;        ///< as MmvqSlots::lanes
-    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (64 routes, Metal up to 256)
+    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 256 Metal opt-in, <= 64 default/CUDA)
     bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
 };
-#ifdef STRATA_GPU_METAL
-// Contiguous Q8_0 gate and up matrices. False leaves the caller on the separate products.
-bool metal_gu_situ_q8(int type, const MmvqIds& a, int rows, int ni, int ff, void* packed,
-                      const float* gate, const float* up, float beta, float lb, void* stream);
-#endif
 bool native_mmvq_ids_supported(int ggml_type);
 void native_mmvq_ids_group(const int32_t* ids, int count, void* group_buf, void* stream);
 bool native_mmvq_ids(int ggml_type, const MmvqIds& ids, int count, int n_in, int n_out, void* stream);
@@ -217,9 +206,16 @@ bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
+#if defined(STRATA_GPU_METAL)
+/// The most columns one native_mmvq() call reads the weights once for: 16 where Apple10's 16-row kernels take the
+/// type and shape (STRATA_METAL_MULR16: =1 the large Q8_0 and Q6_K matrices they measured faster on, =all
+/// every shape they have a kernel for; 0 off, unset follows autotune), 8 otherwise.  A call of more columns than this still
+/// gives the right result, launched once per column.
+int native_mmvq_max_rows(int ggml_type, int n_in, int n_out);
+#endif
 /// S26 STRATA_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / input, in ONE launch, bitwise
-/// the two calls; w2 has n_out2 rows (0: n_out). Returns false (nothing launched) for unsupported layouts. Supports Q8_0 with
-/// 2-8 columns and the CUDA Qwen4 Q5_K mixer (8192 inputs, 256 + 4 outputs, 2-4 columns).
+/// the two calls; w2 has n_out2 rows (0: n_out). Returns false (nothing launched) where that is not the case (Q8_0,
+/// 2-8 columns only).
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream, int n_out2 = 0);
 /// native_mmvq() of 1 to 8 matrices of one type and width, one column each, every one on a q8_1 input of its own, in

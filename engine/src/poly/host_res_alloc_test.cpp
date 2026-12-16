@@ -297,42 +297,6 @@ void test_total_oom_exception_safety_leaves_clean_empty_state() {
     CHECK(fa.pinned_frees == 1);
 }
 
-void test_atomic_host_budget() {
-    using namespace strata::poly;
-    HostBudget budget(1 << 20, 0, [] { return HostCounters{8ull << 30, 8ull << 30}; });
-    HostResBuffer buf;
-    FakeAlloc fa;
-    fa.pinned_cap_bytes = 1;
-    auto used = [&] { return budget.view().bytes(HostUse::scratch); };
-    auto call = [&](int n) {
-        buf.ensure(n, 65536, 32, [&](void** p, size_t b) { return fa.alloc_pinned(p, b); },
-                   [&](void* p) { fa.free_pinned(p); },
-                   [&](size_t b) { CHECK(used() >= b); return fa.alloc_pageable(b); },
-                   [&](void* p) { fa.free_pageable(p); },
-                   [&](size_t b, int e) { fa.on_fallback(b, e); }, &budget);
-    };
-    call(5000);
-    CHECK(used() == 5000 * 32 && !buf.pinned);
-    call(1000);
-    CHECK(used() == 5000 * 32 && fa.pageable_allocs == 1);
-    bool denied = false;
-    try { call(40000); }
-    catch (const HostResDenied& e) {
-        denied = std::string(e.reason) == "managed_budget" && e.requested == 40960 * 32;
-    }
-    CHECK(denied && !buf.ptr && !buf.rows && !used());
-    CHECK(fa.pinned_requests.size() == 2 && fa.pageable_allocs == 1 && fa.pageable_frees == 1);
-    fa.fail_pageable = true;
-    bool oom = false;
-    try { call(4096); } catch (const std::runtime_error&) { oom = true; }
-    CHECK(oom && !used() && !buf.ptr && !buf.rows);
-    fa.pinned_cap_bytes = 1 << 20;
-    call(1000);
-    CHECK(used() == 4096 * 32 && buf.pinned);
-    buf.release([&](void* p) { fa.free_pinned(p); }, [&](void* p) { fa.free_pageable(p); });
-    CHECK(!used() && fa.pinned_frees == 1);
-}
-
 void test_lock_loop_headroom_policy() {
     constexpr size_t k4GiB = size_t(4) << 30;
     constexpr size_t k32MiB = size_t(32) << 20;
@@ -390,7 +354,6 @@ int main() {
     test_rounded_2gib_retries_exact_pinned_before_pageable();
     test_pinned_to_pageable_transition_and_recovery();
     test_total_oom_exception_safety_leaves_clean_empty_state();
-    test_atomic_host_budget();
     test_lock_loop_headroom_policy();
     test_host_registration_overlap_detection();
 

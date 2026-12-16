@@ -1,6 +1,8 @@
-// Qwen4 CUDA subset of PolyStrata draft_head_q4.cuh at 0903bdb96a62.
-// Atomic orders packing, activation quantization and projection on one stream.
-// The optional fused shortlist uses the same stream and the Atomic DfTop merge.
+// src/poly/draft_head_q4.cuh - CUDA & AMD HIP kernels for opt-in 4-bit (Q4_0) draft LM head & vocab remapping.
+//
+// Included once inside src/poly/kernels.cu (already compiled into strata-poly, poly_qwen4_test, poly_dflash2_test,
+// and poly_regression_test; zero edits to CMake or upstream Strata core).
+//
 // Layout of planar Q4_0 draft head (`dst_q4`, `nb = n_in / 32`):
 //   - codes  [0 .. align256(n_rows * n_in / 2)):  16 bytes (uint4) per 32-element block, standard ggml Q4_0 nibble
 //     order (byte i low nibble = q[i], high nibble = q[i + 16], unsigned 0..15 representing (q - 8) * d).
@@ -11,14 +13,14 @@
 //   - xd        [max_cols][nb]   float
 //   - xsum_neg8 [max_cols][nb]   int32_t  (-8 * sum_{k=0..31} xq[c][b*32+k])
 //
+// Precomputing `xsum_neg8` once in activation quantization eliminates all xsum dp4a ops from the inner loop over
+// 106K..248K vocabulary rows, while transposing shared-memory `s_xq[NC][8][64]` gives 0 shared-memory bank conflicts.
 #pragma once
 
 #include "draft_head_q4.hpp"
-#include "strata/kernels/dp4a.hpp"
-#include "strata/kernels/pdl.hpp"
-#include <stdexcept>
-#include <string>
-#include <type_traits>
+#include "poly_pdl.hpp"
+
+#include <cstring>
 
 namespace strata::poly {
 namespace {
@@ -81,6 +83,38 @@ __device__ __forceinline__ float dhq4_warp_max_f32(float x) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o, 32));
     return x;
+}
+
+__device__ __forceinline__ float dhq4_block_max_f32(float x, float* part) {
+    x = dhq4_warp_max_f32(x);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = x;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = part[0];
+        const int nw = (int) (blockDim.x >> 5);
+        for (int w = 1; w < nw; ++w) m = fmaxf(m, part[w]);
+        part[0] = m;
+    }
+    __syncthreads();
+    const float res = part[0];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ float dhq4_block_sum_f32(float x, float* part) {
+    x = dhq4_warp_sum_f32(x);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = x;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = part[0];
+        const int nw = (int) (blockDim.x >> 5);
+        for (int w = 1; w < nw; ++w) s += part[w];
+        part[0] = s;
+    }
+    __syncthreads();
+    const float res = part[0];
+    __syncthreads();
+    return res;
 }
 
 // Dequantize one 32-element block `b` of row `src_r` from any supported GGUF format into `v[32]`.
@@ -255,13 +289,10 @@ __global__ void dhq4_pack_kernel(const uint8_t* __restrict__ src, uint32_t src_t
 
 // Quantizes x[ncols][n_in] into planar int8 xq, float xd, and precomputed int32 xsum_neg8 = -8 * sum(xq_block).
 // Grid: dim3((nb + 7) / 8, ncols), Block: 256 (8 warps, 1 warp per 32-element block).
-template<bool Pdl = false>
 __global__ void __launch_bounds__(256) dhq4_quant_act_kernel(const float* x, int n_in, int8_t* xq, float* xd,
                                                              int32_t* xsum_neg8) {
-    if constexpr (Pdl) {
-        kernels::pdl_trigger();
-        kernels::pdl_wait();
-    }
+    poly_pdl_trigger();
+    poly_pdl_wait();
     const int nb = n_in >> 5;
     const int blk = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int col = blockIdx.y;
@@ -297,8 +328,7 @@ __device__ __forceinline__ int dhq4_dp4a_block(const uint4 w, const int32_t (&x)
 }
 
 // Specialized fast single-column GEMV for n_in == 2048 (embedded MTP): entire quantized x fits in lane registers
-// (20 regs/lane), 8 warps/CTA, 4 pipelined rows per warp per iteration.
-template<bool Pdl = false>
+// (20 regs/lane), 8 warps/CTA, 4 pipelined rows per warp for full HBM saturation.
 __global__ void __launch_bounds__(256) dhq4_gemv_k2048_c1_kernel(const uint4* __restrict__ codes_u4,
                                                                  const uint16_t* __restrict__ scales,
                                                                  const int32_t* xq_i32, const float* xd,
@@ -322,12 +352,9 @@ __global__ void __launch_bounds__(256) dhq4_gemv_k2048_c1_kernel(const uint4* __
         h1[u] = dhq4_ldg(scales + (size_t) r * kNb + 32 + lane);
     }
 
-    // Only the immutable packed head is safe to prefetch. Quantized
-    // activations, scales and sums belong to the preceding graph node.
-    if constexpr (Pdl) {
-        kernels::pdl_trigger();
-        kernels::pdl_wait();
-    }
+    poly_pdl_trigger();
+    poly_pdl_wait();
+
     int32_t x0[8], x1[8];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
@@ -353,127 +380,345 @@ __global__ void __launch_bounds__(256) dhq4_gemv_k2048_c1_kernel(const uint4* __
     }
 }
 
-// Specialize the upstream multi-column kernel to one 2048-element tile.
-// A warp loads two blocks per lane and reuses them across the entire window.
-// Keep the two-block FMA order identical to the single-column MTP projection.
-template<int NC, bool Fused, bool Pdl = false>
-__global__ void __launch_bounds__(256) dhq4_gemv_columns(const uint4* codes, const uint16_t* scales,
-                                                        const int32_t* xq, const float* xd, const int32_t* xs,
-                                                        int rows, float scale, float* y) {
-    if constexpr (Pdl) {
-        kernels::pdl_trigger();
-        kernels::pdl_wait();
-    }
-    constexpr int nb = 64;
-    __shared__ int32_t words[NC][8][nb];
-    __shared__ float delta[NC][nb];
-    __shared__ int32_t bias[NC][nb];
-    const int tid = threadIdx.x, lane = tid & 31;
-    for (int i = tid; i < NC * nb * 8; i += 256)
-        words[i / (nb * 8)][i % 8][i / 8 % nb] = xq[i];
-    for (int i = tid; i < NC * nb; i += 256) {
-        delta[i / nb][i % nb] = xd[i];
-        bias[i / nb][i % nb] = xs[i];
-    }
-    __syncthreads();
+// Multi-column planar Q4_0 GEMV for NC in 1..8, arbitrary n_in % 32 == 0, arbitrary n_rows > 0.
+// Shared memory layout `s_xq[NC][8][64]` gives zero bank conflicts across 32 lanes; K is tiled in 64-block (2048)
+// chunks (a single tile for Qwen4 N=2048). 8 warps/CTA, 4 rows/warp = 32 rows/CTA amortizing smem staging 32x.
+template <int NC>
+__global__ void __launch_bounds__(256) dhq4_gemv_nc_kernel(const uint4* __restrict__ codes_u4,
+                                                           const uint16_t* __restrict__ scales,
+                                                           const int32_t* xq_i32, const float* xd,
+                                                           const int32_t* xsum_neg8, int n_in, int64_t n_rows,
+                                                           float scale, float* y) {
+    constexpr int kTileBlks = 64;
+    constexpr int kRowsPerWarp = 4;
+    __shared__ int32_t s_xq[NC][8][kTileBlks];
+    __shared__ float s_xd[NC][kTileBlks];
+    __shared__ int32_t s_xs[NC][kTileBlks];
+
+    const int tid = threadIdx.x;
     const int warp = tid >> 5;
-    // The fused variant owns one contiguous slice per CTA. Lanes 0..15
-    // of each warp hold the best compact rows, including ties in file order.
-    float top_v[NC], min_v[NC];
-    int32_t top_i[NC];
-    if constexpr (Fused) {
+    const int lane = tid & 31;
+    const int nb = n_in >> 5;
+    const int n_in_i32 = n_in >> 2;
+    const int64_t row0 = ((int64_t) blockIdx.x * 8 + warp) * kRowsPerWarp;
+
+    poly_pdl_trigger();
+    poly_pdl_wait();
+
+    float acc[kRowsPerWarp][NC];
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            top_v[c] = min_v[c] = -INFINITY;
-            top_i[c] = 0x7fffffff;
+    for (int u = 0; u < kRowsPerWarp; ++u)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[u][c] = 0.0f;
+
+    for (int b0 = 0; b0 < nb; b0 += kTileBlks) {
+        const int tile_nb = min(kTileBlks, nb - b0);
+        const int tot_words = NC * tile_nb * 8;
+        for (int i = tid; i < tot_words; i += 256) {
+            const int w = i & 7;
+            const int rem = i >> 3;
+            const int tb = rem % tile_nb;
+            const int c = rem / tile_nb;
+            s_xq[c][w][tb] = xq_i32[(size_t) c * n_in_i32 + (size_t) (b0 + tb) * 8 + w];
         }
-    }
-    const int chunk = Fused ? (rows + gridDim.x - 1) / gridDim.x : 32;
-    const int first = blockIdx.x * chunk + (Fused ? warp : warp * 4);
-    const int end = Fused ? int(blockIdx.x + 1) * chunk : first + 4;
-    for (int row = first; row < end && row < rows; row += Fused ? 8 : 1) {
-        const int offset = row * nb + lane;
-        const uint4 w0 = dhq4_ldg(codes + offset), w1 = dhq4_ldg(codes + offset + 32);
-        const float d0 = __half2float(__ushort_as_half(dhq4_ldg(scales + offset)));
-        const float d1 = __half2float(__ushort_as_half(dhq4_ldg(scales + offset + 32)));
-#pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            int32_t a[8], b[8];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                a[k] = words[c][k][lane];
-                b[k] = words[c][k][lane + 32];
-            }
-            const int s0 = dhq4_dp4a_block(w0, a, bias[c][lane]);
-            const int s1 = dhq4_dp4a_block(w1, b, bias[c][lane + 32]);
-            const float dot = fmaf(d0 * delta[c][lane], float(s0), d1 * delta[c][lane + 32] * float(s1));
-            const float val = dhq4_warp_sum_f32(dot) * scale;
-            if constexpr (!Fused) {
-                if (lane == 0) y[c * rows + row] = val;
-            } else {
-                if (val >= min_v[c]) {
-                    const int32_t min_i = __shfl_sync(0xffffffffu, top_i[c], 15, 32);
-                    if (val > min_v[c] || row < min_i) {
-                        const bool beat = (lane < 16) && (val > top_v[c] || (val == top_v[c] && row < top_i[c]));
-                        const unsigned mask = __ballot_sync(0xffffffffu, beat) & 0xFFFFu;
-                        const int pos = __ffs(mask) - 1;
-                        const float prev_v = __shfl_up_sync(0xffffffffu, top_v[c], 1, 32);
-                        const int32_t prev_i = __shfl_up_sync(0xffffffffu, top_i[c], 1, 32);
-                        if (lane == pos) {
-                            top_v[c] = val;
-                            top_i[c] = row;
-                        } else if (lane > pos && lane < 16) {
-                            top_v[c] = prev_v;
-                            top_i[c] = prev_i;
-                        }
-                        min_v[c] = __shfl_sync(0xffffffffu, top_v[c], 15, 32);
-                    }
-                }
-            }
-        }
-    }
-    if constexpr (Fused) {
-        __shared__ float wv[NC][8][16];
-        __shared__ int32_t wi[NC][8][16];
-        if (lane < 16) {
-#pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                wv[c][warp][lane] = top_v[c];
-                wi[c][warp][lane] = top_i[c];
-            }
+        const int tot_blks = NC * tile_nb;
+        for (int i = tid; i < tot_blks; i += 256) {
+            const int tb = i % tile_nb;
+            const int c = i / tile_nb;
+            s_xd[c][tb] = xd[(size_t) c * nb + (b0 + tb)];
+            s_xs[c][tb] = xsum_neg8[(size_t) c * nb + (b0 + tb)];
         }
         __syncthreads();
 
-        if (warp < NC) {
-            int head = 0;
-            for (int k = 0; k < 16; ++k) {
-                float bv = (lane < 8 && head < 16) ? wv[warp][lane][head] : -INFINITY;
-                int32_t bi = (lane < 8 && head < 16) ? wi[warp][lane][head] : 0x7fffffff;
-                int bwho = lane;
+        if (row0 < n_rows) {
 #pragma unroll
-                for (int o = 4; o >= 1; o >>= 1) {
-                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o, 32);
-                    const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o, 32);
-                    const int owho = __shfl_xor_sync(0xffffffffu, bwho, o, 32);
-                    if (ov > bv || (ov == bv && oi < bi)) {
-                        bv = ov;
-                        bi = oi;
-                        bwho = owho;
+            for (int u = 0; u < kRowsPerWarp; ++u) {
+                const int64_t r = row0 + u;
+                if (r >= n_rows) break;
+                for (int tb = lane; tb < tile_nb; tb += 32) {
+                    const size_t idx = (size_t) r * nb + (size_t) (b0 + tb);
+                    const uint4 w = dhq4_ldg(codes_u4 + idx);
+                    const float dw = __half2float(__ushort_as_half(dhq4_ldg(scales + idx)));
+                    const int lo0 = (int) (w.x & 0x0F0F0F0Fu);
+                    const int lo1 = (int) (w.y & 0x0F0F0F0Fu);
+                    const int lo2 = (int) (w.z & 0x0F0F0F0Fu);
+                    const int lo3 = (int) (w.w & 0x0F0F0F0Fu);
+                    const int hi0 = (int) ((w.x >> 4) & 0x0F0F0F0Fu);
+                    const int hi1 = (int) ((w.y >> 4) & 0x0F0F0F0Fu);
+                    const int hi2 = (int) ((w.z >> 4) & 0x0F0F0F0Fu);
+                    const int hi3 = (int) ((w.w >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        int s = s_xs[c][tb];
+                        s = STRATA_DP4A(lo0, s_xq[c][0][tb], s);
+                        s = STRATA_DP4A(lo1, s_xq[c][1][tb], s);
+                        s = STRATA_DP4A(lo2, s_xq[c][2][tb], s);
+                        s = STRATA_DP4A(lo3, s_xq[c][3][tb], s);
+                        s = STRATA_DP4A(hi0, s_xq[c][4][tb], s);
+                        s = STRATA_DP4A(hi1, s_xq[c][5][tb], s);
+                        s = STRATA_DP4A(hi2, s_xq[c][6][tb], s);
+                        s = STRATA_DP4A(hi3, s_xq[c][7][tb], s);
+                        acc[u][c] = fmaf(dw * s_xd[c][tb], (float) s, acc[u][c]);
                     }
                 }
-                if (lane == 0) {
-                    const size_t out_o = ((size_t) warp * gridDim.x + blockIdx.x) * 16u + (size_t) k;
-                    // Atomic DfTop reads interleaved scores and compact row IDs.
-                    y[2 * out_o] = bv == -INFINITY ? -3.40282346e38f : bv;
-                    y[2 * out_o + 1] = float(bi);
-                }
-                if (lane == bwho && head < 16) ++head;
+            }
+        }
+        if (b0 + kTileBlks < nb) __syncthreads();
+    }
+
+    if (row0 < n_rows) {
+#pragma unroll
+        for (int u = 0; u < kRowsPerWarp; ++u) {
+            const int64_t r = row0 + u;
+            if (r >= n_rows) break;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const float s = dhq4_warp_sum_f32(acc[u][c]);
+                if (lane == 0) y[(size_t) c * n_rows + r] = s * scale;
             }
         }
     }
 }
 
+// Fused multi-column planar Q4_0 GEMV + per-CTA top-16 extraction for NC in 1..8 and n_in <= 2048.
+// Activations are staged into shared memory once per CTA; each warp maintains a sorted descending top-16 per column
+// across lanes 0..15 in registers, then the 8 warps merge in shared memory (reusing the dead activation staging union)
+// with one warp per column writing `cval[c][blockIdx.x][0..15]` and `cidx[c][blockIdx.x][0..15]`.
+template <int NC>
+__global__ void __launch_bounds__(256) dhq4_gemv_topk_nc_kernel(const uint4* __restrict__ codes_u4,
+                                                                const uint16_t* __restrict__ scales,
+                                                                const int32_t* xq_i32, const float* xd,
+                                                                const int32_t* xsum_neg8, int n_in, int64_t n_rows,
+                                                                int n_blocks, float scale, float* cval,
+                                                                int32_t* cidx) {
+    constexpr int kTileBlks = 64;
+    union Smem {
+        struct {
+            int32_t xq[NC][8][kTileBlks];
+            float xd[NC][kTileBlks];
+            int32_t xs[NC][kTileBlks];
+        } act;
+        struct {
+            float wv[NC][8][16];
+            int32_t wi[NC][8][16];
+        } top;
+    };
+    __shared__ Smem smem;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nb = n_in >> 5;
+    const int n_in_i32 = n_in >> 2;
+
+    poly_pdl_trigger();
+    poly_pdl_wait();
+
+    const int tot_words = NC * nb * 8;
+    for (int i = tid; i < tot_words; i += 256) {
+        const int w = i & 7;
+        const int rem = i >> 3;
+        const int tb = rem % nb;
+        const int c = rem / nb;
+        smem.act.xq[c][w][tb] = xq_i32[(size_t) c * n_in_i32 + (size_t) tb * 8 + w];
+    }
+    const int tot_blks = NC * nb;
+    for (int i = tid; i < tot_blks; i += 256) {
+        const int tb = i % nb;
+        const int c = i / nb;
+        smem.act.xd[c][tb] = xd[(size_t) c * nb + tb];
+        smem.act.xs[c][tb] = xsum_neg8[(size_t) c * nb + tb];
+    }
+    __syncthreads();
+
+    float top_v[NC];
+    int32_t top_i[NC];
+    float min_v[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        top_v[c] = -INFINITY;
+        top_i[c] = 0x7fffffff;
+        min_v[c] = -INFINITY;
+    }
+
+    const int64_t chunk = (n_rows + n_blocks - 1) / n_blocks;
+    const int64_t r_begin = (int64_t) blockIdx.x * chunk;
+    const int64_t r_end = min(r_begin + chunk, n_rows);
+
+    for (int64_t r = r_begin + (int64_t) warp; r < r_end; r += 8) {
+        float acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+
+        for (int tb = lane; tb < nb; tb += 32) {
+            const size_t idx = (size_t) r * nb + (size_t) tb;
+            const uint4 w = dhq4_ldg(codes_u4 + idx);
+            const float dw = __half2float(__ushort_as_half(dhq4_ldg(scales + idx)));
+            const int lo0 = (int) (w.x & 0x0F0F0F0Fu);
+            const int lo1 = (int) (w.y & 0x0F0F0F0Fu);
+            const int lo2 = (int) (w.z & 0x0F0F0F0Fu);
+            const int lo3 = (int) (w.w & 0x0F0F0F0Fu);
+            const int hi0 = (int) ((w.x >> 4) & 0x0F0F0F0Fu);
+            const int hi1 = (int) ((w.y >> 4) & 0x0F0F0F0Fu);
+            const int hi2 = (int) ((w.z >> 4) & 0x0F0F0F0Fu);
+            const int hi3 = (int) ((w.w >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                int s = smem.act.xs[c][tb];
+                s = STRATA_DP4A(lo0, smem.act.xq[c][0][tb], s);
+                s = STRATA_DP4A(lo1, smem.act.xq[c][1][tb], s);
+                s = STRATA_DP4A(lo2, smem.act.xq[c][2][tb], s);
+                s = STRATA_DP4A(lo3, smem.act.xq[c][3][tb], s);
+                s = STRATA_DP4A(hi0, smem.act.xq[c][4][tb], s);
+                s = STRATA_DP4A(hi1, smem.act.xq[c][5][tb], s);
+                s = STRATA_DP4A(hi2, smem.act.xq[c][6][tb], s);
+                s = STRATA_DP4A(hi3, smem.act.xq[c][7][tb], s);
+                acc[c] = fmaf(dw * smem.act.xd[c][tb], (float) s, acc[c]);
+            }
+        }
+
+        const int32_t ri = (int32_t) r;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float val = dhq4_warp_sum_f32(acc[c]) * scale;
+            if (val >= min_v[c]) {
+                const int32_t min_i = __shfl_sync(0xffffffffu, top_i[c], 15, 32);
+                if (val > min_v[c] || ri < min_i) {
+                    const bool beat = (lane < 16) && (val > top_v[c] || (val == top_v[c] && ri < top_i[c]));
+                    const unsigned mask = __ballot_sync(0xffffffffu, beat) & 0xFFFFu;
+                    const int pos = __ffs(mask) - 1;
+                    const float prev_v = __shfl_up_sync(0xffffffffu, top_v[c], 1, 32);
+                    const int32_t prev_i = __shfl_up_sync(0xffffffffu, top_i[c], 1, 32);
+                    if (lane == pos) {
+                        top_v[c] = val;
+                        top_i[c] = ri;
+                    } else if (lane > pos && lane < 16) {
+                        top_v[c] = prev_v;
+                        top_i[c] = prev_i;
+                    }
+                    min_v[c] = __shfl_sync(0xffffffffu, top_v[c], 15, 32);
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    if (lane < 16) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            smem.top.wv[c][warp][lane] = top_v[c];
+            smem.top.wi[c][warp][lane] = top_i[c];
+        }
+    }
+    __syncthreads();
+
+    if (warp < NC) {
+        int head = 0;
+        for (int k = 0; k < 16; ++k) {
+            float bv = (lane < 8 && head < 16) ? smem.top.wv[warp][lane][head] : -INFINITY;
+            int32_t bi = (lane < 8 && head < 16) ? smem.top.wi[warp][lane][head] : 0x7fffffff;
+            int bwho = lane;
+#pragma unroll
+            for (int o = 4; o >= 1; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o, 32);
+                const int32_t oi = __shfl_xor_sync(0xffffffffu, bi, o, 32);
+                const int owho = __shfl_xor_sync(0xffffffffu, bwho, o, 32);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bwho = owho;
+                }
+            }
+            if (lane == 0) {
+                const size_t out_o = ((size_t) warp * n_blocks + blockIdx.x) * 16u + (size_t) k;
+                cval[out_o] = bv;
+                cidx[out_o] = (bv == -INFINITY) ? -1 : bi;
+            }
+            if (lane == bwho && head < 16) ++head;
+        }
+    }
+}
+
+__global__ void dhq4_gather_rows_kernel(const uint8_t* __restrict__ src, int64_t row_bytes,
+                                        const int32_t* __restrict__ vocab_dev, int64_t out_rows,
+                                        uint8_t* __restrict__ dst) {
+    const int64_t r = (int64_t) blockIdx.x;
+    if (r >= out_rows) return;
+    const uint8_t* s = src + (size_t) vocab_dev[r] * (size_t) row_bytes;
+    uint8_t* d = dst + (size_t) r * (size_t) row_bytes;
+    for (int64_t i = threadIdx.x; i < row_bytes; i += blockDim.x) d[i] = s[i];
+}
+
+__global__ void dhq4_likeliest_remap_kernel(const float* __restrict__ x, int n, const int32_t* __restrict__ vocab_dev,
+                                            Likeliest* __restrict__ out) {
+    __shared__ float part[32];
+    __shared__ int first[32];
+    const int n4 = ((uintptr_t) x & 15) == 0 ? n / 4 : 0;
+    const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+    float m = -INFINITY;
+#pragma unroll 4
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = x4[i];
+        m = fmaxf(m, fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)));
+    }
+    for (int i = 4 * n4 + threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, x[i]);
+    m = dhq4_block_max_f32(m, part);
+    int at = n;
+    float sum = 0.0f;
+    const auto one = [&](float v, int i) {
+        if (v == m) at = min(at, i);
+        if (v > m - 20.0f) sum += expf(v - m);
+    };
+#pragma unroll 4
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = x4[i];
+        one(v.x, 4 * i);
+        one(v.y, 4 * i + 1);
+        one(v.z, 4 * i + 2);
+        one(v.w, 4 * i + 3);
+    }
+    for (int i = 4 * n4 + threadIdx.x; i < n; i += blockDim.x) one(x[i], i);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) at = min(at, __shfl_xor_sync(0xffffffffu, at, o, 32));
+    if ((threadIdx.x & 31) == 0) first[threadIdx.x >> 5] = at;
+    sum = dhq4_block_sum_f32(sum, part);
+    if (threadIdx.x != 0) return;
+    for (int k = 1; k < int(blockDim.x) / 32; ++k) at = min(at, first[k]);
+    const int idx = at < n ? at : 0;
+    out->token = vocab_dev ? vocab_dev[idx] : idx;
+    out->prob = sum > 0.0f ? (1.0f / sum) : 0.0f;
+}
+
 }  // namespace
+
+#if !defined(STRATA_USE_HIP)
+namespace {
+__device__ inline float ldw(const half* w, size_t i) { return __half2float(w[i]); }
+
+template <typename W>
+__global__ void indexed_float_head(const W* w, const int32_t* ids, const float* x, float* y,
+                                   int width, int count) {
+    __shared__ float part[32];
+    const int row = blockIdx.x, t = blockIdx.y;
+    w += (size_t)ids[row] * width;
+    x += (size_t)t * width;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) acc += ldw(w, i) * x[i];
+    acc = block_sum(acc, part);
+    if (threadIdx.x == 0) y[(size_t)t * count + row] = acc;
+}
+}  // namespace
+
+void q4_draft_head_indexed_float(const void* w, uint32_t type, const int32_t* ids, const float* x,
+                                 float* y, int width, int count, int cols, void* stream) {
+    const int threads = width >= 128 ? sum_threads(width) : 32;
+    const dim3 grid(count, cols);
+    if (type == 0) indexed_float_head<<<grid, threads, 0, dhq4_cs(stream)>>>(static_cast<const float*>(w), ids, x, y, width, count);
+    else if (type == 1) indexed_float_head<<<grid, threads, 0, dhq4_cs(stream)>>>(static_cast<const half*>(w), ids, x, y, width, count);
+    else indexed_float_head<<<grid, threads, 0, dhq4_cs(stream)>>>(static_cast<const uint16_t*>(w), ids, x, y, width, count);
+    dhq4_launched("indexed float draft head");
+}
+#endif
 
 size_t q4_draft_head_bytes(int n_in, int64_t n_rows) {
     if (n_in <= 0 || (n_in % 32) != 0 || n_rows <= 0)
@@ -516,70 +761,155 @@ void q4_draft_head_pack(const void* head_src, uint32_t src_type, int n_in, int64
     dhq4_launched("q4_draft_head_pack");
 }
 
-void q4_draft_head_step(const void* weights, const float* x, void* scratch, float* logits,
-                        int rows, float scale, void* stream) {
-    constexpr int width = 2048, blocks = width / 32;
-    const auto* codes = static_cast<const uint4*>(weights);
-    const auto* scales = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(weights) +
-                                                          dhq4_align256(size_t(rows) * (width / 2)));
-    auto* xq = static_cast<int8_t*>(scratch);
-    auto* xd = reinterpret_cast<float*>(xq + width);
-    auto* xs = reinterpret_cast<int32_t*>(xd + blocks);
-    dhq4_quant_act_kernel<<<blocks / 8, 256, 0, dhq4_cs(stream)>>>(x, width, xq, xd, xs);
-    dhq4_launched("q4_draft_head_quant_act");
-    dhq4_gemv_k2048_c1_kernel<<<(rows + 31) / 32, 256, 0, dhq4_cs(stream)>>>(
-        codes, scales, reinterpret_cast<const int32_t*>(xq), xd, xs, rows, scale, logits);
-    dhq4_launched("q4_draft_head_step");
+void q4_draft_head_gemv(const void* q4_head, const float* x, void* act_buf, float* y, int n_in, int64_t n_rows,
+                        int ncols, float scale, void* stream) {
+    if (!q4_head || !x || !act_buf || !y || n_in <= 0 || (n_in % 32) != 0 || n_rows <= 0 || ncols <= 0)
+        throw std::invalid_argument("q4_draft_head_gemv: invalid pointer or shape");
+
+    const int nb = n_in / 32;
+    const size_t codes_bytes = dhq4_align256((size_t) n_rows * (size_t) (n_in / 2));
+    const uint4* codes_u4 = reinterpret_cast<const uint4*>(q4_head);
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(q4_head) + codes_bytes);
+
+    int col0 = 0;
+    while (col0 < ncols) {
+        const int nc = std::min(8, ncols - col0);
+        const size_t xq_bytes = dhq4_align256((size_t) nc * (size_t) n_in);
+        const size_t xd_bytes = dhq4_align256((size_t) nc * (size_t) nb * sizeof(float));
+        uint8_t* ab = static_cast<uint8_t*>(act_buf);
+        int8_t* xq = reinterpret_cast<int8_t*>(ab);
+        float* xd = reinterpret_cast<float*>(ab + xq_bytes);
+        int32_t* xs = reinterpret_cast<int32_t*>(ab + xq_bytes + xd_bytes);
+
+        const float* x_sub = x + (size_t) col0 * (size_t) n_in;
+        float* y_sub = y + (size_t) col0 * (size_t) n_rows;
+
+        poly_launch_pdl(dhq4_quant_act_kernel, dim3((unsigned) ((nb + 7) / 8), (unsigned) nc), dim3(256), 0,
+                                    dhq4_cs(stream), x_sub, n_in, xq, xd, xs);
+        dhq4_launched("q4_draft_head_quant_act");
+
+        const unsigned grid = (unsigned) ((n_rows + 31) / 32);
+        const int32_t* xq_i32 = reinterpret_cast<const int32_t*>(xq);
+        if (nc == 1 && n_in == 2048) {
+            poly_launch_pdl(dhq4_gemv_k2048_c1_kernel, dim3(grid), dim3(256), 0, dhq4_cs(stream), codes_u4,
+                                        scales, xq_i32, xd, xs, n_rows, scale, y_sub);
+        } else {
+            switch (nc) {
+            case 1:
+                poly_launch_pdl(dhq4_gemv_nc_kernel<1>, dim3(grid), dim3(256), 0, dhq4_cs(stream), codes_u4,
+                                            scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub);
+                break;
+            case 2:
+                poly_launch_pdl(dhq4_gemv_nc_kernel<2>, dim3(grid), dim3(256), 0, dhq4_cs(stream), codes_u4,
+                                            scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub);
+                break;
+            case 3:
+                poly_launch_pdl(dhq4_gemv_nc_kernel<3>, dim3(grid), dim3(256), 0, dhq4_cs(stream), codes_u4,
+                                            scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub);
+                break;
+            case 4:
+                poly_launch_pdl(dhq4_gemv_nc_kernel<4>, dim3(grid), dim3(256), 0, dhq4_cs(stream), codes_u4,
+                                            scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub);
+                break;
+            case 5:
+                poly_launch_pdl(dhq4_gemv_nc_kernel<5>, dim3(grid), dim3(256), 0, dhq4_cs(stream), codes_u4,
+                                            scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub);
+                break;
+            case 6:
+                poly_launch_pdl(dhq4_gemv_nc_kernel<6>, dim3(grid), dim3(256), 0, dhq4_cs(stream), codes_u4,
+                                            scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub);
+                break;
+            case 7:
+                poly_launch_pdl(dhq4_gemv_nc_kernel<7>, dim3(grid), dim3(256), 0, dhq4_cs(stream), codes_u4,
+                                            scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub);
+                break;
+            default:
+                poly_launch_pdl(dhq4_gemv_nc_kernel<8>, dim3(grid), dim3(256), 0, dhq4_cs(stream), codes_u4,
+                                            scales, xq_i32, xd, xs, n_in, n_rows, scale, y_sub);
+                break;
+            }
+        }
+        dhq4_launched("q4_draft_head_gemv");
+        col0 += nc;
+    }
 }
 
-void q4_draft_head_columns(const void* weights, const float* x, void* scratch, float* logits,
-                           int rows, int columns, float scale, void* stream, int fused_groups) {
-    if (fused_groups < 0 || fused_groups > 256 || columns < 1 || columns > 7 || rows < 1 || rows > 248320)
-        throw std::invalid_argument("invalid Qwen4 DFlash2 head dimensions");
-    const bool pdl = kernels::pdl_scope();
-    if (!pdl && !fused_groups && columns == 1)
-        return q4_draft_head_step(weights, x, scratch, logits, rows, scale, stream);
-    constexpr int width = 2048, blocks = width / 32;
-    const auto* codes = static_cast<const uint4*>(weights);
-    const auto* scales = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(weights) +
-                                                          dhq4_align256(size_t(rows) * (width / 2)));
-    auto* xq = static_cast<int8_t*>(scratch);
-    auto* xd = reinterpret_cast<float*>(xq + columns * width);
-    auto* xs = reinterpret_cast<int32_t*>(xd + columns * blocks);
-    const auto st = dhq4_cs(stream);
-    if (pdl)
-        kernels::launch_pdl(dhq4_quant_act_kernel<true>, dim3(blocks / 8, columns), dim3(256), 0, st, x, width, xq, xd, xs);
-    else
-        dhq4_quant_act_kernel<<<dim3(blocks / 8, columns), 256, 0, st>>>(x, width, xq, xd, xs);
+void q4_draft_head_gemv_topk(const void* q4_head, const float* x, void* act_buf, float* cval, int32_t* cidx, int n_in,
+                             int64_t n_rows, int ncols, int n_blocks, float scale, void* stream) {
+    if (!q4_head || !x || !act_buf || !cval || !cidx || n_in <= 0 || (n_in % 32) != 0 || n_in > 2048 || n_rows <= 0 ||
+        ncols <= 0 || ncols > 8 || n_blocks <= 0)
+        throw std::invalid_argument("q4_draft_head_gemv_topk: invalid pointer or shape");
+
+    const int nb = n_in / 32;
+    const size_t codes_bytes = dhq4_align256((size_t) n_rows * (size_t) (n_in / 2));
+    const uint4* codes_u4 = reinterpret_cast<const uint4*>(q4_head);
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(q4_head) + codes_bytes);
+
+    const size_t xq_bytes = dhq4_align256((size_t) ncols * (size_t) n_in);
+    const size_t xd_bytes = dhq4_align256((size_t) ncols * (size_t) nb * sizeof(float));
+    uint8_t* ab = static_cast<uint8_t*>(act_buf);
+    int8_t* xq = reinterpret_cast<int8_t*>(ab);
+    float* xd = reinterpret_cast<float*>(ab + xq_bytes);
+    int32_t* xs = reinterpret_cast<int32_t*>(ab + xq_bytes + xd_bytes);
+
+    poly_launch_pdl(dhq4_quant_act_kernel, dim3((unsigned) ((nb + 7) / 8), (unsigned) ncols), dim3(256), 0,
+                                dhq4_cs(stream), x, n_in, xq, xd, xs);
     dhq4_launched("q4_draft_head_quant_act");
-    const auto launch = [&](auto nc) {
-        constexpr int count = decltype(nc)::value;
-        const auto* words = reinterpret_cast<const int32_t*>(xq);
-        if (pdl) {
-            if (fused_groups)
-                kernels::launch_pdl(dhq4_gemv_columns<count, true, true>, dim3(fused_groups), dim3(256), 0, st,
-                                    codes, scales, words, xd, xs, rows, scale, logits);
-            else if constexpr (count == 1)
-                kernels::launch_pdl(dhq4_gemv_k2048_c1_kernel<true>, dim3((rows + 31) / 32), dim3(256), 0, st,
-                                    codes, scales, words, xd, xs, int64_t(rows), scale, logits);
-            else
-                kernels::launch_pdl(dhq4_gemv_columns<count, false, true>, dim3((rows + 31) / 32), dim3(256), 0, st,
-                                    codes, scales, words, xd, xs, rows, scale, logits);
-        } else if (fused_groups)
-            dhq4_gemv_columns<count, true><<<fused_groups, 256, 0, st>>>(codes, scales, words, xd, xs, rows, scale, logits);
-        else if constexpr (count > 1)
-            dhq4_gemv_columns<count, false><<<(rows + 31) / 32, 256, 0, st>>>(codes, scales, words, xd, xs, rows, scale, logits);
-    };
-    switch (columns) {
-        case 1: launch(std::integral_constant<int, 1>{}); break;
-        case 2: launch(std::integral_constant<int, 2>{}); break;
-        case 3: launch(std::integral_constant<int, 3>{}); break;
-        case 4: launch(std::integral_constant<int, 4>{}); break;
-        case 5: launch(std::integral_constant<int, 5>{}); break;
-        case 6: launch(std::integral_constant<int, 6>{}); break;
-        case 7: launch(std::integral_constant<int, 7>{}); break;
+
+    const int32_t* xq_i32 = reinterpret_cast<const int32_t*>(xq);
+    const dim3 grid((unsigned) n_blocks);
+    switch (ncols) {
+    case 1:
+        poly_launch_pdl(dhq4_gemv_topk_nc_kernel<1>, grid, dim3(256), 0, dhq4_cs(stream), codes_u4, scales,
+                                    xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx);
+        break;
+    case 2:
+        poly_launch_pdl(dhq4_gemv_topk_nc_kernel<2>, grid, dim3(256), 0, dhq4_cs(stream), codes_u4, scales,
+                                    xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx);
+        break;
+    case 3:
+        poly_launch_pdl(dhq4_gemv_topk_nc_kernel<3>, grid, dim3(256), 0, dhq4_cs(stream), codes_u4, scales,
+                                    xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx);
+        break;
+    case 4:
+        poly_launch_pdl(dhq4_gemv_topk_nc_kernel<4>, grid, dim3(256), 0, dhq4_cs(stream), codes_u4, scales,
+                                    xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx);
+        break;
+    case 5:
+        poly_launch_pdl(dhq4_gemv_topk_nc_kernel<5>, grid, dim3(256), 0, dhq4_cs(stream), codes_u4, scales,
+                                    xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx);
+        break;
+    case 6:
+        poly_launch_pdl(dhq4_gemv_topk_nc_kernel<6>, grid, dim3(256), 0, dhq4_cs(stream), codes_u4, scales,
+                                    xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx);
+        break;
+    case 7:
+        poly_launch_pdl(dhq4_gemv_topk_nc_kernel<7>, grid, dim3(256), 0, dhq4_cs(stream), codes_u4, scales,
+                                    xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx);
+        break;
+    default:
+        poly_launch_pdl(dhq4_gemv_topk_nc_kernel<8>, grid, dim3(256), 0, dhq4_cs(stream), codes_u4, scales,
+                                    xq_i32, xd, xs, n_in, n_rows, n_blocks, scale, cval, cidx);
+        break;
     }
-    dhq4_launched("q4_draft_head_columns");
+    dhq4_launched("q4_draft_head_gemv_topk");
+}
+
+void q4_draft_head_gather_rows(const void* src, int64_t row_bytes, const int32_t* vocab_dev, int64_t out_rows,
+                               void* dst, void* stream) {
+    if (!src || !vocab_dev || !dst || row_bytes <= 0 || out_rows <= 0)
+        throw std::invalid_argument("q4_draft_head_gather_rows: invalid pointer or shape");
+    dhq4_gather_rows_kernel<<<(unsigned) out_rows, 256, 0, dhq4_cs(stream)>>>(static_cast<const uint8_t*>(src),
+                                                                              row_bytes, vocab_dev, out_rows,
+                                                                              static_cast<uint8_t*>(dst));
+    dhq4_launched("q4_draft_head_gather_rows");
+}
+
+void q4_likeliest_remap(const float* logits, int n, const int32_t* vocab_dev, Likeliest* out, void* stream) {
+    if (!logits || !out || n <= 0)
+        throw std::invalid_argument("q4_likeliest_remap: invalid pointer or n");
+    dhq4_likeliest_remap_kernel<<<1, 1024, 0, dhq4_cs(stream)>>>(logits, n, vocab_dev, out);
+    dhq4_launched("q4_likeliest_remap");
 }
 
 }  // namespace strata::poly

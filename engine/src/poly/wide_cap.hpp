@@ -14,13 +14,15 @@
 // two tokens, as with the auto window, and the cap rises one token after kRaise rounds in a row in which the
 // block sent all the cap allows and every guess was right.  It falls back to two when the wide rounds' hits drop
 // (their mean share right below kAccFloor) or when two wide rounds in a row ran far more experts on the CPU per row
-// than the two-token rounds do (kSpike times their mean, plus one).  A fall waits kHold0 rounds before the next
+// than the two-token rounds do (kSpike times their mean, plus kSpikeAdd).  A fall waits kHold0 rounds before the next
 // rise, twice as long after each fall up to kHoldMax, and kHold0 again after kCalm rounds past the hold without
 // a fall.  Lookup
 // windows and rounds of one token teach it nothing.  Nothing here knows the model or the engine.
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 
 namespace strata::poly {
 
@@ -37,6 +39,26 @@ inline int partial_window(int default_w, int auto_w, bool spread, int asked, int
     return std::max(w, auto_w);
 }
 
+/// Maximum AIMD / Omni-Tree burst verification window for a single-card Engine.
+/// Non-RO burst_window() / burst_keep() copies `rec_n` FP32 recurrent-state floats into `snap_`, so it requires
+/// `snap_available && snap_alloc_bytes >= rec_n * sizeof(float)`.  Under `--snap-dtype fp16` / `bf16` with one
+/// snapshot slot, `snap_alloc_bytes` is only ~`rec_n * 2`, so non-RO burst must stay disabled; when read-only
+/// verify is active without a draft block (`!has_draft && ro_max_rows >= 2`), RO burst may still run up to
+/// `min(base_cap, ro_max_rows, stage_rows - 1)` (strictly `< stage_rows`, matching `use_ro_burst`).
+inline int burst_window_cap(int opt_window, int rows, bool all_cached, size_t rec_n, bool snap_available,
+                            size_t snap_alloc_bytes, bool has_draft, int ro_max_rows, int stage_rows = 32) {
+    // Keep partial-VRAM cards at <= 15 so burst verify never triggers staged MoE or cache eviction.
+    const int base_cap = std::min(all_cached ? 64 : 15, rows);
+    const bool snap_fits_f32 =
+        rec_n == 0 || (snap_available && rec_n <= SIZE_MAX / sizeof(float) && snap_alloc_bytes >= rec_n * sizeof(float));
+    if (snap_fits_f32) return std::max(opt_window, base_cap);
+    if (!has_draft && ro_max_rows >= 2 && stage_rows > 1) {
+        const int ro_lim = std::min({base_cap, ro_max_rows, stage_rows - 1});
+        return std::max(opt_window, ro_lim);
+    }
+    return opt_window;
+}
+
 class WideCap {
 public:
     static constexpr int kLo = 2;              ///< the cap an answer starts at: the auto window's two tokens
@@ -47,7 +69,11 @@ public:
     static constexpr double kAccFloor = 0.5;   ///< the wide rounds' mean share of right guesses below which it falls
     static constexpr double kAccKeep = 0.875;  ///< that mean's weight of the rounds before
     static constexpr double kSpike = 2.0;      ///< CPU experts per row against the two-token rounds' mean ...
+#if defined(STRATA_GPU_METAL)
+    static constexpr double kSpikeAdd = 4.0;   ///< ... times kSpike plus this: a cold spike (Metal; non-Mac tracked in WHI-1665)
+#else
     static constexpr double kSpikeAdd = 1.0;   ///< ... times kSpike plus this: a cold spike
+#endif
     static constexpr double kBaseKeep = 0.9;   ///< the two-token rounds' mean's weight of the rounds before
 
     /// `hi`: the widest the block's guesses may go (window tokens); a cap is kept only above kLo.
@@ -63,11 +89,14 @@ public:
     double acceptance() const { return acc_; }
     double base_cold() const { return base_; }
 
-    /// An answer begins: the cap is kLo again.  The hold, the means and the falls are the machine's and stay.
+    /// An answer begins: the cap is kLo again; cross-request hold decays and caps to kHold0 so one noisy
+    /// turn cannot permanently stall subsequent requests.
     void start() {
         cap_ = kLo;
         streak_ = 0;
         spikes_ = 0;
+        hold_ = std::min(hold_ / 2, kHold0);
+        next_hold_ = kHold0;
     }
 
     /// A round is over.  `lookup`: its guesses came from a repeat.  `t`: its window's tokens.  `sent`: the block's

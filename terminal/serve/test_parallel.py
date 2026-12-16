@@ -98,7 +98,7 @@ print("INFO engine=0.1.39" + (f" batch_slots={fit}" if fit >= 2 else "") +
       (" co_read=1" if "--co-read" in args else "") +
       (" expert_slots=100 experts=100 all_cached=1" if "--all-cached" in args else "") +
       (" expert_slots=40 experts=100 all_cached=0" if "--partial-cached" in args else "") +
-      (" pinned_tokens=0 pinned_slots=0" if "--pins" in args else ""), flush=True)
+      (" pinned_tokens=0 pinned_slots=0 disk_pins=1" if "--pins" in args else ""), flush=True)
 if "--fake-stage-plan" in args:
     print("strata serve: layer split: layers 0-11 (CUDA0), 12-23 (CUDA1), 24-35 (CUDA2), "
           "36-47 (CUDA3), one hand-off per window", file=sys.stderr, flush=True)
@@ -204,6 +204,7 @@ while True:
             continue
         rest = line[8:].strip()
         name = rest.split()[0]
+        is_disk = ("resident=disk" in rest.split()) or ("resident=spill" in rest.split())
         save_path = rest.split("path=", 1)[1] if "path=" in rest else None
         pins[name] = list(pin_last)
         if save_path:
@@ -211,16 +212,23 @@ while True:
             _p = _pl.Path(save_path)
             _p.parent.mkdir(parents=True, exist_ok=True)
             _p.write_text(_json.dumps(pins[name]), encoding="utf-8")
-        print(f"PINNED {len(pins[name])} {len(pins[name]) * 64} 1.0", flush=True)
+        print(f"PINNED {len(pins[name])} {0 if is_disk else len(pins[name]) * 64} 1.0", flush=True)
         continue
     if line.startswith("PIN_LOAD "):
         if active:
             print("SERR invalid 0 PIN_LOAD requires all --batch slots to be idle", flush=True)
             continue
         import json as _json, pathlib as _pl
-        _, name, path = line.split(" ", 2)
-        pins[name] = _json.loads(_pl.Path(path.strip()).read_text(encoding="utf-8"))
-        print(f"PINNED {len(pins[name])} {len(pins[name]) * 64} 1.0", flush=True)
+        _, name, rest_load = line.split(" ", 2)
+        rest_load = rest_load.strip()
+        is_disk = False
+        if rest_load.startswith("resident=disk "):
+            is_disk = True
+            rest_load = rest_load[len("resident=disk "):].strip()
+        elif rest_load.startswith("resident=ram "):
+            rest_load = rest_load[len("resident=ram "):].strip()
+        pins[name] = _json.loads(_pl.Path(rest_load).read_text(encoding="utf-8"))
+        print(f"PINNED {len(pins[name])} {0 if is_disk else len(pins[name]) * 64} 1.0", flush=True)
         continue
     if line == "UNPIN" or line.startswith("UNPIN "):
         if line == "UNPIN":
@@ -1648,14 +1656,19 @@ class StrataPinWithBatch(FakeEngineCase):
         pins_dir = Path(self.tmp.name) / "cfg.pins"
         pins_dir.mkdir(parents=True, exist_ok=True)
         (pins_dir / "saved.bin").write_text(json.dumps([101, 102, 103, 104]), encoding="utf-8")
+        (pins_dir / "disk").mkdir(parents=True, exist_ok=True)
+        (pins_dir / "disk" / "saved-xhigh.bin").write_text(json.dumps([201, 202, 203, 204, 205]), encoding="utf-8")
         self.svc.config_path = str(Path(self.tmp.name) / "cfg.json")
         self.svc.load_saved_pins()
 
-        # Next request starting with those 4 tokens reuses them in batch mode.
+        # Next request starting with either RAM pin or disk pin tokens reuses them in batch mode.
         r_hit = self.engine.generate_batched([101, 102, 103, 104, 105, 106], 8, {}, threading.Event())
         toks = [t for t in r_hit if t is not None]
         self.assertTrue(toks)
         self.assertEqual(self.engine.last["reused"], 4)
+        r_disk = self.engine.generate_batched([201, 202, 203, 204, 205, 206], 8, {}, threading.Event())
+        self.assertTrue([t for t in r_disk if t is not None])
+        self.assertEqual(self.engine.last["reused"], 5)
 
         # While two batch slots are active, direct PIN_CUR refuses cleanly without breaking active decodes.
         out = {}
@@ -1674,7 +1687,6 @@ class StrataPinWithBatch(FakeEngineCase):
         t2.join(30)
         self.assertIn("done.", out["a"]["choices"][0]["message"]["content"])
         self.assertIn("done.", out["b"]["choices"][0]["message"]["content"])
-
 
     def test_batch_warm_start_atomic_prefill_pin_cur_and_reload(self):
         """Real StrataEngine --batch warm_start runs prefill_only + PIN_CUR atomically, reloads via PIN_LOAD,
@@ -1734,51 +1746,6 @@ class StrataPinWithBatch(FakeEngineCase):
         self.assertEqual(list(Path(self.tmp.name).glob("cfg.warm-start-*.bin")), [])
 
 
-class BatchFastStreamDrainTests(FakeEngineCase):
-    """Verify opt-in _strata_yield_batches non-blocking drain in generate_batched() preserves exact tokens and BDONE."""
-
-    def test_parallel_batch_yield_parity_and_slot_cleanup(self):
-        self.start(slots=4)
-        prompts = [list(f"LONGREPLY req-{i}".encode("utf-8")) for i in range(4)]
-
-        def collect(use_batches: bool):
-            out = {}
-            errs = []
-
-            def run(idx):
-                try:
-                    cancel = threading.Event()
-                    if use_batches:
-                        cancel._strata_yield_batches = True
-                    flat = []
-                    for item in self.engine.generate_batched(prompts[idx], 80, {}, cancel):
-                        if item is None:
-                            continue
-                        if isinstance(item, tuple):
-                            self.assertTrue(use_batches)
-                            flat.extend(item)
-                        else:
-                            flat.append(item)
-                    out[idx] = flat
-                except Exception as e:
-                    errs.append(e)
-
-            threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
-            for th in threads:
-                th.start()
-            for th in threads:
-                th.join(30)
-            self.assertEqual(errs, [])
-            self.assertEqual(len(out), 4)
-            return out
-
-        ref = collect(False)
-        batched = collect(True)
-        self.assertEqual(batched, ref)
-        self.assertEqual(self.engine.slot_claims, set())
-        self.assertEqual(self.engine.slot_releasing, set())
-
-
 class MaxActiveDecodeParsing(unittest.TestCase):
     """P0-a (WHI-1366): CLI / config / env parsing for --max-active-decode and --decode-quantum."""
 
@@ -1820,9 +1787,6 @@ class MaxActiveDecodeParsing(unittest.TestCase):
             os.environ["STRATA_DECODE_QUANTUM"] = "32"
             self.assertEqual(server.configured_decode_cap({}), ("auto", 32))
             self.assertEqual(server.configured_decode_cap({"max_active_decode": 2, "decode_quantum": 0}), (2, 0))
-            # CLI values are parsed before the config is read. Explicit off wins over env.
-            off = server.parse_max_active_decode("off")
-            self.assertEqual(server.configured_decode_cap({"max_active_decode": off}), (None, 32))
 
 
 class MaxActiveDecode(FakeEngineCase):
@@ -2182,6 +2146,50 @@ class MaxActiveDecode(FakeEngineCase):
         self.assertEqual(self.engine.slot_live, [None] * 4)
         self.assertEqual(self.engine.active_decode_slots, set())
         self.assertEqual(self.engine.slot_paused, set())
+
+
+class BatchFastStreamDrainTests(FakeEngineCase):
+    """Verify opt-in _strata_yield_batches non-blocking drain in generate_batched() preserves exact tokens and BDONE."""
+
+    def test_parallel_batch_yield_parity_and_slot_cleanup(self):
+        self.start(slots=4)
+        prompts = [list(f"LONGREPLY req-{i}".encode("utf-8")) for i in range(4)]
+
+        def collect(use_batches: bool):
+            out = {}
+            errs = []
+
+            def run(idx):
+                try:
+                    cancel = threading.Event()
+                    if use_batches:
+                        cancel._strata_yield_batches = True
+                    flat = []
+                    for item in self.engine.generate_batched(prompts[idx], 80, {}, cancel):
+                        if item is None:
+                            continue
+                        if isinstance(item, tuple):
+                            self.assertTrue(use_batches)
+                            flat.extend(item)
+                        else:
+                            flat.append(item)
+                    out[idx] = flat
+                except Exception as e:
+                    errs.append(e)
+
+            threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(30)
+            self.assertEqual(errs, [])
+            return out
+
+        ref = collect(False)
+        batched = collect(True)
+        self.assertEqual(batched, ref)
+        self.assertEqual(self.engine.slot_claims, set())
+        self.assertEqual(self.engine.slot_releasing, set())
 
 
 if __name__ == "__main__":

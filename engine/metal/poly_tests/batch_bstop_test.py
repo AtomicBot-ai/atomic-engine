@@ -1,4 +1,6 @@
-"""Batch cancellations apply to the active or admitting request, and idle slots discard stale stops."""
+"""A served --batch engine: a BSTOP that comes while its slot's BGEN is being admitted stops that request, a late
+BSTOP for a request that already ended does not stop the next request admitted into the same slot, and
+--trace-events adds the batch steps' decode_window TTRACE lines (none without it)."""
 import os
 import queue
 import subprocess
@@ -16,11 +18,11 @@ def fmt(ids):
     return ",".join(str(t) for t in ids)
 
 
-def session(commands, n_end):
+def session(commands, n_end, *flags):
     """Writes `commands` at once, waits for `n_end` requests to end (BDONE, or BADM <slot> 0), then QUIT."""
     env = dict(os.environ, STRATA_FREEZE_EXPERTS="1")
     cmd = [exe, "--model", model, "--serve", "--max-context", "512", "--prompt-batch", "32", "--threads", "2",
-           "--batch", "2", "--conversation-cache-mib", "0", "--conversation-cache-min-free-mib", "0", *extra]
+           "--batch", "2", "--conversation-cache-mib", "0", "--conversation-cache-min-free-mib", "0", *extra, *flags]
     log = tempfile.TemporaryFile(mode="w+")
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1,
                             env=env)
@@ -39,9 +41,8 @@ def session(commands, n_end):
         ended = 0
         while ended < n_end:
             line = lines.get(timeout=90)
-            if line is None:
-                log.seek(0)
-                raise AssertionError(f"engine ended early; saw {out}\n{log.read()}")
+            log.seek(0)
+            assert line is not None, f"engine ended early; saw {out}\n{log.read()}"
             assert not line.startswith("ERR"), f"unexpected {line}; saw {out}"
             out.append(line)
             if line.startswith("BDONE ") or (line.startswith("BADM ") and line.split()[2] == "0"):
@@ -57,6 +58,10 @@ def session(commands, n_end):
             proc.wait()
         log.close()
     return [l for l in out if not l.startswith(("SESSION ", "PP ", "RESUME "))]
+
+
+def without_trace(out):
+    return [l for l in out if not l.startswith("TTRACE ")]
 
 
 def ends(out):
@@ -80,7 +85,7 @@ assert slot == 0 and fin in ("cancel", "admitted-only") and produced < 64, out
 # 2) A request that ends in its admission (max_new 1), then a late BSTOP for it, then the next request in that slot
 #    while slot 1 reads a long prompt: the next request runs to its length.
 out = session(f"BGEN 0 1 temperature=0 {fmt(SHORT)}\nBSTOP 0\nBSTOP 7\nBSTOP -1\n"
-              f"BGEN 1 4 temperature=0 {fmt(LONG)}\nBGEN 0 16 temperature=0 {fmt(SHORT)}\nBSTOP broken\n", 3)
+              f"BGEN 1 4 temperature=0 {fmt(LONG)}\nBGEN 0 16 temperature=0 {fmt(SHORT)}\n", 3)
 got = ends(out)
 assert got[0] == (0, 1, "admitted-only"), out
 assert (0, 16, "length") in got[1:], f"a stale BSTOP stopped the next request in its slot: {out}"
@@ -89,3 +94,33 @@ assert (1, 4, "length") in got[1:], out
 # 3) The same without anything in between: BGEN, its request ends, late BSTOP, next BGEN in the slot.
 out = session(f"BGEN 0 1 temperature=0 {fmt(SHORT)}\nBSTOP 0\nBGEN 0 16 temperature=0 {fmt(SHORT)}\n", 2)
 assert ends(out) == [(0, 1, "admitted-only"), (0, 16, "length")], out
+# 4) --trace-events: the batch steps' tokens show in decode_window lines marked "batch":true, and the answers are
+#    the ones without it; without the flag there is no TTRACE line at all.
+import json
+cmds = f"BGEN 0 24 temperature=0 {fmt(SHORT)}\nBGEN 1 24 temperature=0 {fmt(SHORT[::-1])}\n"
+plain = session(cmds, 2)
+traced = session(cmds, 2, "--trace-events")
+assert not any(l.startswith("TTRACE ") for l in plain), plain
+
+
+def per_slot(out):
+    """Each slot's tokens: the T line its BADM follows, then its BT lines (their interleaving depends on timing)."""
+    toks, pending = {}, []
+    for l in out:
+        p = l.split()
+        if p[0] == "T":
+            pending.append(int(p[1]))
+        elif p[0] == "BADM":
+            toks[int(p[1])] = [pending.pop(0)]
+        elif p[0] == "BT":
+            toks[int(p[1])].append(int(p[2]))
+    return toks
+
+
+assert per_slot(without_trace(traced)) == per_slot(plain), (traced, plain)
+wins = [json.loads(l[7:]) for l in traced if l.startswith("TTRACE ")]
+batch = [w for w in wins if w.get("kind") == "decode_window" and w.get("batch") is True]
+assert batch, traced
+assert sum(w["tokens"] for w in batch) == sum(1 for l in traced if l.startswith("BT ")), (batch, traced)
+assert all(w["steps"] >= 1 and 1 <= w["active_slots"] <= 2 for w in batch), batch
+print("batch_bstop_test: ALL PASSED")

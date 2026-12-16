@@ -48,8 +48,8 @@ output budget and the Qwen4 index boundary. After verification,
 `DF2_KEEP accepted retained next` reports the number of matching guesses,
 the number of input rows retained by the target and the next output ID.
 If an accepted token ends generation, next is that terminal token and its
-row is excluded. Discard all other speculative rows. Only the retained
-prefix reaches the file, after the target restores its recurrent state.
+row is excluded. The diagnostic checks proposals with scalar greedy decoding and writes
+only retained inputs. Rejected guesses never enter the recurrent state.
 The next request is authoritative. On EOF, invalid input or engine error
 discard the trace. There is no server, multi-turn or sampling support.
 

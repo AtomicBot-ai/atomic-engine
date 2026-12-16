@@ -2,7 +2,6 @@
 #include "gguf_lite.h"
 
 #include "ref_quant.h"
-#include "strata/artifact/qwen4_views.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -101,17 +100,6 @@ bool File::open(const std::string& p, std::string& err) {
     if (!r.ok) { err = "truncated GGUF header"; return false; }
     const uint64_t pos = (uint64_t)(r.p - (const uint8_t*)map);
     const uint64_t data = (pos + align - 1) / align * align;
-    if (meta_num.count("qwen4exp.nextn_predict_layers")) {
-        try {
-            strata::qwen4_views(ts, meta_num.at("qwen4exp.block_count"), meta_num["qwen4exp.nextn_predict_layers"],
-                                meta_num["qwen4exp.hyper_connection.count"], meta_num["qwen4exp.ssm.inner_size"],
-                                [](const Tensor& t) -> uint64_t {
-                                    const auto block = ref::block_elems(t.type);
-                                    if (!block || t.shape[0] % block) return 0;
-                                    return t.shape[0] / block * ref::block_bytes(t.type) * t.shape[1];
-                                });
-        } catch (const std::exception& e) { err = e.what(); return false; }
-    }
     for (Tensor& t : ts) {
         t.offset += data;
         uint64_t n = 1;

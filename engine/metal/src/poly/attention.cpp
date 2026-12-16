@@ -1,6 +1,7 @@
 #include "strata/poly/kernels.hpp"
 #include "launch.hpp"
 #include <algorithm>
+#include <cstdlib>
 namespace strata::poly {
 namespace {
 struct Args {
@@ -42,6 +43,24 @@ void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,in
     const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
                                        gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
     const size_t sizes[6]={x_b,4ULL*size_t(dim),y_b,0,0,at?16ULL*size_t(rows):0};
+    run("poly_rope",a,s,{uint32_t(rows*heads),1,1},{a.p,6,true,nullptr,modes,sizes});
+}
+void head_norm_rope_rows(const float* x,int stride,const float* w,float* y,int dim,int heads,int rot,float theta,
+                         int rows,float eps,void* s,int sections,const long long* turns) {
+    if(dim<=0 || dim>1024 || rot<0 || rot>dim || rot%2 || sections<=0) throw std::invalid_argument("Metal head norm/rope rows shape");
+    if(rows<=0) return;
+    Args a; a.p[0]=x;a.p[1]=w;a.p[2]=y;a.p[5]=turns;
+    a.dim=dim;a.stride=stride;a.heads=heads;a.rot=rot;a.scale=theta;a.pos=0;a.rows=rows;a.eps=eps;a.sections=sections;a.kind=1;
+    if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
+        const uint64_t elems=uint64_t(dim)*heads*rows;
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::NormElem,8ULL*elems,4ULL*elems});
+    }
+    const size_t row_floats=stride?size_t(stride):size_t(heads)*size_t(dim);
+    const size_t x_b=rows>1?4ULL*((size_t(rows-1)*row_floats)+size_t(heads)*size_t(dim)):4ULL*size_t(heads)*size_t(dim);
+    const size_t y_b=4ULL*size_t(rows)*size_t(heads)*size_t(dim);
+    const gpu::metal::Access modes[6]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
+                                       gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R};
+    const size_t sizes[6]={x_b,4ULL*size_t(dim),y_b,0,0,turns?16ULL*size_t(rows):0};
     run("poly_rope",a,s,{uint32_t(rows*heads),1,1},{a.p,6,true,nullptr,modes,sizes});
 }
 void store_f16(const float* x,uint16_t* cache,int n,int64_t pos,int rows,void* s) { store(x,cache,nullptr,n,pos,nullptr,rows,0,0,s); }
@@ -125,16 +144,20 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     if(rows<32 && keys>=64) {
         if(!tried) { tried=true; if(gpu::malloc_device_raw(&scratch,kSplitFloats*4)!=gpu::kSuccess) scratch=nullptr; }
         if(scratch) {
-            splits=int(std::min<int64_t>((keys+63)/64,32));
+            splits=int(std::min<int64_t>((keys+127)/128,32));
             splits=int(std::min<size_t>(size_t(splits),kSplitFloats/(size_t(rows)*heads*(dim+2))));
         }
     }
-    const int per=heads/kv,g_max=(dim<=256)?4:1;
+    const int per=heads/kv;
+    const bool use_256_q8_g4 = (dim==256 && kq.codes!=nullptr && vq.codes!=nullptr && per>=4 && gpu::metal::optimize());
+    const int g_max=(dim<=128 || use_256_q8_g4)?4:1;
+    const char* kname=use_256_q8_g4 ? "poly_attention_256_q8_g4" :
+                      ((dim<=128)?"poly_attention_128":((dim<=256)?"poly_attention_256":"poly_attention"));
     const int nh_tile=std::min(per,g_max),n_gqa=(per+g_max-1)/g_max;
     int groups=1;
     if(splits>1) groups=4;
     else while(rows<32 && groups<16 && keys>=int64_t(groups)*256 && size_t(groups)*size_t(nh_tile)*2*(dim+2)*4<=16640) groups*=2;
-    const size_t shared=(size_t(groups)*size_t(nh_tile)*(dim+2)*4+15)/16*16;
+    const size_t shared=(size_t(groups)*size_t(nh_tile)*(dim+2)*4+31)/16*16;
     if(splits>1) { a.stride=splits;a.p[9]=scratch; }
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
         const uint64_t kv_bytes=kq.codes?(uint64_t(keys)*kv*(dim+dim/16)*2ULL):(4ULL*uint64_t(keys)*kv*dim);
@@ -151,7 +174,7 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
                                           gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
                                           gpu::metal::Access::R,gpu::metal::Access::W};
         const size_t s1[10]={q_b,0,0,0,at_b,0,0,0,0,scr_b};
-        run(dim<=256?"poly_attention_256":"poly_attention",a,s,{uint32_t(kv*n_gqa),uint32_t(rows),uint32_t(splits)},
+        run(kname,a,s,{uint32_t(kv*n_gqa),uint32_t(rows),uint32_t(splits)},
             {refs1,10,true,nullptr,m1,s1},uint32_t(32*groups),shared);
         const void* refs2[11]={nullptr,nullptr,nullptr,out,nullptr,nullptr,nullptr,nullptr,nullptr,scratch,ml_out};
         const gpu::metal::Access m2[11]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W,
@@ -164,7 +187,7 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
                                           gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
                                           gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
         const size_t s1[11]={q_b,0,0,q_b,at_b,0,0,0,0,0,ml_b};
-        run(dim<=256?"poly_attention_256":"poly_attention",a,s,{uint32_t(kv*n_gqa),uint32_t(rows),uint32_t(splits)},
+        run(kname,a,s,{uint32_t(kv*n_gqa),uint32_t(rows),uint32_t(splits)},
             {a.p,11,true,nullptr,m1,s1},uint32_t(32*groups),shared);
     }
 }
@@ -185,15 +208,18 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
         attend(q,k,v,pos,rows,score,rows,out,dim,heads,kv,scale,s,window,ring,whole,nullptr,0,score_n,kq,vq,sinks,0,ml_out);
         return;
     }
+    static const bool flash256_mma=[] {
+        const char* e=std::getenv("STRATA_METAL_FLASH256_MMA");
+        return !(e && std::string(e)=="0");
+    }();
     const int per=heads/kv;
-    const int g_tile=(dim==256)?1:std::min(per,4),n_gqa=(per+g_tile-1)/g_tile;
+    const bool use_256_mma=(dim==256 && per>=1 && per<=8 && flash256_mma);
     const bool is_q8=kq.codes!=nullptr;
     Args a;a.p[0]=q;a.p[1]=k;a.p[2]=v;a.p[3]=out;
     a.p[5]=kq.codes;a.p[6]=kq.scales;a.p[7]=vq.codes;a.p[8]=vq.scales;a.p[10]=ml_out;
     a.dim=dim;a.heads=heads;a.kv=kv;a.pos=pos;a.rows=rows;a.scale=scale;a.window=window;a.ring=ring;a.whole=whole;
     const int64_t first=window>0?std::max<int64_t>(0,pos-window+1):0;
     const int64_t keys=pos+rows-first;
-    const std::string name="poly_flash_g_"+std::to_string(dim)+"_"+std::to_string(g_tile)+"_"+(is_q8?"1":"0");
     if(__builtin_expect(gpu::metal::prof_level()>0,0)) {
         const uint64_t kv_bytes=is_q8?(2ULL*uint64_t(keys)*kv*(dim+dim/16)):(4ULL*uint64_t(keys)*kv*dim);
         const uint64_t b=8ULL*uint64_t(rows)*heads*dim+kv_bytes;
@@ -205,6 +231,15 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
                                      gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::R,
                                      gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
     const size_t sf[11]={q_b,0,0,q_b,0,0,0,0,0,0,ml_b};
+    if(use_256_mma) {
+        const int qt=8/per;
+        const char* name=is_q8?"poly_flash_256_mma_1":"poly_flash_256_mma_0";
+        metal_detail::dispatch("poly_flash",source,name,a,s,{uint32_t(kv),uint32_t((rows+qt-1)/qt),1},
+                               128u,{a.p,11,true,nullptr,mf,sf});
+        return;
+    }
+    const int g_tile=(dim==256)?1:std::min(per,4),n_gqa=(per+g_tile-1)/g_tile;
+    const std::string name="poly_flash_g_"+std::to_string(dim)+"_"+std::to_string(g_tile)+"_"+(is_q8?"1":"0");
     metal_detail::dispatch("poly_flash",source,name.c_str(),a,s,{uint32_t(kv*n_gqa),uint32_t((rows+15)/16),1},
                            uint32_t(g_tile*32),{a.p,11,true,nullptr,mf,sf});
 }

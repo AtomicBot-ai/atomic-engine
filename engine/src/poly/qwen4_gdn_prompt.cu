@@ -8,7 +8,7 @@
 // state[head][v_col][key] layout.
 //
 // Adapted from Infernix / NInfer (Ian Ranson, Neroued, and contributors) and Basalt under the Apache-2.0 license.
-#include "qwen4_gdn_prompt.hpp"
+#include "qwen4_kernels.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -30,10 +30,14 @@ void checked_launch(const char* what) {
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
+std::atomic<int> g_gdn_prompt_override{-1};
+
 bool gdn_prompt_is_on() {
+    const int ov = g_gdn_prompt_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
     static const bool env_on = []() {
         const char* s = std::getenv("STRATA_POLY_GDN_PROMPT");
-        return s && s[0] == '1' && !s[1];
+        return !(s && s[0] == '0');
     }();
     return env_on;
 }
@@ -761,7 +765,11 @@ bool run_gdn_prompt(const float* qkv_in, int qkv_stride, const float* z_in, int 
 
 }  // namespace
 
-static size_t q4_gdn_prompt_work_bytes(int rows, int v_heads) {
+bool q4_gdn_prompt_enabled() { return gdn_prompt_is_on(); }
+
+void q4_gdn_prompt_override(int mode) { g_gdn_prompt_override.store(mode, std::memory_order_relaxed); }
+
+size_t q4_gdn_prompt_work_bytes(int rows, int v_heads) {
     if (rows <= 0) return 0;
     const int chunks = (rows + CK - 1) / CK;
     return 256u + align256((size_t) HK * chunks * sizeof(QkChunk)) +
@@ -773,26 +781,19 @@ bool q4_gdn_prompt_fused(const float* qkv_in, int qkv_stride, const float* z_in,
                          const float* alpha_in, const float* beta_in, int ab_stride,
                          const float* conv_w, float* hist, const float* dt, const float* ssm_a,
                          float* state, const float* o_norm, float* out,
-                         void* work, size_t work_bytes,
+                         float* gate_tmp, float* beta_tmp, void* work, size_t work_bytes,
                          int s_dim, int v_heads, int k_heads, int rows, float eps,
                          bool sigmoid_gate, void* stream) {
-    if (rows < CK || !gdn_prompt_is_on()) return false;
+    if (!gdn_prompt_is_on() || rows <= 0) return false;
     int dev = 0;
     if (!device_is_sm80(dev)) return false;
     if (s_dim != S || k_heads != HK || (v_heads != 32 && v_heads != 48)) return false;
     if (!qkv_in || !z_in || !alpha_in || !beta_in || !conv_w || !hist || !dt || !ssm_a || !state || !o_norm ||
-        !out || !work)
+        !out || !gate_tmp || !beta_tmp || !work)
         return false;
     if ((reinterpret_cast<uintptr_t>(qkv_in) & 15u) != 0 || (qkv_stride & 3) != 0) return false;
     if ((reinterpret_cast<uintptr_t>(conv_w) & 15u) != 0) return false;
-    // Separate temporaries keep the original projections intact if shared memory
-    // limits force a return to conv4_silu + gdn_step after the gates were prepared.
-    const size_t gates = size_t(rows) * v_heads;
-    if (work_bytes < 2 * gates * sizeof(float) + q4_gdn_prompt_work_bytes(rows, v_heads)) return false;
-    float* gate_tmp = static_cast<float*>(work);
-    float* beta_tmp = gate_tmp + gates;
-    work = beta_tmp + gates;
-    work_bytes -= 2 * gates * sizeof(float);
+    if (work_bytes < q4_gdn_prompt_work_bytes(rows, v_heads)) return false;
 
     const cudaStream_t s = cs(stream);
     if (v_heads == 32) {

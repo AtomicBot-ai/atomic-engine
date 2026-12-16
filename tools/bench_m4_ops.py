@@ -214,7 +214,7 @@ def build_check_plan(
             }
             for name in (
                 "poly_qwen4_parity",
-                "basinkv_metal_test" if upstream else "poly_basic_parity",
+                "poly_basinkv_parity" if upstream else "poly_basic_parity",
                 "poly_memory_growth",
                 "poly_advanced_parity",
                 "poly_quantized_parity",

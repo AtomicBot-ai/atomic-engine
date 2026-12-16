@@ -129,10 +129,23 @@ HOLD_KEY = "_strata_hold"
 # and `shared_prefix_mib > 0` in INFO.  The server's own key in `sampling`, never a client's.
 PREFIX_AT_KEY = "_strata_prefix_at"
 
+# Extra explicit KV cache breakpoint positions (`GEN` / `BGEN` `extra_marks=p1,p2,...`) for engines that advertise
+# `radix_prefix=1` in INFO.  The server's own key in `sampling`, never a client's.
+EXTRA_MARKS_KEY = "_strata_extra_marks"
 
-# #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
-# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
+# Constrained decoding (grammar-guided JSON output and token-triggered tool-call grammar) keys for engines
+# that advertise `grammar=1` / `grammar_tool=1` in INFO. Server-internal keys in `sampling`, never accepted from a client.
+GRAMMAR_KEY = "_strata_grammar"
+GRAMMAR_TRIG_KEY = "_strata_gtrig"
+GRAMMAR_BAN_KEY = "_strata_gban"
+GRAMMAR_SPEC_KEY = "_strata_grammar_spec"
+GRAMMAR_TOOL_KEY = "_strata_gtool"
+GRAMMAR_REPLAY_KEY = "_strata_greplay"
+
+
+# #728: opt-in handling of reasoning that loops (which the single-token guard above cannot see).
+# "stop" ends the reply; "recover" (or true) swaps the xhigh instruction for low and keeps going.
+# "wrap" also detects repeated short lines and closes the thinking without changing sampling. Default: false.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 
 
@@ -142,7 +155,13 @@ LOW_EFFORT = EFFORT_TEXT["low"]
 LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
 
 
+LOOP_WRAP_CHECK_EVERY = 128      # faster cadence in opt-in "wrap" mode so short hesitation loops wrap early
+
+
 LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
+
+
+LOOP_HESITATION_THRESHOLD = 0.65  # hesitation score threshold for short-line action-stub loops in <think>
 
 
 LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
@@ -154,197 +173,231 @@ LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checke
 LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
 
 
-class OrphanTagLoopGuard:
-    """Stop only a leading run of orphan closers in parsed answer text.
+DEGENERATE_ORPHAN_TAG_LIMIT = 8     # consecutive orphan/malformed structural tags in answering/tool-call phase
+DEGENERATE_LOOP_WINDOW = 128        # minimum repeating token span for short periods (p <= 42)
+DEGENERATE_LOOP_MAX_PERIOD = 128    # max repeating period (covers 68..78-tok 3-bit prose+tag loops)
+DEGENERATE_LOOP_MIN_CYCLES = 3      # require >= 3 exact verbatim cycles (span = max(128, 3 * p) <= 384)
+DEGENERATE_NESTED_TAG_LIMIT = 4     # nested </reasoning> + <tool_call> pairs inside an open call after malformed markup
+_DEGENERATE_LOOP_KEEP = DEGENERATE_LOOP_MAX_PERIOD * DEGENERATE_LOOP_MIN_CYCLES
 
-    Once ordinary content starts, these tags might be quoted code or data.
-    Never inspect arguments or raw tool-call tokens.
-    """
-
-    _tags = ("</think>", "</reasoning>", "</thought>", "</tool_call>",
-             "</function>", "</parameter>", "</invoke>")
-
-    def __init__(self):
-        self.pending = ""
-        self.count = 0
-        self.active = True
-
-    def feed(self, text: str) -> bool:
-        rest = (self.pending + text).lower().lstrip()
-        while rest:
-            for tag in self._tags:
-                if rest.startswith(tag):
-                    self.count += 1
-                    rest = rest[len(tag):].lstrip()
-                    break
-            else:
-                if any(tag.startswith(rest) for tag in self._tags):
-                    self.pending = rest
-                else:
-                    self.active = False
-                return False
-        self.pending = ""
-        return self.count >= 8
+_ORPHAN_STRUCT_TAG_RE = re.compile(
+    r"</?(?:think|reasoning|thought|tool_call)>|</(?:function|parameter|invoke)>|<tool_call>[ \t]*[^\s<>]{1,40}>",
+    re.IGNORECASE,
+)
+_MALFORMED_TOOL_OPEN_RE = re.compile(
+    r"<tool_call>[ \t]*(?!<function=|</?invoke\b|<parameter=|\{)[^\s<>]{1,40}>",
+    re.IGNORECASE,
+)
+_LOOP_STRUCT_TAG_RE = re.compile(
+    r"</?(?:think|reasoning|thought|tool_call|function|parameter|invoke)\b|<function=|<parameter=",
+    re.IGNORECASE,
+)
+_NESTED_THINK_CLOSE_RE = re.compile(r"</(?:think|reasoning|thought)>", re.IGNORECASE)
+_NESTED_TOOL_OPEN_RE = re.compile(r"<tool_call>", re.IGNORECASE)
+_TRIVIAL_LOOP_UNIT_RE = re.compile(r"[\s{}\[\](),:;|_\-=*#`\"'.+/\\<>]+")
 
 
-class MalformedToolLoopGuard:
-    """#634, limited to malformed headers or invalid, unquoted JSON values.
+def trailing_orphan_structural_tags(text: str, limit: int = DEGENERATE_ORPHAN_TAG_LIMIT) -> int:
+    """Count consecutive trailing orphan/malformed LLM structural tags separated only by whitespace.
+    Linear O(len(tail)) backwards scan with zero backtracking."""
+    s = text[-512:].rstrip()
+    pos = len(s)
+    count = 0
+    while pos > 0 and s[pos - 1] == ">":
+        lt = s.rfind("<", 0, pos)
+        if lt < 0:
+            break
+        if not _ORPHAN_STRUCT_TAG_RE.fullmatch(s[lt:pos]):
+            break
+        count += 1
+        if count >= limit:
+            return count
+        pos = lt
+        while pos > 0 and s[pos - 1].isspace():
+            pos -= 1
+    return count
 
-    Raw token periods are checked only after a leading <tool_call>NAME>
-    returned as text. Never scan inside a parameter value for a loop.
-    """
 
-    _header = re.compile(r"<tool_call>[ \t]{0,16}([\w.:-]{1,40})>")
-    _partial = re.compile(r"<tool_call>[ \t]{0,16}[\w.:-]{0,40}")
+class DegenerateLoopGuard:
+    """Conservative circuit breaker for 3-bit malformed tool-call / orphan structural-tag loops during
+    answering (`content`) and tool-call (`call`/`json`/`invoke`) phases.
 
-    def __init__(self, names, tok):
-        self.names = names
-        self.tok = tok
-        self.pending = ""
-        self.start = None
-        self.closers = OrphanTagLoopGuard()
-        self.active = True
-        self.nested = ""
-        self.pairs = 0
-        self.openers = 1  # feed() consumes the first malformed opener
-        self.want_header = False
-        self.json_offset = 0
-        self.json_quoted = self.json_escape = False
-        self.json_bad = None
+    Triggers only on:
+      (a) >= 8 consecutive orphan/malformed structural tags (</think>, </reasoning>, <tool_call>,
+          </tool_call>, <tool_call>bash>, </function>, </parameter>, </invoke>),
+      (b) exact verbatim repeating token n-gram (period 1..128, span = max(128, 3 * period)) whose
+          repeating unit carries an LLM structural/tool tag (including across the cycle boundary),
+          or repeats non-trivial content after malformed `<tool_call>` markup, or
+      (c) after malformed `<tool_call>` markup, >= 4 `</reasoning>`/`</think>` closers AND >= 4 nested
+          `<tool_call>` tags inside the same unclosed tool call (catches non-verbatim alternating loops).
 
-    def nested_loop(self, text: str) -> bool:
-        # #634: accept either consecutive broken openers or alternating
-        # pairs in parsed text. A lone '<' could start either form.
-        # Wait for the declared name and stray '>' before counting it.
-        rest = (self.nested + text).lstrip()
-        while rest:
-            repeated = self.openers > 1 or (not self.pairs and not self.want_header and rest.startswith("<t"))
-            if self.want_header or repeated:
-                m = self._header.match(rest)
-                if not m and ("<tool_call>".startswith(rest) or self._partial.fullmatch(rest)):
-                    break
-                if not m or m[1] not in self.names:
-                    # '<' can belong to an earlier fragment. An invalid
-                    # opener must also end the command repetition check.
-                    self.active = False
-                    return False
-                rest = rest[m.end():].lstrip()
-                if repeated:
-                    self.openers += 1
-                    if self.openers >= 8:
-                        return True
+    Designed for zero false positives on valid code, nested braces, indentation, JSON arrays,
+    markdown tables (including valid `write` tool calls with repetitive JSON/markdown rows),
+    repeated test assertions, HTML/JSX tags, and Chinese/English prose."""
+
+    def __init__(self, tok):
+        self._tok = tok
+        self._ids: list[int] = []
+        self._text: str = ""
+        self.has_malformed_tool: bool = False
+        self._in_call: bool = False
+        self._call_tail: str = ""
+        self._nested_think_closers: int = 0
+        self._nested_tool_opens: int = 0
+
+    def fast_path_ok(self) -> bool:
+        """True when plain-text tokens without '<', '>', or '[' cannot trigger loop termination."""
+        return (
+            not self.has_malformed_tool
+            and not self._in_call
+            and "<" not in self._text
+            and "[|" not in self._text
+        )
+
+    def record_plain_batch(self, token_ids, text: str) -> None:
+        """Mirror per-token _ids and _text tracking for a plain content burst."""
+        self._ids.extend(token_ids)
+        if len(self._ids) > _DEGENERATE_LOOP_KEEP * 2:
+            del self._ids[:-_DEGENERATE_LOOP_KEEP]
+        if text:
+            self._text = (self._text + text)[-1024:]
+
+    def reset(self) -> None:
+        self._ids.clear()
+        self._text = ""
+        self.has_malformed_tool = False
+        self._in_call = False
+        self._call_tail = ""
+        self._nested_think_closers = 0
+        self._nested_tool_opens = 0
+
+    def feed(self, token_id: int, piece: str, *, state: str, malformed_tool: bool = False) -> str | None:
+        if state not in ("content", "call", "json", "invoke"):
+            return None
+        self._ids.append(token_id)
+        if len(self._ids) > _DEGENERATE_LOOP_KEEP * 2:
+            del self._ids[:-_DEGENERATE_LOOP_KEEP]
+        if piece:
+            self._text = (self._text + piece)[-1024:]
+        if malformed_tool:
+            self.has_malformed_tool = True
+        elif ">" in piece and "<tool_call>" in self._text[-96:].lower():
+            if _MALFORMED_TOOL_OPEN_RE.search(self._text[-96:]):
+                self.has_malformed_tool = True
+
+        # Track nested structural-tag storms inside an unclosed tool call after malformed markup
+        if state in ("call", "json", "invoke"):
+            if not self._in_call:
+                self._in_call = True
+                self._call_tail = ""
+                self._nested_think_closers = 0
+                self._nested_tool_opens = 0
+            elif piece:
+                prev_tail = self._call_tail
+                combined = prev_tail + piece
+                if self.has_malformed_tool and ">" in piece:
+                    cut = len(prev_tail)
+                    for m in _NESTED_THINK_CLOSE_RE.finditer(combined):
+                        if m.end() > cut:
+                            self._nested_think_closers += 1
+                    for m in _NESTED_TOOL_OPEN_RE.finditer(combined):
+                        if m.end() > cut:
+                            self._nested_tool_opens += 1
+                    if (self._nested_think_closers >= DEGENERATE_NESTED_TAG_LIMIT
+                            and self._nested_tool_opens >= DEGENERATE_NESTED_TAG_LIMIT):
+                        return (f"nested_malformed_tool_loop("
+                                f"thinks={self._nested_think_closers},calls={self._nested_tool_opens})")
+                self._call_tail = combined[-32:]
+        elif self._in_call:
+            self._in_call = False
+            self._call_tail = ""
+            self._nested_think_closers = 0
+            self._nested_tool_opens = 0
+
+        # (a) Consecutive orphan / malformed structural tags (only check when a tag closes)
+        if ">" in piece:
+            tag_run = trailing_orphan_structural_tags(self._text, DEGENERATE_ORPHAN_TAG_LIMIT)
+            if tag_run >= DEGENERATE_ORPHAN_TAG_LIMIT:
+                return f"orphan_structural_tags({tag_run})"
+
+        # (b) Exact repeating token n-gram loop (period 1..128, span = max(128, 3 * period))
+        n_ids = len(self._ids)
+        if n_ids >= DEGENERATE_LOOP_WINDOW:
+            ids = self._ids
+            last_tok = ids[-1]
+            max_p = min(DEGENERATE_LOOP_MAX_PERIOD, n_ids // DEGENERATE_LOOP_MIN_CYCLES)
+            for p in range(1, max_p + 1):
+                if ids[-1 - p] != last_tok or ids[-1 - 2 * p] != last_tok:
                     continue
-                self.pairs += 1
-            else:
-                tags = ("</think>", "</reasoning>", "</thought>")
-                tag = next((t for t in tags if rest.startswith(t)), None)
-                if not tag:
-                    if any(t.startswith(rest) for t in tags):
-                        break
-                    self.nested = None
-                    return False
-                rest = rest[len(tag):].lstrip()
-            self.want_header = not self.want_header
-        self.nested = rest
-        return self.pairs >= 4
-
-    _json_head = re.compile(
-        r'\s*\{\s*"name"\s*:\s*"([\w.:-]{1,40})"\s*,\s*"(?:arguments|parameters)"\s*:'
-    )
-    _json_tags = re.compile(r'(?:</(?:invoke|think|thought|reasoning|function|parameter)>\s*){8}')
-
-    def broken_json_loop(self, buf: str) -> bool:
-        # OutputParser appends to this buffer until </tool_call>. Inspect
-        # each new character once, even for long, nested write arguments.
-        if not self.json_offset:
-            match = self._json_head.match(buf, 0, 512)
-            if not match:
-                self.active = len(buf) < 512
-                return False
-            if match[1] not in self.names:
-                self.active = False
-                return False
-            self.json_offset = match.end()
-        if self.json_bad is None:
-            for i in range(self.json_offset, len(buf)):
-                c = buf[i]
-                if self.json_escape:
-                    self.json_escape = False
-                elif self.json_quoted and c == "\\":
-                    self.json_escape = True
-                elif c == '"':
-                    self.json_quoted = not self.json_quoted
-                elif c == "<" and not self.json_quoted:
-                    # An unquoted '<' cannot occur anywhere in valid JSON.
-                    self.json_bad = i
+                span = p * DEGENERATE_LOOP_MIN_CYCLES
+                if span < DEGENERATE_LOOP_WINDOW:
+                    span = DEGENERATE_LOOP_WINDOW
+                if n_ids < span:
+                    continue
+                start = n_ids - span
+                if ids[start + p:] == ids[start:n_ids - p]:
+                    unit = self._tok.decode(ids[-p:])
+                    if _LOOP_STRUCT_TAG_RE.search(unit + unit):
+                        return f"repeating_tag_loop(period={p},tokens={span})"
+                    if self.has_malformed_tool and unit.strip() and not _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit):
+                        return f"repeating_tool_loop(period={p},tokens={span})"
                     break
-            self.json_offset = len(buf)
-        if self.json_bad is None:
-            return False
-        end = self.json_bad + 512
-        self.active = len(buf) < end
-        return bool(self._json_tags.match(buf, self.json_bad, end))
-
-    def observe(self, state, events, ids, buf="") -> bool:
-        if state == "json" and self.start is None and not events:
-            return self.broken_json_loop(buf)
-        if state == "reasoning" and self.start is None:
-            return False
-        if state != "content" or any(e.kind in ("tool_start", "tool_call") for e in events):
-            self.active = False
-            return False
-        return self.feed("".join(e.text or "" for e in events if e.kind == "content"), ids) if events else False
-
-    def feed(self, text: str, ids) -> bool:
-        if self.start is None:
-            head = (self.pending + text).lstrip()
-            m = self._header.match(head)
-            if not m:
-                self.active = "<tool_call>".startswith(head) or bool(self._partial.fullmatch(head))
-                self.pending = head if self.active else ""
-                return False
-            if m[1] not in self.names:
-                self.active = False
-                return False
-            self.start = len(ids)
-            text = head[m.end():]
-
-        if self.nested is not None and self.nested_loop(text):
-            return True
-        if not self.active:
-            return False
-        if (self.pairs or self.openers > 1) and self.nested is None:
-            # Text interrupted the run. Do not start a command scan mid-answer.
-            self.active = False
-            return False
-        possible_tag = self.closers.pending or "<" in text
-        if self.closers.active and self.closers.feed(text):
-            return True
-        if self.nested is not None and (self.nested or self.want_header or self.pairs or self.openers > 1):
-            return False
-        if (possible_tag and not self.closers.active) or any(c in text for c in ('`', '"', "'", "{", "[")):
-            self.active = False
-            return False
-
-        # Upstream window: at least 128 tokens and three identical cycles,
-        # up to 128 tokens per period. Punctuation alone is not a command.
-        n = len(ids) - self.start
-        if n < 128:
-            return False
-        for period in range(1, min(128, n // 3) + 1):
-            if ids[-1 - period] != ids[-1] or ids[-1 - 2 * period] != ids[-1]:
-                continue
-            span = max(128, 3 * period)
-            if ids[-span + period:] == ids[-span:-period]:
-                return any(c.isalnum() for c in self.tok.decode(ids[-period:]))
-        return False
+        return None
 
 
-def degenerate_loop_guard_enabled(cfg: dict) -> bool:
-    guard = cfg.get("degenerate_loop_guard", True)
-    if not isinstance(guard, bool):
-        raise ValueError(f'config "degenerate_loop_guard" must be true or false, not {guard!r}')
-    return guard and os.environ.get("STRATA_DEGENERATE_LOOP_GUARD", "1").strip().lower() not in ("0", "off", "false", "no")
+_HESITATION_FENCE_RE = re.compile(r"`{3,}|~{3,}")
+_HESITATION_NON_PROSE_RE = re.compile(
+    r'[{}\[\]=<>|;:/\\`()"#$]|^[-*+•](?:\s|$)|^\d+[.)]|^(?:true|false|null|none),?$', re.IGNORECASE
+)
+_HESITATION_WORD_RE = re.compile(r"[^\W_]+(?:'[^\W_]+)*")
+
+
+def reasoning_hesitation_score(text: str) -> float:
+    """Score short prose loops like repeated 'Wait.' or 'Let me check.' in the last 16 non-empty lines.
+
+    At least 15 lines in that window must be short prose. Earlier lines only establish whether a code fence is open.
+    The score is between 0 and 1; compare it with LOOP_HESITATION_THRESHOLD.
+    """
+    window_lines = 16
+    recent: collections.deque[str | None] = collections.deque(maxlen=window_lines)
+    fence = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if fence:
+            recent.append(None)
+            if stripped.startswith(fence) and not stripped.strip(fence[0]):
+                fence = ""
+        elif marker := _HESITATION_FENCE_RE.match(stripped):
+            fence = marker[0]
+            recent.append(None)
+        else:
+            recent.append(line)
+    if len(recent) < window_lines:
+        return 0.0
+
+    prose = []
+    for line in recent:
+        if line is None or line.expandtabs(4).startswith("    "):
+            continue
+        line = " ".join(line.split())
+        if len(line) > 56 or _HESITATION_NON_PROSE_RE.search(line) or not any(c.isalpha() for c in line):
+            continue
+        words = tuple(_HESITATION_WORD_RE.findall(line.casefold().replace("’", "'")))
+        if 1 <= len(words) <= 9:
+            prose.append(words)
+    if len(prose) < window_lines - 1:
+        return 0.0
+    counts = collections.Counter(prose)
+    repeated_line_fraction = sum(count for count in counts.values() if count >= 2) / len(prose)
+    words = [word for line in prose for word in line]
+    distinct_word_fraction = len(set(words)) / len(words)
+    if repeated_line_fraction >= 0.75 and distinct_word_fraction <= 0.42:
+        return repeated_line_fraction
+    if repeated_line_fraction >= 0.50 and distinct_word_fraction <= 0.35:
+        return round(1.0 - distinct_word_fraction, 3)
+    return 0.0
 
 
 def reasoning_repeat_coverage(text):

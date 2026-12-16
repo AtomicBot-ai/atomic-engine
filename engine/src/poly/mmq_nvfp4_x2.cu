@@ -305,7 +305,7 @@ bool nvfp4_x2_fast_enabled() {
     if (ov >= 0) return ov != 0;
     static const bool env_on = [] {
         const char* v = std::getenv("STRATA_POLY_NVFP4_FAST");
-        return v && v[0] == '1';
+        return !(v && v[0] == '0');
     }();
     return env_on;
 }

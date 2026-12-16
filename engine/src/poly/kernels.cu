@@ -1,15 +1,11 @@
 // src/poly/kernels.cu - see the header.  The reference for every formula is llama.cpp's graph of the model and the
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
+#define STRATA_Q81_FASTMATH_DIV 1
 #include "strata/poly/kernels.hpp"
 #include "bell.cuh"
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-#include "ranked_route.hpp"
-#include "qwen4_ops.hpp"
-#define STRATA_Q81_FASTMATH_DIV
-#include "strata/kernels/q8_1_finite.hpp"
-#undef STRATA_Q81_FASTMATH_DIV
-#endif
+#include "bell_limits.hpp"
 #include "strata/kernels/dp4a.hpp"
+#include "strata/kernels/q8_1_finite.hpp"
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #include "strata/kernels/gdn_mma_policy.hpp"
@@ -30,7 +26,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
-#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -205,6 +200,58 @@ __global__ void gemv_rows_kernel(const W* __restrict__ w1, const W* __restrict__
     }
 }
 
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+// Vectorized 128-bit BF16 multi-row GEMV (8 BF16 weights per thread via uint4 + two float4 x loads).
+__global__ void __launch_bounds__(256)
+gemv_rows_bf16_vec8_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                           const float* __restrict__ x, float* __restrict__ y1, float* __restrict__ y2,
+                           int n_in, int n_out1, int n_out2, int rows) {
+    __shared__ float part[8][GEMV_ROWS];
+    const bool second = int(blockIdx.x) >= n_out1;
+    const int o = second ? int(blockIdx.x) - n_out1 : int(blockIdx.x);
+    const int n_out = second ? n_out2 : n_out1;
+    const int n8 = n_in >> 3;
+    const int tid = int(threadIdx.x);
+    float w0 = 0.f, w1v = 0.f, w2v = 0.f, w3 = 0.f, w4 = 0.f, w5 = 0.f, w6 = 0.f, w7 = 0.f;
+    if (tid < n8) {
+        const uint4 raw = reinterpret_cast<const uint4*>((second ? w2 : w1) + size_t(o) * n_in)[tid];
+        w0 = __uint_as_float(raw.x << 16);
+        w1v = __uint_as_float(raw.x & 0xffff0000u);
+        w2v = __uint_as_float(raw.y << 16);
+        w3 = __uint_as_float(raw.y & 0xffff0000u);
+        w4 = __uint_as_float(raw.z << 16);
+        w5 = __uint_as_float(raw.z & 0xffff0000u);
+        w6 = __uint_as_float(raw.w << 16);
+        w7 = __uint_as_float(raw.w & 0xffff0000u);
+    }
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int t = 0; t < rows; ++t) {
+        float acc = 0.0f;
+        if (tid < n8) {
+            const float4* xr = reinterpret_cast<const float4*>(x + size_t(t) * n_in) + (tid << 1);
+            const float4 a = xr[0], b = xr[1];
+            acc = fmaf(w0, a.x, fmaf(w1v, a.y, fmaf(w2v, a.z, fmaf(w3, a.w,
+                  fmaf(w4, b.x, fmaf(w5, b.y, fmaf(w6, b.z, w7 * b.w)))))));
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) part[warp][t] = acc;
+    }
+    __syncthreads();
+    if (tid < rows) {
+        float s = 0.0f;
+        const int nw = int(blockDim.x) >> 5;
+        for (int k = 0; k < nw; ++k) s += part[k][tid];
+        (second ? y2 : y1)[size_t(tid) * n_out + o] = s;
+    }
+}
+
+inline bool gemv_rows_bf16_vec8_fit(const void* w1, const void* w2, const float* x, int n_in, int rows) {
+    return rows >= 1 && rows <= GEMV_ROWS && n_in >= 256 && n_in <= 2048 && (n_in & 7) == 0 &&
+           (((reinterpret_cast<uintptr_t>(w1) | reinterpret_cast<uintptr_t>(w2) | reinterpret_cast<uintptr_t>(x)) & 15u) == 0u);
+}
+#endif
+
 }  // namespace
 
 // The threads of a block that sums over n values.  A thread reads its values one after the other, and a kernel
@@ -228,6 +275,16 @@ bool gemv_rows_fit(int n_in, int threads, int rows) {
 template<typename W>
 void gemv(const W* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if constexpr (std::is_same_v<W, uint16_t>) {
+        if (rows_per_x == n_out && gemv_rows_bf16_vec8_fit(w, w, x, n_in, rows)) {
+            const int t8 = ((n_in >> 3) + 31) & ~31;
+            gemv_rows_bf16_vec8_kernel<<<n_out, t8, 0, (cudaStream_t) stream>>>(
+                w, w, x, y, y, n_in, n_out, 0, rows);
+            return;
+        }
+    }
+#endif
     if (rows_per_x == n_out && gemv_rows_fit(n_in, threads, rows)) {
         gemv_rows_kernel<W><<<n_out, threads, 0, (cudaStream_t) stream>>>(w, w, x, y, y, n_in, n_out, 0, rows);
         return;
@@ -402,6 +459,35 @@ __global__ void scale_rows_kernel(float* y, size_t ld, int width, const int32_t*
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ w, float* __restrict__ out, size_t n) {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) out[i] = ldw(w, i);
+}
+
+__global__ void f16_to_f32_kernel(const uint16_t* __restrict__ w, float* __restrict__ out, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(__ushort_as_half(w[i]));
+}
+
+__global__ void f32_to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ out, size_t n) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    uint32_t u = __float_as_uint(x[i]);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        out[i] = 0x7FC0u;
+        return;
+    }
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    out[i] = static_cast<uint16_t>(u >> 16u);
+}
+
+__global__ void f32_to_f16_snap_kernel(const float* __restrict__ x, uint16_t* __restrict__ out, size_t n,
+                                       uint32_t* __restrict__ ovf) {
+    const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float v = x[i];
+    if (!(v >= -65504.0f && v <= 65504.0f)) {
+        if (ovf) atomicOr(ovf, 1u);
+        v = isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+    }
+    out[i] = __half_as_ushort(__float2half(v));
 }
 
 __global__ void rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, float* y, int n,
@@ -834,7 +920,39 @@ __global__ void store_f16_at_kernel(const float* __restrict__ x, half* __restric
     cache[size_t(row) * n + i % n] = __float2half(x[i]);
 }
 
-// Q8_0: d = amax/127 a 32-value block; codes = clamp(rint(x/d), -127, 127); scale stored fp16.
+// INT8 KV finite-scale guard (#1999):
+// Largest FP16 scale d where 127 * d <= 65504 (FP16 max) is 515.5f (127 * 515.5 = 65468.5 <= 65504).
+// Exact no-op for all normal finite FP16-range activations; caps extreme/inf outliers so stored FP16 scales
+// never become inf/NaN and code*scale stays finite in FP16, while non-finite stored scales read as 0.0f so
+// 0 * inf = NaN can never poison a KV block.
+__device__ __forceinline__ float kv_q8_clamp_scale(float amax) {
+    constexpr float kMaxScale = 515.5f;  // floor_fp16(65504.0f / 127.0f)
+    if (!(amax > 0.0f)) return 0.0f;
+    return fminf(amax / 127.0f, kMaxScale);
+}
+__device__ __forceinline__ uint16_t kv_q8_finite_hbits(uint16_t h) {
+    return (h & 0x7c00u) == 0x7c00u ? 0u : h;
+}
+__device__ __forceinline__ __half kv_q8_finite_half(uint16_t h) {
+    return __ushort_as_half(kv_q8_finite_hbits(h));
+}
+__device__ __forceinline__ float kv_q8_finite_f32(uint16_t h) {
+    return __half2float(kv_q8_finite_half(h));
+}
+__device__ __forceinline__ int8_t kv_q8_quant_rint(float v, float id) {
+    if (isnan(v)) return 0;
+    float q = rintf(v * id);
+    q = fminf(fmaxf(q, -127.0f), 127.0f);
+    return (int8_t) q;
+}
+__device__ __forceinline__ int8_t kv_q8_quant_round(float v, float id) {
+    if (isnan(v)) return 0;
+    float q = roundf(v * id);
+    q = fminf(fmaxf(q, -127.0f), 127.0f);
+    return (int8_t) q;
+}
+
+// Q8_0: d = min(amax/127, 515.5) a 32-value block; codes = clamp(rint(x/d), -127, 127); scale stored fp16.
 // rs: the codes from a row of the cache to the next (Kvq8::rs, never 0 here), and rs / 32 the scales.
 __global__ void store_q8_kernel(const float* __restrict__ x, int8_t* __restrict__ codes,
                                 half* __restrict__ scales, int n, int rows, int nb, size_t rs) {
@@ -845,16 +963,12 @@ __global__ void store_q8_kernel(const float* __restrict__ x, int8_t* __restrict_
     float amax = 0.f;
 #pragma unroll
     for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
-    const float d = amax / 127.0f;
+    const float d = kv_q8_clamp_scale(amax);
     const float id = d > 0.f ? 1.0f / d : 0.0f;
     scales[(size_t) row * (rs / 32) + blk] = __float2half(d);
     int8_t* cr = codes + (size_t) row * rs + blk * 32;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        float q = rintf(xr[j] * id);
-        q = fminf(fmaxf(q, -127.0f), 127.0f);
-        cr[j] = (int8_t) q;
-    }
+    for (int j = 0; j < 32; ++j) cr[j] = kv_q8_quant_rint(xr[j], id);
 }
 
 // Q4_0: d = (max value of |x|) / -8; q = clamp(trunc(x/d + 8.5), 0, 15).
@@ -877,8 +991,12 @@ __global__ void store_q4_kernel(const float* __restrict__ x, block_q4_0* __restr
     const float d = mval / -8.0f;
     const float id = d != 0.f ? 1.0f / d : 0.0f;
     block_q4_0& b = out[(size_t) row * nb + blk];
-    const half hd = __float2half(d);
-    b.d = *reinterpret_cast<const uint16_t*>(&hd);
+    // Write block_q4_0::d via a 2-byte aligned uint16_t* store (sizeof(block_q4_0) == 18 is always even and
+    // device buffers are >= 256-byte aligned). Avoids CUDA 12.4 ptxas miscompiling packed U8 stores of half bits
+    // into F2I.U8.F16.TRUNC.NTZ.
+    const uint16_t d_bits = __half_as_ushort(__float2half(d));
+    *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + ((size_t) row * nb + blk) * sizeof(block_q4_0)) =
+        d_bits;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const float x0 = xr[j] * id + 8.5f;
@@ -912,8 +1030,9 @@ __global__ void store_q4_at_kernel(const float* __restrict__ x, block_q4_0* __re
     const float d = mval / -8.0f;
     const float id = d != 0.f ? 1.0f / d : 0.0f;
     block_q4_0& b = out[(size_t) row * nb + blk];
-    const half hd = __float2half(d);
-    b.d = *reinterpret_cast<const uint16_t*>(&hd);
+    const uint16_t d_bits = __half_as_ushort(__float2half(d));
+    *reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(out) + ((size_t) row * nb + blk) * sizeof(block_q4_0)) =
+        d_bits;
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const float x0 = xr[j] * id + 8.5f;
@@ -957,16 +1076,12 @@ __global__ void store_q8_at_kernel(const float* __restrict__ x, int8_t* __restri
     float amax = 0.f;
 #pragma unroll
     for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
-    const float d = amax / 127.0f;
+    const float d = kv_q8_clamp_scale(amax);
     const float id = d > 0.f ? 1.0f / d : 0.0f;
     scales[(size_t) row * (rs / 32) + blk] = __float2half(d);
     int8_t* cr = codes + (size_t) row * rs + blk * 32;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        float q = rintf(xr[j] * id);
-        q = fminf(fmaxf(q, -127.0f), 127.0f);
-        cr[j] = (int8_t) q;
-    }
+    for (int j = 0; j < 32; ++j) cr[j] = kv_q8_quant_rint(xr[j], id);
 }
 
 // How many cache rows token `tok` of a call from position pos attends to: every row up to its own while it is
@@ -1293,6 +1408,34 @@ __global__ void swiglu_clamp_rows_kernel(const float* __restrict__ gate_up, floa
     out[size_t(blockIdx.y) * n + i] = g / (1.0f + expf(-g)) * u;
 }
 
+struct Q81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(Q81Block) == 36, "q8_1 block");
+
+__global__ void swiglu_clamp_q8_rows_kernel(const float* __restrict__ gate_up, Q81Block* __restrict__ q8, int n,
+                                            float limit, ExpertScales s) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float* row = gate_up + size_t(blockIdx.y) * 2 * n;
+    const float2 sc = row_scales(s, blockIdx.y);
+    const float g = fminf(row[i] * sc.x, limit);
+    const float u = fminf(fmaxf(row[n + i] * sc.y, -limit), limit);
+    const float h = g / (1.0f + expf(-g)) * u;
+    float amax = fabsf(h), sum = h;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, WARP));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o, WARP);
+    }
+    const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+    const int8_t q = strata::kernels::q8_1_quant(h, d, amax);
+    const size_t idx = size_t(blockIdx.y) * n + i;
+    q8[idx >> 5].qs[idx & 31] = q;
+    if ((idx & 31) == 0) q8[idx >> 5].ds = strata::kernels::q8_1_ds(d, sum);
+}
+
 // swiglu_clamp_rows_kernel's values quantized where they are made, as gemm_iq_i8_quantize's kernel quantizes them
 // (i8_mma.cuh): a block a row, a warp 32 values at a time.  q: the rows' int8 codes, d: a scale a 32 values,
 // ds: scale * the codes' sum.
@@ -1360,7 +1503,8 @@ template<int PER>
 
 __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int n_used, int rows, int gate,
                              float in_scale, const float* __restrict__ bias, const float* __restrict__ escale,
-                             bool norm, float w_scale, int32_t* __restrict__ ids, float* __restrict__ w) {
+                             bool norm, float w_scale, int32_t* __restrict__ ids, float* __restrict__ w,
+                             int bias_from_rank) {
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) / WARP, lane = threadIdx.x % WARP;
     if (row >= rows) return;
     const float* lg = logits + size_t(row) * n_expert;
@@ -1392,32 +1536,249 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
             p[k] = e < n_expert ? 1.0f / (1.0f + expf(-p[k])) : -INFINITY;
         }
-    } else if (gate != kGateSoftmaxLogitAdd) {
+    } else if (gate == 4) {   // softmax_logit_add (--cache-bias): pick on scaled raw logits + bias; final weights
+                              // are softmax over only the chosen n_used unbiased scaled logits (Engine::route_cached())
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int e = lane + k * WARP;
+            pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
+        }
+    } else if (gate == 5) {
+        // Match Inkling2::route_by. One ulp can change Q8_1 rounding on the next loop pass.
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+            if (lane + k * WARP < n_expert)
+                p[k] = __fdiv_rn(1.0f, 1.0f + (float) exp(-(double) p[k]));
+    } else {
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const float x = p[k];
             p[k] = gate == 1 ? 1.0f / (1.0f + expf(-x)) : sqrtf(x > 20.0f ? x : logf(1.0f + expf(x)));
         }
     }
-    if (gate != 3) {
+    if (gate != 3 && gate != 4) {
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const int e = lane + k * WARP;
             pick[k] = e < n_expert ? p[k] + (bias ? bias[e] : 0.0f) : -INFINITY;
         }
     }
-    // Keep valid indices selectable when the row has too few usable scores.
+    // Guard against non-finite or -inf router scores: keep every valid expert strictly above -INFINITY so the
+    // selection loop below always picks distinct valid expert IDs in [0, n_expert) instead of leaving `at == n_expert`.
+    // Clamp +INFINITY logits under gate == 4 to FLT_MAX so softmax expf(mine - mx_c) produces 1.0 instead of 0/NaN.
+    // Finite scores are untouched, keeping the normal path bit-identical.
 #pragma unroll
     for (int k = 0; k < PER; ++k) {
         const int e = lane + k * WARP;
-        if (e < n_expert && (!isfinite(p[k]) || !(pick[k] > -INFINITY))) {
-            pick[k] = -FLT_MAX;
-            p[k] = gate == kGateSoftmaxLogitAdd ? -INFINITY : 0.0f;
+        if (e < n_expert) {
+            if (!(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = gate == 4 ? -INFINITY : 0.0f;
+            } else if (gate == 4 && !isfinite(p[k])) {
+                p[k] = FLT_MAX;
+            }
         }
     }
     float sum = 0.0f, mine = 0.0f;
     int my_id = 0;
-    for (int j = 0; j < n_used; ++j) {
+    const int k0 = (gate == 4 && bias_from_rank > 0) ? (bias_from_rank < n_used ? bias_from_rank : n_used) : 0;
+    if (k0 > 0) {
+        // Opt-in --cache-bias-from-rank: slots [0, k0) pick on the unbiased scaled logits, the rest on the biased
+        // scores among what is left, then the tail is re-sorted by unbiased logit (ties: lower index).
+        float raw_pick[PER];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int e = lane + k * WARP;
+            raw_pick[k] = e < n_expert ? (p[k] > -INFINITY ? p[k] : -FLT_MAX) : -INFINITY;
+        }
+        for (int j = 0; j < n_used; ++j) {
+            float best = -INFINITY;
+            int at = n_expert;
+            if (j < k0) {
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (raw_pick[k] > best) best = raw_pick[k], at = lane + k * WARP;
+            } else {
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+            }
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            if (at >= n_expert) at = j < n_expert ? j : 0;
+            float pw = -INFINITY;
+            if (at < n_expert) {
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (lane + k * WARP == at) pw = p[k], raw_pick[k] = -INFINITY, pick[k] = -INFINITY;
+                pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+            }
+            sum += pw;
+            if (lane == j) mine = pw, my_id = at;
+        }
+        if (k0 < n_used) {
+            float rem_v = (lane >= k0 && lane < n_used) ? mine : -INFINITY;
+            int rem_id = (lane >= k0 && lane < n_used) ? my_id : n_expert;
+            float out_v = mine;
+            int out_id = my_id;
+            for (int s = k0; s < n_used; ++s) {
+                float best = rem_v;
+                int at = rem_id;
+#pragma unroll
+                for (int o = WARP / 2; o > 0; o >>= 1) {
+                    const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                    const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                    if (b > best || (b == best && a < at)) best = b, at = a;
+                }
+                if (lane == s) out_v = best, out_id = at;
+                if (rem_id == at) rem_v = -INFINITY, rem_id = n_expert;
+            }
+            mine = out_v;
+            my_id = out_id;
+        }
+    } else {
+        for (int j = 0; j < n_used; ++j) {
+            float best = -INFINITY;
+            int at = n_expert;
+#pragma unroll
+            for (int k = 0; k < PER; ++k)
+                if (pick[k] > best) best = pick[k], at = lane + k * WARP;
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            if (at >= n_expert) at = j < n_expert ? j : 0;
+            float pw = gate == 4 ? -INFINITY : 0.0f;
+            if (at < n_expert) {
+#pragma unroll
+                for (int k = 0; k < PER; ++k)
+                    if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
+                pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+                if (gate != 4 && !isfinite(pw)) pw = 0.0f;
+            }
+            sum += pw;
+            if (lane == j) mine = pw, my_id = at;
+        }
+    }
+    if (gate == 4) {
+        const bool ok = lane < n_used && my_id >= 0 && my_id < n_expert && isfinite(mine);
+        float mx_c = ok ? mine : -INFINITY;
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) mx_c = fmaxf(mx_c, __shfl_xor_sync(0xffffffff, mx_c, o, WARP));
+        const float wc = (ok && isfinite(mx_c)) ? expf(mine - mx_c) : 0.0f;
+        mine = wc;
+        sum = warp_sum(wc);
+    }
+    if (lane >= n_used) return;
+    // A degenerate row (all logits -inf or NaN) leaves my_id at the sentinel n_expert: emit in-range id 0 with
+    // zero weight so neither escale[] nor any downstream GPU/host table (d_zslots_, bell, moe_rows) reads OOB.
+    if (my_id < 0 || my_id >= n_expert) {
+        ids[size_t(row) * n_used + lane] = 0;
+        w[size_t(row) * n_used + lane] = 0.0f;
+        return;
+    }
+    float v = mine;
+    if (norm) {
+        if (gate == 5) v = __fdiv_rn(v, sum + 1e-20f);
+        else v /= fmaxf(sum, 6.103515625e-5f);   // ggml's floor under the gate sum
+    }
+    if (escale) v *= escale[my_id];
+    if (w_scale != 0.0f) v *= w_scale;
+    ids[size_t(row) * n_used + lane] = my_id;
+    w[size_t(row) * n_used + lane] = v;
+}
+
+template<int PER>
+__global__ void route_consensus_kernel(const float* __restrict__ logits, const void* const* __restrict__ slots,
+                                       int n_expert, int n_used, int rows, float in_scale, float vram_bias,
+                                       float consensus_bias, int bias_from_rank, bool norm, float w_scale,
+                                       int32_t* __restrict__ ids, float* __restrict__ w) {
+    __shared__ uint32_t s_forced[32];   // up to 1024 experts (covers wave64 HIP 16 * 64)
+    if (threadIdx.x < 32) s_forced[threadIdx.x] = 0u;
+    __syncthreads();
+
+    const int row = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    const int k0 = bias_from_rank < 0 ? 0 : (bias_from_rank < n_used ? bias_from_rank : n_used);
+    const float* lg = row < rows ? (logits + size_t(row) * n_expert) : nullptr;
+    float p[PER], raw_p[PER];
+    uint32_t picked_bits = 0u;
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        float v = (row < rows && e < n_expert) ? lg[e] * in_scale : -INFINITY;
+        float rp = v;
+        // Guard against non-finite or -inf logits: keep valid experts strictly above -INFINITY in p[] so Pass 1/2
+        // never emit `at == n_expert`, keep raw_p[] at -INFINITY for NaN/-inf so degenerate rows get zero weight,
+        // and clamp +INFINITY to FLT_MAX so final softmax produces 1.0 instead of 0/NaN. Finite inputs are untouched.
+        if (row < rows && e < n_expert) {
+            if (!(v > -INFINITY)) {
+                v = -FLT_MAX;
+                rp = -INFINITY;
+            } else if (!isfinite(v)) {
+                v = FLT_MAX;
+                rp = FLT_MAX;
+            }
+        }
+        p[k] = v;
+        raw_p[k] = rp;
+    }
+
+    float mine = 0.0f;
+    int my_id = 0;
+    for (int j = 0; j < k0; ++j) {
+        float best = -INFINITY;
+        int at = n_expert;
+#pragma unroll
+        for (int k = 0; k < PER; ++k)
+            if (p[k] > best) best = p[k], at = lane + k * WARP;
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1) {
+            const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+            const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+            if (b > best || (b == best && a < at)) best = b, at = a;
+        }
+        if (at >= n_expert) at = j < n_expert ? j : 0;
+        float pw = -INFINITY;
+        if (at < n_expert) {
+#pragma unroll
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = raw_p[k], p[k] = -INFINITY, picked_bits |= (1u << k);
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        }
+        if (lane == j) mine = pw, my_id = at;
+        if (lane == 0 && row < rows && at < n_expert) {
+            const bool in_vram = slots != nullptr && slots[at] != nullptr;
+            if (!in_vram) atomicOr(&s_forced[at >> 5], 1u << (at & 31));
+        }
+    }
+    __syncthreads();
+
+    float pick[PER];
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        const int e = lane + k * WARP;
+        if (row < rows && e < n_expert && !(picked_bits & (1u << k))) {
+            const bool in_vram = slots != nullptr && slots[e] != nullptr;
+            float bonus = 0.0f;
+            if (in_vram) {
+                bonus = vram_bias;
+            } else if ((s_forced[e >> 5] >> (e & 31)) & 1u) {
+                bonus = consensus_bias;
+            }
+            float pk = raw_p[k] + bonus;
+            if (!(pk > -INFINITY)) pk = -FLT_MAX;
+            pick[k] = pk;
+        } else {
+            pick[k] = -INFINITY;
+        }
+    }
+    for (int j = k0; j < n_used; ++j) {
         float best = -INFINITY;
         int at = n_expert;
 #pragma unroll
@@ -1429,91 +1790,58 @@ __global__ void route_kernel(const float* __restrict__ logits, int n_expert, int
             const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
             if (b > best || (b == best && a < at)) best = b, at = a;
         }
-        float pw = 0.0f;
+        if (at >= n_expert) at = j < n_expert ? j : 0;
+        float pw = -INFINITY;
+        if (at < n_expert) {
 #pragma unroll
-        for (int k = 0; k < PER; ++k)
-            if (lane + k * WARP == at) pw = p[k], pick[k] = -INFINITY;
-        pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
-        sum += pw;
+            for (int k = 0; k < PER; ++k)
+                if (lane + k * WARP == at) pw = raw_p[k], pick[k] = -INFINITY;
+            pw = __shfl_sync(0xffffffff, pw, at % WARP, WARP);
+        }
         if (lane == j) mine = pw, my_id = at;
     }
-    if (gate == kGateSoftmaxLogitAdd) {
-        // Only the selection sees the bias. Keep the whole warp in both reductions.
-        const bool valid = lane < n_used && isfinite(mine);
-        float top = valid ? mine : -INFINITY;
+
+    if (k0 < n_used) {
+        float rem_v = (lane >= k0 && lane < n_used) ? mine : -INFINITY;
+        int rem_id = (lane >= k0 && lane < n_used) ? my_id : n_expert;
+        float out_v = mine;
+        int out_id = my_id;
+        for (int s = k0; s < n_used; ++s) {
+            float best = rem_v;
+            int at = rem_id;
 #pragma unroll
-        for (int o = WARP / 2; o > 0; o >>= 1)
-            top = fmaxf(top, __shfl_xor_sync(0xffffffff, top, o, WARP));
-        mine = valid ? expf(mine - top) : 0.0f;
-        sum = warp_sum(mine);
+            for (int o = WARP / 2; o > 0; o >>= 1) {
+                const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
+                const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
+                if (b > best || (b == best && a < at)) best = b, at = a;
+            }
+            if (lane == s) out_v = best, out_id = at;
+            if (rem_id == at) rem_v = -INFINITY, rem_id = n_expert;
+        }
+        mine = out_v;
+        my_id = out_id;
     }
+
+    if (row >= rows) return;
+    // A degenerate row (all logits -inf or NaN) can leave my_id at the sentinel n_expert (same guard as route_kernel).
+    const bool ok = lane < n_used && my_id >= 0 && my_id < n_expert && isfinite(mine);
+    float mx_c = ok ? mine : -INFINITY;
+#pragma unroll
+    for (int o = WARP / 2; o > 0; o >>= 1) mx_c = fmaxf(mx_c, __shfl_xor_sync(0xffffffff, mx_c, o, WARP));
+    const float wc = (ok && isfinite(mx_c)) ? expf(mine - mx_c) : 0.0f;
+    const float sum_c = warp_sum(wc);
     if (lane >= n_used) return;
-    float v = mine;
-    if (norm) v /= fmaxf(sum, 6.103515625e-5f);   // the floor ggml's MoE graph puts under the gate sum
-    if (escale) v *= escale[my_id];
+    if (my_id < 0 || my_id >= n_expert) {
+        ids[size_t(row) * n_used + lane] = 0;
+        w[size_t(row) * n_used + lane] = 0.0f;
+        return;
+    }
+    float v = wc;
+    if (norm) v /= fmaxf(sum_c, 6.103515625e-5f);
     if (w_scale != 0.0f) v *= w_scale;
     ids[size_t(row) * n_used + lane] = my_id;
     w[size_t(row) * n_used + lane] = v;
 }
-
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-// #645. Separate from route_kernel so the default gates pay no extra registers.
-template<int PER>
-__global__ void ranked_route_kernel(const float* logits, int experts, int used, int rows, int keep,
-                                    const float* bias, int32_t* ids, float* w) {
-    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / WARP, lane = threadIdx.x % WARP;
-    if (row >= rows) return;
-    float raw[PER];
-    bool available[PER];
-#pragma unroll
-    for (int k = 0; k < PER; ++k) {
-        const int e = lane + k * WARP;
-        available[k] = e < experts;
-        const float x = e < experts ? logits[size_t(row) * experts + e] : -INFINITY;
-        raw[k] = isfinite(x) ? x : -INFINITY;
-    }
-    int id = experts;
-    float mine = -INFINITY;
-    for (int j = 0; j < used; ++j) {
-        int at = experts;
-        float best = -INFINITY;
-#pragma unroll
-        for (int k = 0; k < PER; ++k) {
-            if (!available[k]) continue;
-            const int e = lane + k * WARP;
-            const float score = raw[k] + (j < keep ? 0.f : bias[e]);
-            if (score > best || (score == best && e < at)) best = score, at = e;
-        }
-#pragma unroll
-        for (int o = WARP / 2; o > 0; o >>= 1) {
-            const float b = __shfl_xor_sync(0xffffffff, best, o, WARP);
-            const int a = __shfl_xor_sync(0xffffffff, at, o, WARP);
-            if (b > best || (b == best && a < at)) best = b, at = a;
-        }
-        float x = -INFINITY;
-#pragma unroll
-        for (int k = 0; k < PER; ++k)
-            if (lane + k * WARP == at) x = raw[k], available[k] = false;
-        x = __shfl_sync(0xffffffff, x, at % WARP, WARP);
-        if (lane == j) id = at, mine = x;
-    }
-    // Rank the selected tail by raw logit, breaking ties by expert ID. All lanes
-    // participate in the shuffles, including the ones with no output slot.
-    int rank = keep;
-    for (int j = keep; j < used; ++j) {
-        const float x = __shfl_sync(0xffffffff, mine, j, WARP);
-        const int other = __shfl_sync(0xffffffff, id, j, WARP);
-        rank += x > mine || (x == mine && other < id);
-    }
-    const float top = __shfl_sync(0xffffffff, mine, 0, WARP);
-    const float weight = isfinite(mine) ? expf(mine - top) : 0.f;
-    const float sum = warp_sum(weight);
-    if (lane >= used) return;
-    const size_t dst = size_t(row) * used + (lane < keep ? lane : rank);
-    ids[dst] = id;
-    w[dst] = weight / fmaxf(sum, 6.103515625e-5f);
-}
-#endif
 
 __global__ void moe_sum_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ acc,
                                int n, int n_used) {
@@ -1624,7 +1952,7 @@ __device__ __forceinline__ void attn_scores(const float* __restrict__ q, const h
         if constexpr (Q8) {
             // kcodes/kscales point at the row's (group's) first code and scale: a 32-value block holds one scale,
             // so the step's block is (SCORE_VALUES * lane) / 32, one scale per 8 lanes of the warp.
-            const float sc = __half2float(__ushort_as_half(kscales[d / 32]));
+            const float sc = kv_q8_finite_f32(kscales[d / 32]);
 #pragma unroll
             for (int j = 0; j < SCORE_VALUES; ++j) x[j] = (float) kcodes[d + j] * sc;
         } else {
@@ -1760,7 +2088,7 @@ attn_score_reg_body(const float* __restrict__ q, const half* __restrict__ kcache
                 float x[SCORE_VALUES];
                 if constexpr (Q8) {
                     const int off = SCORE_VALUES * lane + 128 * s;
-                    const float d = __half2float(__ushort_as_half(kscales[(qbase + off) / 32]));
+                    const float d = kv_q8_finite_f32(kscales[(qbase + off) / 32]);
 #pragma unroll
                     for (int j = 0; j < SCORE_VALUES; ++j) x[j] = (float) kcodes[qbase + off + j] * d;
                 } else {
@@ -1867,7 +2195,7 @@ __device__ __forceinline__ void attn_values(const float* __restrict__ w, const h
     }
     for (int j = threadIdx.x / VALUE_DIMS; j < span; j += VALUE_SHARES) {
         float x;
-        if constexpr (Q8) x = (float) (*codes) * __half2float(__ushort_as_half(*scales));
+        if constexpr (Q8) x = (float) (*codes) * kv_q8_finite_f32(*scales);
         else x = __half2float(*v);
         const float weight = w[j];
 #pragma unroll
@@ -2198,7 +2526,7 @@ attn_value_t_body(const float* __restrict__ wt, const half* __restrict__ vcache,
     for (int j = s; j < span; j += VALUE_SHARES) {
         float x;
         if constexpr (Q8)
-            x = (float) vc[size_t(row) * cw] * __half2float(__ushort_as_half(vs[size_t(row) * (cw / 32)]));
+            x = (float) vc[size_t(row) * cw] * kv_q8_finite_f32(vs[size_t(row) * (cw / 32)]);
         else
             x = __half2float(v[size_t(row) * width]);
 #pragma unroll
@@ -2427,7 +2755,7 @@ __global__ void dequant_q8_f32_kernel(const int8_t* __restrict__ codes, const ui
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
     const size_t r = (size_t) (row + blockIdx.y), at = r * width;
-    const float d = __half2float(__ushort_as_half(scales[r * (width >> 5) + (i >> 5)]));
+    const float d = kv_q8_finite_f32(scales[r * (width >> 5) + (i >> 5)]);
     out[(size_t) blockIdx.y * width + i] = (float) codes[at + i] * d;
 }
 
@@ -2971,7 +3299,7 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     if (threadIdx.x != 0) return;
     for (int k = 1; k < int(blockDim.x) / WARP; ++k) at = min(at, first[k]);
     out->token = at < n ? at : 0;
-    out->prob = 1.0f / sum;
+    out->prob = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
 }
 
 __global__ void mul_sigmoid_kernel(float* __restrict__ acc, const float* __restrict__ g, int n, int g_stride,
@@ -2993,31 +3321,46 @@ __global__ void mul_softplus_kernel(float* __restrict__ acc, const float* __rest
 }
 
 // Where a token leaves the recurrent state as it is after it: `snaps` has a bit for each of a call's tokens that
-// does, and their states lie in the tokens' order, `stride` floats apart.  Null for a token that leaves none.
+// does, and their states lie in the tokens' order, `stride` elements apart.  Null for a token that leaves none.
 __device__ __forceinline__ float* snap_of(float* snap, size_t stride, unsigned snaps, int row) {
     return row < 32 && (snaps >> row & 1u) ? snap + size_t(__popc(snaps & ((1u << row) - 1u))) * stride : nullptr;
 }
 
+__device__ __forceinline__ void* snap_slot_of(void* snap, size_t stride, unsigned snaps, int row, int snap_fmt) {
+    if (!snap || row < 0 || row >= 32 || !((snaps >> row) & 1u)) return nullptr;
+    const size_t slot_elems = size_t(__popc(snaps & ((1u << row) - 1u))) * stride;
+    const size_t eb = (snap_fmt == 0) ? sizeof(float) : sizeof(uint16_t);
+    return static_cast<uint8_t*>(snap) + slot_elems * eb;
+}
+
+__device__ __forceinline__ uint16_t poly_snap_pack_bf16(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return (uint16_t) (u >> 16u);
+}
+
+__device__ __forceinline__ uint16_t poly_snap_pack_f16(float v, bool& ovf) {
+    if (!(v >= -65504.0f && v <= 65504.0f)) {
+        ovf = true;
+        v = isnan(v) ? 0.0f : (v > 0.0f ? 65504.0f : -65504.0f);
+    }
+    return __half_as_ushort(__float2half(v));
+}
+
 // Three past inputs per channel, then the new one.  A thread is a channel and walks the tokens.  The state as it
-// is after a token of `snaps` goes to snap (snap_of()).
+// is after a token of `snaps` goes to snap (snap_slot_of()).
 __device__ __forceinline__ void conv4_silu_body(const float* __restrict__ x, float* __restrict__ state,
                                                 const float* __restrict__ w, float* __restrict__ out, int channels,
-                                                int rows, float* __restrict__ snap, size_t stride, unsigned snaps, unsigned parents = 0) {
+                                                int rows, void* __restrict__ snap, size_t stride, unsigned snaps,
+                                                int snap_fmt, uint32_t* snap_ovf) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) return;
     const float* wc = w + 4 * size_t(c);
     float* st = state + size_t(c) * 3;
     float s0 = st[0], s1 = st[1], s2 = st[2];
+    bool ovf = false;
     for (int row = 0; row < rows; ++row) {
-        if (parents && row) {
-            const int parent = (parents >> (3 * row)) & 7;
-            if (parent != row - 1) {
-                const float* saved = snap + parent * stride + size_t(c) * 3;
-                s0 = saved[0];
-                s1 = saved[1];
-                s2 = saved[2];
-            }
-        }
         const size_t at = size_t(row) * channels + c;
         const float v = x[at];
         const float y = s0 * wc[0] + s1 * wc[1] + s2 * wc[2] + v * wc[3];
@@ -3025,13 +3368,27 @@ __device__ __forceinline__ void conv4_silu_body(const float* __restrict__ x, flo
         s1 = s2;
         s2 = v;
         out[at] = y * sigmoid(y);
-        if (float* m = snap_of(snap, stride, snaps, row)) {
-            m += size_t(c) * 3;
-            m[0] = s0;
-            m[1] = s1;
-            m[2] = s2;
+        if (void* sp = snap_slot_of(snap, stride, snaps, row, snap_fmt)) {
+            const size_t off = size_t(c) * 3;
+            if (snap_fmt == 0) {
+                float* m = static_cast<float*>(sp) + off;
+                m[0] = s0;
+                m[1] = s1;
+                m[2] = s2;
+            } else if (snap_fmt == 1) {
+                uint16_t* m = static_cast<uint16_t*>(sp) + off;
+                m[0] = poly_snap_pack_f16(s0, ovf);
+                m[1] = poly_snap_pack_f16(s1, ovf);
+                m[2] = poly_snap_pack_f16(s2, ovf);
+            } else {
+                uint16_t* m = static_cast<uint16_t*>(sp) + off;
+                m[0] = poly_snap_pack_bf16(s0);
+                m[1] = poly_snap_pack_bf16(s1);
+                m[2] = poly_snap_pack_bf16(s2);
+            }
         }
     }
+    if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
     st[0] = s0;
     st[1] = s1;
     st[2] = s2;
@@ -3039,8 +3396,9 @@ __device__ __forceinline__ void conv4_silu_body(const float* __restrict__ x, flo
 
 __global__ void conv4_silu_kernel(const float* __restrict__ x, float* __restrict__ state,
                                   const float* __restrict__ w, float* __restrict__ out, int channels, int rows,
-                                  float* __restrict__ snap, size_t stride, unsigned snaps) {
-    conv4_silu_body(x, state, w, out, channels, rows, snap, stride, snaps);
+                                  void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt,
+                                  uint32_t* snap_ovf) {
+    conv4_silu_body(x, state, w, out, channels, rows, snap, stride, snaps, snap_fmt, snap_ovf);
 }
 
 // conv4_silu_kernel for each sequence of a step, blockIdx.y the sequence: the same code on its rows and state.
@@ -3049,7 +3407,7 @@ __global__ void conv4_silu_seqs_kernel(const float* __restrict__ x, const SeqSta
     const int k = blockIdx.y;
     const size_t at = size_t(seqs.first[k]) * channels;
     conv4_silu_body(x + at, seqs.state[k], w, out + at, channels, seqs.rows[k], seqs.snap[k], 0,
-                    seqs.snap[k] ? 1u : 0u);
+                    seqs.snap[k] ? 1u : 0u, seqs.snap_fmt, seqs.snap_ovf);
 }
 
 // From this many tokens a causal convolution takes them all at once: a walk is one launch, and the two launches of
@@ -3213,7 +3571,8 @@ __global__ void gdn_log_gates_kernel(float* __restrict__ alpha, float* __restric
 __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                const float* __restrict__ share, float* __restrict__ s,
                                                float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
-                                               float* __restrict__ snap, size_t stride, unsigned snaps) {
+                                               void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt,
+                                               uint32_t* snap_ovf) {
     const int per_head = dim / int(blockDim.x / WARP);   // blocks a head
     const int h = blockIdx.x / per_head, hk = h % k_heads;
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
@@ -3222,6 +3581,7 @@ __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, co
     const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
     const size_t mine = (size_t(h) * dim + j) * dim;
     float* col = s + mine;
+    bool ovf = false;
     for (int row = 0; row < rows; ++row) {
         const float* x = qkv + size_t(row) * row_n;
         const float* qn = x + size_t(hk) * dim;
@@ -3233,24 +3593,27 @@ __device__ __forceinline__ void gdn_state_body(const float* __restrict__ qkv, co
         sk = warp_sum(sk);
         const float d = (v - sk) * share[size_t(row) * n_head + h];
         float o = 0.0f;
-        float* m = snap_of(snap, stride, snaps, row);
-        if (m) m += mine;
+        void* m = snap_slot_of(snap, stride, snaps, row, snap_fmt);
+        float* mf = (m && snap_fmt == 0) ? (static_cast<float*>(m) + mine) : nullptr;
+        uint16_t* mh = (m && snap_fmt != 0) ? (static_cast<uint16_t*>(m) + mine) : nullptr;
         for (int i = lane; i < dim; i += WARP) {
             const float n = col[i] * dc + kn[i] * d;
             col[i] = n;
-            if (m) m[i] = n;
+            if (mf) mf[i] = n;
+            else if (mh) mh[i] = (snap_fmt == 1) ? poly_snap_pack_f16(n, ovf) : poly_snap_pack_bf16(n);
             o += n * qn[i];
         }
         o = warp_sum(o);
         if (lane == 0) out[size_t(row) * d_inner + size_t(h) * dim + j] = o;
     }
+    if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
 }
 
 __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __restrict__ decay,
                                  const float* __restrict__ share, float* __restrict__ s, float* __restrict__ out,
-                                 int dim, int n_head, int k_heads, int rows, float* __restrict__ snap, size_t stride,
-                                 unsigned snaps) {
-    gdn_state_body(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps);
+                                 int dim, int n_head, int k_heads, int rows, void* __restrict__ snap, size_t stride,
+                                 unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
+    gdn_state_body(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt, snap_ovf);
 }
 
 // gdn_state_kernel with the warp's column in registers, PER values a lane, for the whole walk over the tokens:
@@ -3258,11 +3621,12 @@ __global__ void gdn_state_kernel(const float* __restrict__ qkv, const float* __r
 // token's inputs are read while the token before is computed: a walk that waited for each token's reads took
 // about a microsecond a token, the latency of those reads.  A block is 32 warps, so the bound: without it PER 8
 // took 79 registers a thread on sm_70 and 71 on sm_75, more than a 1024-thread launch can have.
-template <int PER, bool StreamSnap = false>
+template <int PER>
 __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv, const float* __restrict__ decay,
                                                    const float* __restrict__ share, float* __restrict__ s,
                                                    float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
-                                                   float* __restrict__ snap, size_t stride, unsigned snaps, unsigned parents = 0) {
+                                                   void* __restrict__ snap, size_t stride, unsigned snaps,
+                                                   int snap_fmt, uint32_t* snap_ovf) {
     const int per_head = dim / int(blockDim.x / WARP);
     const int h = blockIdx.x / per_head, hk = h % k_heads;
     const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
@@ -3288,15 +3652,8 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
         sh = share[size_t(row) * n_head + h];
     };
     if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    bool ovf = false;
     for (int row = 0; row < rows; ++row) {
-        if (parents && row) {
-            const int parent = (parents >> (3 * row)) & 7;
-            if (parent != row - 1) {
-                const float* saved = snap + parent * stride + mine;
-#pragma unroll
-                for (int k = 0; k < PER; ++k) c[k] = saved[lane + k * WARP];
-            }
-        }
         float qb[PER], kb[PER], vb = 0.0f, db = 0.0f, sb = 0.0f;
         if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
         // the products and sums as gdn_state_kernel's compiled code has them, so that the result is the same bits
@@ -3306,20 +3663,16 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
         sk = warp_sum(sk);
         const float d = __fmul_rn(__fsub_rn(va, sk), sa);
         float o = 0.0f;
-        float* m = snap_of(snap, stride, snaps, row);
-        if (m) m += mine;
+        void* m = snap_slot_of(snap, stride, snaps, row, snap_fmt);
+        float* mf = (m && snap_fmt == 0) ? (static_cast<float*>(m) + mine) : nullptr;
+        uint16_t* mh = (m && snap_fmt != 0) ? (static_cast<uint16_t*>(m) + mine) : nullptr;
 #pragma unroll
         for (int k = 0; k < PER; ++k) {
             const int i = lane + k * WARP;
             const float n = __fmaf_rn(da, c[k], __fmul_rn(ka[k], d));
             c[k] = n;
-            if (m) {
-#if defined(__CUDA_ARCH__) && !defined(STRATA_USE_HIP)
-                if constexpr (StreamSnap) __stcs(m + i, n);
-                else
-#endif
-                    m[i] = n;
-            }
+            if (mf) mf[i] = n;
+            else if (mh) mh[i] = (snap_fmt == 1) ? poly_snap_pack_f16(n, ovf) : poly_snap_pack_bf16(n);
             o = __fmaf_rn(n, qa[k], o);
         }
         o = warp_sum(o);
@@ -3328,6 +3681,7 @@ __device__ __forceinline__ void gdn_state_reg_body(const float* __restrict__ qkv
         for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
         va = vb, da = db, sa = sb;
     }
+    if (ovf && snap_ovf) atomicOr(snap_ovf, 1u);
 #pragma unroll
     for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
 }
@@ -3336,9 +3690,97 @@ template <int PER>
 __global__ void __launch_bounds__(1024)
 gdn_state_reg_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
                      float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
-                     float* __restrict__ snap, size_t stride, unsigned snaps) {
-    gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps);
+                     void* __restrict__ snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
+    gdn_state_reg_body<PER>(qkv, decay, share, s, out, dim, n_head, k_heads, rows, snap, stride, snaps, snap_fmt,
+                            snap_ovf);
 }
+
+// gdn_state_reg_body with NC columns a warp (j .. j + NC - 1 of the same head): their walks are independent and
+// interleave, and they share the token's query and key reads.  Each column's products and sums are gdn_state_reg_body's,
+// in its order, so the result is the same bits.  On an RX 5700 XT (HIP, gfx1010) Qwen4-35B-A3B's 30 GDN layers' scans of
+// a 6,000-token prompt took 386-405 ms with two columns a warp and 8 a block, 769 ms with one and 32 (gdn_step_impl()).
+template <int PER, int NC>
+__global__ void __launch_bounds__(1024)
+gdn_state_multi_kernel(const float* __restrict__ qkv, const float* __restrict__ decay, const float* __restrict__ share,
+                       float* __restrict__ s, float* __restrict__ out, int dim, int n_head, int k_heads, int rows,
+                       float* __restrict__ snap, size_t stride, unsigned snaps) {
+    const int nw = int(blockDim.x / WARP), per_head = dim / (NC * nw);
+    const int h = blockIdx.x / per_head, hk = h % k_heads;
+    const int j = ((blockIdx.x % per_head) * nw + int(threadIdx.x / WARP)) * NC;   // this warp's columns: j .. j + NC - 1
+    const int lane = threadIdx.x & (WARP - 1);
+    const size_t keys = size_t(dim) * k_heads, d_inner = size_t(dim) * n_head, row_n = 2 * keys + d_inner;
+    const size_t mine = (size_t(h) * dim + j) * dim;   // column u's state at mine + u * dim
+    float c[NC][PER];
+#pragma unroll
+    for (int u = 0; u < NC; ++u)
+#pragma unroll
+        for (int k = 0; k < PER; ++k) c[u][k] = s[mine + size_t(u) * dim + lane + k * WARP];
+    float qa[PER], ka[PER], va[NC], da = 0.0f, sa = 0.0f;
+    auto fetch = [&](int row, float* q, float* kk, float* v, float& dc, float& sh) {
+        const float* x = qkv + size_t(row) * row_n;
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            q[k] = x[size_t(hk) * dim + lane + k * WARP];
+            kk[k] = x[keys + size_t(hk) * dim + lane + k * WARP];
+        }
+#pragma unroll
+        for (int u = 0; u < NC; ++u) v[u] = x[2 * keys + size_t(h) * dim + j + u];
+        dc = decay[size_t(row) * n_head + h];
+        sh = share[size_t(row) * n_head + h];
+    };
+#pragma unroll
+    for (int u = 0; u < NC; ++u) va[u] = 0.0f;
+    if (rows > 0) fetch(0, qa, ka, va, da, sa);
+    for (int row = 0; row < rows; ++row) {
+        float qb[PER], kb[PER], vb[NC], db = 0.0f, sb = 0.0f;
+#pragma unroll
+        for (int u = 0; u < NC; ++u) vb[u] = 0.0f;
+        if (row + 1 < rows) fetch(row + 1, qb, kb, vb, db, sb);
+        float sk[NC];
+#pragma unroll
+        for (int u = 0; u < NC; ++u) {
+            sk[u] = 0.0f;
+#pragma unroll
+            for (int k = 0; k < PER; ++k) sk[u] = __fmaf_rn(__fmul_rn(da, c[u][k]), ka[k], sk[u]);
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1)   // warp_sum() of each, interleaved
+#pragma unroll
+            for (int u = 0; u < NC; ++u) sk[u] += __shfl_xor_sync(0xffffffff, sk[u], o, WARP);
+        float d[NC], ov[NC];
+#pragma unroll
+        for (int u = 0; u < NC; ++u) d[u] = __fmul_rn(__fsub_rn(va[u], sk[u]), sa), ov[u] = 0.0f;
+        float* m = snap_of(snap, stride, snaps, row);
+#pragma unroll
+        for (int k = 0; k < PER; ++k) {
+            const int i = lane + k * WARP;
+#pragma unroll
+            for (int u = 0; u < NC; ++u) {
+                const float n = __fmaf_rn(da, c[u][k], __fmul_rn(ka[k], d[u]));
+                c[u][k] = n;
+                if (m) m[mine + size_t(u) * dim + i] = n;
+                ov[u] = __fmaf_rn(n, qa[k], ov[u]);
+            }
+        }
+#pragma unroll
+        for (int o = WARP / 2; o > 0; o >>= 1)
+#pragma unroll
+            for (int u = 0; u < NC; ++u) ov[u] += __shfl_xor_sync(0xffffffff, ov[u], o, WARP);
+        if (lane == 0)
+#pragma unroll
+            for (int u = 0; u < NC; ++u) out[size_t(row) * d_inner + size_t(h) * dim + j + u] = ov[u];
+#pragma unroll
+        for (int k = 0; k < PER; ++k) qa[k] = qb[k], ka[k] = kb[k];
+#pragma unroll
+        for (int u = 0; u < NC; ++u) va[u] = vb[u];
+        da = db, sa = sb;
+    }
+#pragma unroll
+    for (int u = 0; u < NC; ++u)
+#pragma unroll
+        for (int k = 0; k < PER; ++k) s[mine + size_t(u) * dim + lane + k * WARP] = c[u][k];
+}
+
 
 // The state's update for each sequence of a step, blockIdx.y the sequence: gdn_state_reg_kernel's code (PER > 0) or
 // gdn_state_kernel's on its rows and state.
@@ -3355,20 +3797,24 @@ gdn_state_seqs_kernel(const float* __restrict__ qkv, const float* __restrict__ d
     float* o = out + row0 * d_inner;
     const unsigned sn = seqs.snap[k] ? 1u : 0u;
     if constexpr (PER > 0)
-        gdn_state_reg_body<PER>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn);
+        gdn_state_reg_body<PER>(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
+                                seqs.snap_fmt, seqs.snap_ovf);
     else
-        gdn_state_body(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn);
+        gdn_state_body(q, dc, sh, seqs.state[k], o, dim, n_head, k_heads, seqs.rows[k], seqs.snap[k], 0, sn,
+                       seqs.snap_fmt, seqs.snap_ovf);
 }
 
 // One block a token and value head: the output's norm, its weights and the gate.
+template <bool SIGMOID = false>
 __global__ void gdn_out_kernel(float* __restrict__ out, const float* __restrict__ z,
-                               const float* __restrict__ o_norm, int dim, float norm_eps, bool sigmoid_gate) {
+                               const float* __restrict__ o_norm, int dim, float norm_eps) {
     __shared__ float part[8];
     const size_t at = size_t(blockIdx.x) * dim + threadIdx.x;
     const float o = out[at];
     const float os = block_sum(o * o, part);
     const float gate = z[at];
-    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * (sigmoid_gate ? sigmoid(gate) : gate * sigmoid(gate));
+    const float g = SIGMOID ? sigmoid(gate) : (gate * sigmoid(gate));
+    out[at] = o / sqrtf(os / float(dim) + norm_eps) * o_norm[threadIdx.x] * g;
 }
 
 // conv4_silu_kernel for a block of tokens that see each other (Clover): a token's sum adds its next three inputs
@@ -3559,14 +4005,18 @@ void* blas_create(void* stream) {
     return h;
 }
 
-#if defined(STRATA_ARV_CUDA) && !defined(STRATA_USE_HIP)
-void blas_set_workspace(void* blas, void* ws, size_t bytes) {
-    blas_ck(cublasSetWorkspace((cublasHandle_t) blas, ws, bytes), "cublasSetWorkspace");
-}
-#endif
-
 void blas_destroy(void* blas) {
     if (blas) cublasDestroy((cublasHandle_t) blas);
+}
+
+void blas_set_workspace(void* blas, void* ws, size_t bytes) {
+#if !defined(STRATA_USE_HIP)
+    if (blas && ws && bytes > 0) {
+        blas_ck(cublasSetWorkspace((cublasHandle_t) blas, ws, bytes), "cublasSetWorkspace");
+    }
+#else
+    (void) blas, (void) ws, (void) bytes;
+#endif
 }
 
 void gemv_f32(const float* w, const float* x, float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream) {
@@ -3581,6 +4031,16 @@ void gemv_bf16(const uint16_t* w, const float* x, float* y, int n_in, int n_out,
 void gemv_pair(int type, const void* w1, const void* w2, const float* x, float* y1, float* y2, int n_in, int n_out1,
                int n_out2, int rows, void* stream) {
     const int threads = n_in >= 128 ? sum_threads(n_in) : 32;
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
+    if (type == 1 && gemv_rows_bf16_vec8_fit(w1, w2, x, n_in, rows)) {
+        const int t8 = ((n_in >> 3) + 31) & ~31;
+        gemv_rows_bf16_vec8_kernel<<<n_out1 + n_out2, t8, 0, cs(stream)>>>(
+            (const uint16_t*) w1, (const uint16_t*) w2, x, y1, y2, n_in, n_out1, n_out2, rows);
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+            throw std::runtime_error(std::string("gemv_pair: ") + cudaGetErrorString(e));
+        return;
+    }
+#endif
     if (gemv_rows_fit(n_in, threads, rows)) {
         if (type == 1)
             gemv_rows_kernel<uint16_t><<<n_out1 + n_out2, threads, 0, cs(stream)>>>(
@@ -3697,6 +4157,21 @@ void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
     bf16_to_f32_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(w, out, n);
 }
 
+void f16_to_f32(const uint16_t* w, float* out, size_t n, void* stream) {
+    if (n == 0) return;
+    f16_to_f32_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(w, out, n);
+}
+
+void f32_to_bf16(const float* x, uint16_t* out, size_t n, void* stream) {
+    if (n == 0) return;
+    f32_to_bf16_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(x, out, n);
+}
+
+void f32_to_f16_snap(const float* x, uint16_t* out, size_t n, uint32_t* ovf, void* stream) {
+    if (n == 0) return;
+    f32_to_f16_snap_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(x, out, n, ovf);
+}
+
 void rms_norm(const float* x, const float* w, float* y, int n, int rows, float eps, void* stream, int y_stride) {
     rms_norm_kernel<<<rows, sum_threads(n), 0, cs(stream)>>>(x, w, y, n, eps, y_stride ? y_stride : n);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -3799,11 +4274,11 @@ __device__ __forceinline__ void quantize_q8_0_block(const float* __restrict__ v,
     float amax = 0.0f;
 #pragma unroll
     for (int j = 0; j < kQ8_0Values; ++j) amax = fmaxf(amax, fabsf(v[j]));
-    const float d = amax / 127.0f;
+    const float d = kv_q8_clamp_scale(amax);
     const float id = d != 0.0f ? 1.0f / d : 0.0f;
     *delta = __half_as_ushort(__float2half(d));
 #pragma unroll
-    for (int j = 0; j < kQ8_0Values; ++j) code[j] = (int8_t) roundf(v[j] * id);
+    for (int j = 0; j < kQ8_0Values; ++j) code[j] = kv_q8_quant_round(v[j], id);
 }
 
 // One thread, one block.  per_row is the blocks a cache row has (n_kv * head_dim / kQ8_0Values).
@@ -3835,7 +4310,7 @@ __global__ void dequant_int8_f16_kernel(const int8_t* __restrict__ code, const u
                                       half* __restrict__ out, int64_t n_blocks) {
     const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= n_blocks) return;
-    const half2 d2 = __half2half2(__ushort_as_half(delta[b]));
+    const half2 d2 = __half2half2(kv_q8_finite_half(delta[b]));
     const int8_t* c = code + b * kQ8_0Values;
     half2* o = reinterpret_cast<half2*>(out + b * kQ8_0Values);
 #pragma unroll
@@ -3889,17 +4364,13 @@ __global__ void store_q8_rows_kernel(const float* __restrict__ x, const RowCache
     float amax = 0.f;
 #pragma unroll
     for (int j = 0; j < 32; ++j) amax = fmaxf(amax, fabsf(xr[j]));
-    const float d = amax / 127.0f;
+    const float d = kv_q8_clamp_scale(amax);
     const float id = d > 0.f ? 1.0f / d : 0.0f;
     const size_t rs = caches.rs ? caches.rs : (size_t) n;
     ((half*) caches.scales[trow])[(size_t) row * (rs / 32) + blk] = __float2half(d);
     int8_t* cr = caches.codes[trow] + (size_t) row * rs + blk * 32;
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        float q = rintf(xr[j] * id);
-        q = fminf(fmaxf(q, -127.0f), 127.0f);
-        cr[j] = (int8_t) q;
-    }
+    for (int j = 0; j < 32; ++j) cr[j] = kv_q8_quant_rint(xr[j], id);
 }
 
 void store_q8_rows(const float* x, const RowCaches& caches, int n, const long long* at, int rows, void* stream) {
@@ -4102,56 +4573,73 @@ void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, v
         throw std::runtime_error(std::string("far_pull: ") + cudaGetErrorString(e));
 }
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-// Read the live slot table on each replay. Both doorbells keep all hits
-// and only misses above the cut. Scale before either copies its CPU jobs.
-__global__ void bell_tail_kernel(const void* const* slots, const int32_t* ids, float* w,
-                                 int experts, int used, int skip_from, int rows) {
-    const int row = threadIdx.x;
-    if (row >= rows) return;
-    ids += row * used;
-    w += row * used;
-    uint32_t removed = 0;
-    for (int k = 0; k < used; ++k) {
-        const int e = ids[k];
-        if (e < 0 || e >= experts) return;
-        if (k >= skip_from && !slots[e]) removed |= 1u << k;
+__device__ __forceinline__ float bell_raw_prob(const float* __restrict__ escale, int32_t e, float wk) {
+    if (escale != nullptr && e >= 0) {
+        const float s = escale[e];
+        return (s != 0.0f && isfinite(s)) ? (wk / s) : 0.0f;
     }
-    const float sc = route_tail_scale(w, used, removed);
-    if (sc != 1.f)
-        for (int k = 0; k < used; ++k)
-            if (!(removed & (1u << k))) w[k] *= sc;
+    return wk;
 }
 
-void bell_tail_renorm(const void* const* slots, const int32_t* ids, float* w, int experts, int used,
-                      int skip_from, int rows, void* stream) {
-    bell_tail_kernel<<<1, kBellJobs, 0, cs(stream)>>>(slots, ids, w, experts, used, skip_from, rows);
+__device__ __forceinline__ float bell_renorm_scale(bool pruned, float wo, float wk) {
+    if (pruned && isfinite(wo) && isfinite(wk) && wo > 0.0f && wk > 0.0f) {
+        const float denom = fmaxf(wk, 6.103515625e-5f * wo);
+        const float ratio = wo / denom;
+        if (isfinite(ratio) && ratio > 0.0f) return ratio;
+    }
+    return 1.0f;
 }
-#endif
 
 __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                 const float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
+                                 float* __restrict__ w, int n_expert, int n_used, int skip_from, int layer,
                                  const float* __restrict__ x, float* hx, int n, int rows, ExpertBell* bell,
-                                 uint32_t* seq) {
+                                 uint32_t* seq, bool tail_renorm, const float* __restrict__ escale) {
     __shared__ int jobs;
     if (threadIdx.x == 0) {
-        // A graph can still launch more layers while the host drains an
-        // aborted request. Use the no-work path without publishing a ring.
-        const int active_rows = bell_peek(&bell->abort) ? 0 : rows;
-        int j = 0;
-        for (int t = 0; t < active_rows && j < kBellJobs; ++t) {
-            for (int u = 0; u < n_used && j < kBellJobs; ++u) {
-                const int k = t * n_used + u;
-                const int e = ids[k];
-                if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
-                    bell->e[j] = e;
-                    bell->row[j] = t;
-                    bell->w[j] = w[k];
-                    ++j;
+        if (bell_peek(&bell->abort)) {
+            jobs = 0;
+        } else {
+            int j = 0;
+            for (int t = 0; t < rows; ++t) {
+                const int j0 = j;
+                float w_orig = 0.0f;
+                float w_kept = 0.0f;
+                bool pruned = false;
+                for (int u = 0; u < n_used; ++u) {
+                    const int k = t * n_used + u;
+                    const int32_t e = ids[k];
+                    if (e < 0 || e >= n_expert) continue;
+                    const float wk = w[k];
+                    const float rk = tail_renorm ? bell_raw_prob(escale, e, wk) : 0.0f;
+                    if (tail_renorm) w_orig += rk;
+                    if (slots[e]) {
+                        if (tail_renorm) w_kept += rk;
+                    } else if (u < skip_from) {
+                        if (j < kBellJobs) {
+                            if (tail_renorm) w_kept += rk;
+                            bell->e[j] = e;
+                            bell->row[j] = t;
+                            bell->w[j] = wk;
+                            ++j;
+                        }
+                    } else {
+                        pruned = true;
+                    }
+                }
+                if (tail_renorm) {
+                    const float sc = bell_renorm_scale(pruned, w_orig, w_kept);
+                    if (sc != 1.0f) {
+                        for (int u = 0; u < n_used; ++u) {
+                            const int k = t * n_used + u;
+                            const int32_t e = ids[k];
+                            if (e >= 0 && e < n_expert && slots[e]) w[k] *= sc;
+                        }
+                        for (int i = j0; i < j; ++i) bell->w[i] *= sc;
+                    }
                 }
             }
+            jobs = j;
         }
-        jobs = j;
     }
     __syncthreads();
     if (jobs == 0) {
@@ -4168,7 +4656,7 @@ __global__ void bell_ring_kernel(const void* const* __restrict__ slots, const in
         bell->rows = rows;
         __threadfence_system();
         uint32_t s = ++seq[0];
-        if (s == 0) s = ++seq[0];   // zero means no work to bell_add
+        if (s == 0) s = ++seq[0];
         bell_poke(&bell->ring, s);
         __threadfence_system();
         seq[1] = s;
@@ -4186,10 +4674,11 @@ __global__ void bell_add_kernel(const ExpertBell* bell, const uint32_t* __restri
     for (int i = threadIdx.x; i < n; i += blockDim.x) acc[i] += *(volatile const float*) (hy + i);
 }
 
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
-               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used, int skip_from,
+               int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream, int rows,
+               bool tail_renorm, const float* escale) {
     bell_ring_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, layer, x, hx, n, rows, bell,
-                                               seq);
+                                               seq, tail_renorm, escale);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring: ") + cudaGetErrorString(e));
 }
@@ -4206,64 +4695,95 @@ void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, floa
 }
 
 __global__ void bell_ring_defer_kernel(const void* const* __restrict__ slots, const int32_t* __restrict__ ids,
-                                       const float* __restrict__ w, int n_expert, int n_used, int skip_from,
+                                       float* __restrict__ w, int n_expert, int n_used, int skip_from,
                                        int defer_from, int layer, const float* __restrict__ x, float* hx0, float* hx1,
-                                       int n, int rows, ExpertBell* bell, uint32_t* seq) {
+                                       int n, int rows, ExpertBell* bell, uint32_t* seq, bool tail_renorm,
+                                       const float* __restrict__ escale, bool independent) {
     __shared__ int s_n_imm, s_n_def;
     __shared__ uint32_t s_ring;
-    // Only lane zero builds the list. One copy per block avoids a
-    // kBellJobs-sized local stack frame for every thread in the launch.
+    // Keep staging arrays in shared memory (only thread 0 touches them before __syncthreads())
+    // so kBellJobs = 128 does not inflate the kernel's per-thread local stack frame.
     __shared__ int e_all[kBellJobs], r_all[kBellJobs], rk_all[kBellJobs];
     __shared__ float w_all[kBellJobs];
     __shared__ uint8_t is_def[kBellJobs];
     if (threadIdx.x == 0) {
-        // As in bell_ring_kernel, leave both host slots untouched on abort.
-        const int active_rows = bell_peek(&bell->abort) ? 0 : rows;
-        int total_m = 0;
-        for (int t = 0; t < active_rows && total_m < kBellJobs; ++t) {
-            for (int u = 0; u < n_used && total_m < kBellJobs; ++u) {
-                const int k = t * n_used + u;
-                const int e = ids[k];
-                if (e >= 0 && e < n_expert && !slots[e] && u < skip_from) {
-                    e_all[total_m] = e;
-                    r_all[total_m] = t;
-                    rk_all[total_m] = u;
-                    w_all[total_m] = w[k];
-                    ++total_m;
-                }
-            }
-        }
-        int n_imm = 0, n_def = 0;
-        for (int i = 0; i < total_m; ++i) {
-            bool d = defer_from < n_used;
-            for (int j = 0; j < total_m && d; ++j)
-                if (e_all[j] == e_all[i] && rk_all[j] < defer_from) d = false;
-            is_def[i] = d ? 1 : 0;
-            if (d) ++n_def;
-            else ++n_imm;
-        }
-        s_n_imm = n_imm;
-        s_n_def = n_def;
-        if (total_m > 0) {
-            uint32_t s = ++seq[0];
-            if (s == 0) s = ++seq[0];
-            s_ring = s;
-            BellDeferSlot& ds = bell->dslot[s & 1u];
-            int pi = 0, pd = n_imm;
-            for (int i = 0; i < total_m; ++i) {
-                const int p = is_def[i] ? pd++ : pi++;
-                ds.e[p] = e_all[i];
-                ds.row[p] = r_all[i];
-                ds.w[p] = w_all[i];
-            }
-            ds.layer = layer;
-            ds.n_imm = n_imm;
-            ds.n_def = n_def;
-            ds.rows = rows;
-        } else {
+        if (bell_peek(&bell->abort)) {
+            s_n_imm = 0;
+            s_n_def = 0;
             s_ring = 0;
             seq[1] = 0;
             seq[3] = 0;
+        } else {
+            int total_m = 0;
+            for (int t = 0; t < rows; ++t) {
+                const int m0 = total_m;
+                float w_orig = 0.0f;
+                float w_kept = 0.0f;
+                bool pruned = false;
+                for (int u = 0; u < n_used; ++u) {
+                    const int k = t * n_used + u;
+                    const int32_t e = ids[k];
+                    if (e < 0 || e >= n_expert) continue;
+                    const float wk = w[k];
+                    const float rk = tail_renorm ? bell_raw_prob(escale, e, wk) : 0.0f;
+                    if (tail_renorm) w_orig += rk;
+                    if (slots[e]) {
+                        if (tail_renorm) w_kept += rk;
+                    } else if (u < skip_from) {
+                        if (total_m < kBellJobs) {
+                            if (tail_renorm) w_kept += rk;
+                            e_all[total_m] = e;
+                            r_all[total_m] = t;
+                            rk_all[total_m] = u;
+                            w_all[total_m] = wk;
+                            ++total_m;
+                        }
+                    } else {
+                        pruned = true;
+                    }
+                }
+                if (tail_renorm) {
+                    const float sc = bell_renorm_scale(pruned, w_orig, w_kept);
+                    if (sc != 1.0f) {
+                        for (int u = 0; u < n_used; ++u) {
+                            const int k = t * n_used + u;
+                            const int32_t e = ids[k];
+                            if (e >= 0 && e < n_expert && slots[e]) w[k] *= sc;
+                        }
+                        for (int i = m0; i < total_m; ++i) w_all[i] *= sc;
+                    }
+                }
+            }
+            int n_imm = 0, n_def = 0;
+            for (int i = 0; i < total_m; ++i) {
+                const bool d = defer_miss(e_all, rk_all, total_m, i, defer_from, independent);
+                is_def[i] = d ? 1 : 0;
+                if (d) ++n_def;
+                else ++n_imm;
+            }
+            s_n_imm = n_imm;
+            s_n_def = n_def;
+            if (total_m > 0) {
+                uint32_t s = ++seq[0];
+                if (s == 0) s = ++seq[0];
+                s_ring = s;
+                BellDeferSlot& ds = bell->dslot[s & 1u];
+                int pi = 0, pd = n_imm;
+                for (int i = 0; i < total_m; ++i) {
+                    const int p = is_def[i] ? pd++ : pi++;
+                    ds.e[p] = e_all[i];
+                    ds.row[p] = r_all[i];
+                    ds.w[p] = w_all[i];
+                }
+                ds.layer = layer;
+                ds.n_imm = n_imm;
+                ds.n_def = n_def;
+                ds.rows = rows;
+            } else {
+                s_ring = 0;
+                seq[1] = 0;
+                seq[3] = 0;
+            }
         }
     }
     __syncthreads();
@@ -4309,13 +4829,24 @@ __global__ void bell_add_defer_kernel(const ExpertBell* bell, uint32_t* __restri
     }
 }
 
-void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used,
+void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used,
                      int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
-                     ExpertBell* bell, uint32_t* seq, void* stream, int rows) {
+                     ExpertBell* bell, uint32_t* seq, void* stream, int rows, bool tail_renorm,
+                     const float* escale) {
     bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
-                                                      hx0, hx1, n, rows, bell, seq);
+                                                      hx0, hx1, n, rows, bell, seq, tail_renorm, escale, false);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("bell_ring_defer: ") + cudaGetErrorString(e));
+}
+
+void bell_ring_defer_rows(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used,
+                          int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
+                          ExpertBell* bell, uint32_t* seq, void* stream, int rows, bool tail_renorm,
+                          const float* escale) {
+    bell_ring_defer_kernel<<<1, 256, 0, cs(stream)>>>(slots, ids, w, n_expert, n_used, skip_from, defer_from, layer, x,
+                                                      hx0, hx1, n, rows, bell, seq, tail_renorm, escale, true);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bell_ring_defer_rows: ") + cudaGetErrorString(e));
 }
 
 void bell_add_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* imm_acc,
@@ -4351,6 +4882,14 @@ void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float 
                                                                                 scales ? *scales : ExpertScales{});
 }
 
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream,
+                          const ExpertScales* scales) {
+    if (rows <= 0) return;
+    if (n % 32 != 0) throw std::invalid_argument("swiglu_clamp_q8_rows: requires n % 32 == 0");
+    swiglu_clamp_q8_rows_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(
+        gate_up, (Q81Block*) q8, n, limit, scales ? *scales : ExpertScales{});
+}
+
 void swiglu_clamp_i8_rows(const float* gate_up, void* xq, int n, int rows, float limit, void* stream,
                           const ExpertScales* scales) {
     if (rows <= 0) return;
@@ -4373,13 +4912,20 @@ void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream,
 }
 
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
-                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream) {
+                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
+                int gpu_route_top, float gpu_skip_weight, int gpu_skip_min, bool tail_renorm, uint32_t* skip_cnt,
+                int bias_from_rank) {
+    (void) gpu_skip_min;
+    (void) tail_renorm;
+    (void) skip_cnt;
+    if (gpu_route_top > 0 || gpu_skip_weight > 0.f)
+        throw std::invalid_argument("route_rows: GPU-native pruning is currently supported on Metal only");
     if (rows <= 0) return;
-    if (n_expert > ROUTE_PER * WARP || n_used > WARP)
-        throw std::invalid_argument("route_rows: more than 512 experts, or more than 32 a token");
+    if (n_expert > ROUTE_PER * WARP || n_used > WARP || bias_from_rank < 0 || bias_from_rank > n_used)
+        throw std::invalid_argument("route_rows: more than 512 experts, more than 32 a token, or bad bias_from_rank");
     const auto launch = [&](auto kernel) {
         kernel<<<grid(rows * WARP, 256), 256, 0, cs(stream)>>>(logits, n_expert, n_used, rows, gate, in_scale, bias,
-                                                               escale, norm, w_scale, ids, w);
+                                                               escale, norm, w_scale, ids, w, bias_from_rank);
     };
     if (n_expert <= 2 * WARP) launch(route_kernel<2>);
     else if (n_expert <= 4 * WARP) launch(route_kernel<4>);
@@ -4387,19 +4933,29 @@ void route_rows(const float* logits, int n_expert, int n_used, int rows, int gat
     else launch(route_kernel<ROUTE_PER>);
 }
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-void route_rows_ranked(const float* logits, int n_expert, int n_used, int rows, int keep,
-                       const float* bias, int32_t* ids, float* w, void* stream) {
+void route_rows_consensus(const float* logits, const void* const* slots, int n_expert, int n_used, int rows,
+                          float in_scale, float vram_bias, float consensus_bias, int bias_from_rank, bool norm,
+                          float w_scale, int32_t* ids, float* w, void* stream) {
     if (rows <= 0) return;
-    if (n_expert > ROUTE_PER * WARP || n_used > WARP || n_used > n_expert || keep <= 0 || keep >= n_used || !bias)
-        throw std::invalid_argument("route_rows_ranked: invalid routing shape, rank or bias");
-    const auto launch = [&](auto kernel) {
-        kernel<<<grid(rows * WARP, 256), 256, 0, cs(stream)>>>(logits, n_expert, n_used, rows, keep, bias, ids, w);
-    };
-    if (n_expert <= 8 * WARP) launch(ranked_route_kernel<8>);
-    else launch(ranked_route_kernel<ROUTE_PER>);
+    if (n_expert < 1 || n_expert > ROUTE_PER * WARP || n_used < 1 || n_used > WARP || n_used > n_expert ||
+        bias_from_rank < 0 || bias_from_rank > n_used)
+        throw std::invalid_argument("route_rows_consensus: invalid expert routing shape");
+    const int chunk = std::min(16, 1024 / WARP);
+    for (int r0 = 0; r0 < rows; r0 += chunk) {
+        const int m = std::min(chunk, rows - r0);
+        const float* lg = logits + size_t(r0) * size_t(n_expert);
+        int32_t* out_ids = ids + size_t(r0) * size_t(n_used);
+        float* out_w = w + size_t(r0) * size_t(n_used);
+        const auto launch = [&](auto kernel) {
+            kernel<<<1, m * WARP, 0, cs(stream)>>>(lg, slots, n_expert, n_used, m, in_scale, vram_bias, consensus_bias,
+                                                   bias_from_rank, norm, w_scale, out_ids, out_w);
+        };
+        if (n_expert <= 2 * WARP) launch(route_consensus_kernel<2>);
+        else if (n_expert <= 4 * WARP) launch(route_consensus_kernel<4>);
+        else if (n_expert <= 8 * WARP) launch(route_consensus_kernel<8>);
+        else launch(route_consensus_kernel<ROUTE_PER>);
+    }
 }
-#endif
 
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream) {
     moe_sum_kernel<<<dim3(grid(n, 256), rows), 256, 0, cs(stream)>>>(x, w, acc, n, n_used);
@@ -4692,7 +5248,7 @@ __global__ void dequant_q8_kernel(const int8_t* __restrict__ codes, const uint16
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) return;
     const size_t r = (size_t) (row + blockIdx.y), at = r * rs;
-    const float d = __half2float(__ushort_as_half(scales[r * ss + (i >> 5)]));
+    const float d = kv_q8_finite_f32(scales[r * ss + (i >> 5)]);
     out[(size_t) blockIdx.y * width + i] = __float2half((float) codes[at + i] * d);
 }
 
@@ -4708,7 +5264,7 @@ namespace {
 // 34 bytes - not a power of two - so a value's place in the cache is an arithmetic offset and not a pointer step,
 // which is why every reader below computes its block instead of advancing a typed pointer.
 __device__ __forceinline__ float q8_delta(const uint8_t* __restrict__ blk) {
-    return __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+    return kv_q8_finite_f32(*reinterpret_cast<const uint16_t*>(blk));
 }
 __device__ __forceinline__ const int8_t* q8_codes(const uint8_t* __restrict__ blk, int within) {
     return reinterpret_cast<const int8_t*>(blk + 2 + within);
@@ -4717,7 +5273,7 @@ __device__ __forceinline__ const int8_t* q8_codes(const uint8_t* __restrict__ bl
 // A block's delta, and the four codes at `at` of a row as an int for __dp4a.  One load: the codes of a row are
 // back to back, so every four of them is 4-aligned (kQ8_0Values is a multiple of four and a row is n_kv *
 // head_dim codes).
-__device__ __forceinline__ float q8_half(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+__device__ __forceinline__ float q8_half(uint16_t h) { return kv_q8_finite_f32(h); }
 __device__ __forceinline__ int q8_pack4(const int8_t* __restrict__ code, int at) {
     return *reinterpret_cast<const int*>(code + at);
 }
@@ -5367,8 +5923,6 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
             scale * 1.44269504f, window, ring, sinks);
         return;
     }
-    // Like upstream PolyStrata, keep requests for merge statistics on the
-    // batch path below. The D256 flash kernel writes only the attention output.
     if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && !ml_out &&
         kq8.codes == nullptr && vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
         const auto k = per == 8 ? attn_flash256_kernel<8> : attn_flash256_kernel<16>;
@@ -5570,7 +6124,7 @@ void mul_softplus(float* acc, const float* g, int n, int rows, int g_stride, boo
 }
 
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
-                float* snap, size_t stride, unsigned snaps) {
+                void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
     if (rows <= 0) return;
     if (rows >= CONV_ROWS && (!snap || !snaps)) {
         conv4_silu_rows_kernel<<<dim3(grid(channels, 256), rows), 256, 0, cs(stream)>>>(x, state, w, out, channels);
@@ -5578,7 +6132,7 @@ void conv4_silu(const float* x, float* state, const float* w, float* out, int ch
         return;
     }
     conv4_silu_kernel<<<grid(channels, 256), 256, 0, cs(stream)>>>(x, state, w, out, channels, rows, snap, stride,
-                                                                  snaps);
+                                                                  snaps, snap_fmt, snap_ovf);
 }
 
 void shortconv(const float* bcx, float* state, const float* w, float* out, int channels, int rows, void* stream,
@@ -5596,9 +6150,10 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 }
 
 #ifdef STRATA_POLY_GDN_MMA
-bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
-                  const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                  float norm_eps, void* stream, bool snapshots, bool sigmoid) {
+template <bool SIGMOID>
+static bool gdn_mma_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                              const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads,
+                              int rows, float norm_eps, void* stream, bool snapshots) {
     if (!kernels::gdn_mma_shape(dim, n_head, k_heads, rows, snapshots)) return false;
     const size_t keys = size_t(k_heads) * dim, row = (2 * size_t(k_heads) + n_head) * dim;
     kernels::GdnMmaArgs args{};
@@ -5624,304 +6179,76 @@ bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const 
     // if device availability unexpectedly changes after the preflight above.
     if (!kernels::gdn_mma_try(args, stream))
         throw std::runtime_error("GDN MMA: prepared execution became unavailable");
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, sigmoid);
+    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
     return true;
 }
-#endif
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-namespace {
-// Write the same 36 bytes as native_quantize_q8_1. Keep Poly's IEEE
-// activations and use Strata's fast division only for the quantizer.
-struct Q4Activation {
-    half2 ds;
-    int8_t codes[32];
-};
-static_assert(sizeof(Q4Activation) == 36);
-
-__device__ __forceinline__ void pack_activation(void* packed, int i, float x) {
-    float peak = fabsf(x);
-#pragma unroll
-    for (int d = 16; d; d >>= 1)
-        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
-    float sum = warp_sum(x);
-    float scale = kernels::q8_1_finite(kernels::q81_div(peak, 127.f));
-    auto& block = static_cast<Q4Activation*>(packed)[i / 32];
-    block.codes[i % 32] = kernels::q8_1_quant(x, scale, peak);
-    if (!(i % 32)) block.ds = kernels::q8_1_ds(scale, sum);
+bool gdn_mma_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                  const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                  float norm_eps, void* stream, bool snapshots) {
+    return gdn_mma_step_impl<false>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                                    stream, snapshots);
 }
 
-// Match q4_op's 256-lane StreamNorm reduction. Combine the eight
-// warps at each lane before reducing lanes, preserving the addition tree.
-__global__ void q4_stream_pack(float* residual, const float* scale, const float* add, const float* inject,
-                               float* norm, void* packed) {
-    const int h = blockIdx.x, t = threadIdx.x, base = h * 2048;
-    const float gain = add ? 2.f / (1.f + expf(-.25f * inject[h])) : 0.f;
-    float x[8], sum = 0.f;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const int j = t + k * 256;
-        float v = residual[base + j];
-        if (add) {
-            v = __fmaf_rn(gain, add[(h / 4) * 2048 + j], v);
-            residual[base + j] = v;
-        }
-        x[k] = v;
-        sum = __fmaf_rn(v, v, sum);
-    }
-    __shared__ float part[256];
-    part[t] = sum;
-    __syncthreads();
-    if (t < 32) {
-        const float a = (part[t] + part[t+128]) + (part[t+64] + part[t+192]);
-        const float b = (part[t+32] + part[t+160]) + (part[t+96] + part[t+224]);
-        float total = a + b;
-        for (int d = 16; d; d >>= 1) total += __shfl_down_sync(~0u, total, d);
-        if (!t) part[0] = 1.f / sqrtf(total / 2048.f + 1.e-6f);
-    }
-    __syncthreads();
-#pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const int j = t + k * 256;
-        const float v = x[k] * part[0] * scale[(h % 4) * 2048 + j];
-        norm[base + j] = v;
-        pack_activation(packed, base + j, v);
-    }
-}
-
-__global__ void q4_mix_pack(const float* norm, const float* gate, float* out, void* packed) {
-    const int i = blockIdx.x * 128 + threadIdx.x;
-    float sum = 0.f;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int j = (i / 2048 * 4 + k) * 2048 + i % 2048;
-        sum += norm[j] / (1.f + expf(-gate[j]));
-    }
-    out[i] = .25f * sum;
-    pack_activation(packed, i, .25f * sum);
-}
-
-// PolyStrata q4_gr_silu_quant for the four-stream, rank-256 mixer.
-// Match Q4Op::LowSilu before quantization, including the division order.
-__global__ void q4_low_silu_pack(const float* low, void* packed) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const float x = .25f * low[i];
-    pack_activation(packed, i, x / (1.f + expf(-x)));
-}
-
-// Adapt PolyStrata q4_shexp_gate_mul to the CUDA gemv_f32 reduction.
-// One block per row computes the same dot product as the scalar gate and
-// applies its sigmoid directly to the shared expert's down projection.
-__global__ void q4_shared_gate_kernel(const float* weight, const float* input, float* output) {
-    __shared__ float part[32];
-    const int base = blockIdx.x * 2048;
-    float sum = 0.f;
-    for (int i = threadIdx.x; i < 2048; i += blockDim.x)
-        sum += weight[i] * input[base + i];
-    const float gate = sigmoid(block_sum(sum, part));
-    for (int i = threadIdx.x; i < 2048; i += blockDim.x)
-        output[base + i] *= gate;
-}
-
-__global__ void q4_swiglu_pack(const float* gate, const float* up, float limit, void* packed) {
-    int i = blockIdx.x * 128 + threadIdx.x;
-    float g = fminf(gate[i], limit);
-    float u = fminf(fmaxf(up[i], -limit), limit);
-    pack_activation(packed, i, g / (1.f + expf(-g)) * u);
-}
-
-// PolyStrata 316008cc: keep the row scales and clamp order of
-// swiglu_clamp_rows_kernel, then pack the down projection input in place.
-__global__ void q4_expert_swiglu_pack(const float* gu, void* packed, int width, float limit, ExpertScales scales) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width) return;
-    const float* row = gu + size_t(blockIdx.y) * 2 * width;
-    const float2 sc = row_scales(scales, blockIdx.y);
-    const float g = fminf(row[i] * sc.x, limit);
-    const float u = fminf(fmaxf(row[width + i] * sc.y, -limit), limit);
-    pack_activation(packed, blockIdx.y * width + i, g / (1.0f + expf(-g)) * u);
-}
-
-__global__ void q4_gate_pack(const float* att, const float* gate, void* packed) {
-    int i = blockIdx.x * 128 + threadIdx.x;
-    pack_activation(packed, i, att[i] * sigmoid(gate[i / 256 * 512 + i % 256]));
-}
-
-__global__ void q4_norm_pack(const float* out, const float* z, const float* norm, float eps, void* packed) {
-    __shared__ float part[4];
-    int i = blockIdx.x * 128 + threadIdx.x;
-    float x = out[i];
-    float ss = block_sum(x * x, part);
-    pack_activation(packed, i, x / sqrtf(ss / 128.f + eps) * norm[threadIdx.x] * sigmoid(z[i]));
-}
-
-// One block owns a complete 128-channel Q/K/V head. Normalize Q and K
-// immediately after convolution. The last block prepares the independent gates.
-template<int Rows>
-__device__ __forceinline__ void q4_gdn_inputs_body(const float* proj, float* past, const float* conv, float* qkv,
-                              float* alpha, float* beta, const float* dt, const float* a, float eps,
-                              float* snap, size_t stride, unsigned parents, const long long* live_parents) {
-    if (blockIdx.x == 64) {
-        for (int i = threadIdx.x; i < Rows * 32; i += blockDim.x) {
-            float g = alpha[i] + dt[i % 32];
-            alpha[i] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[i % 32]);
-            beta[i] = sigmoid(beta[i]);
-        }
-        return;
-    }
-    conv4_silu_body(proj, past, conv, qkv, 8192, Rows, snap, stride,
-                      snap ? ((1u << (Rows > 1 ? Rows - 1 : 1)) - 1) : 0u,
-                      live_parents ? unsigned(*live_parents) : parents);
-    if (blockIdx.x >= 32) return;
-    __shared__ float part[8];
-    for (int r = 0; r < Rows; ++r) {
-        float& x = qkv[r * 8192 + blockIdx.x * 128 + threadIdx.x];
-        float ss = block_sum(x * x, part);
-        x = x / sqrtf(ss + eps) * (blockIdx.x < 16 ? 1.0f / sqrtf(128.0f) : 1.0f);
-    }
-}
-
-template<int Rows>
-__global__ void q4_gdn_inputs(const float* proj, float* past, const float* conv, float* qkv,
-                              float* alpha, float* beta, const float* dt, const float* a, float eps,
-                              float* snap, size_t stride, unsigned parents, const long long* live_parents) {
-    q4_gdn_inputs_body<Rows>(proj, past, conv, qkv, alpha, beta, dt, a, eps, snap, stride, parents, live_parents);
-}
-
-__global__ void q4_gdn_inputs_two_seqs(const float* proj, Qwen4GdnPair slots, const float* conv, float* qkv,
-                                       float* alpha, float* beta, const float* dt, const float* a, float eps) {
-    const int row = blockIdx.y;
-    q4_gdn_inputs_body<1>(proj + row * 8192, slots.past[row], conv, qkv + row * 8192,
-                          alpha + row * 32, beta + row * 32, dt, a, eps, nullptr, 0, 0, nullptr);
-}
-
-// Four or eight warps per block. Every warp still owns one column.
-template<int Rows, bool StreamSnap = false>
-__global__ void q4_gdn_state(const float* qkv, const float* alpha, const float* beta, float* state,
-                             float* out, float* snap, size_t stride, unsigned parents, const long long* live_parents) {
-    gdn_state_reg_body<4, StreamSnap>(qkv, alpha, beta, state, out, 128, 32, 16, Rows, snap, stride,
-                      snap ? ((1u << (Rows > 1 ? Rows - 1 : 1)) - 1) : 0u,
-                      live_parents ? unsigned(*live_parents) : parents);
-}
-
-__global__ void q4_gdn_state_two_seqs(const float* qkv, const float* alpha, const float* beta, Qwen4GdnPair slots,
-                                      float* out) {
-    const int row = blockIdx.y;
-    gdn_state_reg_body<4>(qkv + row * 8192, alpha + row * 32, beta + row * 32, slots.state[row],
-                          out + row * 4096, 128, 32, 16, 1, nullptr, 0, 0);
-}
-} // namespace
-
-void qwen4_stream_q8(float* residual, const float* scale, const float* add, const float* inject,
-                     float* norm, void* packed, int rows, void* stream) {
-    q4_stream_pack<<<4 * rows, 256, 0, cs(stream)>>>(residual, scale, add, inject, norm, packed);
-}
-
-void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream) {
-    q4_mix_pack<<<16 * rows, 128, 0, cs(stream)>>>(norm, gate, out, packed);
-}
-
-void qwen4_low_silu_q8(const float* low, void* packed, int rows, void* stream) {
-    q4_low_silu_pack<<<rows, 256, 0, cs(stream)>>>(low, packed);
-}
-
-void qwen4_shared_gate(const float* weight, const float* input, float* output, int rows, void* stream) {
-    q4_shared_gate_kernel<<<rows, sum_threads(2048), 0, cs(stream)>>>(weight, input, output);
-}
-
-void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream) {
-    q4_swiglu_pack<<<count / 128, 128, 0, cs(stream)>>>(gate, up, limit, packed);
-}
-
-void qwen4_expert_swiglu_q8(const float* gate_up, void* packed, int width, int rows, float limit,
-                            void* stream, const ExpertScales& scales) {
-    if (width <= 0 || width % 32 || rows < 1 || rows > 32)
-        throw std::invalid_argument("Qwen4 expert Q8_1 needs whole warps and 1 to 32 rows");
-    q4_expert_swiglu_pack<<<dim3(grid(width, 256), rows), 256, 0, cs(stream)>>>(
-        gate_up, packed, width, limit, scales);
-}
-
-void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count, void* stream) {
-    q4_gate_pack<<<count / 128, 128, 0, cs(stream)>>>(att, gate, packed);
-}
-
-void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* qkv,
-                      float* alpha, float* beta, const float* dt, const float* a, float* state,
-                      const float* z, const float* norm, float* out, int rows, float eps, void* stream,
-                      float* conv_snap, float* state_snap, void* packed, size_t stride, unsigned parents,
-                      const long long* live_parents) {
-    auto st = cs(stream);
-    auto launch = [&]<int Rows>() {
-        q4_gdn_inputs<Rows><<<65, 128, 0, st>>>(proj, past, conv, qkv, alpha, beta, dt, a, eps,
-                                                 conv_snap, stride, parents, live_parents);
-        // A tree can read a saved parent in the very next row. Use
-        // streaming stores only for independent linear rollback snapshots.
-        if constexpr (Rows == 2 || Rows == 3) {
-            static const bool enabled = [] {
-                const char* v = std::getenv("STRATA_POLY_QWEN4_GDN128");
-                return v && v[0] == '1' && !v[1];
-            }();
-            if (enabled && state_snap && !parents && !live_parents) {
-                q4_gdn_state<Rows, true><<<1024, 128, 0, st>>>(qkv, alpha, beta, state, out, state_snap,
-                                                             stride, 0, nullptr);
-                static thread_local bool reported = false;
-                if (!reported) {
-                    std::fprintf(stderr, "Qwen4 CUDA: GDN128 streaming snapshot rows=%d\n", Rows);
-                    reported = true;
-                }
-                return;
-            }
-        }
-        q4_gdn_state<Rows><<<512, 256, 0, st>>>(qkv, alpha, beta, state, out, state_snap,
-                                                 stride, parents, live_parents);
-    };
-    if (rows == 8) launch.template operator()<8>();
-    else if (rows == 7) launch.template operator()<7>();
-    else if (rows == 6) launch.template operator()<6>();
-    else if (rows == 5) launch.template operator()<5>();
-    else if (rows == 4) launch.template operator()<4>();
-    else if (rows == 3) launch.template operator()<3>();
-    else if (rows == 2) launch.template operator()<2>();
-    else launch.template operator()<1>();
-    if (packed) q4_norm_pack<<<rows * 32, 128, 0, st>>>(out, z, norm, eps, packed);
-    else gdn_out_kernel<<<rows * 32, 128, 0, st>>>(out, z, norm, 128, eps, true);
-}
-
-void qwen4_gdn_decode_two_seqs(const float* proj, Qwen4GdnPair slots, const float* conv, float* qkv,
-                              float* alpha, float* beta, const float* dt, const float* a,
-                              const float* z, const float* norm, float* out, float eps, void* stream,
-                              void* packed) {
-    auto st = cs(stream);
-    q4_gdn_inputs_two_seqs<<<dim3(65, 2), 128, 0, st>>>(proj, slots, conv, qkv, alpha, beta, dt, a, eps);
-    q4_gdn_state_two_seqs<<<dim3(512, 2), 256, 0, st>>>(qkv, alpha, beta, slots, out);
-    if (packed) q4_norm_pack<<<64, 128, 0, st>>>(out, z, norm, eps, packed);
-    else gdn_out_kernel<<<64, 128, 0, st>>>(out, z, norm, 128, eps, true);
+bool gdn_mma_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                          const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                          float norm_eps, void* stream, bool snapshots) {
+    return gdn_mma_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                                   stream, snapshots);
 }
 #endif
 
-void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
-              const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
-              float* snap, size_t stride, unsigned snaps, bool sigmoid_gate) {
+template <bool SIGMOID>
+static void gdn_step_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                          const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                          float norm_eps, void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt,
+                          uint32_t* snap_ovf) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step: a head of 32 to 256 values, in 32s");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
     const int gates = rows * n_head, columns = std::min(dim, 1024 / WARP);   // a block's columns: a warp each
+#if defined(__HIP_PLATFORM_AMD__)
+    // HIP: the scan two columns a warp, 8 a block (gdn_state_multi_kernel: the same bits).  STRATA_GDN_PAIR=0: as before.
+    static const bool pairs = [] { const char* v = std::getenv("STRATA_GDN_PAIR"); return !(v && v[0] == '0'); }();
+#else
+    constexpr bool pairs = false;
+#endif
     gdn_norm_kernel<<<rows * k_heads, dim, 0, cs(stream)>>>(qkv, dim, k_heads, row_n, norm_eps);
     gdn_gates_kernel<<<grid(gates, 256), 256, 0, cs(stream)>>>(alpha, beta, dt, a, n_head, gates);
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
     const unsigned sn = snap ? snaps : 0u;
     switch (dim / WARP) {
     case 1: gdn_state_reg_kernel<1><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
+                                                                          rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     case 2: gdn_state_reg_kernel<2><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
-    case 4: gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
+                                                                          rows, snap, stride, sn, snap_fmt, snap_ovf); break;
+    case 4:
+        if (pairs && dim % 16 == 0 && (snap_fmt == 0 || !snap || !sn)) {
+            gdn_state_multi_kernel<4, 2><<<n_head * (dim / 16), 8 * WARP, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head,
+                                                                                          k_heads, rows, static_cast<float*>(snap), stride, sn);
+            break;
+        }
+        gdn_state_reg_kernel<4><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
+                                                                          rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     case 8: gdn_state_reg_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads,
-                                                                          rows, snap, stride, sn); break;
+                                                                          rows, snap, stride, sn, snap_fmt, snap_ovf); break;
     default: gdn_state_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, s, out, dim, n_head, k_heads, rows,
-                                                                  snap, stride, sn);
+                                                                  snap, stride, sn, snap_fmt, snap_ovf);
     }
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, sigmoid_gate);
+    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+}
+
+void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+              const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps, void* stream,
+              void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
+    gdn_step_impl<false>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
+                         stride, snaps, snap_fmt, snap_ovf);
+}
+
+void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s, const float* z,
+                      const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows, float norm_eps,
+                      void* stream, void* snap, size_t stride, unsigned snaps, int snap_fmt, uint32_t* snap_ovf) {
+    gdn_step_impl<true>(qkv, alpha, beta, dt, a, s, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps, stream, snap,
+                        stride, snaps, snap_fmt, snap_ovf);
 }
 
 // A step's sequences one launch a kernel.  Of gdn_step()'s four kernels only the state's update reads a sequence's
@@ -5937,9 +6264,10 @@ void conv4_silu_seqs(const float* x, const SeqStates& seqs, const float* w, floa
     conv4_silu_seqs_kernel<<<dim3(grid(channels, 256), seqs.n), 256, 0, cs(stream)>>>(x, seqs, w, out, channels);
 }
 
-void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
-                   const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-                   float norm_eps, void* stream) {
+template <bool SIGMOID>
+static void gdn_step_seqs_impl(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                               const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                               int n_head, int k_heads, int rows, float norm_eps, void* stream) {
     if (dim % WARP != 0 || dim > 256) throw std::invalid_argument("gdn_step_seqs: a head of 32 to 256 values, in 32s");
     if (seqs.n < 1 || seqs.n > SeqStates::kMax) throw std::invalid_argument("gdn_step_seqs: 1 to 32 sequences");
     const size_t row_n = (2 * size_t(k_heads) + n_head) * dim;
@@ -5955,7 +6283,21 @@ void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const
     case 8: gdn_state_seqs_kernel<8><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads); break;
     default: gdn_state_seqs_kernel<0><<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, beta, seqs, out, dim, n_head, k_heads);
     }
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, false);
+    gdn_out_kernel<SIGMOID><<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
+}
+
+void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
+                   const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                   float norm_eps, void* stream) {
+    gdn_step_seqs_impl<false>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                              stream);
+}
+
+void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                           const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                           int n_head, int k_heads, int rows, float norm_eps, void* stream) {
+    gdn_step_seqs_impl<true>(qkv, alpha, beta, dt, a, seqs, z, o_norm, out, dim, n_head, k_heads, rows, norm_eps,
+                             stream);
 }
 
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
@@ -5980,7 +6322,7 @@ void gdn_block(float* qkv, float* alpha, float* beta, const float* dt, const flo
                                                                  k_heads, rows);
     const int blocks = n_head * ((dim + columns - 1) / columns), threads = columns * WARP;
     gdn_block_out_kernel<<<blocks, threads, 0, cs(stream)>>>(qkv, alpha, s, w, out, dim, n_head, k_heads, rows);
-    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps, false);
+    gdn_out_kernel<<<rows * n_head, dim, 0, cs(stream)>>>(out, z, o_norm, dim, norm_eps);
 }
 
 void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share, void* stream) {
@@ -5989,4 +6331,11 @@ void coreset_mask(float* logits, int n_expert, int n_used, int rows, float share
                                                                                          rows, share);
 }
 
+bool& poly_pdl_scope() {
+    static thread_local bool on = false;
+    return on;
+}
+
 }  // namespace strata::poly
+
+#include "draft_head_q4.cuh"

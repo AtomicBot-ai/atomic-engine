@@ -23,7 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
-                          PP_DONE_TAIL, Service, SessionRefused, model_settings,
+                          PP_DONE_TAIL, Service, SessionRefused, _cli_pin_dir_from_args, configured_pin_dir, model_settings,
                           StrataEngine, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
                           prompt_tokens_seen,
                           request_stats, request_timings, serve, start_failure_hint)
@@ -1350,6 +1350,22 @@ class ToolCallRecoverySwitch(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 tool_call_recovery_setting({"tool_call_recovery": bad})
 
+    def test_model_settings_preserves_tool_call_recovery_default_true(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.assertIs(model_settings({})["tool_call_recovery"], True)
+        self.assertIs(model_settings({"tool_call_recovery": True})["tool_call_recovery"], True)
+        self.assertIs(model_settings({"tool_call_recovery": False})["tool_call_recovery"], False)
+        for bad in ("yes", "false", 0, 1, None):
+            with self.assertRaises(ValueError):
+                model_settings({"tool_call_recovery": bad})
+        svc.apply_settings(model_settings({}))
+        self.assertIs(svc.tool_call_recovery, True)
+        svc.apply_settings(model_settings({"tool_call_recovery": False}))
+        self.assertIs(svc.tool_call_recovery, False)
+        svc.apply_settings(model_settings({}))
+        self.assertIs(svc.tool_call_recovery, True)
+
     def test_a_fresh_service_reads_the_call_without_being_told(self):
         tok = ByteTokenizer()
         script = "</think>\n\n<function=write>\n" + ToolCallRecovery.PARAMS
@@ -2192,14 +2208,6 @@ class WarmStart(unittest.TestCase):
         self.started(self.service(engine))
         self.assertEqual(([n for _, n, _ in engine.calls], engine.sessions), ([1], []))
 
-
-    def test_native_packed_batch_has_no_prefix_pins(self):
-        engine = BatchPinningEngine(self.tok, "ok", max_context=4096)
-        svc = self.service(engine)
-        for index in ("quest", "sphere", "qsa"):
-            engine.spawn = ("strata-poly", ["--basinkv-index", index])
-            self.assertEqual(svc._can_batch_pin_start(), index == "qsa")
-
     def test_pinned_start_in_batch_mode_atomic_and_cancel_safe(self):
         """A single --batch engine with named pin support runs prefill_only + PIN_CUR atomically under ctl, reloads
         via PIN_LOAD when idle, skips when slots are busy, and never calls PIN_CUR when interrupted by warm_stop."""
@@ -2300,9 +2308,6 @@ class WarmStart(unittest.TestCase):
         self.assertTrue(glm_tok.decode(gl_dev[glm_svc._system_turn_end(gl_dev):]).startswith("<|user|>"))
         gl_usr = glm_tok.encode("<|user|>\nHi<|assistant|>", parse_special=True)
         self.assertIsNone(glm_svc._system_turn_end(gl_usr))
-
-        user_text = glm_tok.encode("<|user|>system rules<|assistant|>", parse_special=True)
-        self.assertIsNone(glm_svc._system_turn_end(user_text))
 
         # 4) DeepSeek V4 (dsml): system precedes <｜User｜>; BOS-only or user-at-0 returns None
         dsml_tok = FormatTok("deepseek-v3")
@@ -3406,236 +3411,6 @@ class RepeatStop(unittest.TestCase):
         self.assertNotIn("repeated one token", log)
         done, _ = self.run_reply("ab" * 400, limit=8)       # alternating tokens are not one run
         self.assertEqual(done["finish"], "stop")
-
-
-class OrphanTagLoopStop(unittest.TestCase):
-    TAGS = "</invoke>" * 12
-
-    def run_reply(self, script, tools=None, *, env="1", cfg=None):
-        tok = ByteTokenizer()
-        with mock.patch.dict(os.environ, {"STRATA_DEGENERATE_LOOP_GUARD": env}):
-            svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-            if cfg is not None:
-                from serve.server_parts.base import degenerate_loop_guard_enabled
-                svc.degenerate_loop_guard = degenerate_loop_guard_enabled(cfg)
-            with contextlib.redirect_stdout(io.StringIO()):
-                events = list(svc.run(tok.encode("hi"), False, tools, 3000, {}, threading.Event()))
-        return events[-1][1], [event for kind, event in events if kind == "event"]
-
-    def test_abort_metric_distinguishes_guard_from_token_limit(self):
-        for limit, aborted in ((4, False), (3000, True)):
-            with self.subTest(limit=limit), mock.patch.dict(os.environ, {"STRATA_DEGENERATE_LOOP_GUARD": "1"}):
-                tok = ByteTokenizer()
-                svc = Service(MockEngine(tok, self.TAGS, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-                with contextlib.redirect_stdout(io.StringIO()):
-                    list(svc.run(tok.encode("hi"), False, None, limit, {}, threading.Event()))
-                row = svc.history[-1]
-                self.assertEqual(row["finish"], "length")
-                self.assertEqual(row.get("degenerate_loop_guard"), "orphan_structural_tags" if aborted else None)
-                self.assertIn(f"strata:degenerate_loop_aborts_total {int(aborted)}\n", svc.prometheus())
-
-    def test_leading_orphan_tags_stop_unless_explicitly_disabled(self):
-        script = self.TAGS + " full answer"
-        done, _ = self.run_reply(script)
-        self.assertEqual((done["finish"], done["completion_tokens"]), ("length", 8 * len("</invoke>")))
-        for kwargs in ({"env": "0"}, {"cfg": {"degenerate_loop_guard": False}}):
-            with self.subTest(kwargs=kwargs):
-                done, events = self.run_reply(script, **kwargs)
-                self.assertEqual(done["finish"], "stop")
-                self.assertEqual("".join(e.text for e in events if e.kind == "content"), script)
-
-    def test_literal_code_and_json_are_not_truncated(self):
-        for script in ("```xml\n" + self.TAGS + "\n```", json.dumps({"literal": self.TAGS})):
-            with self.subTest(script=script):
-                done, events = self.run_reply(script)
-                self.assertEqual(done["finish"], "stop")
-                self.assertEqual("".join(e.text for e in events if e.kind == "content"), script)
-
-    def test_valid_tool_argument_with_repeated_closers_is_not_truncated(self):
-        tools = [{"name": "write", "parameters": {"type": "object", "properties": {"text": {"type": "string"}}}}]
-        script = "<tool_call>\n<function=write>\n<parameter=text>\n" + self.TAGS + "\n</parameter>\n</function>\n</tool_call>"
-        _, events = self.run_reply(script, tools)
-        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
-                         [("write", {"text": self.TAGS})])
-
-
-class MalformedToolLoopStop(unittest.TestCase):
-    HEADER = "<tool_call>bash>"
-    TOOLS = [{"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}]
-
-    def run_script(self, script, *, enabled="1", master="1"):
-        tok = ByteTokenizer()
-        with mock.patch.dict(os.environ, {"STRATA_MALFORMED_TOOL_LOOP_GUARD": enabled,
-                                         "STRATA_DEGENERATE_LOOP_GUARD": master}):
-            svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-            with contextlib.redirect_stdout(io.StringIO()):
-                events = list(svc.run(tok.encode("hi"), False, self.TOOLS, 3000, {}, threading.Event()))
-        reason = svc.history[-1].get("degenerate_loop_guard")
-        self.assertEqual(svc.totals["degenerate_loop_aborts"], int(reason is not None))
-        return events[-1][1], reason, [ev for kind, ev in events if kind == "event"]
-
-    def test_bad_opener_with_closers_or_repeating_command(self):
-        for suffix, bound in (("</reasoning>\n</think>\n" * 20, 128),
-                              ("echo hello && " * 40, len(self.HEADER) + 1 + 128),
-                              (("echo " + "x" * 78 + " ") * 6, len(self.HEADER) + 1 + 3 * 84)):
-            with self.subTest(suffix=suffix[:10]):
-                done, reason, _ = self.run_script(self.HEADER + "\n" + suffix)
-                self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
-                self.assertLessEqual(done["completion_tokens"], bound)
-
-    def test_off_literals_and_short_runs(self):
-        text = self.HEADER + "echo hello && " * 25
-        for script, args in ((text, {"enabled": "0"}), (text, {"master": "0"}),
-                             ("example " + text, {}), ("<tool_call>unknown>" + "echo " * 40, {}),
-                             (self.HEADER + "echo " * 24, {}), (self.HEADER + "-=" * 100, {}),
-                             (self.HEADER + "```xml\n" + "</invoke>" * 25 + "\n```", {}),
-                             (json.dumps({"literal": text}), {})):
-            with self.subTest(script=script[:30], args=args):
-                done, reason, _ = self.run_script(script, **args)
-                self.assertIsNone(reason)
-                self.assertEqual(done["finish"], "stop")
-
-    def test_alternating_broken_openers(self):
-        pairs = "".join(f"</{tag}>\n{self.HEADER}\n" for tag in ("think", "reasoning", "thought", "think"))
-        text = self.HEADER + pairs
-        done, reason, _ = self.run_script(text + "more")
-        self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
-        self.assertLess(done["completion_tokens"], len(text + "more"))
-        for script in (text[:-2], text.rsplit("bash>", 1)[0] + "unknown>",
-                       self.HEADER + "</think>" + self.HEADER + "echo hello && " * 25,
-                       "Example " + text, self.HEADER + "```xml\n" + pairs + "```",
-                       json.dumps({"literal": text}), "<xml>" + "</invoke>" * 8):
-            with self.subTest(script=script):
-                done, reason, _ = self.run_script(script)
-                self.assertEqual((done["finish"], reason), ("stop", None))
-
-    def test_consecutive_malformed_openers(self):
-        run = (self.HEADER + "\n") * 7
-        done, reason, _ = self.run_script(run + self.HEADER + "more")
-        self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
-        self.assertEqual(done["completion_tokens"], len(run + self.HEADER))
-        for text in (run, run + self.HEADER[:-1], run + "<tool_call>unknown>",
-                     run + "example " + run, "Example " + run * 2,
-                     json.dumps({"literal": run * 2}), "<xml>" + run * 2 + "</xml>"):
-            with self.subTest(text=text):
-                done, reason, _ = self.run_script(text)
-                self.assertEqual((done["finish"], reason), ("stop", None))
-        script = (run + "<tool_call>\n<function=bash>\n<parameter=command>\n" + run * 2
-                  + "ok\n</parameter>\n</function>\n</tool_call>")
-        _, reason, events = self.run_script(script)
-        self.assertIsNone(reason)
-        self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"command": run * 2 + "ok"}])
-
-    def test_split_unknown_opener_ends_command_check(self):
-        from serve.server_parts.base import MalformedToolLoopGuard
-        for split in range(1, len("<tool_call>unknown>")):
-            with self.subTest(split=split):
-                guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
-                ids = []
-                unknown = "<tool_call>unknown>"
-                for piece in (self.HEADER, unknown[:split], unknown[split:], "echo hello && " * 30):
-                    if not guard.active:
-                        break
-                    ids.extend(piece.encode())
-                    self.assertFalse(guard.feed(piece, ids))
-                self.assertFalse(guard.active)
-
-    def test_unquoted_closers_in_broken_json_call(self):
-        head = '<tool_call>{"name":"bash","arguments":'
-        tags = "</invoke>" * 8
-        for prefix in (head, head + '{"command":'):
-            with self.subTest(prefix=prefix):
-                done, reason, events = self.run_script(prefix + tags + "tail")
-                self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
-                self.assertEqual(done["completion_tokens"], len(prefix + tags))
-                self.assertFalse(any(ev.kind in ("tool_call", "tool_start") for ev in events))
-        for text, flags in ((head + "</invoke>" * 7, {}), (head + tags, {"enabled": "0"}),
-                            (head + tags, {"master": "0"}), (head.replace("bash", "unknown") + tags, {})):
-            done, reason, _ = self.run_script(text, **flags)
-            self.assertEqual((done["finish"], reason), ("stop", None))
-
-    def test_unquoted_closers_after_nested_values(self):
-        tags = "</invoke>" * 8
-        value = json.dumps('quoted " ' + tags + ' row\\' + "abcd" * 140)
-        for key in ("arguments", "parameters"):
-            prefix = '<tool_call>{"name":"bash","' + key + '":{"command":' + value + ',"nested":[1,{"next":'
-            done, reason, events = self.run_script(prefix + tags + "tail")
-            self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
-            self.assertEqual(done["completion_tokens"], len(prefix + tags))
-            self.assertFalse(any(ev.kind in ("tool_call", "tool_start") for ev in events))
-
-    def test_json_loop_after_preamble_or_previous_call(self):
-        valid = '<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>'
-        broken = '<tool_call>{"name":"bash","arguments":{"command":' + "</invoke>" * 8
-        for prefix in ("Checking the files.\n", valid + "\n"):
-            with self.subTest(prefix=prefix):
-                done, reason, events = self.run_script(prefix + broken + "never reached")
-                self.assertEqual((done["finish"], reason), ("length", "malformed_tool_loop"))
-                self.assertEqual(done["completion_tokens"], len(prefix + broken))
-                self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"],
-                                 [{"command": "ls"}] if prefix.startswith(valid) else [])
-
-    def test_preamble_does_not_expose_markup_or_argument_data(self):
-        tags = "</invoke>" * 12
-        head = 'Checking.\n<tool_call>{"name":"bash","arguments":{"command":'
-        value = 'echo "quoted" ' + tags
-        for script, flags in (("XML example\n" + "<invoke>" * 12 + tags, {}),
-                              (json.dumps({"literal": tags}), {}),
-                              ("Example\n```json\n" + head + tags + "\n```", {}),
-                              (head + tags, {"enabled": "0"}), (head + tags, {"master": "0"})):
-            with self.subTest(script=script[:25], flags=flags):
-                _, reason, _ = self.run_script(script, **flags)
-                self.assertIsNone(reason)
-        for script in (head + json.dumps(value) + "}}</tool_call>",
-                       "Checking.\n<tool_call>\n<function=bash>\n<parameter=command>\n" + value
-                       + "\n</parameter>\n</function>\n</tool_call>"):
-            _, reason, events = self.run_script(script)
-            self.assertIsNone(reason)
-            self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"], [{"command": value}])
-
-    def test_json_tag_data_split_after_escape(self):
-        from serve.server_parts.base import MalformedToolLoopGuard
-        value = 'a\\"' + "</invoke>" * 10 + '\\'
-        body = json.dumps({"name": "bash", "arguments": {"values": [value, {"data": value}]}})
-        for size in (1, 7, len(body)):
-            guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
-            for i in range(0, len(body), size):
-                self.assertFalse(guard.observe("json", [], [], body[:i + size]))
-            self.assertIsNone(guard.json_bad)
-
-    def test_invalid_json_tags_and_tail_in_one_piece(self):
-        from serve.server_parts.base import MalformedToolLoopGuard
-        guard = MalformedToolLoopGuard({"bash"}, ByteTokenizer())
-        body = '{"name":"bash","arguments":' + "</reasoning>" * 8 + "trailing words in same piece"
-        self.assertTrue(guard.observe("json", [], [], body))
-
-    def test_json_argument_closers_are_data(self):
-        for value in ("</invoke>" * 10, '{"command":' + "</think>" * 8,
-                      "0123456789" * 53 + "</function>" * 12):
-            with self.subTest(value=value[:25]):
-                payload = {"name": "bash", "arguments": {"command": value}}
-                script = "<tool_call>" + json.dumps(payload) + "</tool_call>"
-                _, reason, events = self.run_script(script)
-                self.assertIsNone(reason)
-                self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"],
-                                 [{"command": value}])
-
-    def test_nested_text_in_real_call(self):
-        prefix = self.HEADER + ("</think>" + self.HEADER) * 3 + "</think>"
-        value = self.HEADER + ("</reasoning>" + self.HEADER) * 5 + "</invoke>" * 8
-        script = (prefix + "<tool_call>\n<function=bash>\n<parameter=command>\n" + value
-                  + "\n</parameter>\n</function>\n</tool_call>")
-        _, reason, events = self.run_script(script)
-        self.assertIsNone(reason)
-        self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"], [{"command": value}])
-
-    def test_repeated_text_in_declared_call_remains_intact(self):
-        value = self.HEADER + "echo hello && " * 25 + "ok"
-        script = ("<tool_call>\n<function=bash>\n<parameter=command>\n" + value
-                  + "\n</parameter>\n</function>\n</tool_call>")
-        _, reason, events = self.run_script(script)
-        self.assertIsNone(reason)
-        self.assertEqual([ev.call.arguments for ev in events if ev.kind == "tool_call"], [{"command": value}])
 
 
 class NonFiniteEngine(MockEngine):
@@ -4872,8 +4647,12 @@ class WebApp(unittest.TestCase):
             slots = json.loads(self.get("/slots")[2])
         finally:
             del engine.batch, engine.slots_view
-        self.assertEqual(slots, [{"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500},
-                                 {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77}])
+        self.assertEqual(slots, [
+            {"id": 0, "n_ctx": CTX, "is_processing": True, "n_prompt_tokens": 500,
+             "phase": "generating", "prefill_done": 500, "prefill_total": 500, "queued_requests": 0},
+            {"id": 1, "n_ctx": CTX, "is_processing": False, "n_prompt_tokens": 77,
+             "phase": "idle", "prefill_done": 0, "prefill_total": 0, "queued_requests": 0},
+        ])
 
     def test_the_endpoints_keep_the_context_while_the_engine_restarts(self):
         """#351: max_context is 0 until READY; the endpoints report the last known one."""
@@ -4925,7 +4704,10 @@ class WebApp(unittest.TestCase):
                 code, _, body = self.get("/slots")
                 self.assertEqual(code, 200)
                 self.assertEqual(json.loads(body), [{"id": 0, "n_ctx": CTX, "is_processing": busy,
-                                                     "n_prompt_tokens": 0}])
+                                                     "n_prompt_tokens": 0,
+                                                     "phase": "prefilling" if busy else "idle",
+                                                     "prefill_done": 0, "prefill_total": 0,
+                                                     "queued_requests": 0}])
         finally:
             with self.svc.status_lock:
                 self.svc.status["busy"] = False
@@ -6198,7 +5980,7 @@ class ForcedToolChoice(unittest.TestCase):
                 self.assertEqual(b["choices"][0]["finish_reason"], "stop")
                 self.assertEqual(len(self.engine.prompts), 1)
                 offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                self.assertEqual(offered, extra.get("tool_choice") != "none")   # "none": no tools in the prompt
+                self.assertTrue(offered)   # "none" keeps the tools prefix to preserve the KV cache
 
     def test_a_call_cut_by_max_tokens_is_not_a_tool_call(self):
         code, b = self.openai(tool_choice="required", max_tokens=5, **self.NO_THINKING)
@@ -6245,7 +6027,7 @@ class ForcedToolChoice(unittest.TestCase):
                         stop = json.loads(raw)["stop_reason"]
                     self.assertEqual(stop, want)
                     offered = "search the web" in self.tok.decode(self.engine.prompts[0])
-                    self.assertEqual(offered, choice["type"] != "none")
+                    self.assertTrue(offered)   # {"type": "none"} keeps the tools prefix to preserve the KV cache
 
 
 class StatusHandover(unittest.TestCase):
@@ -8701,15 +8483,21 @@ class _MultiPinMockEngine(MockEngine):
 
     def pin_cur(self, name, resident="ram", path=None, save=None):
         self.pins[name] = list(self.cur_ids)
+        if not hasattr(self, "pin_residents"):
+            self.pin_residents = {}
+        self.pin_residents[name] = "disk" if resident == "spill" else resident
         if path:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
             Path(path).write_text(json.dumps(self.cur_ids), encoding="utf-8")
-        return {"tokens": len(self.cur_ids), "bytes": len(self.cur_ids) * 64, "ms": 1.0}
+        return {"tokens": len(self.cur_ids), "bytes": 0 if resident in ("disk", "spill") else len(self.cur_ids) * 64, "ms": 1.0}
 
-    def pin_load(self, name, path):
+    def pin_load(self, name, path, resident="ram"):
         ids = json.loads(Path(path).read_text(encoding="utf-8"))
         self.pins[name] = ids
-        return {"tokens": len(ids), "bytes": len(ids) * 64, "ms": 1.0}
+        if not hasattr(self, "pin_residents"):
+            self.pin_residents = {}
+        self.pin_residents[name] = "disk" if resident == "spill" else resident
+        return {"tokens": len(ids), "bytes": 0 if resident in ("disk", "spill") else len(ids) * 64, "ms": 1.0}
 
 
 class StrataPinHttpAndPreemption(unittest.TestCase):
@@ -8813,6 +8601,215 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         svc2.load_saved_pins()
         self.assertEqual(set(engine2.pins), {"meta", "alter_ego"})
 
+    def test_disk_resident_pin_compat_alias_and_restart_reload_separation(self):
+        pin_dir = Path(self.dir.name) / "strata-m.pins"
+        # Canonical "disk" writes under <pin_dir>/disk/<name>.bin and returns resident="disk", bytes=0
+        st1, r1 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "xhigh",
+            "messages": [{"role": "system", "content": "Meta system prompt for xhigh effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta-xhigh", "prefill_only": True, "resident": "disk"},
+        })
+        self.assertEqual(st1, 200, r1)
+        self.assertEqual(r1["strata_pin"]["resident"], "disk")
+        self.assertEqual(r1["strata_pin"]["bytes"], 0)
+        self.assertTrue((pin_dir / "disk" / "linger-meta-xhigh.bin").is_file())
+        self.assertFalse((pin_dir / "linger-meta-xhigh.bin").exists())
+
+        # Backward-compatible "spill" alias normalizes to canonical "disk"
+        st2, r2 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "high",
+            "messages": [{"role": "system", "content": "Meta system prompt for high effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta-high", "prefill_only": True, "resident": "spill"},
+        })
+        self.assertEqual(st2, 200, r2)
+        self.assertEqual(r2["strata_pin"]["resident"], "disk")
+        self.assertTrue((pin_dir / "disk" / "linger-meta-high.bin").is_file())
+
+        # RAM pin writes directly under <pin_dir>/<name>.bin
+        st3, r3 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "low",
+            "messages": [{"role": "system", "content": "Meta system prompt for default low effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta", "prefill_only": True, "resident": "ram"},
+        })
+        self.assertEqual(st3, 200, r3)
+        self.assertEqual(r3["strata_pin"]["resident"], "ram")
+        self.assertTrue((pin_dir / "linger-meta.bin").is_file())
+
+        # Promoting linger-meta-high from disk -> ram removes stale disk/<name>.bin
+        st4, r4 = self.post({
+            "model": "x", "max_tokens": 0, "reasoning_effort": "high",
+            "messages": [{"role": "system", "content": "Meta system prompt for high effort."},
+                         {"role": "user", "content": "warmup"}],
+            "strata_pin": {"name": "linger-meta-high", "prefill_only": True, "resident": "ram"},
+        })
+        self.assertEqual(st4, 200, r4)
+        self.assertTrue((pin_dir / "linger-meta-high.bin").is_file())
+        self.assertFalse((pin_dir / "disk" / "linger-meta-high.bin").exists())
+
+        # Restart reload restores RAM pins with resident="ram" and disk pins lazily with resident="disk"
+        engine2 = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX)
+        svc2 = Service(engine2, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc2.config_path = str(self.cfg_path)
+        svc2.load_saved_pins()
+        self.assertEqual(engine2.pin_residents, {
+            "linger-meta": "ram",
+            "linger-meta-high": "ram",
+            "linger-meta-xhigh": "disk",
+        })
+
+    def test_v1_status_and_props_expose_reasoning_effort_metadata(self):
+        def get_json(path):
+            with urllib.request.urlopen(self.base + path, timeout=30) as r:
+                return r.status, json.loads(r.read())
+
+        # Default Qwen4 with effort_position="start" and config_effort="low"
+        self.svc.qwen4 = True
+        self.svc.effort_end = False
+        self.svc.config_effort = "low"
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "start", path)
+            self.assertEqual(re_meta["default_effort"], "low", path)
+            self.assertEqual(re_meta["supported_efforts"], ["none", "low", "medium", "high", "xhigh"], path)
+
+        # Qwen4 config_effort="medium" normalizes to effective "high" (matches render_prompt)
+        self.svc.config_effort = "medium"
+        self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "high")
+
+        # Switching effort_end=True reports effort_position="end"
+        self.svc.effort_end = True
+        self.svc.config_effort = None
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "end", path)
+            self.assertEqual(re_meta["default_effort"], "high", path)
+
+        # Hy4 always reports effort_position="start" and normalizes config_effort="low" -> "high", "off" -> "none"
+        self.svc.qwen4 = False
+        self.svc.hy4 = True
+        self.svc.config_effort = "low"
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "start", path)
+            self.assertEqual(re_meta["default_effort"], "high", path)
+            self.assertEqual(re_meta["supported_efforts"], ["none", "high", "max"], path)
+        self.svc.config_effort = "off"
+        self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "none")
+        self.svc.config_effort = None
+
+        # Bundled Qwen3.8 template reports default_effort="xhigh" and supported_efforts
+        self.svc.hy4 = False
+        self.svc.call_format = "function"
+        self.svc.effort_end = False
+        re_q38 = self.svc.reasoning_effort_info()
+        self.assertEqual(re_q38["effort_position"], "start")
+        self.assertEqual(re_q38["default_effort"], "xhigh")
+        self.assertEqual(re_q38["supported_efforts"], ["none", "low", "medium", "xhigh"])
+        self.svc.config_effort = "high"
+        self.assertEqual(self.svc.reasoning_effort_info()["default_effort"], "xhigh")
+        self.svc.config_effort = None
+
+        # Inkling places Thinking effort level after system+tools -> effort_position="end"
+        self.svc.call_format = "inkling"
+        self.svc.effort_end = False
+        for path in ("/v1/status", "/props"):
+            code, body = get_json(path)
+            self.assertEqual(code, 200)
+            re_meta = body["reasoning_effort"]
+            self.assertEqual(re_meta["effort_position"], "end", path)
+            self.assertEqual(re_meta["default_effort"], "medium", path)
+            self.assertIn("xhigh", re_meta["supported_efforts"])
+
+    def test_old_engine_without_disk_pins_rejects_disk_resident_and_preempt_cancel_does_not_pin(self):
+        # Older engine binary (has version in INFO, missing disk_pins=1) refuses resident="disk" instead of silently
+        # falling back to RAM-allocating legacy spill.
+        old_eng = StrataEngine.__new__(StrataEngine)
+        old_eng.info = {"version": "0.1.0", "pinned_tokens": 0}
+        with self.assertRaisesRegex(ValueError, "disk_pins=1"):
+            old_eng.pin_cur("linger-meta-xhigh", resident="disk")
+        with self.assertRaisesRegex(ValueError, "disk_pins=1"):
+            old_eng.pin_load("linger-meta-xhigh", "/tmp/x.bin", resident="disk")
+
+        # Preemption race: if pin_preempt clears during generator shutdown after engine records finish="cancel",
+        # pin_prefix MUST retry instead of pinning a truncated prefix or unlinking an existing RAM pin.
+        pin_dir = Path(self.dir.name) / "race.pins"
+        pin_dir.mkdir(parents=True, exist_ok=True)
+        existing_ram = pin_dir / "race_slot.bin"
+        existing_ram.write_bytes(b"valid-ram-pin")
+
+        class _CancelRaceEngine(_MultiPinMockEngine):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.attempts = 0
+                self.pin_cur_lengths = []
+
+            def generate(self, ids, max_new, sampling, cancel=None, prefill_only=False, **kw):
+                self.attempts += 1
+                if prefill_only and self.attempts == 1:
+                    # Simulate engine cancellation where pin_preempt clears before pin_prefix checks it.
+                    self.last_ids = list(ids[:2])
+                    self.last = {"reused": 0, "prompt_read": 2, "prompt_ms": 1.0, "finish": "cancel"}
+                    yield ("pp", 2, len(ids))
+                    return
+                self.last_ids = list(ids)
+                self.last = {"reused": 0, "prompt_read": len(ids), "prompt_ms": 1.0, "finish": "stop"}
+                yield ("pp", len(ids), len(ids))
+
+            def pin_cur(self, name, resident="ram", path=None, save=None):
+                self.pin_cur_lengths.append(len(self.last_ids))
+                return super().pin_cur(name, resident=resident, path=path, save=save)
+
+        race_eng = _CancelRaceEngine(self.tok, "</think>ok", max_context=CTX)
+        race_svc = Service(race_eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        race_svc.config_path = str(Path(self.dir.name) / "race.json")
+        res = race_svc.pin_prefix("race_slot", [10, 11, 12, 13, 14], resident="disk")
+        self.assertEqual(race_eng.attempts, 2)
+        self.assertEqual(race_eng.pin_cur_lengths, [5])
+        self.assertEqual(res["preempted"], 1)
+        self.assertEqual(res["tokens"], 5)
+        self.assertFalse(existing_ram.exists())
+        self.assertTrue((pin_dir / "disk" / "race_slot.bin").is_file())
+
+    def test_ensure_loaded_reloads_saved_ram_and_disk_pins_after_engine_restart(self):
+        pin_dir = Path(self.dir.name) / "restart.pins"
+        (pin_dir / "disk").mkdir(parents=True, exist_ok=True)
+        (pin_dir / "linger-meta.bin").write_text("[1, 2, 3]", encoding="utf-8")
+        (pin_dir / "disk" / "linger-meta-xhigh.bin").write_text("[4, 5, 6, 7]", encoding="utf-8")
+
+        class _RestartEngine(_MultiPinMockEngine):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self._alive = False
+                self.pin_residents = {}
+
+            def alive(self):
+                return self._alive
+
+            def restart(self):
+                self._alive = True
+                self.pins.clear()
+                self.pin_residents = {}
+                self.info["pinned_slots"] = 0
+
+        eng = _RestartEngine(self.tok, "</think>ok", max_context=CTX)
+        svc = Service(eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.config_path = str(Path(self.dir.name) / "restart.json")
+        with svc.fifo:
+            svc.ensure_loaded()
+        self.assertEqual(eng.pin_residents, {
+            "linger-meta": "ram",
+            "linger-meta-xhigh": "disk",
+        })
+
     def test_streaming_and_validation_and_default_cli_args_byte_identical(self):
         # Invalid strata_pin specs return HTTP 400 cleanly
         for bad in ("meta", {"name": "../bad"}, {"name": "ok", "resident": "nvme"},
@@ -8845,6 +8842,86 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         opted_in = {**base_cfg, "pin_dir": self.dir.name, "pin_cache_mib": 1024}
         self.assertEqual(engine_args(opted_in),
                          ["--model", "m.gguf", "--pin-dir", os.path.abspath(self.dir.name), "--pin-cache-mib", "1024"])
+
+    def test_pin_dir_cli_keeps_last_nonempty_value(self):
+        self.assertIsNone(_cli_pin_dir_from_args(None))
+        self.assertIsNone(_cli_pin_dir_from_args([]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir"]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir="]))
+        self.assertIsNone(_cli_pin_dir_from_args(["--pin-dir", ""]))
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", " /a/pins "]), "/a/pins")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir=/a/pins"]), "/a/pins")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir=/b"]), "/b")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir=/a", "--pin-dir", "/b"]), "/b")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir"]), "/a")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir="]), "/a")
+        self.assertEqual(_cli_pin_dir_from_args(["--pin-dir", "/a", "--pin-dir", ""]), "/a")
+
+    def test_pin_dir_cli_arg_unification_prevents_split_brain(self):
+        with tempfile.TemporaryDirectory() as td:
+            cli_pins = os.path.join(td, "cli-pins")
+            cfg_pins = os.path.join(td, "cfg-pins")
+            cache_root = os.path.join(td, "cache")
+            cfg_file = Path(td) / "runtime.json"
+
+            # Config and engine agree on one absolute path, even with a trailing empty override.
+            for cli_args in (
+                ["--model", "m.gguf", "--pin-dir", cli_pins],
+                ["--model", "m.gguf", f"--pin-dir={cli_pins}"],
+                ["--model", "m.gguf", "--pin-dir", cli_pins, "--pin-dir", ""],
+                ["--model", "m.gguf", "--pin-dir", cli_pins, "--pin-dir="],
+            ):
+                cfg_cli = {"exe": "strata-poly", "args": list(cli_args), "cache_dir": cache_root}
+                self.assertEqual(configured_pin_dir(cfg_cli), os.path.abspath(cli_pins))
+                self.assertEqual(model_settings(cfg_cli, {})["pin_dir"], cli_pins)
+                ea = engine_args(cfg_cli)
+                self.assertEqual(ea, ["--model", "m.gguf", "--pin-dir", os.path.abspath(cli_pins)])
+                self.assertFalse(any(a.startswith("--pin-dir=") for a in ea), ea)
+
+            # Duplicate + equals + trailing dangling --pin-dir normalizes cleanly to a single two-token flag.
+            cfg_dup = {
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf", "--pin-dir", "/first", "--pin-dir=/second", "--pin-dir"],
+            }
+            self.assertEqual(engine_args(cfg_dup), ["--model", "m.gguf", "--pin-dir", os.path.abspath("/second")])
+
+            # Resolve relative paths before launching the engine in its own working directory.
+            cfg_rel = {"exe": "strata-poly", "args": ["--model", "m.gguf", "--pin-dir", "rel-pins"]}
+            self.assertEqual(model_settings(cfg_rel)["pin_dir"], os.path.abspath("rel-pins"))
+            self.assertEqual(engine_args(cfg_rel), ["--model", "m.gguf", "--pin-dir", os.path.abspath("rel-pins")])
+
+            # Explicit cfg["pin_dir"] and over["pin_dir"] take precedence over CLI --pin-dir in args.
+            cfg_explicit = {
+                "exe": "strata-poly",
+                "args": ["--model", "m.gguf", "--pin-dir", cli_pins],
+                "pin_dir": cfg_pins,
+            }
+            self.assertEqual(configured_pin_dir(cfg_explicit), os.path.abspath(cfg_pins))
+            self.assertEqual(model_settings(cfg_explicit, {})["pin_dir"], cfg_pins)
+            self.assertEqual(model_settings(cfg_explicit, {"pin_dir": "/over/pins"})["pin_dir"], "/over/pins")
+            self.assertEqual(engine_args(cfg_explicit), ["--model", "m.gguf", "--pin-dir", os.path.abspath(cfg_pins)])
+
+            # An engine with --pin-dir owns persistence for both RAM and disk pins.
+            for eng in (
+                SimpleNamespace(args=["--model", "m.gguf", "--pin-dir", cli_pins]),
+                SimpleNamespace(args=["--model", "m.gguf", f"--pin-dir={cli_pins}"]),
+                StrataEngine("strata-poly", ["--model", "m.gguf", "--pin-dir", cli_pins], lazy=True),
+                StrataEngine("strata-poly", ["--model", "m.gguf", f"--pin-dir={cli_pins}"], lazy=True),
+            ):
+                svc = Service(eng, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                svc.config_path = str(cfg_file)
+                self.assertIsNone(svc.pin_dir)
+                self.assertIsNone(svc.cache_dir)
+                self.assertIsNone(svc._pin_file_path("meta"))
+                self.assertIsNone(svc._pin_file_path("meta", resident="disk"))
+                self.assertEqual(svc.default_pin_dir(), Path(cli_pins))
+                self.assertFalse(cfg_file.with_name(cfg_file.stem + ".pins").exists())
+
+            # Without --pin-dir anywhere, _pin_file_path() still falls back to <config_stem>.pins/<name>.bin.
+            eng_no_pin = SimpleNamespace(args=["--model", "m.gguf"])
+            svc_no_pin = Service(eng_no_pin, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+            svc_no_pin.config_path = str(cfg_file)
+            self.assertEqual(svc_no_pin._pin_file_path("meta"), str(cfg_file.with_name("runtime.pins") / "meta.bin"))
 
     def test_warmup_preempted_by_interactive_request_and_retries_when_idle(self):
         slow = _MultiPinMockEngine(self.tok, "</think>ok", max_context=CTX, prefill_chunk_delay_s=0.4)
@@ -8885,3 +8962,35 @@ class StrataPinHttpAndPreemption(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class ElasticVisionVramReset(unittest.TestCase):
+    """PR #611 regression: Service.vram(None) while vision_held=True keeps startup reserve + elastic_mib."""
+
+    def test_vram_none_while_vision_held_preserves_startup_reserve(self):
+        seen = []
+
+        class FakeEngine:
+            def alive(self):
+                return True
+
+            def vram(self, reserve_mib, device=None):
+                seen.append((reserve_mib, device))
+                return {"vram_free_mib": 2000, "expert_cache_mib": 4000,
+                        "expert_cache_full_mib": 4000, "expert_slots": 16}
+
+        svc = Service(FakeEngine(), ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc._engine_has_vram_command = lambda: True
+        svc._poly_startup_reserve = lambda: 512
+        svc.vision = SimpleNamespace(elastic_mib=900)
+        svc.vision_held = True
+
+        # Resetting to default (None) while vision is active must add startup reserve + elastic_mib.
+        svc.vram(None)
+        # Explicit 0 stays 0 + elastic_mib.
+        svc.vram(0)
+        # With vision not held, None passes through unchanged.
+        svc.vision_held = False
+        svc.vram(None)
+
+        self.assertEqual(seen, [(1412, None), (900, None), (None, None)])

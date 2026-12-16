@@ -561,15 +561,14 @@ void test_win32_parser_and_priority() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    const bool linux_only = argc == 2 && std::strcmp(argv[1], "--linux-numa") == 0;
-    if (!linux_only) test_synthetic_hybrid_and_uniform_topologies();
+int main() {
+    test_synthetic_hybrid_and_uniform_topologies();
     test_linux_numa_default_threads();
     test_parse_linux_cpulist();
     test_linux_numa_helpers();
     test_decide_linux_numa_node();
 #if defined(_WIN32)
-    if (!linux_only) test_win32_parser_and_priority();
+    test_win32_parser_and_priority();
 #endif
     if (failed) {
         std::fprintf(stderr, "poly_cpu_topology_test: %d failed\n", failed);

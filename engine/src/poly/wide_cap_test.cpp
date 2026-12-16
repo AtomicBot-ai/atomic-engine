@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+using strata::poly::burst_window_cap;
 using strata::poly::partial_window;
 using strata::poly::WideCap;
 
@@ -126,22 +127,35 @@ void test_acceptance_fall_and_hold() {
 
 void test_cold_spike() {
     WideCap w(4);
-    // two-token rounds with 1 CPU expert per row: the base
+    // With a base of one CPU expert per row, the spike threshold is 6 on Metal and 3 elsewhere.
+#if defined(STRATA_GPU_METAL)
+    constexpr double threshold = 6.0;
+#else
+    constexpr double threshold = 3.0;
+#endif
     for (int i = 0; i < WideCap::kRaise; ++i) w.saw(false, 2, 1, 1, 3.0, 3);
     CHECK(w.cap() == 3);
     CHECK(w.base_cold() > 0.99 && w.base_cold() < 1.01);
-    // a wide round under 2 * 1 + 1 = 3 per row is no spike
-    w.saw(false, 3, 2, 2, 2.9 * 5, 5);
+    // A round under the threshold must not count toward a spike
+    w.saw(false, 3, 2, 2, (threshold - 0.1) * 5, 5);
     CHECK(w.cap() == 3 && w.backoffs() == 0);
     // one spike alone does not fall; a calm round between two spikes resets the count
-    w.saw(false, 3, 2, 2, 4.0 * 5, 5);
+    w.saw(false, 3, 2, 2, (threshold + 1.0) * 5, 5);
     CHECK(w.cap() == 3);
     w.saw(false, 3, 2, 2, 1.0 * 5, 5);
-    w.saw(false, 3, 2, 2, 4.0 * 5, 5);
+    w.saw(false, 3, 2, 2, (threshold + 1.0) * 5, 5);
     CHECK(w.cap() == 3 && w.backoffs() == 0);
     // two in a row fall, even with every guess right
-    w.saw(false, 3, 2, 2, 4.0 * 5, 5);
+    w.saw(false, 3, 2, 2, (threshold + 1.0) * 5, 5);
     CHECK(w.cap() == 2 && w.backoffs() == 1);
+#if defined(STRATA_GPU_METAL)
+    // Metal high-hit-rate regime (base_ ~ 0.5 cold/row, kSpikeAdd = 4.0): 2 normal cold experts/row must NOT trip a spike
+    WideCap hi(4);
+    for (int i = 0; i < WideCap::kRaise; ++i) hi.saw(false, 2, 1, 1, 1.5, 3);
+    CHECK(hi.cap() == 3 && hi.base_cold() > 0.49 && hi.base_cold() < 0.51);
+    for (int i = 0; i < 6; ++i) hi.saw(false, 3, 2, 2, 2.0 * 5, 5);
+    CHECK(hi.cap() == 3 && hi.backoffs() == 0);
+#endif
     // zero rows and negative counts are harmless
     WideCap z(4);
     z.saw(false, 2, 1, 1, -5.0, 0);
@@ -159,19 +173,80 @@ void test_answer_start() {
     const double acc = w.acceptance();
     w.start();
     CHECK(w.cap() == 2 && w.streak() == 0);
-    CHECK(w.hold() == WideCap::kHold0 && w.backoffs() == 1);
+    // start() halves/caps cross-request hold_ (kHold0 -> kHold0 / 2) and resets next_hold_ to kHold0
+    CHECK(w.hold() == WideCap::kHold0 / 2 && w.backoffs() == 1);
     CHECK(w.base_cold() == base && w.acceptance() == acc);
-    // hold_ still blocks raising during the new answer until it counts down
-    for (int i = 0; i < WideCap::kHold0 - 1; ++i) full(w);
+    // decayed hold_ still blocks raising until it counts down
+    for (int i = 0; i < WideCap::kHold0 / 2 - 1; ++i) full(w);
     CHECK(w.cap() == 2);
     full(w);
     CHECK(w.cap() == 3);
+    // next fall after start() uses reset next_hold_ == kHold0 (not doubled 2 * kHold0)
+    for (int i = 0; i < 20 && w.cap() == 3; ++i) w.saw(false, 3, 2, 0, 0.0, 5);
+    CHECK(w.hold() == WideCap::kHold0);
+    // verify large hold_ (e.g. kHoldMax) is capped to kHold0 on start()
+    for (int k = 0; k < 5; ++k) {
+        while (w.hold() > 0) w.saw(false, 1, 0, 0, 0.0, 1);
+        raise_to(w, 3);
+        for (int i = 0; i < 20 && w.cap() == 3; ++i) w.saw(false, 3, 2, 0, 0.0, 5);
+    }
+    CHECK(w.hold() == WideCap::kHoldMax);
+    w.start();
+    CHECK(w.hold() == WideCap::kHold0);
+}
+
+void test_burst_window_cap() {
+    constexpr size_t kRec = 16u * 1024u * 1024u;   // ~64 MiB f32 recurrent state
+    constexpr int kStage = 32;
+
+    // 1. rec_n == 0 (pure attention model, no recurrent state): 15 (partial) / 64 (all_cached)
+    CHECK(burst_window_cap(/*opt_window=*/2, /*rows=*/64, /*all_cached=*/false, /*rec_n=*/0,
+                           /*snap_available=*/false, /*snap_alloc_bytes=*/0, /*has_draft=*/false,
+                           /*ro_max_rows=*/0, kStage) == 15);
+    CHECK(burst_window_cap(2, 64, true, 0, false, 0, false, 0, kStage) == 64);
+    CHECK(burst_window_cap(8, 64, false, 0, false, 0, true, 0, kStage) == 15);
+    CHECK(burst_window_cap(8, 64, true, 0, false, 0, true, 0, kStage) == 64);
+
+    // 2. rec_n > 0 with snap_alloc_bytes >= rec_n * 4 (f32 1 slot, or fp16/bf16 >= 2 slots): 15 / 64
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 4, false, 0, kStage) == 15);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 4, false, 0, kStage) == 64);
+    CHECK(burst_window_cap(4, 64, false, kRec, true, kRec * 6, true, 0, kStage) == 15);   // fp16 3 slots
+    CHECK(burst_window_cap(4, 64, true, kRec, true, kRec * 6, true, 0, kStage) == 64);
+
+    // 3. rec_n > 0 with snap_alloc_bytes == rec_n * 2 (fp16/bf16 1 slot), RO verify inactive -> opt_window
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 2, false, 0, kStage) == 2);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, false, 0, kStage) == 2);
+    CHECK(burst_window_cap(8, 64, true, kRec, true, kRec * 2, false, 0, kStage) == 8);
+    CHECK(burst_window_cap(4, 64, true, kRec, true, kRec * 4 - 1, false, 0, kStage) == 4);   // 1 byte short
+
+    // 4. rec_n > 0 with snap_alloc_bytes == rec_n * 2, RO verify active (ro_max_rows == 15), !has_draft
+    //    -> capped at 15 (strictly < kStageRows), even when all_cached == true
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 2, false, 15, kStage) == 15);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, false, 15, kStage) == 15);
+    CHECK(burst_window_cap(8, 64, true, kRec, true, kRec * 2, false, 15, kStage) == 15);
+    // Even if ro_max_rows >= kStageRows, RO burst cap stays strictly < kStageRows (31) and <= 15 on partial cache
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, false, 64, kStage) == kStage - 1);
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 2, false, 64, kStage) == 15);
+
+    // 5. rec_n > 0 with snap_alloc_bytes == rec_n * 2, RO verify active, has_draft == true -> opt_window
+    CHECK(burst_window_cap(2, 64, false, kRec, true, kRec * 2, true, 15, kStage) == 2);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, true, 15, kStage) == 2);
+    CHECK(burst_window_cap(8, 64, true, kRec, true, kRec * 2, true, 15, kStage) == 8);
+
+    // Edge cases: snap_ unavailable despite non-zero shared step_snap_ bytes, small rows, ro_max_rows < opt_window,
+    // and rec_n overflow guard.
+    CHECK(burst_window_cap(2, 64, true, kRec, false, kRec * 8, false, 0, kStage) == 2);
+    CHECK(burst_window_cap(2, 10, true, kRec, true, kRec * 2, false, 15, kStage) == 10);
+    CHECK(burst_window_cap(8, 64, true, kRec, true, kRec * 2, false, 4, kStage) == 8);
+    CHECK(burst_window_cap(2, 64, true, kRec, true, kRec * 2, false, 1, kStage) == 2);
+    CHECK(burst_window_cap(2, 64, true, SIZE_MAX, true, kRec * 4, false, 0, kStage) == 2);
 }
 
 }  // namespace
 
 int main() {
     test_partial_window();
+    test_burst_window_cap();
     test_inactive();
     test_rise_and_ceiling();
     test_streak_rules();

@@ -652,48 +652,33 @@ void test_sizing() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int main() {
     if (!gpu::caps().unified_memory) {
         std::printf("basinkv_paged_test: no unified memory, skipping\n");
         return 77;
     }
-    if (argc != 2) {
-        std::fprintf(stderr, "choose one paged test case, e.g. cow or capacity\n");
-        return 2;
+    test_sizing();
+    for (BasinHotQuant hot : {BasinHotQuant::kF16, BasinHotQuant::kQ8_0}) {
+        test_paged_vs_static_bit_exact(small_cfg(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, hot), false);
+        test_paged_vs_static_bit_exact(small_cfg(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, hot), true);
+        test_paged_vs_static_bit_exact(small_cfg(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, hot), true);
+        test_paged_cow_prefix_snapshot(small_cfg(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, hot));
+        test_paged_cow_prefix_snapshot(small_cfg(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, hot));
     }
-    const std::string test(argv[1]);
-    const auto quest = small_cfg(BasinIndexMode::kQuestInt8, BasinHostQuant::kInt8, BasinHotQuant::kF16);
-    const auto sphere = small_cfg(BasinIndexMode::kSphereInt4, BasinHostQuant::kWhtInt4, BasinHotQuant::kQ8_0);
-    if (test == "capacity") test_sizing();
-    else if (test == "static") test_paged_vs_static_bit_exact(quest, false);
-    else if (test == "graph") test_paged_vs_static_bit_exact(sphere, true);
-    else if (test == "prefix") test_paged_cow_prefix_snapshot(sphere);
-    else if (test == "static-q8" || test == "graph-quest" || test == "graph-quest-q8" ||
-             test == "graph-sphere-fp16" || test == "prefix-quest" ||
-             test == "prefix-quest-q8" || test == "prefix-sphere-fp16") {
-        auto cfg = test.find("sphere") == std::string::npos ? quest : sphere;
-        cfg.hot_quant = test.find("q8") == std::string::npos ? BasinHotQuant::kF16 : BasinHotQuant::kQ8_0;
-        if (test.starts_with("prefix")) test_paged_cow_prefix_snapshot(cfg);
-        else test_paged_vs_static_bit_exact(cfg, test.starts_with("graph"));
-    }
-    else if (test == "cow") test_paged_cow_copy_fault_truncate();
-    else if (test == "multi") test_paged_multiseq_graph();
-    else if (test == "exhaustion") test_paged_exhaustion_and_eviction();
-    else if (test == "dirty") test_paged_scoped_dirty_sync();
-    else if (test == "reserve") test_paged_reserve_conservative_no_sync();
-    else if (test == "teardown") test_paged_store_teardown_and_stale_release();
-    else if (test == "import") test_paged_import_atomic_on_exhaustion();
-    else if (test == "lost") test_paged_block_lost();
-    else if (test == "lag") test_paged_lagging_layer_reserve();
-    else if (test == "compact") test_paged_cow_compact_prefix();
-    else {
-        std::fprintf(stderr, "unknown paged test case %s\n", argv[1]);
-        return 2;
-    }
+    test_paged_cow_copy_fault_truncate();
+    test_paged_multiseq_graph();
+    test_paged_exhaustion_and_eviction();
+    test_paged_scoped_dirty_sync();
+    test_paged_reserve_conservative_no_sync();
+    test_paged_store_teardown_and_stale_release();
+    test_paged_import_atomic_on_exhaustion();
+    test_paged_block_lost();
+    test_paged_lagging_layer_reserve();
+    test_paged_cow_compact_prefix();
     if (g_failures) {
         std::fprintf(stderr, "basinkv_paged_test: %d FAILURE(S)\n", g_failures);
         return 1;
     }
-    std::printf("basinkv_paged_test: PASS\n");
+    std::printf("basinkv_paged_test: ALL PASSED\n");
     return 0;
 }

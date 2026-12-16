@@ -7,13 +7,18 @@ streaming remains unaffected.
 """
 from __future__ import annotations
 
+import sys
+if sys.platform == "win32":
+    # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
+    # account (0x80041003) and the caller has already gone (DIAG-WINHOST-0216). Without _wmi, platform uses the registry and the environment.
+    sys.modules["_wmi"] = None
+
 import argparse
 import os
 import shutil
 import subprocess
 import sys
 import sysconfig
-import tempfile
 from pathlib import Path
 
 SERVE_DIR = Path(__file__).resolve().parent
@@ -71,22 +76,28 @@ def build_fast_stream(*, force: bool = False, quiet: bool = False) -> tuple[bool
     if not inc_dirs:
         return False, "Python.h not found for active interpreter (pure-Python fallback active)"
 
+    tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
     cmd = [cc, "-O3", "-shared", "-fPIC", *[f"-I{d}" for d in inc_dirs]]
     if sys.platform == "darwin":
         cmd += ["-undefined", "dynamic_lookup"]
+    cmd += [str(SRC_PATH), "-o", str(tmp)]
     try:
-        with tempfile.TemporaryDirectory(prefix="._fast_stream-", dir=out.parent) as tmpdir:
-            tmp = Path(tmpdir) / out.name
-            proc = subprocess.run([*cmd, str(SRC_PATH), "-o", str(tmp)], capture_output=True, text=True, check=False)
-            if proc.returncode != 0 or not tmp.is_file():
-                err = (proc.stderr or proc.stdout or "").strip()
-                return False, f"compile failed ({cc}): {err[:300]}"
-            os.replace(tmp, out)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not tmp.is_file():
+            err = (proc.stderr or proc.stdout or "").strip()
+            return False, f"compile failed ({cc}): {err[:300]}"
+        os.replace(tmp, out)
         if not quiet:
             print(f"[strata] built _fast_stream extension: {out.name}", flush=True)
         return True, f"built: {out}"
     except OSError as e:
         return False, f"compile error: {e}"
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
