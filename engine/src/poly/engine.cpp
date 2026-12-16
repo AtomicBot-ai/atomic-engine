@@ -1392,6 +1392,35 @@ struct Engine::Swap {
 };
 
 struct Engine::AsyncRank {
+    // Owned by the submitting thread. The worker only receives the resulting budget and score snapshot.
+    struct Warmup {
+        int steady = 0, peak = 0, budget = 0;
+        bool collect = false, seed = false;
+        std::vector<int32_t> tail;
+        Stats prev{};
+        int rounds = 0, boosted = 0;
+        int64_t early_cpu = 0, early_gpu = 0;
+
+        void record(int layer, const std::vector<int32_t>& counts) {
+            if (!collect || !seed || counts.empty() || layer < 0) return;
+            const size_t off = (size_t) layer * counts.size();
+            if (off + counts.size() <= tail.size()) std::copy(counts.begin(), counts.end(), tail.begin() + off);
+        }
+
+        void observe(const Stats& cur) {
+            if (budget <= 0 || rounds >= 6) return;
+            const int64_t cpu = cur.cpu_experts - prev.cpu_experts, gpu = cur.gpu_experts - prev.gpu_experts;
+            prev = cur;
+            if (cpu < 0 || gpu < 0 || cpu + gpu == 0) return;
+            early_cpu += cpu;
+            early_gpu += gpu;
+            ++rounds;
+            // Budget for the next submission. The first six uploads may use the full --expert-swaps capacity.
+            if (budget > steady) ++boosted;
+            budget = rounds < 6 && cpu * 100 >= 35 * (cpu + gpu) ? peak : steady;
+        }
+    } warm;
+
     struct PickEntry {
         int il = -1, e = 0;
         float recent = 0.f;
@@ -5898,6 +5927,14 @@ void Engine::start_async_ranker() {
     if (!async_swap_ || async_rank_ || n_swap_ == 0) return;
     auto ar = std::make_unique<AsyncRank>();
     AsyncRank* const p = ar.get();
+    if (!split_ && !card_far_ && n_layer_ == 40 && n_expert_ == 256 && n_used_ == 8) {
+        const char* cap = std::getenv("STRATA_POLY_SWAP_STEADY");
+        const char* seed = std::getenv("STRATA_POLY_SWAP_SEED");
+        p->warm.peak = std::min(n_swap_, kSwapTrades);
+        p->warm.seed = seed && std::strcmp(seed, "1") == 0;
+        p->warm.steady = cap ? std::clamp(std::atoi(cap), 0, p->warm.peak) : 0;
+        if (p->warm.seed && !p->warm.steady) p->warm.steady = p->warm.peak;
+    }
     p->worker = std::thread([this, p] {
         lower_background_thread_priority();
         uint64_t seen = 0;
@@ -6035,6 +6072,33 @@ void Engine::start_async_ranker() {
     async_rank_ = std::move(ar);
 }
 
+void Engine::begin_swap_prompt(bool single_sequence) {
+    if (!async_rank_ || !async_rank_->warm.steady) return;
+    auto& w = async_rank_->warm;
+    w.collect = single_sequence && !freeze_experts_ && !all_cached();
+    w.budget = 0;
+    w.rounds = w.boosted = 0;
+    w.early_cpu = w.early_gpu = 0;
+    if (w.collect && w.seed) w.tail.assign(recent_.size(), 0);
+}
+
+void Engine::finish_swap_prompt() {
+    if (!async_rank_ || !async_rank_->warm.collect) return;
+    auto& w = async_rank_->warm;
+    w.collect = false;
+    w.budget = w.peak;
+    w.prev = stats_;
+    if (!w.seed || w.tail.empty() || w.tail.size() != recent_.size()) return;
+    const int top = *std::max_element(w.tail.begin(), w.tail.end());
+    if (top <= 0) return;
+    // Normalize the prompt and the previous decode separately. Keep the saved use profile unchanged.
+    const float prior = *std::max_element(recent_.begin(), recent_.end());
+    const float scale = (prior > 0.f ? 9.f : 12.f) / (float) top;
+    const float keep = prior > 0.f ? 3.f / prior : 0.f;
+    for (size_t i = 0; i < recent_.size(); ++i) recent_[i] = keep * recent_[i] + scale * (float) w.tail[i];
+    std::fprintf(stderr, "LTUNE cache seed_max=%d\n", top);
+}
+
 void Engine::stop_async_ranker() {
     if (!async_rank_) return;
     {
@@ -6043,6 +6107,10 @@ void Engine::stop_async_ranker() {
     }
     async_rank_->cv.notify_all();
     if (async_rank_->worker.joinable()) async_rank_->worker.join();
+    const auto& w = async_rank_->warm;
+    if (w.rounds)
+        std::fprintf(stderr, "LTUNE cache peak=%d steady=%d early_rounds=%d boosted=%d cpu=%lld gpu=%lld\n",
+                     w.peak, w.steady, w.rounds, w.boosted, (long long) w.early_cpu, (long long) w.early_gpu);
     if (async_rank_hits_ + async_rank_misses_ > 0) {
         std::fprintf(stderr, "strata-poly: async swap ranker: %lld hits, %lld misses\n",
                      (long long) async_rank_hits_, (long long) async_rank_misses_);
@@ -6166,12 +6234,15 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
 }
 
 void Engine::kick_async_rank(int predicted_written) {
+    if (async_rank_ && !async_rank_->warm.collect && async_rank_->warm.budget > 0)
+        async_rank_->warm.observe(stats_);
     if (!async_swap_ || !async_rank_ || n_swap_ == 0 || freeze_experts_ || all_cached() || n_trade_ <= 0 ||
         recent_.empty() || !refill_.empty() || predicted_written <= 0 || loan_ret_.active())
         return;
     int nf = n_swap_;
     if (card_far_) nf = std::max(0, std::min(nf, kFarTrades));
     nf = std::min(nf, kSwapTrades);
+    if (async_rank_ && async_rank_->warm.budget > 0) nf = std::min(nf, async_rank_->warm.budget);
     if (nf <= 0) return;
     const size_t ne = (size_t) n_expert_;
     const size_t total = layers_.size() * ne;
@@ -8275,6 +8346,7 @@ void Engine::follow(int written) {
     // Trades take a mirror spare each for the expert that goes out (build_mirror() keeps about kSwapTrades): more
     // uploads at a time (Inkling 2's default_swaps()) only fill a read's empty slots sooner, trades stay as many.
     n_free = std::min(n_free, warm_trades_ > 0 ? warm_trades_ : kSwapTrades);
+    if (async_rank_ && async_rank_->warm.budget > 0) n_free = std::min(n_free, async_rank_->warm.budget);
     if (opt_.swap_adaptive && n_free > 0) {
         // The host-RAM limit also counts uploads already in flight.
         const Clock::time_point now = Clock::now();
@@ -17014,6 +17086,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         if (pool_) prompt_use_[(size_t) il * n_expert_ + (size_t) id] += 1.f;
     }
     if (pool_ && il == first_moe_layer()) prompt_rows_ += n;
+    if (async_rank_ && async_rank_->warm.collect) async_rank_->warm.record(il, count_);
     // The CPU computes some of the routed experts outside VRAM while the others are copied: the ones the fewest
     // tokens chose, whose copy costs as much as any other's and which cost the CPU about as much as their tokens.
     int n_spare = 0, n_cpu = 0;
@@ -18237,6 +18310,7 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il) {
         if (L.slot[(size_t) id]) ++rc_all;
     }
     if (pool_ && il == first_moe_layer()) prompt_rows_ += n;
+    if (async_rank_ && async_rank_->warm.collect) async_rank_->warm.record(il, count_);
 
     agg_exp_off_.assign((size_t) n_expert_, 0);
     agg_exp_cnt_.assign((size_t) n_expert_, 0);

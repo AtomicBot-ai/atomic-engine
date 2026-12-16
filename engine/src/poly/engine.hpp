@@ -805,6 +805,10 @@ public:
     float prefill_skip_weight() const { return opt_.prefill_skip_weight; }
     bool prefill_prefetch() const { return opt_.prefill_prefetch; }
 
+    /// Optional per-request handoff from the prompt's expert counts to the asynchronous cache ranker.
+    void begin_swap_prompt(bool single_sequence);
+    void finish_swap_prompt();
+
     /// Request-level unread prompt token scope for opt-in short-increment prefill cache bias (propagates to next_).
     void set_prefill_request_tokens(int n) {
         prefill_request_tokens_ = n > 0 ? n : 0;

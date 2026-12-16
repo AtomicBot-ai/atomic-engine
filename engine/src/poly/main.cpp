@@ -1239,6 +1239,7 @@ struct Session {
         for (const auto& c : co_read) prefill_total += c.n;
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
+        engine.begin_swap_prompt(!pictures_any && co_read.empty() && !prefill_only && n - r.resume >= engine.max_rows());
         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
         for (int64_t i = r.resume; i < n;) {
             if (stop.load()) {
@@ -1314,6 +1315,7 @@ struct Session {
             }
         }
         engine.end_read();
+        if (std::strcmp(r.finish, "cancel") != 0) engine.finish_swap_prompt();
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
