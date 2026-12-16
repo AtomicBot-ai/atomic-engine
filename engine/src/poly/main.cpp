@@ -5621,14 +5621,23 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     std::atomic<bool> stop{false};
     std::string out;
     ss.reads_logits = top_probs > 0;
+    // Benchmark the published IDs. Keep all I/O out of the measured interval.
+    const char* stamp = std::getenv("STRATA_POLY_TOKEN_TIMES");
+    const bool timestamps = stamp && std::strcmp(stamp, "1") == 0;
+    std::vector<Clock::time_point> emitted;
+    if (timestamps) emitted.reserve((size_t) std::clamp<long long>(max_new, 0, 65536));
     const Session::Result r = ss.generate(
         ids, pictures, pad, -1, max_new, s, stop,
         [&](int32_t t) {
+            if (timestamps) emitted.push_back(Clock::now());
             if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
             out += (out.empty() ? "" : ",") + std::to_string(t);
         },
         [](int64_t, int64_t, double, bool) {}, nullptr, false, -1, 0, nullptr, nullptr, nullptr, nullptr, grammar);
     std::printf("%s\n", out.c_str());
+    for (size_t i = 0; i < emitted.size(); ++i)
+        std::fprintf(stderr, "QTIME %zu %.6f\n", i,
+                     std::chrono::duration<double, std::milli>(emitted[i] - emitted[0]).count());
     const strata::poly::Stats& st = ss.engine.stats();
     const double experts = (double) std::max<int64_t>(st.gpu_experts + st.cpu_experts, 1);
     std::fprintf(stderr,
