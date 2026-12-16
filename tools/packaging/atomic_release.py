@@ -3,12 +3,14 @@
 import argparse
 import json
 import mmap
+import os
 import re
 import shutil
 import struct
 import tempfile
 from pathlib import Path
 
+import atomic_licenses
 import binary_deps
 import package_engine as engine
 from build_cuda_windows import project_version
@@ -108,6 +110,8 @@ def verify(folder, target):
         profile = "data/expert-profile-ds4.bin"
         require(profile in listed and (folder / profile).stat().st_size == 40 * 384 * 4,
                 "Missing or malformed Maya expert profile")
+    # A missing notice can also be absent from an otherwise valid manifest.
+    atomic_licenses.verify(folder, "cuda" if target.endswith("-cuda13") else "metal")
     missing = binary_deps.uncovered(folder)
     require(not missing, f"Unbundled runtime libraries: {missing}")
     if component.backend == "metal":
@@ -129,6 +133,17 @@ def verify(folder, target):
     return component
 
 
+def verify_archive(archive, target):
+    with tempfile.TemporaryDirectory() as temp:
+        shutil.unpack_archive(archive, temp)
+        folder = Path(temp)
+        # ZIP has no POSIX execute bit. The component reader on the Linux
+        # indexing runner expects one even for the Windows entrypoint.
+        if os.name != "nt" and target.startswith("windows-"):
+            (folder / programs(target)[0]).chmod(0o700)
+        verify(folder, target)
+
+
 def archive_stem(version, target):
     return f"atomic-engine-{version}-{target}"
 
@@ -140,9 +155,7 @@ def pack(folder, target, out, revision):
     name = archive_stem(component.version, target)
     fmt = "zip" if target.startswith("windows") else "gztar"
     archive = Path(shutil.make_archive(str(out / name), fmt, root_dir=folder))
-    with tempfile.TemporaryDirectory() as temp:
-        shutil.unpack_archive(archive, temp)
-        verify(Path(temp), target)
+    verify_archive(archive, target)
     write_json(
         out / (name + ".json"),
         {
@@ -206,6 +219,8 @@ def index(folder, tag, revision):
             f"Invalid asset: {filename}",
         )
         require(row["executable_paths"] == programs(target), f"Wrong executables for {target}")
+        # Recheck the actual downloaded artifacts before the draft upload.
+        verify_archive(asset, target)
         records.append(row)
     archives = {p.name for pattern in ("*.zip", "*.tar.gz") for p in folder.glob(pattern)}
     require(archives == {r["filename"] for r in records}, "Unexpected release archives")

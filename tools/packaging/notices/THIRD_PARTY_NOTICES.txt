@@ -1,0 +1,44 @@
+Atomic Engine
+=============
+
+The root LICENSE covers the Strata and PolyStrata code in strata-poly.
+The following files are in the licenses directory. Each component keeps
+its own terms. Platform-specific entries apply only to the builds named.
+
+All builds
+----------
+
+llama.cpp and ggml (including the quantization tables and adapted kernels)
+https://github.com/ggml-org/llama.cpp
+MIT, see ggml-LICENSE. This also covers the Metal decoders in dequant.metal.
+
+macOS Metal
+-----------
+
+Apple metal-cpp 26
+Copyright 2020-2025 Apple Inc.
+https://developer.apple.com/metal/cpp/
+See Apache-2.0.txt.
+
+Windows and Linux CUDA
+----------------------
+
+The Qwen4 prompt, selection and attention kernels include adaptations of
+Infernix / NInfer (Ian Ranson, Neroued and contributors) and Basalt via
+PolyStrata. See Apache-2.0.txt. Atomic Engine adapts these kernels for
+its row layout, staging and verification. See qwen4_gdn_prompt.cu,
+qwen4_ops.cu, qwen4_qsa_cluster.cuh, qwen4_qsa_select.cuh,
+qwen4_qsa_verify.cu and fattn.cu under engine/src/poly.
+
+Basalt also informs the FP4 and Inkling 2 DSpark kernels.
+https://github.com/jesdga95/basalt
+See Basalt-LICENSE for the MIT portions.
+
+Project Maya (maya-ds4), modified for Atomic Engine
+https://github.com/mw00/project-maya
+See maya-LICENSE and maya-LICENSE.deepseek-v41. The worker also includes
+ggml (maya-ggml-LICENSE) and stb_image (maya-stb-LICENSE).
+
+NVIDIA CUDA Toolkit runtime components including cuBLAS and cuBLASLt
+are distributed under NVIDIA's terms. See CUDA-13.0.2-LICENSE.txt,
+including the CUDA supplement and third-party notices.

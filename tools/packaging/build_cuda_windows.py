@@ -205,6 +205,7 @@ def main(argv: list[str]) -> int:
             maya_env = dict(env, PATH=str(cuda / "bin" / "x64") + os.pathsep + env["PATH"])
             run([py, str(REPO / "tools/maya/build.py"), str(build / "maya"), str(stage),
                  ";".join(map(str, archs)), jobs], maya_env)
+            run([py, str(PACKAGING / "atomic_licenses.py"), str(stage), "cuda"], env)
             cmd.extend(["--include", "maya-ds4.exe", "--include", "data/expert-profile-ds4.bin",
                         "--include", "licenses/*"])
         if only_poly:

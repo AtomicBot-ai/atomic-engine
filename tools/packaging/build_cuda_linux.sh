@@ -82,6 +82,7 @@ echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_cuda_linux.sh\
 set -- --binary "$build/$entry"
 if [ "$variant" = cuda13 ] && [ "${ATOMIC_MAYA:-0}" = 1 ]; then
   "$py" tools/maya/build.py "$build/maya" "$stage" "$archs" "$jobs"
+  "$py" tools/packaging/atomic_licenses.py "$stage" cuda
   set -- "$@" --binary "$stage/maya-ds4"
 fi
 if [ "$entry" = strata ] && [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then

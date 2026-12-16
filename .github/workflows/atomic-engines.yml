@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - 'Makefile'
+      - 'LICENSE'
       - '.github/workflows/atomic-engines.yml'
       - '.github/scripts/*atomic*'
       - 'engine/**'
@@ -57,7 +58,8 @@ jobs:
             echo "channel=$channel" >> "$GITHUB_OUTPUT"
             git merge-base --is-ancestor HEAD origin/main
           fi
-      - run: python3 tools/packaging/test_atomic_release.py
+      - name: Test release packaging and required licenses
+        run: python3 tools/packaging/test_atomic_release.py
 
   draft:
     needs: source
@@ -275,11 +277,12 @@ jobs:
           pattern: final-*
           merge-multiple: true
           path: dist
+      - name: Verify final archives and licenses before indexing
+        run: python3 tools/packaging/atomic_release.py index dist "$GITHUB_REF_NAME" "$GITHUB_SHA"
       - name: Attach and verify the complete draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/packaging/atomic_release.py index dist "$GITHUB_REF_NAME" "$GITHUB_SHA"
           test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
           gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/manifest.json dist/SHA256SUMS --clobber
           gh release view "$GITHUB_REF_NAME" --json assets > "$RUNNER_TEMP/assets.json"

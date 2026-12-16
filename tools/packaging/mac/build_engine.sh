@@ -96,6 +96,9 @@ if has pkg; then
   [ -f "$QUANT" ] && grep -q "^#ifndef GGML_COMMON_DECL$" "$QUANT" || { echo "$QUANT is missing or is not the header text"; exit 1; }
   rm -rf "$STAGE"; mkdir -p "$STAGE/metal/kernels" "$STAGE/metal/engine-msl" "$STAGE/metal/data"
   cp "$BUILD/$entry" "$STAGE/"
+  if [ "$entry" = strata-poly ]; then
+    python3 tools/packaging/atomic_licenses.py "$STAGE" metal
+  fi
   if [ "$poly" = ON ]; then
     if [ "$entry" = strata ]; then cp "$BUILD/strata-poly" "$STAGE/"; fi
     cp engine/metal/src/poly/*.metal "$STAGE/metal/"
