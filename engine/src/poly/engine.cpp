@@ -8556,9 +8556,15 @@ void Engine::load(const Options& o) {
     if (requested_stream_stage)
         std::fprintf(stderr, "strata-poly: STRATA_POLY_STREAM_STAGE: %s\n",
                      stream_stage_ ? "streaming CPU stores for expert staging" : "unsupported CPU build; stock copies");
-    gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty());
-    if (!opt_.draft_model.empty() && opt_.draft && opt_.window != 1 && !is_external_draft(opt_.draft_model))
-        dg_ = std::make_unique<Shards>(opt_.draft_model);
+    // The Atomic GGUF reader filters Qwen4 draft tensors before Shards builds its index.
+    // Request them for native MTP, including the hybrid batch path that keeps both drafters.
+    const bool want_draft = opt_.draft && opt_.window != 1;
+    const bool draft_gguf = want_draft && !opt_.draft_model.empty() && !is_external_draft(opt_.draft_model);
+    const bool embedded_mtp = want_draft && (opt_.draft_model.empty() ||
+        (!draft_gguf && opt_.batch > 0 && !split_ && hybrid_df2_enabled() && batch_mtp_enabled()));
+    gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty(), embedded_mtp);
+    if (draft_gguf)
+        dg_ = std::make_unique<Shards>(opt_.draft_model, std::vector<std::string>{}, false, true);
 #if defined(STRATA_GPU_METAL)
     if (opt_.kv_format == KvFmt::kAuto) {
         const MetaValue* arch = gg_->get("general.architecture");
@@ -15489,7 +15495,7 @@ void Engine::build_cold_lut(size_t budget_bytes, const std::vector<std::pair<int
     ColdLutLayout layout{n_expert_, n_embd_, n_ff_exp_, opt_.cold_q2_lut, {}};
     std::unique_ptr<Shards> split_draft;
     if (option != "off" && opt_.window != 1 && !cold_lut_split_draft_.empty() && !is_external_draft(cold_lut_split_draft_))
-        split_draft = std::make_unique<Shards>(cold_lut_split_draft_);
+        split_draft = std::make_unique<Shards>(cold_lut_split_draft_, std::vector<std::string>{}, false, true);
     const Shards* draft_file = dg_ ? dg_.get() : split_draft.get();
     const Shards* extra = nullptr;
     // Include routed MTP weights even on a card (or a load) that does not run that block.
