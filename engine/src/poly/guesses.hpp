@@ -199,8 +199,8 @@ public:
     /// AngelSpec D-cut: given an at-once block drafter's n draft probabilities p[0..n-1] (computed in `ask_ms` ms, or
     /// 0 when fused into the prior verify pass), choose the verification depth k in [0, n] maximizing expected
     /// tokens / ms using online per-position confidence calibration and measured verify latencies.
-    // A nonzero base_rows restricts D-cut to the short window (anchor included). Only a full short
-    // window can grow, using the same draft already computed. A negative extend_p disables growth.
+    // A nonzero base_rows restricts D-cut to the short window (anchor included). A negative
+    // extend_p disables growth. Longer candidates come from the same draft already computed.
     int choose_block(const float* p, int n, double ask_ms, int base_rows = 0, double extend_p = -1.0) {
         n = std::clamp(n, 0, kMaxD);
         round_ask_ms_ += ask_ms;
@@ -258,6 +258,7 @@ public:
         double best_rate = 1.0 / std::max(1e-6, cost_for(1));
         double joint = 1.0;
         double exp_tok = 1.0;
+        double best_tokens = exp_tok;
         for (int k = 1; k <= base; ++k) {
             const double pk = std::clamp(double(p[k - 1]) * cal(k - 1), 0.0, 0.995);
             joint *= pk;
@@ -266,16 +267,25 @@ public:
             if (rate > best_rate) {
                 best_rate = rate;
                 best_k = k;
+                best_tokens = exp_tok;
             }
         }
-        if (best_k == base && base > 0 && extend_p >= 0.0) {
-            // Only count an additional ID if the entire prefix survives. At 100 tok/s an expected
-            // extra ID pays for at most 10 ms. Use a probability floor until both costs are measured.
+        if (best_k > 0 && extend_p >= 0.0) {
+            // A cold four-row sample can cost more than a warm six-row pass. Compare the whole
+            // extension to the current choice, even when an intermediate width lost. Require
+            // fresh endpoint costs to skip a width, otherwise probe one row at a time.
             for (int k = base + 1; k <= n; ++k) {
                 joint *= std::clamp(double(p[k - 1]) * cal(k - 1), 0.0, 0.995);
                 if (!(joint >= extend_p)) break;
-                if (!fixed_ && knows(k) && knows(k + 1) && ms_[k + 1] - ms_[k] >= 10.0 * joint) break;
+                exp_tok += joint;
+                if (!fixed_ && knows(best_k + 1) && knows(k + 1)) {
+                    // At 100 tok/s each additional expected ID pays for at most 10 ms.
+                    if (ms_[k + 1] - ms_[best_k + 1] >= 10.0 * (exp_tok - best_tokens)) continue;
+                } else if (k > best_k + 1) {
+                    continue;
+                }
                 best_k = k;
+                best_tokens = exp_tok;
             }
         }
         return best_k;
