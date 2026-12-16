@@ -415,6 +415,9 @@ void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_exp
                int rows = 1, bool tail_renorm = false, const float* escale = nullptr);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
+/// Wait for raw CPU down projections and fill the missed slots before moe_sum (CUDA only).
+void scatter_iq(const ExpertBell* bell, const uint32_t* seq, const float* cpu, const int32_t* ids, float* down,
+                int dim, int used, void* stream);
 /// Doorbell ring with Expert Deferral: misses in [0, n_expert) whose min rank across the call's rows is >= defer_from
 /// go into the deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending
 /// deferred ring) is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g.

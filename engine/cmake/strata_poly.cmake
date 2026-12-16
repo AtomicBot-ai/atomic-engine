@@ -309,7 +309,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/kernels_dsv4.cu
                                          src/poly/wide_mmvq.cu)
   if(STRATA_ENABLE_CUDA)
-    target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>)
+    target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj> src/poly/iq_bell.cu)
   else()
     target_sources(strata_poly_kernels PRIVATE src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
   endif()
@@ -712,6 +712,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_link_libraries(poly_cpu_iq8_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
   add_test(NAME poly_cpu_iq8_test COMMAND poly_cpu_iq8_test)
   set_tests_properties(poly_cpu_iq8_test PROPERTIES SKIP_RETURN_CODE 77)
+  # Manual comparison against the real CUDA expert kernels. Needs an AVX2 host and a card.
+  if(STRATA_ENABLE_CUDA AND STRATA_CPU_X86)
+    add_executable(poly_cpu_iq_q81_test EXCLUDE_FROM_ALL src/poly/cpu_iq_q81_test.cpp)
+    target_link_libraries(poly_cpu_iq_q81_test PRIVATE strata_poly_cpu_iq8 strata_quant strata_kernels ${_strata_gpu_runtime_target})
+  endif()
   # T-MAC CPU cold-expert microbenchmark (native cpu_experts vs Path A vs Path B across ISAs and thread counts)
   add_executable(tmac_bench tests/quant/tmac_bench.cpp src/poly/cpu_experts.cpp)
   target_include_directories(tmac_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)

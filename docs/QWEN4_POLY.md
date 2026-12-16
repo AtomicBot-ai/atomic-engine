@@ -244,6 +244,25 @@ skip it.
 Use `STRATA_POLY_TRACE_STAGE_RING=1` to compare `stage-next` uploads with
 `stage-next reuse` records.
 
+### Comparing CPU and CUDA IQ expert results
+
+On AVX2 hosts with CUDA, set `STRATA_POLY_CPU_IQ_Q81=1` before launch to
+quantize CPU expert inputs in groups of 32 using Q8_1 scales. For IQ2_XS,
+IQ2_S and IQ3_XXS, the CPU then follows the CUDA integer operations and
+warp reduction order. Leave the variable unset or use `0` for the default.
+
+Use `STRATA_POLY_CPU_IQ_Q81=ordered` to also send each CPU expert's output
+to its original slot on the GPU. CUDA then applies router weights and sums
+all experts in router order. This adds host traffic and can slow decoding.
+It requires the regular single-GPU doorbell with at most 128 jobs, all three
+expert projections in the supported IQ formats, and no deferred, skipped,
+or T-MAC experts. Other paths retain their usual accumulation.
+
+This diagnostic can isolate changes due to expert placement. Different
+verification widths and floating-point rounding can still change greedy
+tokens. The optional `poly_cpu_iq_q81_test` build target compares CPU and
+CUDA dot products on controlled inputs without loading a model.
+
 ### Optional fused Qwen4 weights on CUDA
 
 Set `STRATA_POLY_QWEN4_FUSED=1` before starting the worker to use the combined

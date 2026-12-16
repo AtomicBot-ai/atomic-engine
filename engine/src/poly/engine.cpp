@@ -10108,7 +10108,8 @@ void Engine::alloc() {
     h_rl_ = (float*) hmalloc(n * n_expert_ * sizeof(float), "pinned memory");
     // the doorbell's input and answer (bells()): the card writes h_x_ and reads h_cpu_ while the host works on them
     h_x_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
-    h_cpu_ = (float*) hmalloc(n * n_embd_ * sizeof(float), "pinned memory", bells());
+    const size_t cpu_rows = cpu_iq_ordered() && bells() ? std::max<size_t>(n, kBellJobs) : n;
+    h_cpu_ = (float*) hmalloc(cpu_rows * n_embd_ * sizeof(float), "pinned memory", bells());
     if (opt_.defer_rank >= 0) {
         const size_t def_floats = (size_t) kStageRows * (size_t) n_embd_;
         for (int p = 0; p < 2; ++p) {
@@ -14090,6 +14091,20 @@ bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool d
 }
 #endif
 
+// Only the regular single-bell CUDA path has a one-to-one mapping from
+// the CPU jobs to raw down projections. Both producers use this predicate.
+bool Engine::ordered_iq_bell(const Layer& L) const {
+#if defined(STRATA_POLY_HAVE_CPU_IQ8) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!cpu_iq_ordered() || opt_.defer_rank >= 0 || opt_.tail_skip || bell_cap_jobs_ > kBellJobs ||
+        ecard_ || split_ || cold_lut_active() || !L.h_s_down.empty()) return false;
+    const auto iq = [](int t) { return t == 17 || t == 18 || t == 22; };
+    return iq((int) L.gu_type) && iq((int) L.u_type) && iq((int) L.d_type);
+#else
+    (void) L;
+    return false;
+#endif
+}
+
 // moe()'s launches for a few tokens whose experts are all in VRAM, with the card's picks for the host's: routed on
 // the card, an expert's slot read from d_slots_ by its pick.  False, with nothing launched: this layer is routed
 // on the host, or its formats have no kernel for picks on the card.
@@ -14349,6 +14364,13 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     kernels::native_mmvq_ids((int) L.d_type, down, rr, n_ff_exp_, n_embd_, st_);
 #endif
     }
+#if defined(STRATA_POLY_HAVE_CPU_IQ8) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (rings && ordered_iq_bell(L)) {
+        scatter_iq(h_bell_, d_bell_seq_, h_cpu_, d_ids_, d_, n_embd_, n_used_, st_);
+        moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+        return true;
+    }
+#endif
     if (moe_sum_later(n)) moe_left_ = true;
     else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
 #if defined(STRATA_GPU_METAL)
@@ -14880,7 +14902,7 @@ void Engine::run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n
     }
     cpu_experts(*workers_, host, n_host, rows, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_, hx,
                 clamp_exp_[(size_t) il], gelu_, out, nullptr, any_late ? late : nullptr, any_late ? &wait : nullptr,
-                situ_beta_, situ_lb_);
+                situ_beta_, situ_lb_, ordered_iq_bell(L));
 }
 
 void Engine::sync_st(const char* what) {

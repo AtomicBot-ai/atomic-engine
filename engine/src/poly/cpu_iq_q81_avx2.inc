@@ -1,0 +1,151 @@
+// Included by cpu_iq_avx2_8row.cpp. Mirrors the IQ dot products and 32-lane
+// reduction in kernels/cuda/iq_kernels.cu for x86 CPU misses.
+#include "cpu_iq_q81.hpp"
+
+#include <algorithm>
+#include <cassert>
+
+namespace strata::poly::detail {
+namespace {
+
+// CUDA roundf rounds half away from zero. Adding 0.5 before truncation would
+// also round the representable float immediately below 0.5 up to one.
+inline __m256i quant_codes(__m256 x, __m256 d) {
+    const __m256 q = _mm256_div_ps(x, d);
+    const __m256 mag = _mm256_min_ps(_mm256_set1_ps(127.f), _mm256_andnot_ps(_mm256_set1_ps(-0.f), q));
+    const __m256 base = _mm256_floor_ps(mag);
+    const __m256 up = _mm256_cmp_ps(_mm256_sub_ps(mag, base), _mm256_set1_ps(0.5f), _CMP_GE_OQ);
+    const __m256i codes = _mm256_sub_epi32(_mm256_cvttps_epi32(base), _mm256_castps_si256(up));
+    const __m256i sign = _mm256_srai_epi32(_mm256_castps_si256(q), 31);
+    return _mm256_sub_epi32(_mm256_xor_si256(codes, sign), sign);
+}
+
+inline void quant_group(const float* x, float& scale, int8_t* dst) {
+    const __m256 a = _mm256_loadu_ps(x), b = _mm256_loadu_ps(x + 8);
+    const __m256 c = _mm256_loadu_ps(x + 16), d = _mm256_loadu_ps(x + 24);
+    const auto mag = [](__m256 v) { return _mm256_andnot_ps(_mm256_set1_ps(-0.f), v); };
+    const __m256 m = _mm256_max_ps(_mm256_max_ps(mag(a), mag(b)), _mm256_max_ps(mag(c), mag(d)));
+    __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+    h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+    const float amax = _mm_cvtss_f32(_mm_max_ss(h, _mm_movehdup_ps(h)));
+    const float step = std::min(amax * (1.f / 127.f), 65504.f);
+    const __m128i half_step = _mm_cvtps_ph(_mm_set_ss(step), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    scale = h2f(static_cast<uint16_t>(_mm_cvtsi128_si32(half_step)));
+    const __m256 div = _mm256_set1_ps(step > 0.f ? step : 1.f);
+    const __m256i ab = _mm256_packs_epi32(quant_codes(a, div), quant_codes(b, div));
+    const __m256i cd = _mm256_packs_epi32(quant_codes(c, div), quant_codes(d, div));
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_permutevar8x32_epi32(_mm256_packs_epi16(ab, cd), order));
+}
+
+// CUDA divides signed integer partial sums before applying the floating point scale.
+template <int Bits>
+inline __m256i div_trunc(__m256i v) {
+    const __m256i bias = _mm256_srli_epi32(_mm256_srai_epi32(v, 31), 32 - Bits);
+    return _mm256_srai_epi32(_mm256_add_epi32(v, bias), Bits);
+}
+
+template <int Type>
+inline void iq_group(const uint8_t* w, int g, __m256i& grid, __m256i& signs) {
+    if constexpr (Type == 17) {
+        const uint8_t* q = w + 2 + 8 * g;
+        const int a = u16_le(q), b = u16_le(q + 2), c = u16_le(q + 4), d = u16_le(q + 6);
+        grid = _mm256_set_epi64x(iq2xs_grid[d & 511], iq2xs_grid[c & 511], iq2xs_grid[b & 511], iq2xs_grid[a & 511]);
+        signs = _mm256_set_epi64x(kEvenSigns.v[d >> 9], kEvenSigns.v[c >> 9], kEvenSigns.v[b >> 9], kEvenSigns.v[a >> 9]);
+    } else {
+        __m256i unused;
+        Fmt32<Type>::decode(w, g / 2, g % 2, grid, signs, unused);
+    }
+}
+
+template <int Type, int M>
+void iq_tile(int n, float* out, const uint8_t* w, const void* const* a) {
+    constexpr int bytes = Type == 17 ? sizeof(block_iq2_xs) : Type == 22 ? sizeof(block_iq2_s) : sizeof(block_iq3_xxs);
+    __m256 acc[M][4] = {};
+    for (int i = 0; i < n / 256; ++i, w += bytes) {
+        __m256i lo, hi;
+        if constexpr (Type == 18) {
+            lo = _mm256_srli_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 66)), 28);
+        } else {
+            const __m256i sc = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + bytes - 8)));
+            lo = _mm256_and_si256(sc, _mm256_set1_epi32(15));
+            hi = _mm256_srli_epi32(sc, 4);
+        }
+        // Each group contributes two 16-value sums. Decode once for all M uses.
+        __m256i half[M][2];
+        for (int j = 0; j < 2; ++j) {
+            __m256i parts[M][4];
+            for (int k = 0; k < 4; ++k) {
+                __m256i grid, signs;
+                const int g = 4 * j + k;
+                iq_group<Type>(w, g, grid, signs);
+                for (int t = 0; t < M; ++t) {
+                    const auto& x = static_cast<const IqQ81Block*>(a[t])[i];
+                    const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.qs + g * 32));
+                    const __m256i v = _mm256_maddubs_epi16(grid, _mm256_sign_epi8(q, signs));
+                    parts[t][k] = _mm256_madd_epi16(v, _mm256_set1_epi16(1));
+                }
+            }
+            for (int t = 0; t < M; ++t) {
+                const auto* p = parts[t];
+                half[t][j] = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
+            }
+        }
+        const __m256 dw = _mm256_set1_ps(h2f(u16_le(w)));
+        for (int t = 0; t < M; ++t) {
+            const auto& x = static_cast<const IqQ81Block*>(a[t])[i];
+            const __m256i u = _mm256_permute2x128_si256(half[t][0], half[t][1], 0x20);
+            const __m256i v = _mm256_permute2x128_si256(half[t][0], half[t][1], 0x31);
+            const __m256i total = _mm256_add_epi32(u, v);
+            __m256i dot;
+            if constexpr (Type == 18) {
+                dot = div_trunc<1>(_mm256_add_epi32(_mm256_mullo_epi32(total, lo), div_trunc<1>(total)));
+            } else {
+                const __m256i scaled = _mm256_add_epi32(_mm256_mullo_epi32(u, lo), _mm256_mullo_epi32(v, hi));
+                dot = div_trunc<2>(_mm256_add_epi32(scaled, div_trunc<1>(total)));
+            }
+            const __m256 scale = _mm256_mul_ps(dw, _mm256_loadu_ps(x.scale));
+            acc[t][i & 3] = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(dot), acc[t][i & 3]);
+        }
+    }
+    for (int t = 0; t < M; ++t) {
+        // Match the warp's XOR 16, 8, 4, 2, 1 order even for a two-block down projection.
+        const auto* s = acc[t];
+        out[t] = hsum_iq2xs(_mm256_add_ps(_mm256_add_ps(s[0], s[2]), _mm256_add_ps(s[1], s[3])));
+    }
+}
+}  // namespace
+
+void quantize_iq_q81(const float* x, void* dst, int64_t n) {
+    assert(n % 256 == 0);
+    auto* y = static_cast<IqQ81Block*>(dst);
+    for (int64_t i = 0; i < n / 256; ++i)
+        for (int g = 0; g < 8; ++g) quant_group(x + i * 256 + g * 32, y[i].scale[g], y[i].qs + g * 32);
+}
+
+template <int Type>
+void iq_q81_one(int n, float* out, const void* w, const void* a) {
+    iq_tile<Type, 1>(n, out, static_cast<const uint8_t*>(w), &a);
+}
+
+template <int Type>
+void iq_q81_rows(int n, int rows, float* out, const void* w, const void* const* a) {
+    const auto* row = static_cast<const uint8_t*>(w);
+    for (; rows >= 4; rows -= 4, out += 4, a += 4) iq_tile<Type, 4>(n, out, row, a);
+    if (rows >= 2) {
+        iq_tile<Type, 2>(n, out, row, a);
+        rows -= 2;
+        out += 2;
+        a += 2;
+    }
+    if (rows) iq_tile<Type, 1>(n, out, row, a);
+}
+
+#define STRATA_INSTANTIATE_IQ_Q81(T) \
+    template void iq_q81_rows<T>(int, int, float*, const void*, const void* const*); \
+    template void iq_q81_one<T>(int, float*, const void*, const void*)
+STRATA_INSTANTIATE_IQ_Q81(17);
+STRATA_INSTANTIATE_IQ_Q81(18);
+STRATA_INSTANTIATE_IQ_Q81(22);
+#undef STRATA_INSTANTIATE_IQ_Q81
+}  // namespace strata::poly::detail

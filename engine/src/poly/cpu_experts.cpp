@@ -1,6 +1,7 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
 #include "cpu_iq_avx2_8row.hpp"
+#include "cpu_iq_q81.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -148,6 +149,54 @@ Rows rows_of(int type) {
     return r;
 }
 
+// Only expert execution may opt into this private activation layout. Keep the
+// public CPU dot API and its Q8_K callers unchanged.
+#if defined(STRATA_POLY_HAVE_CPU_IQ8) && !defined(STRATA_USE_HIP)
+template <int Type>
+Rows iq_q81() {
+    Rows r;
+    r.dot = detail::iq_q81_one<Type>;
+    r.dots = detail::iq_q81_rows<Type>;
+    r.act = detail::quantize_iq_q81;
+    r.weight_type = Type;
+    r.blck = r.act_blck = 256;
+    r.act_block = sizeof(detail::IqQ81Block);
+    r.act_type = -1;  // never share with a ggml activation or use its Q8_K fast paths
+    return r;
+}
+#endif
+
+int iq_mode() noexcept {
+#if defined(STRATA_POLY_HAVE_CPU_IQ8) && !defined(STRATA_USE_HIP)
+    static const int mode = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ_Q81");
+        if (!v) return 0;
+        const int requested = std::strcmp(v, "ordered") == 0 ? 2 : std::strcmp(v, "1") == 0 ? 1 : 0;
+        if (!requested || !Q::isa_ok(Q::Isa::Avx2)) return 0;
+        std::fprintf(stderr, "strata-poly: CPU IQ Q8_1 enabled (IQ2_XS, IQ2_S, IQ3_XXS, ordered=%d)\n",
+                     requested == 2 ? 1 : 0);
+        return requested;
+    }();
+    return mode;
+#else
+    return 0;
+#endif
+}
+
+Rows expert_rows(int type) {
+#if defined(STRATA_POLY_HAVE_CPU_IQ8) && !defined(STRATA_USE_HIP)
+    if (iq_mode()) {
+        switch (static_cast<Q::Type>(type)) {
+            case Q::Type::IQ2_XS:  return iq_q81<17>();
+            case Q::Type::IQ2_S:   return iq_q81<22>();
+            case Q::Type::IQ3_XXS: return iq_q81<18>();
+            default: break;
+        }
+    }
+#endif
+    return rows_of(type);
+}
+
 thread_local bool in_task = false;   // this thread is running a task of a batch
 
 constexpr int kUses = 16;   // an expert's uses taken together by the gate and up products (covers M<=15 verify windows)
@@ -176,7 +225,7 @@ int cpu_iq8_min_m(int type, bool has_dots) noexcept {
 
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
-    if (m >= cpu_iq8_min_m(t.weight_type, t.dots != nullptr) && (n % 256) == 0 && cpu_iq8_enabled() &&
+    if (t.act_type >= 0 && m >= cpu_iq8_min_m(t.weight_type, t.dots != nullptr) && (n % 256) == 0 && cpu_iq8_enabled() &&
         cpu_iq8_supported(t.weight_type)) {
         for (int q = 0; q < nr; ++q) {
             cpu_iq8_dot_rows(t.weight_type, n, m, s[q], w + (size_t) q * row_bytes, a);
@@ -199,6 +248,8 @@ void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint
 }
 
 }  // namespace
+
+bool cpu_iq_ordered() noexcept { return iq_mode() == 2; }
 
 bool cpu_iq8_enabled() noexcept {
     const int ov = g_cpu_iq8_override.load(std::memory_order_relaxed);
@@ -569,8 +620,8 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
-                 float situ_beta, float situ_lb) {
-    const Rows tg = rows_of(gu_type), tu = rows_of(u_type), td = rows_of(d_type);
+                 float situ_beta, float situ_lb, bool per_job) {
+    const Rows tg = expert_rows(gu_type), tu = expert_rows(u_type), td = expert_rows(d_type);
     const size_t gu_row = Q::row_bytes(gu_type, n_embd);
     const size_t u_row = Q::row_bytes(u_type, n_embd);
     const size_t d_row = Q::row_bytes(d_type, n_ff);
@@ -922,7 +973,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 
         static thread_local std::vector<float> one;   // an output value of every use across this task's rows [r0, r1)
         one.resize((size_t) span * (size_t) n);
-        const bool iq8_down = (n_ff % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(d_type);
+        const bool iq8_down = td.act_type >= 0 && (n_ff % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(d_type);
         // Stream all `span` contiguous weight rows of one expert u before moving to expert u + 1, keeping u's
         // quantized hidden vector(s) hot in L1d and avoiding cross-expert DRAM page thrashing when td.x4 is null.
         for (int u = 0; u < n_run; ++u) {
@@ -975,6 +1026,12 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 }
                 r += nr;
             }
+        }
+        if (per_job) {
+            for (int j = 0; j < n; ++j)
+                for (int q = 0; q < span; ++q)
+                    out[(size_t) j * n_embd + r0 + q] = one[(size_t) q * n + j];
+            return;
         }
         // a token's sum in the order its experts were given: the order it has in a call of its own
         for (int q = 0; q < span; ++q) {

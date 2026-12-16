@@ -2457,6 +2457,7 @@ protected:
     bool picks_like_alone() const;
     bool picks_like_alone(const Layer& L) const;
     std::function<void(int)> make_pool_wait(const Layer& WL, int wil, const CpuExpert* jobs);
+    bool ordered_iq_bell(const Layer& L) const;
     void run_cpu_experts_pool(const Layer& L, int il, CpuExpert* host, int n_host, int rows, const float* hx,
                               float* out);
     void bell_serve();

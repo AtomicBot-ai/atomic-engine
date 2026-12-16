@@ -148,9 +148,13 @@ quant::DotRowsFn cpu_dot_rows(quant::Type type, quant::Arith arith) noexcept;
 /// u_type is up's type: gate's in every file but the few that quantize the two apart.
 /// `late`, when given, marks the experts whose weights are still being read: their products come after the others',
 /// and `wait(j)` is called before experts[j]'s are read.  The sums are as without them.
+/// With per_job, out holds n unweighted down projections in job order (raw CPU weights, no T-MAC).
 void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile = nullptr, const uint8_t* late = nullptr,
-                 const std::function<void(int)>* wait = nullptr, float situ_beta = 0.f, float situ_lb = 0.f);
+                 const std::function<void(int)>* wait = nullptr, float situ_beta = 0.f, float situ_lb = 0.f,
+                 bool per_job = false);
+
+bool cpu_iq_ordered() noexcept;
 
 }  // namespace strata::poly
