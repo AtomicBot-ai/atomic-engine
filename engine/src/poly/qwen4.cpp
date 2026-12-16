@@ -2153,6 +2153,15 @@ void Qwen4::alloc_caches() {
                 basin_bscore_blocks_ = cfg.max_blocks();
                 basin_qsa_max_blocks_ = max_qsa_blocks;
                 basin_qsa_buf_ = (float*) dmalloc((size_t) max_qsa_blocks * sizeof(float), "BasinKV QSA block scores");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+                const char* commit = std::getenv("STRATA_POLY_QSA_COMMIT");
+                if (commit && std::strcmp(commit, "1") == 0 && !split_ && n_seqs == 1 && opt_.window >= 2 &&
+                    opt_.window <= 6 && cfg.host_quant == BasinHostQuant::kInt8 && idx_heads_ > 0) {
+                    const size_t bytes = (size_t) cfg.n_layers * opt_.window * idx_heads_ * idx_dim_ * sizeof(float);
+                    basin_window_q_ = (float*) dmalloc(bytes, "BasinKV window queries");
+                    std::fprintf(stderr, "strata-poly: QSA selection at keep enabled (%zu bytes)\n", bytes);
+                }
+#endif
 #if defined(STRATA_GPU_METAL)
                 const char* qsa_pf_env = std::getenv("STRATA_METAL_BASINKV_QSA_PREFILL");
                 const bool qsa_default = qsa_pf_env && std::strcmp(qsa_pf_env, "1") == 0;
@@ -5401,7 +5410,8 @@ void Qwen4::on_whole_window_graph_launch() {
 // --basinkv-qsa: score every complete index block of the history with the model's own QSA indexer and hand the
 // reduction onto BasinKV's 16-token blocks straight to its selector (into this layer's private score plane so
 // background selection across layers never aliases).
-void Qwen4::basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap, bool idx_q_ready) {
+void Qwen4::basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap, bool idx_q_ready,
+                             const float* kept_queries) {
     BasinKvPool* pool = basinkv_cur();
     if (!basinkv_qsa_on() || !pool || S.basin_layer < 0 || B.idx_block <= 0 || !basin_qsa_buf_ || !S.idx_pool) return;
     float* dst = pool->external_scores_buffer(S.basin_layer);
@@ -5415,14 +5425,14 @@ void Qwen4::basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap
         pool->submit_select_from_scores(S.basin_layer, dst, st_, eff_cap);
         return;
     }
-    if (!idx_q_ready) {
+    if (!idx_q_ready && !kept_queries) {
         int64_t first;
         const int32_t* axes = turns(pos, n, &first);
         head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
                        first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
     }
     const size_t iq = (size_t) idx_heads_ * (size_t) idx_dim_;
-    const float* q1 = idx_q_ + (size_t) (n - 1) * iq;
+    const float* q1 = (kept_queries ? kept_queries : idx_q_) + (size_t) (n - 1) * iq;
     // Wait for any previous background select on THIS layer before writing its private score buffer on st_.
     pool->wait_layer_ready(S.basin_layer, st_);
     // One row: the last token of this step decides what the next step's working set must hold.
@@ -5706,8 +5716,19 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             off += seg_n;
         }
         const float* q_last = q_ + (size_t) (n - 1) * hq_stride;
-        if (use_qsa_sel) basin_qsa_select(B, S, pos, n);
-        else pool->submit_lookahead_f32(S.basin_layer, q_last, st_);
+        if (use_qsa_sel && basin_window_q_ && windowed_ && !in_keep_replay_ && !in_step_ && !halves_ &&
+            !tree_verify_ && !rows_of_ && n <= opt_.window) {
+            // The final speculative row may be rejected. Updating sparse pages here would
+            // persist its choice even after truncate_layer() removes the rejected KV rows.
+            float* dst = basin_window_q_ + (size_t) S.basin_layer * opt_.window * idx_heads_ * idx_dim_;
+            head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), dst, idx_dim_, idx_heads_, n_rot_, theta_scale_,
+                           first, n, rms_eps_, st_, nullptr, axes, sections_, nullptr);
+            S.pending_qsa_rows = n;
+        } else if (use_qsa_sel) {
+            basin_qsa_select(B, S, pos, n);
+        } else {
+            pool->submit_lookahead_f32(S.basin_layer, q_last, st_);
+        }
     } else {
         // Long-context prefill chunk (including prompt tail 1 < n < kStageRows): exact chunked online softmax
         // over materialized host KV + prime sparse working set with the final prompt query for decode token 0.
@@ -7398,6 +7419,9 @@ void Qwen4::on_end_read() {
 
 void Qwen4::on_keep_replay(bool active) {
     in_keep_replay_ = active;
+    // Replay computes and selects its own final query from the accepted rows.
+    if (active && basin_window_q_)
+        for (auto& s : slots_) s.pending_qsa_rows = 0;
     if (dmtp_) {
         const size_t bytes =
             (size_t) DmtpDrafter::kMaxWindowRows * (size_t) dmtp_->n_taps() * (size_t) n_embd_ * sizeof(float);
@@ -7426,6 +7450,16 @@ void Qwen4::on_keep_replay(bool active) {
 }
 
 void Qwen4::on_keep(int64_t pos0, int n) {
+    if (basin_window_q_) {
+        for (auto& s : slots_) {
+            const int rows = std::exchange(s.pending_qsa_rows, 0);
+            if (!rows) continue;
+            if (n < 1 || n > rows || rows != win_) throw std::logic_error("BasinKV: invalid QSA commit width");
+            const float* queries = basin_window_q_ + (size_t) s.basin_layer * opt_.window * idx_heads_ * idx_dim_;
+            // Both the query position and the visible index blocks end at the kept prefix.
+            basin_qsa_select(blocks_[(size_t) s.il], s, pos0, n, -1, false, queries);
+        }
+    }
     if (dmtp_ && n > 0) {
         dmtp_in_window_out_ = false;
         if (win_ > 1 && dmtp_last_offered_ > 0 && win_tok_[0] == dmtp_last_anchor_ &&
@@ -7642,6 +7676,8 @@ void Qwen4::restore_whole_from_host(int64_t pos) {
 }
 
 void Qwen4::on_reset() {
+    if (basin_window_q_)
+        for (auto& s : slots_) s.pending_qsa_rows = 0;
     prompt_end_hint_ = -1;
     qsa_mc_clear();
     if (hostkv_on()) hk_clear_all();

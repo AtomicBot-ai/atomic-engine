@@ -340,6 +340,7 @@ private:
         uint64_t* hk_ent = nullptr;   ///< --kv-block-cache: this layer's cache entries (seq_alloc)
         int next_attn_slot = -1;
         int basin_layer = -1;
+        int pending_qsa_rows = 0;   ///< normalized queries waiting for a linear window's keep()
         int seg_idx = -1;
         int gdn_ro_idx = -1;
         int qsa_ro_idx = -1;
@@ -527,7 +528,8 @@ private:
     void attn_basinkv(Block& B, CacheSlot& S, int il, int64_t pos, int n);
     void attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q, float* out);
     bool attn_basinkv_qsa_prefill(Block& B, CacheSlot& S, int64_t pos, int n, const float* q, float* out);
-    void basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap = -1, bool idx_q_ready = false);
+    void basin_qsa_select(Block& B, CacheSlot& S, int64_t pos, int n, int cap = -1, bool idx_q_ready = false,
+                          const float* kept_queries = nullptr);
     void attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
                     bool whole, float* out, float* ml_out, bool fd);
     void start_kv_stage_dma(const CacheSlot& S, int buf, int64_t row0, int m, bool wait_store = false);
@@ -780,6 +782,7 @@ private:
     // --basinkv-qsa: block selection from the model's own QSA indexer (trunk layers only; per-layer reduced score
     // planes live inside BasinKvPool so background selection across layers never aliases)
     float* basin_qsa_buf_ = nullptr;   ///< [max_context / min_idx_block] one QSA score per index block, device (st_ only)
+    float* basin_window_q_ = nullptr;  ///< optional [basin_layer, window, idx_heads_, idx_dim_]
     int basin_bscore_blocks_ = 0;
     std::unique_ptr<Qwen4Taps> diagnostic_taps_;
     bool mtp_pooled_hnorm_ = false;
