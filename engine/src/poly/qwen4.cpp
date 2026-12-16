@@ -3724,6 +3724,18 @@ void Qwen4::ple(Block& B, int n) {
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
 void Qwen4::on_loaded() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (const char* v = std::getenv("STRATA_POLY_QWEN4_FUSED"); v && *v && *v != '0') {
+        int gdn = 0, pairs = 0;
+        for (int il = lo_; il < hi_; ++il) {
+            const Block& b = blocks_[(size_t) il];
+            if (b.gdn && b.wqkv_gate.p && b.beta_alpha.p) ++gdn;
+            if (b.hc_attn.down_inject.p) ++pairs;
+            if (b.hc_ffn.down_inject.p) ++pairs;
+        }
+        std::fprintf(stderr, "strata-poly: Qwen4 fused GGUF weights: %d GDN layers, %d HC pairs\n", gdn, pairs);
+    }
+#endif
     all_card_routed_ = true;
     for (int il = lo_; il < hi_; ++il) {
         const Layer& L = layers_[(size_t) il];

@@ -244,6 +244,20 @@ skip it.
 Use `STRATA_POLY_TRACE_STAGE_RING=1` to compare `stage-next` uploads with
 `stage-next reuse` records.
 
+### Optional fused Qwen4 weights on CUDA
+
+Set `STRATA_POLY_QWEN4_FUSED=1` before starting the worker to use the combined
+Gated DeltaNet (GDN) and hyper-connection matrices already stored in the GGUF.
+Use `gdn` or `hc` to enable just one group. Leave the variable unset or use
+`0` for the previous split views. The model file stays unchanged. Tensors
+stored separately continue to use separate projections.
+
+When all recurrent layers are eligible, the log reports
+`GDN read-only verify active`. This lets the verifier keep the recurrent state
+unchanged until it knows how many tokens to keep. Different matrix kernels
+can change rounding and the generated tokens even at temperature zero.
+Compare both input processing and generation on your own prompts.
+
 ### Automatic MTP width with a Q8_0 hot cache
 
 For one CUDA Qwen4 request with device QSA, add these worker options.

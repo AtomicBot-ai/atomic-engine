@@ -409,8 +409,9 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t);
 class GgufFile {
 public:
     explicit GgufFile(const std::string& path, bool include_qwen4_draft = false,
-                      const GgufFile* metadata_shard = nullptr) : path_(path) {
-        try { open(include_qwen4_draft, metadata_shard); }
+                      const GgufFile* metadata_shard = nullptr,
+                      Qwen4Fused fused = Qwen4Fused::none) : path_(path) {
+        try { open(include_qwen4_draft, metadata_shard, fused); }
         catch (...) { close(); throw; }
     }
     ~GgufFile() { close(); }
@@ -453,7 +454,7 @@ public:
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:
-    void open(bool include_draft, const GgufFile* metadata_shard) {
+    void open(bool include_draft, const GgufFile* metadata_shard, Qwen4Fused fused) {
 #ifdef _WIN32
         HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -489,7 +490,7 @@ private:
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
 #endif
-        parse(include_draft, metadata_shard);
+        parse(include_draft, metadata_shard, fused);
     }
     void close() {
 #ifdef _WIN32
@@ -502,7 +503,7 @@ private:
 #endif
     }
 
-    void parse(bool include_draft, const GgufFile* metadata_shard) {
+    void parse(bool include_draft, const GgufFile* metadata_shard, Qwen4Fused fused) {
         Cursor c(base_, size_);
         const uint32_t magic = c.read<uint32_t>();
         if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
@@ -543,7 +544,7 @@ private:
                 return v ? v->u : 0;
             };
             qwen4_views(tensors_, num("block_count"), num("nextn_predict_layers"),
-                        num("hyper_connection.count"), num("ssm.inner_size"), tensor_payload_bytes, include_draft);
+                        num("hyper_connection.count"), num("ssm.inner_size"), tensor_payload_bytes, include_draft, fused);
         }
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))

@@ -8634,7 +8634,15 @@ void Engine::load(const Options& o) {
     const bool draft_gguf = want_draft && !opt_.draft_model.empty() && !is_external_draft(opt_.draft_model);
     const bool embedded_mtp = want_draft && (opt_.draft_model.empty() ||
         (!draft_gguf && opt_.batch > 0 && !split_ && hybrid_df2_enabled() && batch_mtp_enabled()));
-    gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty(), embedded_mtp);
+    Qwen4Fused fused = Qwen4Fused::none;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (const char* v = std::getenv("STRATA_POLY_QWEN4_FUSED"); v && *v) {
+        if (std::strcmp(v, "gdn") == 0) fused = Qwen4Fused::gdn;
+        else if (std::strcmp(v, "hc") == 0) fused = Qwen4Fused::hc;
+        else if (std::strcmp(v, "1") == 0) fused = Qwen4Fused::all;
+    }
+#endif
+    gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty(), embedded_mtp, fused);
     if (draft_gguf)
         dg_ = std::make_unique<Shards>(opt_.draft_model, std::vector<std::string>{}, false, true);
 #if defined(STRATA_GPU_METAL)

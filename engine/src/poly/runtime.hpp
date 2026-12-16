@@ -325,14 +325,15 @@ inline std::vector<float> clamp_limits(const MetaValue* v, int n_layer) {
 class Shards {
 public:
     explicit Shards(const std::string& path, const std::vector<std::string>& extras = {},
-                    bool allow_missing_tail = false, bool include_qwen4_draft = false) {
-        files_.push_back(std::make_unique<GgufFile>(path, include_qwen4_draft));
+                    bool allow_missing_tail = false, bool include_qwen4_draft = false,
+                    Qwen4Fused fused = Qwen4Fused::none) {
+        files_.push_back(std::make_unique<GgufFile>(path, include_qwen4_draft, nullptr, fused));
         paths_.push_back(path);
         // --shard PATH (repeatable): renamed or metadata-stripped splits name their
         // files directly; the split-metadata derivation does not run for them.
         if (!extras.empty()) {
             for (const auto& p : extras) {
-                files_.push_back(std::make_unique<GgufFile>(p, include_qwen4_draft, files_.front().get()));
+                files_.push_back(std::make_unique<GgufFile>(p, include_qwen4_draft, files_.front().get(), fused));
                 paths_.push_back(p);
             }
         } else {
@@ -360,7 +361,7 @@ public:
                             if (!probe) continue;
                             std::fclose(probe);
                         }
-                        files_.push_back(std::make_unique<GgufFile>(cand, include_qwen4_draft, files_.front().get()));
+                        files_.push_back(std::make_unique<GgufFile>(cand, include_qwen4_draft, files_.front().get(), fused));
                         paths_.push_back(cand);
                     }
                 }
