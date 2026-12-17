@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 205 folders and 3 loose files, 3368 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 206 folders and 3 loose files, 3373 files in all.
 
 
 ## 2026-09
@@ -231,6 +231,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | Folder | What | Files |
 | --- | --- | ---: |
 | [2026-12-05-qwen4-35b-7-nvidia](2026-12-05-qwen4-35b-7-nvidia/) | Qwen4-35B-A3B on 7 NVIDIA cards: Atomic Engine vs llama.cpp vs Strata (05.12.2026) | 550 |
+| [2026-12-17-qwen4-auto3](2026-12-17-qwen4-auto3/) | Qwen4-35B-A3B IQ2_XS on CUDA · Atomic Engine r7 and Auto 3 | 5 |
 
 ## Loose files
 
