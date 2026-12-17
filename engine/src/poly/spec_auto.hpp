@@ -252,7 +252,8 @@ public:
     struct Forecast {
         std::array<double,Count> tps;
         bool favorable;
-        Forecast() : tps{}, favorable(false) {}
+        int band;
+        Forecast() : tps{}, favorable(false), band(-1) {}
         double rate(const Bucket& b, Mode m) const {
             return tps[m] > 0. ? tps[m] : b.scores[m].tps;
         }
@@ -263,6 +264,7 @@ public:
     static std::array<Forecast,3> forecast(const SpecAuto (&profiles)[3], int bin, int band) {
         std::array<Forecast,3> result{};
         if (band < 0 || band >= bands) return result;
+        for (auto& f : result) f.band = band;
         for (Mode m : {Mtp,Dflash}) {
             Work pooled, matched;
             int all = 0, hits = 0;
@@ -377,6 +379,23 @@ public:
         return layout == Hybrid ? "hybrid" : layout == Basin ? "basin" : "fp16";
     }
 
+    // Both drafters have timings, but only one has seen this kind of
+    // text. A pooled estimate can hide a win on a different band. Bound
+    // the predicted penalty in both decode and whole-request time.
+    bool probe_band(Choice tested, Mode other, int64_t prompt, int64_t output,
+                    bool reused, const Forecast& f) const {
+        if (f.band < 0 || f.band >= bands) return false;
+        const auto& b = buckets_[tested.bucket];
+        if (!b.scores[tested.mode].work[f.band].known() || b.scores[other].work[f.band].known())
+            return false;
+        const double current = f.tps[tested.mode], trial = f.tps[other];
+        if (!(current > 0. && trial > 0.) || current > 1.25*trial) return false;
+        const double base = latency(tested,prompt,output,f);
+        const double cost = latency({tested.bucket,other,"band"},prompt,output,f);
+        if (reused || !std::isfinite(base) || !std::isfinite(cost)) return current <= 1.08*trial;
+        return cost <= 1.08*base;
+    }
+
     // Short, real requests calibrate all available drafters. For expensive
     // prompts start with the best nearby measurement rather than requiring
     // three full prefills just to enable speculation.
@@ -393,10 +412,32 @@ public:
         const Mode initial = df2 ? Dflash : mtp ? Mtp : Native;
         // If only DFlash2 has run, spend the first probe on a less
         // favorable request when possible. Never skip the whole interval.
-        const bool first = output && df2 && b.clock >= 4 && b.clock < 8 &&
+        constexpr uint64_t interval = 4;
+        const bool first = output && df2 && b.clock >= interval && b.clock < 2*interval &&
                            !b.scores[Mtp].last && !b.scores[Native].last;
-        const bool due = first ? (!f.favorable || b.clock == 7) : b.clock && b.clock % 4 == 0;
-        const bool refresh = due && (!output || output >= min_tokens);
+        const bool due = first ? (!f.favorable || b.clock+1 == 2*interval) : b.clock && b.clock % interval == 0;
+        bool refresh = due && (!output || output >= min_tokens);
+        // The second probe may be spent early on another band. Count
+        // paired bands in this layout's persisted history, so a restart
+        // cannot buy a second probe. Native gets the next regular slot.
+        if (mtp && df2 && output >= min_tokens && f.band >= 0 && f.band < bands &&
+            b.scores[Mtp].last && b.scores[Dflash].last) {
+            const auto& df = b.scores[Dflash];
+            const auto& mt = b.scores[Mtp];
+            const bool native = b.scores[Native].last != 0;
+            int pairs = 0;
+            for (int k=0; k<bands; ++k)
+                pairs += df.work[k].known() && mt.work[k].known();
+            if (!native && pairs >= 2 && b.clock == 2*interval) refresh = false;
+            const bool second = !native && pairs == 1 && b.clock > interval && b.clock <= 2*interval;
+            if (second || (native && refresh)) {
+                const Mode seen = df.work[f.band].known() ? Dflash : Mtp;
+                const Mode other = seen == Dflash ? Mtp : Dflash;
+                if (probe_band({i,seen,"measured"},other,prompt,output,reused,f) &&
+                    (!native || f.tps[other] >= b.scores[Native].tps))
+                    return {i,other,"band"};
+            }
+        }
         if (refresh) {
             Mode oldest = initial;
             for (Mode m : {Mtp, Native, Dflash})

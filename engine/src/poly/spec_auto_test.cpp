@@ -128,6 +128,62 @@ void check_work(const std::filesystem::path& dir) {
     std::filesystem::remove(path);
 }
 
+void check_band_probes(const std::filesystem::path& dir) {
+    constexpr int n=8192, out=129;
+    const int bin=P::bin(n,true);
+    auto add=[&](P& p, P::Mode m, int band, double pass_ms) {
+        const int rounds = band==0 ? 64 : 32;
+        const P::Choice c{bin,m,"test"};
+        assert(p.observe(c,out,pass_ms*rounds,true,rounds*3,true));
+        p.record_cost(c,{},n,3000.);
+        P::Curve curve;
+        curve.bind(0.);
+        for (int i=0;i<rounds;++i) curve.add(4,128/rounds,pass_ms);
+        p.commit_curve(c,curve);
+        std::array<int,9> hist{};
+        hist[4]=rounds;
+        assert(p.record_work(c,band,hist,out,128-rounds));
+    };
+    P profiles[3];
+    auto& p=profiles[0];
+    assert(!p.open(dir,92));
+    for (int k : {2,3,0,3}) add(p,P::Dflash,k,16.);
+    add(p,P::Mtp,0,10.);
+    auto choose=[&](int band, int limit=129, bool reused=false, bool mtp=true) {
+        return p.transfer(n,true,mtp,true,p,limit,reused,P::forecast(profiles,bin,band)[0]);
+    };
+    // Both have timed the less predictable text. Explore once when a
+    // different band recurs and the penalty is small enough.
+    const auto probe=choose(2);
+    assert(probe.mode==P::Mtp && std::strcmp(probe.reason,"band")==0);
+    assert(choose(2,31).mode==P::Dflash && choose(2,out,false,false).mode==P::Dflash);
+    assert(choose(2,out,true).mode==P::Dflash); // no comparable prefill
+    assert(std::strcmp(choose(0).reason,"band")!=0);
+    assert(std::strcmp(choose(1).reason,"band")!=0); // neither has seen it
+    const auto f=P::forecast(profiles,bin,2)[0];
+    P expensive=p;
+    expensive.record_cost(probe,{},n,6000.);
+    assert(expensive.transfer(n,true,true,true,expensive,out,false,f).mode==P::Dflash);
+    auto costly=f;
+    costly.tps[P::Mtp]*=0.9;
+    assert(p.transfer(n,true,true,true,p,out,false,costly).mode==P::Dflash);
+
+    add(p,P::Mtp,2,10.);
+    assert(p.save());
+    p=P{};
+    assert(p.open(dir,92));
+    assert(std::strcmp(choose(3).reason,"band")!=0);
+    add(p,P::Dflash,3,16.);
+    add(p,P::Dflash,2,16.);
+    assert(choose(3).mode!=P::Native && std::strcmp(choose(3).reason,"band")!=0); // slot used
+    for (int i=0;i<4;++i) add(p,P::Dflash,2,16.);
+    assert(choose(3).mode==P::Native); // bounded native delay
+    assert(p.observe({bin,P::Native,"refresh"},out,1500.,true,0,true));
+    for (int i=0;i<3;++i) add(p,P::Dflash,2,16.);
+    assert(std::strcmp(choose(3).reason,"band")==0); // regular slot
+    std::filesystem::remove(dir/"spec-v4-92.txt");
+}
+
 int main(int argc, char** argv) {
     check_auto_offload();
     check_long_refresh();
@@ -136,6 +192,7 @@ int main(int argc, char** argv) {
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!std::filesystem::create_directories(dir)) return 2;
     check_work(dir);
+    check_band_probes(dir);
     const auto small = P::startup(3500,8192,-1,true), large = P::startup(20000,32768,-1,true);
     const auto offloaded = P::startup(7068,23107,-1,true);
     assert(offloaded.batch == 256 && offloaded.limit == 6);

@@ -309,6 +309,19 @@ modes first. If DFlash2 is the only mode measured so far and the current
 band is predicted to cost over 3% less per token than the pooled estimate,
 Auto 3 can postpone the first probe by up to three eligible samples.
 
+On long greedy text requests, Auto 3 also checks which repetition bands
+have measurements for both drafters on the same KV layout. After the
+first paired band, it can use the second probe early to try the missing
+drafter on another band. This counts toward the regular probe budget.
+With two paired bands, the initial native probe moves from the slot
+after eight samples to the one after twelve. Later probes can fill other
+gaps on the regular schedule. Look for `reason=band` in the prefill log.
+
+Auto 3 allows this extra comparison when the estimated time penalty
+is at most 25% for generation and 8% for the whole request. For reused
+prefixes or missing prompt times, it applies the 8% limit to generation
+alone. These are estimates. Actual probe times can exceed them.
+
 Once all eligible modes have samples, the estimated extra time for the whole
 request determines how long a slower mode waits before another probe.
 The minimum age ranges from 4 to 32 samples. With a reused prefix or
