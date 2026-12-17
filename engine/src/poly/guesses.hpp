@@ -204,13 +204,71 @@ public:
         std::array<double, 8> prices{};
     };
 
+    // A request owns this state. Draft confidence is conditional on the
+    // preceding guesses matching. Never train on rows after a mismatch.
+    struct TextCalibration {
+        struct Error {
+            double sum=0., count=0.;
+            void fade(double keep) { sum*=keep; count*=keep; }
+            void add(double residual) { sum+=residual; count+=1.; }
+            double mean() const { return sum/(count+4.); }
+        };
+        // The second half of an eight-row block uses a different prior.
+        // Train it separately so a miss deep in the block cannot suppress
+        // a reliable short prefix on the next round.
+        struct Depth {
+            Error recent;
+            std::array<Error,3> bins{};
+        };
+        std::array<Depth,2> depth{};
+        unsigned checked=0, matched=0, extra=0, extra_hits=0, wider=0, shorter=0;
+        static int bin(double p) { return p<.5 ? 0 : p<.85 ? 1 : 2; }
+        static double base(float p, int i) {
+            if (!std::isfinite(p)) return 0.;
+            double q=std::clamp(double(p),0.,1.);
+            if (i>=3) q=std::min(q,double(draft_cum_acc(DraftCumTable::Dflash2,p)));
+            return q;
+        }
+        double probability(float p, int i) const {
+            const double q=base(p,i);
+            const auto& d=depth[i>=3];
+            const double correction=std::clamp(.5*(d.recent.mean()+d.bins[bin(q)].mean()),-.22,.22);
+            // Correct ambiguous proposals most. Preserve very confident
+            // and very unlikely tokens even across an abrupt topic change.
+            return std::clamp(q+4.*q*(1.-q)*correction,0.,.995);
+        }
+        void observe(const float* p, int available, int sent, int right, bool next_matches) {
+            if (!p || right < 0 || sent < right || sent > available || available <= 0) return;
+            // After a complete match the target already picked the next
+            // token. This labels one more proposal at no verification cost,
+            // including when the selected window contained just the anchor.
+            const bool bonus=right==sent && sent<available;
+            const int tested=std::min(sent,right+1)+int(bonus);
+            extra+=bonus;
+            extra_hits+=bonus && next_matches;
+            for (auto& d : depth)
+                for (auto& b : d.bins) b.fade(.875);
+            for (int i=0;i<tested;++i) {
+                const bool hit=i<right || (bonus && i==sent && next_matches);
+                const double q=base(p[i],i);
+                const double error=double(hit)-q;
+                auto& d=depth[i>=3];
+                d.recent.fade(.875);
+                d.recent.add(error);
+                d.bins[bin(q)].add(error);
+                ++checked;
+                matched+=hit;
+            }
+        }
+    };
+
     /// AngelSpec D-cut: given an at-once block drafter's n draft probabilities p[0..n-1] (computed in `ask_ms` ms, or
     /// 0 when fused into the prior verify pass), choose the verification depth k in [0, n] maximizing expected
     /// tokens / ms using online per-position confidence calibration and measured verify latencies.
     // A nonzero base_rows restricts D-cut to the short window (anchor included). A negative
     // extend_p disables growth. Longer candidates come from the same draft already computed.
     int choose_block(const float* p, int n, double ask_ms, int base_rows = 0, double extend_p = -1.0,
-                     const BlockPricing* pricing = nullptr) {
+                     const BlockPricing* pricing = nullptr, TextCalibration* text = nullptr) {
         n = std::clamp(n, 0, kMaxD);
         round_ask_ms_ += ask_ms;
         if (!fixed_) {
@@ -279,59 +337,81 @@ public:
             return ask_base + one_ + step * double(t - 1);
         };
 
-        int best_k = 0;
-        double best_rate = 1.0 / std::max(1e-6, cost_for(1));
-        double joint = 1.0;
-        double exp_tok = 1.0;
-        double best_tokens = exp_tok;
-        for (int k = 1; k <= n; ++k) {
-            const bool extra = k > base;
-            if (extra && (!best_k || extend_p < 0.)) break;
-            // Probability from the proposal head is conditional on its
-            // shortlist. For the second half of a block, use the DFlash2
-            // acceptance bins as an upper bound before online calibration.
-            double prob = p[k-1];
-            if (slope > 0. && k >= (spill > 0. ? 2 : 4))
-                prob = std::min(prob, double(draft_cum_acc(DraftCumTable::Dflash2, p[k-1])));
-            const double pk = std::clamp(prob * cal(k - 1), 0.0, 0.995);
-            joint *= pk;
-            if (extra && !(joint >= extend_p)) break;
-            exp_tok += joint;
-            if (extra && !pricing) {
-                // In manual mode keep the existing 100 token/s budget. Require
-                // measured endpoints to jump over an unprofitable width.
-                if (!fixed_ && knows(best_k + 1) && knows(k + 1)) {
-                    if (ms_[k + 1] - ms_[best_k + 1] >= 10.0 * (exp_tok - best_tokens)) continue;
-                } else if (k > best_k + 1) {
+        // A single-token pass can cost more than the fitted intercept.
+        // Price it from the same history as the longer windows.
+        const double anchor = text && pricing && slope > 0. && pricing->prices[0] > 0.
+                            ? 1. + pricing->confidence * (pricing->prices[0] - 1.) : 1.;
+        const double anchor_rate = 1.0 / std::max(1e-6, cost_for(1)) / anchor;
+        // Score the raw and corrected prefixes independently. Either one
+        // can cross the split-window threshold before the other.
+        const auto choose_depth = [&](bool raw) {
+            int best_k = 0;
+            double best_rate = anchor_rate;
+            double joint = 1.0;
+            double exp_tok = 1.0;
+            double best_tokens = exp_tok;
+            for (int k = 1; k <= n; ++k) {
+                const bool extra = k > base;
+                if (extra && (!best_k || extend_p < 0.)) break;
+                double pk;
+                if (text) {
+                    pk = raw ? std::min(.995, TextCalibration::base(p[k-1], k-1))
+                             : text->probability(p[k-1], k-1);
+                } else {
+                    double prob = p[k-1];
+                    if (slope > 0. && k >= (spill > 0. ? 2 : 4))
+                        prob = std::min(prob, double(draft_cum_acc(DraftCumTable::Dflash2, p[k-1])));
+                    pk = std::clamp(prob * cal(k - 1), 0.0, 0.995);
+                }
+                joint *= pk;
+                if (extra && !(joint >= extend_p)) break;
+                exp_tok += joint;
+                if (extra && !pricing) {
+                    // In manual mode keep the existing 100 token/s budget. Require
+                    // measured endpoints to jump over an unprofitable width.
+                    if (!fixed_ && knows(best_k + 1) && knows(k + 1)) {
+                        if (ms_[k + 1] - ms_[best_k + 1] >= 10.0 * (exp_tok - best_tokens)) continue;
+                    } else if (k > best_k + 1) {
+                        continue;
+                    }
+                    best_k = k;
+                    best_tokens = exp_tok;
                     continue;
                 }
-                best_k = k;
-                best_tokens = exp_tok;
-                continue;
+                // In Auto compare the entire extension using the same fitted
+                // cost curve as the shorter prefixes, including per-width prices.
+                // Prefer a small set of reusable CUDA graph widths on close
+                // decisions, while retaining every width for a clear win.
+                const bool uncommon = slope > 0. && n == 7 && k != 1 && k != 3 && k != n;
+                // The profile excludes graph capture. Keep the uncommon-shape
+                // surcharge until this process has a fresh timing too.
+                double factor = uncommon ? 1.05 : 1.;
+                if (pricing && slope > 0. && pricing->confidence > 0. && k < int(pricing->prices.size()) &&
+                    pricing->prices[k] > 0.) {
+                    // Expire a penalty that has prevented a fresh timing of
+                    // this width. It still has to win on fitted cost and confidence.
+                    const bool stale = pricing->prices[k] > 1. && round_ > kFresh && !knows(k + 1);
+                    if (!stale) {
+                        const double relative = 1. + pricing->confidence * (pricing->prices[k] - 1.);
+                        factor = text && !knows(k + 1) ? factor * relative : relative;
+                    }
+                }
+                const double rate = exp_tok / std::max(1e-6, cost_for(1 + k)) / factor;
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_k = k;
+                    best_tokens = exp_tok;
+                }
             }
-            // In Auto compare the entire extension using the same fitted
-            // cost curve as the shorter prefixes, including per-width prices.
-            // Prefer a small set of reusable CUDA graph widths on close
-            // decisions, while retaining every width for a clear win.
-            const bool uncommon = slope > 0. && n == 7 && k != 1 && k != 3 && k != n;
-            // Graph preference is a cold prior. Once this particular
-            // width has enough samples, charge its measured cost instead.
-            double factor = uncommon ? 1.05 : 1.;
-            if (pricing && slope > 0. && pricing->confidence > 0. && k < int(pricing->prices.size()) &&
-                pricing->prices[k] > 0.) {
-                // Expire a penalty that has prevented a fresh timing of
-                // this width. It still has to win on fitted cost and confidence.
-                const bool stale = pricing->prices[k] > 1. && round_ > kFresh && !knows(k + 1);
-                if (!stale) factor = 1. + pricing->confidence * (pricing->prices[k] - 1.);
-            }
-            const double rate = exp_tok / std::max(1e-6, cost_for(1 + k)) / factor;
-            if (rate > best_rate) {
-                best_rate = rate;
-                best_k = k;
-                best_tokens = exp_tok;
-            }
+            return best_k;
+        };
+        const int chosen = choose_depth(false);
+        if (text) {
+            const int raw = choose_depth(true);
+            text->wider += chosen > raw;
+            text->shorter += chosen < raw;
         }
-        return best_k;
+        return chosen;
     }
 
     /// Update online per-position acceptance calibration after verifying `sent` draft tokens and accepting `right`.

@@ -50,8 +50,8 @@ int main(int argc, char** argv) {
     assert(cold.confidence(8)==0.);
     for (int i=0; i<4; ++i) cold.add(2,2,10.);
     assert(cold.confidence(8)>0. && cold.confidence(8)<0.5 && cold.confidence(2)==0.);
-    // A single fast 8-row capture should never set its price. A
-    // repeated, dominated width should cost more than its linear fit.
+    // One fast 8-row sample cannot set its price. Previous answer
+    // acceptance must not affect the price of a DFlash2 width.
     P::Curve measured_widths;
     measured_widths.rows[1]={12.4,1.57,13};
     measured_widths.rows[2]={13.3,2.43,7};
@@ -59,9 +59,16 @@ int main(int argc, char** argv) {
     measured_widths.rows[7]={5.,8.,1};
     auto prices=measured_widths.prices(.17,8);
     assert(prices[2]<1. && prices[3]>1. && prices[7]==0.);
+    measured_widths.rows[3].tokens=4.;
+    assert(measured_widths.prices(.17,8)==prices);
     assert(measured_widths.prices(.17,2)[1]==0.);
     for (auto& r : measured_widths.rows) r.ms*=2.;
     assert(measured_widths.prices(.17,8)==prices);
+    measured_widths.rows[0]={25.,1.,3};
+    assert(measured_widths.prices(.17,8)[0]==0.);
+    measured_widths.rows[0].samples=4;
+    auto priced_anchor=measured_widths.prices(.17,8);
+    assert(priced_anchor[0]>1. && priced_anchor[2]==prices[2]);
     P::Curve f;
     f.bind(0.33);
     assert(f.slope(0.18,8)==0.18);

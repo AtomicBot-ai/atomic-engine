@@ -1830,6 +1830,10 @@ struct Session {
                 ? calibration->df2_guesses.at(calibration->active).at(SpecAuto::bin(n, true)) : shared_guesses;
             if (fit_windows && choice.mode == SpecAuto::Mtp)
                 guesses.set_mtp_cpu_scale(float(1. + 0.5*spill));
+            // Keep hardware prices across requests, but never let the
+            // previous answer supply confidence corrections for this one.
+            Guesses::TextCalibration text_calibration;
+            const bool price_text = local_window && fit_windows && !grammar;
             guesses.reset_mtp_request();
             std::array<int, strata::spec::DraftPolicy::kMaxT + 1> windows{}, matches{};
             std::array<double, strata::spec::DraftPolicy::kMaxT + 1> elapsed{};
@@ -2094,7 +2098,7 @@ struct Session {
                 if (!use_prefetched && engine.fused_draft_ready()) engine.clear_fused_draft();
                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
                 const strata::poly::PolyTreeSpec* active_tree = nullptr;
-                int dcut_sent = 0;
+                int dcut_sent = 0, text_available = 0;
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
                 int drafts_called = 0;
                 if (ask) {
@@ -2165,14 +2169,17 @@ struct Session {
                         if (verify_base || local_window)
                             usable = (int) std::min<int64_t>(avail, std::max<int64_t>(0, max_new - r.produced - 1));
                         if (pricing.confidence && !curve.confidence(priced)) pricing.confidence = 0.;
+                        if (price_text && learn && !engine.block_tree()) text_available = usable;
                         n_d = guesses.choose_block(dp, usable, ask_ms, verify_base, extend_p,
-                                                   local_window ? &pricing : nullptr);
+                                                   local_window ? &pricing : nullptr,
+                                                   text_available ? &text_calibration : nullptr);
                         if (trace_tail && draft_trace.size() < 256) {
                             DraftTrace row{r.produced - 1, avail, n_d, {}, {}};
                             double joint = 1.0;
                             for (int i = 0; i < avail; ++i) {
                                 row.ids[i] = d[i];
-                                joint *= std::clamp(double(dp[i]) * guesses.depth_cal(i), 0.0, 0.995);
+                                joint *= text_available ? text_calibration.probability(dp[i], i)
+                                                        : std::clamp(double(dp[i]) * guesses.depth_cal(i), 0.0, 0.995);
                                 row.joint[i] = joint;
                             }
                             draft_trace.push_back(row);
@@ -2394,6 +2401,8 @@ struct Session {
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
                     t = card_picks ? pick_picked_eval() : pick(engine.logits());
+                    if (text_available && !use.lookup)
+                        text_calibration.observe(dp, text_available, 0, 0, t == d[0]);
                     const double cost = count(1, 1);
                     policy.observe(false, 1, 0, 0, cost);
                     if (fit_windows && cost > 0. && learn && bound > 1) curve.add(1, 1, ms_since(round));
@@ -2686,7 +2695,13 @@ struct Session {
                 flush_tokens();
                 r.guessed += use.t - 1;
                 r.guessed_right += right + (more ? 0 : 1);
-                if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
+                if (text_available && !use.lookup && !active_tree && more) {
+                    const int sent = use.t - 1;
+                    text_calibration.observe(dp, text_available, sent, right,
+                        right == sent && sent < text_available && t == d[sent]);
+                } else if (use_dcut && !use.lookup && dcut_sent > 0 && !text_available) {
+                    guesses.observe_block(use.t - 1, right);
+                }
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
                 const double win_round_ms = ms_since(round);
                 if ((use_dcut && calibration) || fit_windows) {
@@ -2739,6 +2754,10 @@ struct Session {
                     prefetched_pos = engine.pos();
                 }
             }
+            if (price_text)
+                std::fprintf(stderr, "strata-poly: auto-text checked=%u matched=%u extra=%u extra_hits=%u wider=%u shorter=%u\n",
+                             text_calibration.checked,text_calibration.matched,text_calibration.extra,
+                             text_calibration.extra_hits,text_calibration.wider,text_calibration.shorter);
             if (fit_windows)
                 std::fprintf(stderr, "strata-poly: auto-fit mode=%s limit=%d prior=%.4f history=%.4f slope=%.4f samples=%u,%u,%u,%u,%u,%u,%u,%u\n",
                              SpecAuto::name(choice.mode), calibration->limit, prior, pricing.confidence, curve.slope(prior,priced),

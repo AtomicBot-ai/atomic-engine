@@ -287,6 +287,23 @@ prefixes keep their layout. Calibration and periodic probes can be slower.
 Changes in cache precision, expert placement or window can change tokens
 even at temperature zero.
 
+For adaptive greedy DFlash2 with some experts off the GPU, Auto adjusts
+proposal confidence during each answer. The first three guesses and the
+rest of the block learn separately. Only the matching prefix and the
+first miss are useful for calibration. When the prefix matches completely,
+the target's next pick can also check one unused guess. This needs no
+extra model pass and does not add a token to the accepted draft count.
+The `auto-text` log includes these extra checks. Its `wider` and `shorter`
+counts compare corrected choices with the raw confidence at the same
+window costs and extension threshold. They do not measure speedup.
+
+Confidence resets for each answer. Saved spec-v4 profiles remain usable.
+Window prices use measured time, including single-row timings once four
+samples are available. The acceptance rate on an earlier answer no longer
+changes an individual window's price. Keep the bundled
+`qwen4exp-40x256.prof` next to the executable or in `terminal/data/profiles`
+for consistent initial expert placement.
+
 Profiles store timings, memory usage and counters without prompt or
 response text. On Windows the default directory is
 `%LOCALAPPDATA%\Atomic\spec`. On Linux it is `$XDG_CACHE_HOME/atomic/spec`

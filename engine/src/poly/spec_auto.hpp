@@ -148,21 +148,16 @@ public:
             }
             if (!weight || !(sum>0.)) return result;
             const double unit=sum/weight;
-            double best_rate=0., best_tokens=0.;
-            for (int i=1; i<limit; ++i) {
+            // The profile represents hardware timings. Acceptance belongs
+            // to the current answer and is estimated in choose_block().
+            // Price the single-token pass against the same scale without
+            // letting the probe and rejected drafts change the slope.
+            for (int i=0; i<limit; ++i) {
                 const auto& r=rows[i];
                 if (r.samples<4) continue;
                 const double residual=r.ms/(unit*(1.+i*slope));
-                // Accepted counts depend on the prompt. Only discount a
-                // wider choice if a shorter one delivered at least as many
-                // tokens per round and did it faster. Never force a width.
-                const double loss=best_tokens>=r.tokens ? best_rate*r.ms/r.tokens : 1.;
                 const double trust=double(r.samples)/(r.samples+4.);
-                result[i]=1.+trust*std::clamp(residual*std::clamp(loss,1.,1.15)-1.,-.15,.20);
-                if (r.tokens/r.ms>best_rate) {
-                    best_rate=r.tokens/r.ms;
-                    best_tokens=r.tokens;
-                }
+                result[i]=1.+trust*std::clamp(residual-1.,-.15,.20);
             }
             return result;
         }
