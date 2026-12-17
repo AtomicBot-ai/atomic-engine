@@ -287,6 +287,16 @@ prefixes keep their layout. Calibration and periodic probes can be slower.
 Changes in cache precision, expert placement or window can change tokens
 even at temperature zero.
 
+Auto 3 measures generation from the first emitted token to the last.
+It learns from completed answers of at least 32 tokens. For prompts over
+4096 tokens it considers a probe after every four samples in the same
+context range and KV layout. It tries unmeasured modes first. Once all
+eligible modes have samples, the estimated extra time for the whole
+request determines how long a slower mode waits before another probe.
+The minimum age ranges from 4 to 32 samples. With a reused prefix or
+missing prompt timings, Auto 3 uses generation speed alone. It skips
+these probes when the output limit is below 32 tokens.
+
 When a Qwen4 PLE table is memory-mapped, Auto 3 can read its pages in
 the background to reduce later disk stalls. It starts only if both the
 physical RAM estimate and the decoder's available memory cover the table,
@@ -318,7 +328,9 @@ Profiles store timings, memory usage and counters without prompt or
 response text. On Windows the default directory is
 `%LOCALAPPDATA%\Atomic\spec`. On Linux it is `$XDG_CACHE_HOME/atomic/spec`
 or `~/.cache/atomic/spec`. Use `--spec-auto-dir DIR` to isolate profiles or
-`--spec-auto-dir -` to keep them in memory. Look for `loaded=1` on reuse.
+`--spec-auto-dir -` to keep them in memory. Keep the same directory across
+launches and look for `loaded=1` on reuse. As each mode runs, new samples
+gradually replace the older spec-v4 speed estimates.
 
 ### Comparing CPU and CUDA IQ expert results
 

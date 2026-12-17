@@ -199,6 +199,12 @@ public:
     };
     static constexpr int skip = 12;
     static constexpr int min_tokens = skip + 20;
+    // Auto 3 predicts time from the first emitted token to the last.
+    // Keep the older steady-state sampler for fixed configurations.
+    static int first_timed_token(bool auto3) { return auto3 ? 1 : skip; }
+    static double decode_rate(int64_t tokens, double ms, bool auto3) {
+        return ms > 0. ? 1000. * (tokens - first_timed_token(auto3)) / ms : 0.;
+    }
 
     static int bin(int64_t prompt, bool greedy) {
         int index = 0;
@@ -231,9 +237,9 @@ public:
         return {index, best, "measured"};
     }
 
-    bool observe(Choice c, int64_t tokens, double ms, bool complete, int64_t offers) {
+    bool observe(Choice c, int64_t tokens, double ms, bool complete, int64_t offers, bool auto3 = false) {
         if (!complete || tokens < min_tokens || !(ms > 0) || (c.mode != Native && offers <= 0)) return false;
-        const double rate = 1000. * (tokens - skip) / ms;
+        const double rate = decode_rate(tokens, ms, auto3);
         if (!std::isfinite(rate) || rate <= 0 || rate > 1e7) return false;
         auto& b = buckets_[c.bucket];
         auto& s = b.scores[c.mode];
@@ -273,11 +279,14 @@ public:
         const auto& b = buckets_[i];
         const auto enabled = [&](Mode m) { return m == Native || (m == Mtp ? mtp : df2); };
         const Mode initial = df2 ? Dflash : mtp ? Mtp : Native;
-        if (b.clock && b.clock % 4 == 0) {
+        const bool refresh = b.clock && b.clock % 4 == 0 && (!output || output >= min_tokens);
+        if (refresh) {
             Mode oldest = initial;
             for (Mode m : {Mtp, Native, Dflash})
                 if (enabled(m) && b.scores[m].last < b.scores[oldest].last) oldest = m;
-            return {i, oldest, "refresh"};
+            // Give each available mode its first real sample. A zero output
+            // denotes the legacy policy, which keeps the original cadence.
+            if (!output || !b.scores[oldest].last) return {i, oldest, "refresh"};
         }
         for (int j = i; j >= (greedy ? 0 : 8); --j) {
             for (const SpecAuto* data : {this, &ref}) {
@@ -289,12 +298,39 @@ public:
                 if (s[best].tps <= s[Native].tps*1.03) best = Native;
                 if (best == Native && !s[initial].last && initial != Native) continue;
                 Choice c{i, best, j == i && data == this ? "measured" : "transfer"};
-                if (output && !reused && j == i && data == this)
-                    return fastest(c, prompt, output, mtp, df2);
-                return c;
+                if (!output || j != i || data != this) return c;
+                if (!reused) c = fastest(c, prompt, output, mtp, df2);
+                return refresh ? revisit(c, prompt, output, mtp, df2, reused) : c;
             }
         }
         return {i, initial, "cold"};
+    }
+
+    // Aim for 1% amortized exploration time across the two challengers.
+    // Bound the delay so a single bad measurement cannot starve a mode.
+    Choice revisit(Choice best, int64_t prompt, int64_t output, bool mtp, bool df2, bool reused) const {
+        constexpr double budget = 0.01 / (Count - 1);
+        const auto& b = buckets_[best.bucket];
+        const double baseline = latency(best, prompt, output);
+        uint64_t oldest = 0;
+        Choice probe = best;
+        for (Mode m : {Mtp, Native, Dflash}) {
+            if (m == best.mode || (m == Mtp && !mtp) || (m == Dflash && !df2)) continue;
+            const Choice other{best.bucket, m, "refresh"};
+            const auto& sample = b.scores[m];
+            if (!sample.last) return other;
+            // A reused prefix has no comparable full prefill timing.
+            const double cost = latency(other, prompt, output);
+            const double ratio = !reused && std::isfinite(baseline) && std::isfinite(cost)
+                ? cost / baseline : b.scores[best.mode].tps / sample.tps;
+            const double gap = std::clamp((ratio - 1.) / budget, 4., 32.);
+            const uint64_t age = b.clock - sample.last;
+            if (age >= gap && age > oldest) {
+                oldest = age;
+                probe = other;
+            }
+        }
+        return probe;
     }
 
     // Prices from other lengths are not comparable for prefill. Only

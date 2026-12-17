@@ -1633,6 +1633,7 @@ struct Session {
         }
         if (max_new > 0) check_pressure();
         Clock::time_point sample_start{}, sample_end{};
+        const bool time_full_decode = calibration && calibration->auto3;
         if (!target_only && omni_tree_on && most > 1) sam.sync_to(history.data(), (int) history.size());
         const auto pick = [&](const float* logits) {
             picked_from = logits;
@@ -1668,7 +1669,7 @@ struct Session {
             ++r.produced;
             if (learn) {
                 sample_end = Clock::now();
-                if (r.produced == SpecAuto::skip) sample_start = sample_end;
+                if (r.produced == SpecAuto::first_timed_token(time_full_decode)) sample_start = sample_end;
             }
             flush_decode_window(false);
             history.push_back(t);
@@ -2801,7 +2802,7 @@ struct Session {
             auto& rates = cal.rates[cal.active];
             const auto free = spec_memory();
             if (free.ram >= 0) cal.peak.include(cal.start.above(free));
-            if (rates.observe(choice, r.produced, ms, std::strcmp(r.finish, "cancel") != 0, r.guessed)) {
+            if (rates.observe(choice, r.produced, ms, std::strcmp(r.finish, "cancel") != 0, r.guessed, time_full_decode)) {
                 rates.record_cost(choice, cal.peak, r.resume == 0 ? n : 0, r.prompt_ms);
                 if (fit_windows) rates.commit_curve(choice, curve);
                 std::fprintf(stderr, "strata-poly: auto-cost kv=%s mode=%s ram_peak_mib=%lld gpu_peak_mib=%lld "
@@ -2812,7 +2813,8 @@ struct Session {
                 std::fprintf(stderr, "strata-poly: spec-auto phase=sample mode=%s bucket=%d accepted=%lld offered=%lld "
                                      "tps=%.3f native=%.3f mtp=%.3f dflash2=%.3f\n",
                              SpecAuto::name(choice.mode), choice.bucket, (long long) r.guessed_right, (long long) r.guessed,
-                             1000. * (r.produced - SpecAuto::skip) / ms, scores[0].tps, scores[1].tps, scores[2].tps);
+                             SpecAuto::decode_rate(r.produced, ms, time_full_decode),
+                             scores[0].tps, scores[1].tps, scores[2].tps);
                 if (!rates.save()) std::fprintf(stderr, "strata-poly: cannot persist --spec-auto profile\n");
             }
         }

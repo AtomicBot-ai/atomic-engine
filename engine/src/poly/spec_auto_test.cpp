@@ -20,8 +20,46 @@ void check_auto_offload() {
     assert(!P::compare_basin(8,0.99,8192,false,false,0));
 }
 
+void check_long_refresh() {
+    constexpr int n = 8192, out = 129;
+    const int bin = P::bin(n, true);
+    auto add = [&](P& p, P::Mode mode, double ms) {
+        P::Choice c{bin, mode, "test"};
+        assert(p.observe(c, out, ms, true, mode == P::Native ? 0 : 128, true));
+        p.record_cost(c, {}, n, 3000.);
+    };
+    auto pick = [&](const P& p, int tokens = 129, bool reuse = false) {
+        return p.transfer(n, true, true, true, p, tokens, reuse).mode;
+    };
+    P initial;
+    for (int i = 0; i < 4; ++i) add(initial, P::Dflash, 640.);
+    assert(initial.bucket(bin).scores[P::Dflash].tps == 200.);
+    assert(pick(initial) == P::Mtp);
+    assert(pick(initial, P::min_tokens-1) == P::Dflash);
+    assert(initial.transfer(n, true, false, true, initial, out).mode == P::Native);
+    auto train = [&](double mtp_ms) {
+        P p = initial;
+        add(p, P::Mtp, mtp_ms);
+        for (int i = 0; i < 3; ++i) add(p, P::Dflash, 640.);
+        assert(pick(p) == P::Native);
+        add(p, P::Native, 1400.);
+        for (int i = 0; i < 3; ++i) add(p, P::Dflash, 640.);
+        return p;
+    };
+    P slow = train(1100.);
+    assert(pick(slow) == P::Dflash);
+    assert(pick(slow, 0) == P::Mtp);  // legacy cadence
+    P close = train(710.);
+    assert(pick(close) == P::Mtp);   // close in total response time
+    assert(pick(close, out, true) == P::Dflash);  // decode alone is much slower
+    assert(close.transfer(n, true, false, true, close, out).mode == P::Dflash);
+    for (int i = 0; i < 28; ++i) add(slow, P::Dflash, 640.);
+    assert(pick(slow) == P::Mtp);    // bounded delay, even for an expensive probe
+}
+
 int main(int argc, char** argv) {
     check_auto_offload();
+    check_long_refresh();
     if (argc != 2) return 2;
     const auto dir = std::filesystem::path(argv[1]) / ("auto-spec-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
