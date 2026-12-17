@@ -1,0 +1,223 @@
+--- a/tools/millie2/apple/flash/Session.mm
++++ b/tools/millie2/apple/flash/Session.mm
+@@ -523,6 +523,7 @@
+ };
+
+ struct HotTurn {
++    std::string visionKey;
+     DFlash draft;
+     Sequence sequence;
+     fs::path chat;
+@@ -545,6 +546,8 @@
+ #if defined(MILLIE_FLASH_VISION)
+     std::unique_ptr<mtmd_context,FreeVision> _vision;
+     NSString *_visionProjectorPath;
++    NSMutableDictionary<NSString *,NSArray *> *_imageParts;
++    NSUInteger _imageBytes;
+ #endif
+     TextTokens *_textTokens;
+     llama_model *_model;
+@@ -558,6 +561,7 @@
+     std::unique_ptr<WorkingDirectory> _pendingPrefix;
+     std::unique_ptr<WorkingDirectory> _completedTurn;
+     fs::path _completedChat;
++    std::string _completedVision;
+     std::unique_ptr<WorkingDirectory> _previousTurn;
+     fs::path _previousChat;
+     std::mutex _hotTurnMutex;
+@@ -868,6 +872,8 @@
+ #if defined(MILLIE_FLASH_VISION)
+ - (void)setVisionProjectorPath:(NSString *)path {
+     _visionProjectorPath=[path copy];
++    _imageParts=nil;
++    _imageBytes=0;
+     _vision.reset();
+ }
+ - (void)loadVisionProjector:(NSString *)path {
+@@ -880,6 +886,8 @@
+ }
+ - (NSDictionary *)prepareVisionInput:(NSDictionary *)request {
+     NSMutableArray *messages=nil;
++    NSMutableString *imageKeys=[request[@"atomicVisionCache"] boolValue] ? [NSMutableString string] : nil;
++    NSUInteger hits=0;
+     const int width=llama_model_n_embd_inp(_model);
+     for(NSDictionary *message in request[@"messages"]){
+         NSArray *parts=message[@"parts"];
+@@ -913,6 +921,18 @@
+                     throw std::invalid_argument("Flash expects image_url as a base64 image data URL");
+                 data=[[NSData alloc] initWithBase64EncodedString:[url substringFromIndex:NSMaxRange(separator)] options:0];
+                 if(!data.length)throw std::invalid_argument("Invalid base64 image");
++            }
++            NSString *key=nil;
++            const NSUInteger start=prepared.count;
++            if(imageKeys){
++                if(!_imageParts)_imageParts=[NSMutableDictionary new];
++                key=@(digest(data.bytes,data.length).c_str());
++                [imageKeys appendString:key];
++                if(NSArray *cached=[_imageParts objectForKey:key]){
++                    [prepared addObjectsFromArray:cached];
++                    ++hits;
++                    continue;
++                }
+             }
+             CGImageSourceRef source=CGImageSourceCreateWithData((__bridge CFDataRef)data,nullptr);
+             NSDictionary *properties=source?CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source,0,nullptr)):nil;
+@@ -949,6 +969,23 @@
+                 [prepared addObject:@{@"embedding":[NSData dataWithBytes:mtmd_get_output_embd(_vision.get()) length:count*width*sizeof(float)],
+                     @"count":@(count),@"width":@(width),@"extent":@(mtmd_input_chunk_get_n_pos(chunk)),@"positions":positions}];
+             }
++            if(key){
++                NSArray *encoded=[prepared subarrayWithRange:NSMakeRange(start,prepared.count-start)];
++                NSUInteger cost=0;
++                for(NSDictionary *item in encoded)
++                    cost+=[item[@"embedding"] length]+[item[@"positions"] length]+[item[@"tokens"] length];
++                // NSCache may discard even a single small entry during model
++                // warm-up. Bound retained bytes explicitly on the serial queue.
++                constexpr NSUInteger cap=16*1024*1024;
++                if(cost && cost<=cap){
++                    if(_imageBytes+cost>cap || _imageParts.count>=4){
++                        [_imageParts removeAllObjects];
++                        _imageBytes=0;
++                    }
++                    _imageParts[key]=encoded;
++                    _imageBytes+=cost;
++                }
++            }
+         }
+         NSMutableDictionary *turn=[message mutableCopy];
+         [turn removeObjectForKey:@"parts"];
+@@ -959,6 +996,10 @@
+     if(!messages)return request;
+     NSMutableDictionary *result=[request mutableCopy];
+     result[@"messages"]=messages;
++    if(imageKeys){
++        result[@"atomicImageKeys"]=imageKeys;
++        result[@"atomicImageHits"]=@(hits);
++    }
+     return result;
+ }
+ #endif
+@@ -1013,6 +1054,10 @@
+ }
+ - (void)discardConversation:(NSString *)chat {
+     if(!chat.length)return;
++#if defined(MILLIE_FLASH_VISION)
++    _imageParts=nil;
++    _imageBytes=0;
++#endif
+     const auto path=[self chatPath:chat];
+     {
+         std::unique_ptr<HotTurn> evicted;
+@@ -1039,6 +1084,10 @@
+     _pendingPrefix.reset();
+     _completedTurn.reset();
+     _previousTurn.reset();
++#if defined(MILLIE_FLASH_VISION)
++    _imageParts=nil;
++    _imageBytes=0;
++#endif
+     std::vector<fs::path> prefixes;
+     for(const auto &entry:fs::directory_iterator(_cache)){
+         const auto name=entry.path().filename().string();
+@@ -1238,7 +1287,23 @@
+     const bool cacheOff=[request[@"cacheMode"] isEqualToString:@"off"];
+     const bool noCapture=hasVision || cacheOff || benchmarkNoCapture;
+     // Token-only cache keys cannot identify an image. Keep existing text prefixes intact.
+-    NSString *chat=hasVision?nil:request[@"conversationId"];
++    // A visual prefix is eligible only inside this session. Keep an unpublished
++    // WorkingDirectory for rebind/restore. Never publish it to the text cache.
++    NSString *chat=request[@"conversationId"];
++    const bool retainVision=hasVision && chat.length && !cold && generate && !system &&
++        !stage && !verifying && !prefillOnly && !benchmarkNoCapture &&
++        [request[@"atomicVisionCache"] boolValue] && ![request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue];
++    std::string visionKey;
++    if(retainVision){
++        visionKey=[request[@"atomicImageKeys"] UTF8String] ?: "";
++        // The text cache uses dummy token IDs. Bind every actual encoder
++        // output and every mRoPE coordinate to its exact position as well.
++        for(const auto &im:images){
++            const int shape[]={im.start,im.count,im.extent,im.width};
++            visionKey+=digest(shape,sizeof(shape))+digest(im.positions.bytes,im.positions.length)
++                     +digest(im.embedding.bytes,im.embedding.length);
++        }
++    }else if(hasVision)chat=nil;
+     cold=cold || hasVision;
+     forcePlainDecode=forcePlainDecode || hasVision;
+     // Each distinct system prompt and tool list keeps its own prefix, so
+@@ -1264,7 +1329,8 @@
+             source=_pendingPrefix->path;
+         }
+     }
+-    if (_completedTurn && !cold && !system && dest==_completedChat) {
++    if (_completedTurn && (!cold || retainVision) && !system && dest==_completedChat &&
++        _completedVision==visionKey) {
+         const size_t completed=match(_completedTurn->path,ids);
+         if (completed==ids.size() && !generate && !stage) {
+             // Swapping puts the preceding committed turn into the working directory.
+@@ -1326,7 +1392,8 @@
+         std::lock_guard<std::mutex> lock(_hotTurnMutex);
+         hotCandidate=std::move(_hotTurn);
+     }
+-    if(hotCandidate && (stage || !generate || prefillOnly || verifying || cold || system || hasVision ||
++    if(hotCandidate && (stage || !generate || prefillOnly || verifying || (cold && !retainVision) ||
++       system || hotCandidate->visionKey!=visionKey ||
+        !chat.length || dest!=hotCandidate->chat || reused==0 || reused!=hotCandidate->tokens.size() ||
+        ids.size()<=reused || ids.size()-reused>=128 || benchmarkArchiveWidth || forceReplay ||
+        !std::equal(hotCandidate->tokens.begin(),hotCandidate->tokens.end(),ids.begin()))){
+@@ -1797,7 +1864,7 @@
+         // The archive takes over at liveContextCap. A shorter bounded request needs only
+         // its live tokens and one batch of padding in the KV allocation, plus headroom
+         // so consecutive follow-up turns can reuse the hot live sequence in place.
+-        const size_t hotHeadroom=chat.length && generate && !noCapture ? 512 : 0;
++        const size_t hotHeadroom=chat.length && generate && (!noCapture || retainVision) ? 512 : 0;
+         const size_t liveTokens=std::max<size_t>(requiredLive,ids.size()+std::max(size_t(budget),trajectorySize)+hotHeadroom+cp.n_ubatch+(rollback?8:0));
+         if(liveTokens<liveContextCap)cp.n_ctx=uint32_t((liveTokens+255)/256*256);
+     }
+@@ -1913,6 +1980,10 @@
+     uint64_t archiveLayerLoads=0;
+     size_t archiveWindows=0;
+     auto nextImage=images.begin();
++    if(retainVision && pos){
++        while(nextImage!=images.end() && nextImage->start+nextImage->count<=pos)++nextImage;
++        if(nextImage!=images.end())throw InvalidSavedPrefix("Incomplete visual prefix");
++    }
+     while(pos<int(ids.size()) && ![self stopRequested]){
+         // Bound the archived query union and leave room for the four live tail rows.
+         const bool wideBatch=wideArchive && int(ids.size())-pos>=minArchiveRows;
+@@ -2299,7 +2370,7 @@
+     void (^progress)(int,int,BOOL)=request[@"reasoningProgress"];
+     // The server keeps its input checkpoint for retries. A follow-up can also
+     // resume the completed assistant turn held by this session.
+-    const bool retainReply=!noCapture && chat.length && thinkingBudget<=0;
++    const bool retainReply=(!noCapture || retainVision) && chat.length && thinkingBudget<=0;
+     NSMutableString *replyText=retainReply ? [NSMutableString string] : nil;
+     Tokens evaluatedReply;
+     std::string pending;
+@@ -2414,7 +2485,7 @@
+     uint64_t encodeEnd=0,gpuEnd=0,execEnd=0;
+     phone_pipeline_times(&encodeEnd,&gpuEnd,&execEnd);
+     bool cleanSequence=true;
+-    if (!hasVision && replyText && count>0 && pending.empty() && !_cancelled) {
++    if (replyText && count>0 && pending.empty() && !_cancelled) {
+         // The UI serializes the assistant message again before saving. Use the
+         // live sequence only when those tokens agree with what it evaluated.
+         try {
+@@ -2433,8 +2504,10 @@
+                     work.writeTokens(canonical);
+                     snapshotDraft(work.path,canonical);
+                     _completedChat=dest;
++                    _completedVision=visionKey;
+                     _completedTurn=std::move(workingCopy);
+                     if(cleanSequence){
++                        turnHolder->visionKey=visionKey;
+                         turnHolder->chat=dest;
+                         turnHolder->tokens=std::move(canonical);
+                         turnHolder->archivedTokens=size_t(millie_flash_archived_tokens());
+@@ -2472,6 +2545,7 @@
+     for(auto id:generated)[generatedIds addObject:@(id)];
+ #endif
+     return @{@"completed":@(!_cancelled),@"estimatedTokens":@(count),
++             @"atomicImageHits":request[@"atomicImageHits"] ?: @0,
+ #if defined(MILLIE_FLASH_BENCHMARK_REPLAY)
+              @"generatedTokens":generatedIds,
+              @"physicalSlots":@(physicalSlots?atoi(physicalSlots):0),

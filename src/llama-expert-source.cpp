@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -102,6 +103,27 @@ struct llama_expert_source::impl {
     struct shard {
         file_ptr file;
         file_state state;
+#ifdef ATOMIC_QWEN4_IOS_LAB
+        // Keep small, random PLE and token-row reads on the buffered descriptor.
+        file_ptr uncached {nullptr, &std::fclose};
+
+        void try_uncached(const std::string & path) {
+            file_ptr candidate(ggml_fopen(path.c_str(), "rb"), &std::fclose);
+            if (candidate && state == file_state(candidate.get()) &&
+                std::setvbuf(candidate.get(), nullptr, _IONBF, 0) == 0 &&
+                fcntl(fileno(candidate.get()), F_NOCACHE, 1) == 0) {
+                uncached = std::move(candidate);
+            }
+            std::fprintf(stderr, "Qwen4 expert F_NOCACHE=%d\n", int(bool(uncached)));
+        }
+#endif
+
+        FILE * expert_file() const {
+#ifdef ATOMIC_QWEN4_IOS_LAB
+            if (uncached) { return uncached.get(); }
+#endif
+            return file.get();
+        }
 
         explicit shard(const std::string & path) : file(ggml_fopen(path.c_str(), "rb"), &std::fclose),
             state(require_file(path)) {
@@ -198,6 +220,19 @@ struct llama_expert_source::impl {
         if (expected_tensors >= 0 && uint64_t(expected_tensors) != tensors.size()) {
             throw std::runtime_error("GGUF shard set does not contain the declared tensor count");
         }
+#ifdef ATOMIC_QWEN4_IOS_LAB
+        const char * mode = std::getenv("ATOMIC_QWEN4_NOCACHE");
+        if (mode && !std::strcmp(mode, "1") && architecture == "qwen4exp") {
+            for (size_t i = 0; i < shards.size(); ++i) {
+                for (const auto & t : tensors) {
+                    if (t.shard == i && t.can_read_experts() && t.name.find("_exps.weight") != std::string::npos) {
+                        shards[i].try_uncached(paths[i]);
+                        break;
+                    }
+                }
+            }
+        }
+#endif
     }
 };
 
@@ -351,7 +386,7 @@ void llama_expert_source::read_expert_range(const std::string & name, int64_t fi
     if (pimpl->failed) { throw std::runtime_error("expert source is invalid after an earlier read failure"); }
     try {
         for (const auto & shard : pimpl->shards) { shard.check(); }
-        const int fd = expert_fileno(pimpl->shards[info.shard].file.get());
+        const int fd = expert_fileno(pimpl->shards[info.shard].expert_file());
         const off_t offset = info.offset + size_t(first) * stride;
         for (size_t done = 0; done < bytes;) {
             const size_t chunk = std::min(bytes - done, size_t(64) << 20);
@@ -410,7 +445,7 @@ void llama_expert_source::read_experts(const read_request * requests, size_t cou
         if (!req.destination || req.expert < 0 || req.expert >= info.ne[2]) {
             throw std::invalid_argument("invalid batched expert read");
         }
-        work.jobs[i] = {expert_fileno(pimpl->shards[info.shard].file.get()),
+        work.jobs[i] = {expert_fileno(pimpl->shards[info.shard].expert_file()),
                         off_t(info.offset + size_t(req.expert) * bytes), bytes, req.destination};
     }
     // Offsets, handles and file identity are immutable. Positioned speculative
@@ -545,6 +580,9 @@ bool llama_expert_source::advise_expert(const std::string & name, int64_t expert
     return posix_fadvise(fd, offset, bytes, POSIX_FADV_WILLNEED) == 0;
 #else
     struct radvisory advice {off_t(info.offset + size_t(expert) * bytes), int(bytes)};
+#ifdef ATOMIC_QWEN4_IOS_LAB
+    if (pimpl->shards[info.shard].uncached) { return false; }
+#endif
     return fcntl(expert_fileno(pimpl->shards[info.shard].file.get()), F_RDADVISE, &advice) != -1;
 #endif
 #else
@@ -603,17 +641,18 @@ bool llama_expert_source::read_expert(const std::string & name, int64_t expert, 
             return complete;
         }
         timer.next(profile ? &profile->source_seek_ns : nullptr);
-        if (expert_fseek(s.file.get(), offset, SEEK_SET) != 0) {
+        FILE * weights = s.expert_file();
+        if (expert_fseek(weights, offset, SEEK_SET) != 0) {
             throw std::runtime_error("cannot seek expert source");
         }
         timer.next(profile ? &profile->source_transfer_ns : nullptr);
         const size_t first = mid_read && size > 1 ? size / 2 : size;
-        if (std::fread(dst, 1, first, s.file.get()) != first) {
+        if (std::fread(dst, 1, first, weights) != first) {
             throw std::runtime_error("incomplete expert read: " + name);
         }
         const bool complete = first == size || mid_read(user);
         if (complete && first < size) {
-            if (std::fread(static_cast<char *>(dst) + first, 1, size - first, s.file.get()) != size - first) {
+            if (std::fread(static_cast<char *>(dst) + first, 1, size - first, weights) != size - first) {
                 throw std::runtime_error("incomplete expert read: " + name);
             }
         }

@@ -1,0 +1,42 @@
+--- a/tools/millie2/apple/flash/Session.mm
++++ b/tools/millie2/apple/flash/Session.mm
+@@ -1510,7 +1510,21 @@
+     // Preserve the narrow suffix for longer speculative replies. A wider suffix
+     // gets the first token out sooner on short replies but can lower draft acceptance.
+     const bool shortReply=!hasDraft || !savedDraft || forcePlainDecode || useLongRaw || prefillOnly || budget<=64;
+-    const bool wideQ8Prefill=!hasVision && _wideQ8PrefillOptions && (explicitWide ||
++    // Keep flashPrefill=narrow on the wire. An older runtime or a request
++    // outside this measured envelope must stay on the original narrow path.
++    int atomicRows=0;
++#if TARGET_OS_IOS
++    if(NSNumber *rows=request[@"atomicPrefillRows"]; rows && [prefillMode isEqual:@"narrow"] &&
++       _wideQ8PrefillOptions && !hasVision && !hasDraft && !stage && !verifying && !prefillOnly &&
++       generate && !_bf16Prefill && expectedTotalTokens<=baseLiveWindow && expectedTotalTokens<=4096 &&
++       [request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]==0 &&
++       uncachedTokens>=widePrefillMinTokens && (rows.intValue==64 || rows.intValue==128 || rows.intValue==256)){
++        const uint64_t ram=NSProcessInfo.processInfo.physicalMemory;
++        if(ram>=7000000000ULL && ram<9000000000ULL && os_proc_available_memory()>=3000000000ULL)
++            atomicRows=rows.intValue;
++    }
++#endif
++    const bool wideQ8Prefill=!hasVision && _wideQ8PrefillOptions && (atomicRows || explicitWide ||
+         (autoPrefill && (relativeArchive ? shortReply : uncachedTokens>=wideThreshold)));
+     const int liveRowsInPrefix=earlyArchiveRows>=0 ? earlyArchiveRows :
+         (reused>=minLayerPrefix ? millie_flash_prefix_live_rows(source.c_str(),reused) : -1);
+@@ -1599,7 +1613,7 @@
+     }
+     const bool canDeferDecodeBanks=layerArchive ||
+         (!resumeHot && !verifying && !_compactExpertBanks && wideQ8Prefill &&
+-         !prefixHasArchive && uncachedTokens>=2048);
++         !prefixHasArchive && (atomicRows || uncachedTokens>=2048));
+     const bool boundedLivePrefill=!canDeferDecodeBanks && !resumeHot && highMemoryArchiveProfile && is12GiBIos && wideQ8Prefill &&
+         !prefixHasArchive && reused<activeLiveWindow && (stage || (autoPrefill && uncachedTokens>=2048));
+     bool shortDraft=false;
+@@ -1852,6 +1866,7 @@
+         liveBatchLimit=std::clamp(rows.intValue,512,2048);
+     }
+ #endif
++    if(atomicRows)liveBatchLimit=std::min(liveBatchLimit,atomicRows);
+     const size_t requiredLive=liveRowsInPrefix>0 ? size_t(liveRowsInPrefix)+64 : 0;
+     const size_t liveContextCap=std::max(prefixHasArchive ? activeLiveWindow : baseLiveWindow, requiredLive);
+     const size_t liveRows=!prefixHasArchive && reused<liveContextCap?std::min<size_t>(liveContextCap-reused,liveBatchLimit):0;

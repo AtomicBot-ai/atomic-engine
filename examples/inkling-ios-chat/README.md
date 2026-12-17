@@ -246,3 +246,199 @@ from 8 to 32 reduced logical expert reads from 16.05 to 9.16 GB. Grouping
 the CPU dot products reduced observed TTFT further, from 8.90 to 5.51 s.
 The original 8-token run took 23.21 s immediately after boot. All three
 returned the same five tokens. Cache warmth can affect these timings.
+
+### Measuring the mobile Qwen4 profile on an iPhone
+
+Use the Qwen4Chat device build above with a dedicated test bundle ID. To
+compile the optional expert experiments, add `-DATOMIC_QWEN4_IOS_LAB=ON`
+when configuring the example. This option defaults to OFF. The experiment
+switches apply to that build on a physical iPhone only. Install the app and
+put the verified IQ2_XS file in its Documents directory before measuring.
+Use the same signing entitlements throughout the comparison.
+
+From the engine checkout, with Xcode selected and Python 3.9 or later:
+
+```sh
+runner=examples/inkling-ios-chat/measure-qwen4.py
+prompt='Explain how a lighthouse helps ships navigate at night.'
+python3 "$runner" --device "$DEVICE" --prompt "$prompt" --output base.log
+python3 "$runner" --device "$DEVICE" --prompt "$prompt" --output profile.log --profile
+python3 "$runner" --device "$DEVICE" --prompt "$prompt" --output cache.log --second-chance
+python3 "$runner" --device "$DEVICE" --prompt 'Remember order WREN-804-Z. Reply only OK.' \
+  --follow-up 'What is the order number?' --reuse --output follow.log
+```
+
+Supply `--bundle` if you changed the example bundle ID. Each invocation
+requires USB by default, terminates the previous test process, and
+launches a fresh one. Use `--allow-wireless` to launch an already installed
+app over a paired local network. The runner never transfers weights.
+A follow-up runs in the same process as its first
+turn. Logs contain the prompts and replies. Use synthetic text and a new
+output path for each run. Run tests one at a time without competing builds,
+GPU work, or file transfers.
+
+The runner requests 2,048 context tokens, microbatches of 64 (fallback 8),
+Metal including the output layer, Q4_0 KV, greedy sampling, reasoning off,
+and up to 128 reply tokens. This profile is opt-in. The default example
+launch remains single-turn. Options:
+
+- `--tokens N` limits the reply to 1–128 tokens.
+- `--cooldown` waits up to four minutes before model load for iOS to report a
+  nominal or fair thermal state. If the device is still too warm it skips
+  the run. Check the starting and ending thermal states in the log.
+- `--microbatch N` requests 64, 128 or 256 prompt tokens per microbatch.
+  Check `ubatch` in the prompt statistics for the actual setting.
+- `--budget N` sets the engine budget in MiB (4,096–6,144, default 4,096).
+  Check footprint and available process memory on the device. Larger budgets
+  can cause termination under memory pressure.
+- `--split` selects the two-file PLE variant in Documents.
+- `--nocache` tries a separate F_NOCACHE descriptor for routed weights,
+  preserving buffered reads of token and PLE rows.
+- `--second-chance` lets an unpinned expert with a cache hit survive one
+  eviction pass under plain LRU, with at most eight rotations per eviction.
+- `--prefetch 4` or `--prefetch 0` reduces or disables speculative expert
+  reads. Omit for the engine's automatic selection.
+- `--follow-up TEXT` includes the first turn and its answer in a second
+  prompt. Add `--reuse` to skip the exact evaluated prefix if token IDs and
+  the live sequence position match. Otherwise the prompt is recomputed.
+  Check `Qwen4 input` for the actual number reused. This experiment handles
+  two turns and does not implement a conversation truncation policy.
+
+Compare answer text and token counts before comparing rates. `Qwen4 result`
+reports the first and last text updates on the main queue, maximum gap
+between updates, elapsed seconds, thermal state, and generation metrics.
+The timer starts when sending a question after model loading. The displayed
+decode rate excludes the first token. `Qwen4 stats` separates prompt and
+decode, including logical expert bytes, cache counters, and the memory
+ledger. OS caching can change actual storage traffic. With `--profile`,
+host intervals can overlap GPU execution and other host intervals. Do not
+sum them or use instrumented timings alone for a speed claim. Compare
+unprofiled runs at similar thermal states.
+
+### Optional Millie backend in Qwen4Chat
+
+See the [iOS backend build instructions](../../backends/ios-millie/README.md).
+The default build has Millie disabled. In a dual build use
+`--millie-profile atomic` for the regular Atomic loader, `plain` for
+Millie without a draft, `stock` for Millie with DFlash, or `overlap` for
+overlapping Metal work with expert reads during verification. The runner
+checks the effective Millie profile. A follow-up uses
+the same transcript and conversation ID. Normal interactive launches start
+a fresh chat and retain earlier turns in that session. The standalone
+comparison below remains an independent control.
+
+In the interactive dual build the settings button selects a logical context
+budget and thinking mode. Automatic keeps the underlying runtime limit
+with the default **Keep all** policy.
+Input and reused counts include special tokens. The reasoning count excludes
+the closing delimiter. Thinking text is never shown or logged by this adapter.
+The photo button requires the matching projector in Documents. Select a
+single picture in the system picker, type a question and send. Tap the
+checkmark to remove the pending photo. Qwen4Chat keeps the downsampled
+JPEG in that conversation's in-memory transcript. The patched framework
+can reuse matching images and completed visual history with thinking off.
+Relaunch the QA app to start a new chat.
+
+Web search is off by default. Choose **Web search next question** for one
+submission. Only the next question is sent to DuckDuckGo, then to Exa if
+needed. Photos, system instructions and prior turns stay local. The host
+shows the original source list and stores a short tool response with the
+user turn. A failed search leaves the transcript unchanged. Re-enable search
+explicitly to retry. The **Experimental** submenu has two independent switches
+for preparing text during search and fast long input. Both start off.
+
+**Experimental → History** offers **Trim older turns** and **Local summary**.
+Both preserve all original messages in memory and use 8192 tokens when
+Automatic is selected. On an 8 GB device both stay below the archive
+boundary. Local summary may prepare the next text prefix after 1.5 seconds
+of foreground idle time once the chat reaches 75 percent of its window.
+A new send or leaving the foreground requests cancellation. A short pause
+can still leave summary work on the request path. Check the history status
+under the reply. Notes and short excerpts can lose information.
+
+For a reproducible chat, pass a UTF-8 JSON file instead of a single prompt.
+Use synthetic input only. The runner sends the script as launch arguments,
+checks the per-turn budget, and logs all user messages and visible replies.
+
+```sh
+python3 examples/inkling-ios-chat/measure-qwen4.py --device "$DEVICE" \
+  --bundle "$TEST_BUNDLE" --millie-profile plain --output context.log \
+  --script examples/inkling-ios-chat/millie-dialogue.json
+```
+
+Each step specifies `prompt` and `context` (1024, 2048, 4096, 8192 or 16384).
+The script-only 32768 value is for archive diagnosis. Crossing 16384 in
+Keep all mode caused an iOS termination on the test device. Optional
+fields include `tokens`, `thinking`, `system`, `tools`, a paired `callBody`
+and `toolResult`, or `expectFull` for an intentional overflow. Keep the system
+prompt and tools stable across steps when measuring prefix reuse. For a vision
+test use `image` set to `red-circle` or `blue-square` in separate runs after
+installing the matching projector in Documents. Both images are drawn locally.
+
+Use `millie-vision-reuse.json` for a prefix hit and same-size replacement.
+`visionCache: false` gives a cold control. A `search` array of title, url and
+snippet objects replays recorded results offline. `evidenceTokens` defaults to
+68. `delayMs` simulates search time. Set `liveSearch: true` only for a public
+test question that can be sent over the network. `overlap: true` enables text
+preparation during the wait. `prefillRows` selects the optional bounded path.
+Assertions include `expectImageHits`, `expectReuse`, `expectText` (an array
+of substrings) and `expectPrefill` (wide or narrow).
+
+Use `history` (off, trim, summary), `expectHistory`, `expectPinned` and
+`historyProbe` for rolling history tests. A prompt containing `{padding}`
+can use `repeatText` and `repeatCount` to avoid oversized launch arguments.
+`restore` on the first offline step loads previously completed text pairs
+with `prompt`, `answer` and optional `searchEvidence`. It does not seed the
+model's prefix cache. `expectBefore` checks the initial rendered length.
+With summary enabled, `idle: true` runs the idle operation after the
+reply and before timing the next turn. `idleAbortMs` requests cancellation.
+Report the idle time separately from the next foreground TTFT.
+
+Run the isolated working history test on macOS from the engine root.
+
+```sh
+xcrun clang++ -isysroot "$(xcrun --show-sdk-path)" -fobjc-arc -std=c++17 \
+  -framework Foundation -Ibackends/ios-millie backends/ios-millie/AtomicHistory.mm \
+  examples/inkling-ios-chat/tests/history.mm -o /tmp/atomic-history-test
+/tmp/atomic-history-test
+```
+
+### Optional external framework comparison
+
+The [comparison project](compare/) builds only the UI and one dynamic
+framework adapter. It does not link this checkout's engine, fetch weights,
+or change the normal build. Supply an arm64 iOS framework and matching
+headers. For example:
+
+```sh
+cmake -G Xcode -S examples/inkling-ios-chat/compare -B build-qwen-compare \
+  -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
+  -DQWEN4_FRAMEWORK=/path/to/AtomicInkling.framework \
+  -DQWEN4_HEADERS=/path/to/AtomicInkling
+open build-qwen-compare/Qwen4Comparison.xcodeproj
+```
+
+Select the development team and the same memory entitlement as the other
+test builds. Use a separate build directory per framework. The mobile
+framework needs `AtomicInkling.h` with `loadQwen4FromPath:` and the
+streaming `generate:limit:thinking:cancelled:update:` method. The app
+looks for the same IQ2_XS weights as Qwen4Chat.
+
+For Millie, point `QWEN4_FRAMEWORK` to `MillieFlashRuntime.framework`
+with its matching `metal-profile.json` and `Headers/Session.h`. The
+adapter targets the [Flash session API](https://github.com/llmsforall/millie-runtime/tree/1f9d19dc30f0546886cd3ebe5e958c9e22e27246/tools/millie2/apple/flash).
+Place all eight Q4 shards, `flash-router.bin` and `radix-q8.gguf` from
+the [release manifest](https://github.com/llmsforall/millie-runtime/blob/1f9d19dc30f0546886cd3ebe5e958c9e22e27246/tools/millie2/flash/qwen4-release.json)
+in Documents after verifying each hash. The adapter requests q8
+hyperconnections and the draft by default. Use `--no-draft` for the
+control. Check `speculative`, `accepted` and `proposed` in `Millie stats`.
+
+Use the same runner, prompt, output cap and follow-up for all three builds.
+The framework adapters use their own memory and history policies. The
+engine budget, prefetch, profiling, read and eviction experiments and
+`--reuse` apply only to the engine build. `model_s` in `Qwen4 load`
+measures load to ready, excluding app launch. Lazy initialization on the
+first question is included in TTFT. Differences with Millie include
+the weights, routing, prompt handling, and decoding strategy. Treat this
+as an end-to-end comparison and inspect answer quality separately.

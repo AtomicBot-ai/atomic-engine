@@ -83,6 +83,9 @@ struct llama_expert_store::entry {
     size_t pins = 0;
     bool retiring = false;
     bool loading = false;
+#ifdef ATOMIC_QWEN4_IOS_LAB
+    bool referenced = false;
+#endif
     // Non-owning recency links. C++ control metadata is covered by the
     // engine runtime envelope; payload and arena charges remain separate.
     entry * older = nullptr;
@@ -143,6 +146,9 @@ struct llama_expert_store::impl {
     // Plain LRU puts every entry in class zero.
     std::array<entry *, class_count> lru_first {};
     std::array<entry *, class_count> lru_last {};
+#ifdef ATOMIC_QWEN4_IOS_LAB
+    bool second_chance = false;
+#endif
     uint64_t clock = 0;
     struct policy_tensor { size_t offset = 0; uint64_t clock = 0; };
     struct policy_history { float crf = 0; uint64_t last = 0; };
@@ -264,6 +270,11 @@ struct llama_expert_store::impl {
                 ggml_backend_dev_backend_reg(device), "ggml_backend_metal_buffer_get_host_base"));
         }
         reuse_zero_tail = host_base && (compact_buffers || this->source->architecture() == "qwen4exp");
+#ifdef ATOMIC_QWEN4_IOS_LAB
+        const char * mode = std::getenv("ATOMIC_QWEN4_SECOND_CHANCE");
+        second_chance = host_base && mode && !std::strcmp(mode, "1") && this->source->architecture() == "qwen4exp";
+        if (second_chance) std::fprintf(stderr, "Qwen4 expert second chance enabled\n");
+#endif
         if (!buft && reuse_zero_tail) {
             const auto reg = ggml_backend_dev_backend_reg(device);
             using create_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
@@ -417,6 +428,18 @@ struct llama_expert_store::impl {
             }
         } else {
             chosen = oldest_unpinned(0);
+#ifdef ATOMIC_QWEN4_IOS_LAB
+            // Only hits earn a second pass. Bound work per admission and
+            // never move pinned slots or change the size-indexed policy.
+            if (second_chance && !trace && !size_lru) {
+                for (int i = 0; i < 8 && chosen && chosen->referenced; ++i) {
+                    chosen->referenced = false;
+                    unlink_lru(*chosen);
+                    append_lru(*chosen);
+                    chosen = oldest_unpinned(0);
+                }
+            }
+#endif
             if (indexed_size(preferred_bytes)) {
                 auto & first = size_lru->oldest[preferred_bytes / slot_alignment - 1];
                 if (!first) { first = next_size(lru_first[0], preferred_bytes); }
@@ -981,6 +1004,9 @@ llama_expert_store::lease llama_expert_store::acquire_locked(const std::string &
             throw std::runtime_error("expert is loading or retiring; release outstanding leases before reacquiring");
         }
         e.last_use = pimpl->next_clock();
+#ifdef ATOMIC_QWEN4_IOS_LAB
+        if (pimpl->second_chance) e.referenced = true;
+#endif
         pimpl->unlink_lru(e);
         e.frequency_class = frequency_class;
         pimpl->append_lru(e);
@@ -1077,6 +1103,9 @@ llama_expert_store::lease llama_expert_store::acquire_locked(const std::string &
         ggml_reset(e->ctx.get());
     }
     e->key = key;
+#ifdef ATOMIC_QWEN4_IOS_LAB
+    e->referenced = false;
+#endif
     e->frequency_class = frequency_class;
     e->tensor = ggml_new_tensor_2d(e->ctx.get(), info.type, info.ne[0], info.ne[1]);
     ggml_set_name(e->tensor, info.name.c_str());

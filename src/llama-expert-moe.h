@@ -980,6 +980,13 @@ public:
         const char * early_flag = std::getenv("ATOMIC_EARLY_PREFETCH");
         bool request_early = queued_demand && request_graph && (automatic || (early_flag && std::strcmp(early_flag,"1") == 0));
         size_t selected_limit = automatic ? (single_row_prediction ? 4 : 8) : early_lookahead::configured_candidates();
+#ifdef ATOMIC_QWEN4_IOS_LAB
+        if (automatic && source->architecture() == "qwen4exp") {
+            const char * mode = std::getenv("ATOMIC_QWEN4_PREFETCH");
+            if (mode && !std::strcmp(mode, "0")) { request_early = false; }
+            if (mode && !std::strcmp(mode, "4")) { selected_limit = 4; }
+        }
+#endif
         if (request_early && llama_expert_lookahead::working_bytes(max_payload,true,selected_limit,bool(readers)) > spare) selected_limit = 4;
         if (request_early && llama_expert_lookahead::working_bytes(max_payload,true,selected_limit,bool(readers)) > spare) request_early = false;
         const size_t bytes = llama_expert_lookahead::working_bytes(max_payload,request_early,selected_limit,bool(readers));

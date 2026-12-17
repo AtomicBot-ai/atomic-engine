@@ -1,0 +1,27 @@
+[
+  {
+    "prompt": "Remember the code MAR-971. Look at the image. Reply only OK.",
+    "image": "blue-square",
+    "context": 1024,
+    "tokens": 16,
+    "expectImageHits": 0,
+    "expectReuse": false
+  },
+  {
+    "prompt": "What was the code? Just the code.",
+    "context": 1024,
+    "tokens": 20,
+    "expectText": ["MAR-971"],
+    "expectImageHits": 1,
+    "expectReuse": true
+  },
+  {
+    "prompt": "Name the color and shape in the original image, in two English words.",
+    "replaceImage": "red-circle",
+    "context": 1024,
+    "tokens": 24,
+    "expectText": ["red", "circle"],
+    "expectImageHits": 0,
+    "expectReuse": false
+  }
+]

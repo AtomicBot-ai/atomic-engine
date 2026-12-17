@@ -1,0 +1,18 @@
+[
+  {
+    "prompt": "Remember the tracking number WREN-804-Z. Answer only OK.",
+    "context": 1024,
+    "tokens": 16
+  },
+  {
+    "prompt": "The parcel contains 18 items. Six were removed and five added. How many are left? Just the number.",
+    "context": 2048,
+    "tokens": 128,
+    "thinking": 80
+  },
+  {
+    "prompt": "What was the original tracking number? Reply with the number only.",
+    "context": 4096,
+    "tokens": 32
+  }
+]

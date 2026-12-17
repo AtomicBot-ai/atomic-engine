@@ -1,0 +1,22 @@
+--- a/tools/millie2/apple/flash/Session.mm
++++ b/tools/millie2/apple/flash/Session.mm
+@@ -1516,7 +1516,8 @@
+ #if TARGET_OS_IOS
+     if(NSNumber *rows=request[@"atomicPrefillRows"]; rows && [prefillMode isEqual:@"narrow"] &&
+        _wideQ8PrefillOptions && !hasVision && !hasDraft && !stage && !verifying && !prefillOnly &&
+-       generate && !_bf16Prefill && expectedTotalTokens<=baseLiveWindow && expectedTotalTokens<=4096 &&
++       generate && !_bf16Prefill && expectedTotalTokens<=baseLiveWindow &&
++       (expectedTotalTokens<=4096 || ([request[@"atomicLongPrefill"] boolValue] && expectedTotalTokens<=16384)) &&
+        [request[@"promptTemplate"][@"thinkingBudgetTokens"] intValue]==0 &&
+        uncachedTokens>=widePrefillMinTokens && (rows.intValue==64 || rows.intValue==128 || rows.intValue==256)){
+         const uint64_t ram=NSProcessInfo.processInfo.physicalMemory;
+@@ -2550,6 +2551,9 @@
+         _pendingPrefix=std::move(inputBlock);
+         _pendingChat=dest;
+     }
++    if([request[@"atomicHistoryProbe"] boolValue])
++        fprintf(stderr,"Qwen4 history liveWindow=%zu archived=%d hot=%d\n",
++                activeLiveWindow,int(millie_flash_archived_tokens()),int(resumeHot));
+     sequence.complete=cleanSequence && !_cancelled;
+     if(sequence.complete && !turnHolder->tokens.empty() && turnHolder->tokens.size()==size_t(pos)){
+         std::lock_guard<std::mutex> lock(_hotTurnMutex);

@@ -1,0 +1,21 @@
+--- a/tools/millie2/apple/flash/Session.mm
++++ b/tools/millie2/apple/flash/Session.mm
+@@ -848,12 +848,12 @@
+         dispatch_source_set_event_handler(_memoryPressureSource,^{
+             MillieFlashSession *strongSelf=weakSelf;
+             if(!strongSelf)return;
+-            std::unique_ptr<HotTurn> evicted;
+-            {
+-                std::lock_guard<std::mutex> lock(strongSelf->_hotTurnMutex);
+-                evicted=std::move(strongSelf->_hotTurn);
+-            }
+-            evicted.reset();
++            // Sequence teardown releases process-wide router banks. The next
++            // request acquires this mutex before constructing a new sequence.
++            // Do not let it observe an empty slot while the banks are in use
++            // by the destructor on the memory pressure queue.
++            std::lock_guard<std::mutex> lock(strongSelf->_hotTurnMutex);
++            strongSelf->_hotTurn.reset();
+         });
+         dispatch_resume(_memoryPressureSource);
+     }
