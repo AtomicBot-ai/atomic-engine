@@ -85,6 +85,22 @@ constexpr float kMinWeightSum = 6.103515625e-5f;
 constexpr size_t kScoreFloats = size_t(16) << 20;
 constexpr size_t kQ8WorkRows = 2048;
 
+size_t ple_cache_rows() {
+    size_t cache_rows = size_t(1) << 20;
+    if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
+        char* end = nullptr;
+        const unsigned long long parsed = v[0] == '-' ? 0ULL : std::strtoull(v, &end, 10);
+        if (v[0] == '-' || end == v || *end != '\0' || parsed > (1ULL << 26)) {
+            std::fprintf(stderr,
+                         "strata-poly: qwen4: bad STRATA_PLE_CACHE_ROWS=%s (expected 0..67108864); using default %zu\n",
+                         v, cache_rows);
+        } else {
+            cache_rows = (size_t) parsed;
+        }
+    }
+    return cache_rows;
+}
+
 void drop_ple_mmap_pages(const uint8_t* p, size_t n) {
 #if defined(__APPLE__)
     const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
@@ -556,71 +572,18 @@ void Qwen4::load_geometry() {
         for (int i = 0; i < ple_n_heads_; ++i)
             need(ple_offsets_[(size_t) i] + ple_vocab_sizes_[(size_t) i] <= ple_table_rows_,
                  "ple head offset + vocab_size exceeds per_layer_token_embd rows");
-        // STRATA_PLE_DIRECT=auto: the direct reader when the table plus 8 GiB would not fit in this host's RAM
-        const uint64_t ple_ram = opt_.ple_direct < 0 ? host_ram_total() : 0;
+        ple_table_ = table_bytes;
+        // Outside Auto 3 preserve the legacy total-RAM policy. Auto 3 has to
+        // wait for the real split of routed experts between host and device.
+        const bool legacy_auto = opt_.ple_direct < 0 && !opt_.auto_window;
+        const uint64_t ple_ram = legacy_auto ? host_ram_total() : 0;
         const bool want_direct = opt_.ple_direct > 0 ||
-                                 (opt_.ple_direct < 0 && ple_ram > 0 && ple_ram - std::min<uint64_t>(ple_ram, payload) <
-                                                                             (uint64_t(8) << 30));
-        if (opt_.ple_direct < 0)
+                                 (ple_ram > 0 && ple_ram - std::min<uint64_t>(ple_ram, payload) < (uint64_t(8) << 30));
+        if (legacy_auto)
             std::fprintf(stderr, "strata-poly: qwen4: STRATA_PLE_DIRECT=auto: %s (PLE table %.2f GiB, host RAM %.1f GiB)\n",
                          want_direct ? "direct reader" : "mapped", (double) payload / 1073741824.0,
                          (double) ple_ram / 1073741824.0);
-        if (want_direct) {
-            std::string ple_path;
-            uint64_t ple_off = 0;
-            bool have_loc = false;
-            if (ple_gg_) {
-                ple_path = ple_gg_->path();
-                ple_off = ple_gg_->data_start() + pt->offset;
-                have_loc = true;
-            } else {
-                const auto [file, off] = gg_->place(table_bytes);
-                if (file >= 0) {
-                    ple_path = gg_->paths()[(size_t) file];
-                    ple_off = off;
-                    have_loc = true;
-                }
-            }
-            if (have_loc) {
-                size_t cache_rows = size_t(1) << 20;
-                if (const char* v = std::getenv("STRATA_PLE_CACHE_ROWS"); v && *v) {
-                    char* end = nullptr;
-                    const unsigned long long parsed = v[0] == '-' ? 0ULL : std::strtoull(v, &end, 10);
-                    if (v[0] == '-' || end == v || *end != '\0' || parsed > (1ULL << 26)) {
-                        std::fprintf(stderr,
-                                     "strata-poly: qwen4: bad STRATA_PLE_CACHE_ROWS=%s (expected 0..67108864); using default %zu\n",
-                                     v, cache_rows);
-                    } else {
-                        cache_rows = (size_t) parsed;
-                    }
-                }
-                ple_reader_ = std::make_unique<strata::ngram::PleReader>();
-                std::string err;
-                if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, cache_rows, err, true,
-                                      (uint32_t) ple_row_bytes_)) {
-                    ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
-                    ple_direct_ = true;
-                    std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
-                    drop_ple_mmap_pages(table_bytes, payload);
-                    const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
-#ifdef _WIN32
-                    // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
-                    // with it, and its chunks made 15% more SSD reads)
-                    ple_ahead_ = ahead && ahead[0] == '1';
-#else
-                    ple_ahead_ = !(ahead && ahead[0] == '0');
-#endif
-                    if (ple_ahead_)
-                        ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
-                } else {
-                    std::fprintf(stderr, "strata-poly: qwen4: the direct PLE table reader would not open (%s); "
-                                         "mapping the table instead\n",
-                                 err.c_str());
-                    ple_reader_.reset();
-                }
-            }
-        }
-        if (!ple_direct_) ple_table_ = table_bytes;
+        if (want_direct) open_ple_reader(ple_cache_rows(), false);
         if (opt_.ple_lock) {
             if (!ple_table_) throw std::runtime_error("--ple-io ram requires a mapped table");
             require_host(HostUse::mapped_target, payload);
@@ -632,7 +595,7 @@ void Qwen4::load_geometry() {
         // in ~128 KiB per 4 KiB fault that is almost never touched: a 50,078-token read pulled 42 GiB from
         // disk for the ~1 GiB of rows it needed, and layer ple_layer_'s turn — 94% of that read — waited 78 s
         // on the faults.  MADV_RANDOM turns the readahead off for exactly this range; the rest of the
-        // mapping keeps its defaults.  Page alignment as in start_ple_warmer().  mmap path only: --ple-direct
+        // mapping keeps its defaults.  Page alignment as in finish_ple_setup().  mmap path only: --ple-direct
         // reads the table from disk and never maps it (ple_table_ stays null).
 #if defined(__linux__)
         if (ple_table_) {
@@ -646,7 +609,7 @@ void Qwen4::load_geometry() {
         if (ple_gg_) {
             std::fprintf(stderr, "strata-poly: qwen4: PLE table from %s (%s, %llu rows, %.2f GiB, %s)\n",
                          ple_gg_->path().c_str(), pt->type_name(), (unsigned long long) ple_table_rows_,
-                         (double) ple_table_bytes_ / 1073741824.0, ple_direct_ ? "direct" : "mmap");
+                         (double) ple_table_bytes_ / 1073741824.0, ple_direct_ ? "direct" : opt_.auto_window && opt_.ple_direct < 0 ? "auto" : "mmap");
         }
         has_ple_ = true;
         // The gather (dequant_tok in prepare_ple) reads random rows of a table larger than RAM, whose pages keep
@@ -3394,6 +3357,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     float* direct_dst = nullptr;
 #endif
     float* emb_dst = direct_dst ? direct_dst : h_ple_emb_;
+    const auto gather_start = opt_.auto_kv ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (ple_direct_) {
         // the whole step's rows at once: the reader dedupes them, sorts them by page and runs its reads on its
         // io thread, and collect blocks only for the ones the disk still owes - the same issue/collect pair the
@@ -3427,7 +3391,6 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         if (!ple_reader_->collect(tk, err))
             throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
     }
-    const auto gather_start = opt_.auto_kv ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
         float* dst = emb_dst + (size_t) t * (size_t) ple_dim_;
@@ -3945,10 +3908,52 @@ void Qwen4::on_loaded() {
         }
     }
 #endif
-    if (has_ple_ && runs(ple_layer_) && !ple_reader_) start_ple_warmer();
+    if (has_ple_ && runs(ple_layer_) && !ple_reader_) finish_ple_setup();
 }
 
-void Qwen4::start_ple_warmer() {
+bool Qwen4::open_ple_reader(size_t cache_rows, bool after_placement) {
+    std::string path;
+    uint64_t offset;
+    if (ple_gg_) {
+        // load_geometry has already validated this tensor in the override.
+        path = ple_gg_->path();
+        offset = ple_gg_->data_start() + ple_gg_->find("per_layer_token_embd.weight")->offset;
+    } else {
+        const auto [file, off] = gg_->place(ple_table_);
+        if (file < 0) return false;
+        path = gg_->paths()[(size_t) file];
+        offset = off;
+    }
+    auto reader = std::make_unique<strata::ngram::PleReader>();
+    std::string err;
+    if (!reader->open(path, offset, ple_table_rows_, 256, cache_rows, err, true, (uint32_t) ple_row_bytes_)) {
+        std::fprintf(stderr, "strata-poly: qwen4: the direct PLE table reader would not open (%s); "
+                             "mapping the table instead\n", err.c_str());
+        return false;
+    }
+    reader->set_keepalive(100.0, 60.0);
+    const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
+#ifdef _WIN32
+    // Opt in on Windows (#508: read-ahead added 15% more SSD reads on QLC NVMe).
+    ple_ahead_ = ahead && ahead[0] == '1';
+#else
+    ple_ahead_ = !(ahead && ahead[0] == '0');
+#endif
+    if (ple_ahead_) ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
+    // The early path gets its landing buffer in alloc_caches(). Commit the
+    // late switch only after both the reader and its buffers are ready.
+    if (after_placement)
+        h_ple_raw_ = (uint8_t*) hmalloc((size_t) rows_ * (size_t) ple_n_heads_ * ple_row_bytes_,
+                                        "pinned PLE table rows");
+    ple_reader_ = std::move(reader);
+    ple_direct_ = true;
+    drop_ple_mmap_pages(ple_table_, ple_table_bytes_);
+    ple_table_ = nullptr;
+    std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
+    return true;
+}
+
+void Qwen4::finish_ple_setup() {
     if (!has_ple_ || ple_direct_ || ple_reader_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 ||
         ple_warmer_.joinable())
         return;
@@ -3966,7 +3971,29 @@ void Qwen4::start_ple_warmer() {
     const size_t pending_cold = pending_cold_expert_ram_bytes();
     // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
     // holds the entire PLE table alongside pending cold routed experts plus >= 4 GiB headroom.
-    if (!should_warm_ple_table(avail, total, pending_cold)) {
+    if (opt_.auto_window && opt_.ple_direct < 0) {
+        const size_t cache_rows = ple_cache_rows();
+        // Row payloads and keys, replacement cursors, two 4 KiB pages per
+        // in-flight read, and raw landing buffers for the step and read-ahead.
+        const size_t cache = saturating_mul_sz(cache_rows, ple_row_bytes_ + sizeof(uint32_t));
+        const size_t raw = saturating_mul_sz((size_t(rows_) + kPleAhead) * ple_n_heads_, ple_row_bytes_);
+        const size_t reader = saturating_add_sz(saturating_add_sz(cache, cache_rows / 8 + 256 * 8192), raw);
+        const size_t managed = host_budget_ ? host_budget_->view().room(false).bytes : SIZE_MAX;
+        const PlePlan plan = plan_auto_ple(avail, total, pending_cold, reader, managed);
+        if (plan == PlePlan::Direct) {
+            try {
+                open_ple_reader(cache_rows, true);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata-poly: auto-ple could not allocate reader, keeping mmap (%s)\n", e.what());
+            }
+        }
+        std::fprintf(stderr, "strata-poly: auto-ple io=%s reason=%s free_mib=%zu table_mib=%zu pending_mib=%zu "
+                             "reader_mib=%zu\n", ple_direct_ ? "direct" : "mmap",
+                     plan == PlePlan::WarmMap ? "fits" : ple_direct_ ? "budget" :
+                     plan == PlePlan::Direct ? "fallback" : "lazy",
+                     avail >> 20, total >> 20, pending_cold >> 20, reader >> 20);
+        if (plan != PlePlan::WarmMap) return;
+    } else if (!should_warm_ple_table(avail, total, pending_cold)) {
         if (opt_.auto_kv)
             std::fprintf(stderr, "strata-poly: auto-ple skipped=budget free_mib=%zu table_mib=%zu pending_mib=%zu\n",
                          avail >> 20, total >> 20, pending_cold >> 20);

@@ -6473,14 +6473,12 @@ void usage() {
                  "  --basinkv-alpha F      BasinKV Quest shrunk-box radius weight in [0, 1] (default -1 = auto:\n"
                  "                         0.25 for head_dim >= 256, 1.0 below)\n"
                  "  --basinkv-beta F       BasinKV SphereIndex subspace radius weight >= 0 (default 0.10)\n"
-                 "  --ple-direct           opt-in: read a qwen4exp PLE n-gram table's rows straight from disk through the\n"
-                 "                         Direct n-gram row reader the Flash Next engine uses (unbuffered reads / F_NOCACHE\n"
-                 "                         on macOS, a ~100 MB row cache sized by STRATA_PLE_CACHE_ROWS, SSD keep-alive) in\n"
-                 "                         place of a host map of its file (also STRATA_PLE_DIRECT=1)\n"
-                 "  --ple-mmap             map the qwen4exp PLE table on host (the default, except on SYCL, where\n"
-                 "                         --ple-direct is; also STRATA_PLE_DIRECT=0).\n"
-                 "                         STRATA_PLE_DIRECT=auto: the direct reader when host RAM is under the\n"
-                 "                         table plus 8 GiB, else the map.  A flag overrides the variable\n"
+                 "  --ple-direct           read Qwen4 PLE rows directly from disk, with a bounded row cache\n"
+                 "                         (STRATA_PLE_CACHE_ROWS, STRATA_PLE_DIRECT=1). Default on SYCL.\n"
+                 "  --ple-mmap             map the table on host (STRATA_PLE_DIRECT=0). Default outside Auto 3 and SYCL.\n"
+                 "  --ple-io auto          Auto 3 default. Decide after expert placement using available RAM.\n"
+                 "                         Otherwise use direct if host RAM is below table size plus 8 GiB.\n"
+                 "                         Also STRATA_PLE_DIRECT=auto. An explicit flag overrides the variable.\n"
                  "  --ple-gguf PATH        opt-in: take a qwen4exp PLE n-gram table (per_layer_token_embd.weight) from\n"
                  "                         this GGUF instead of the model shards (format and width read from the file)\n"
                  "  --kv fmt               the K and V attention caches' format, opt-in: fp16 (default,\n"
@@ -6881,7 +6879,7 @@ int main(int argc, char** argv) {
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool lookup_set = false, scripted = false, probe = false;
-    bool batch_set = false, workers_set = false, adaptive_set = false;
+    bool batch_set = false, workers_set = false, adaptive_set = false, ple_set = false;
     bool stagger = false;   // --check-stagger
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
     bool want_draft_screen = env_flag_truthy("STRATA_POLY_DRAFT_SCREEN");
@@ -6926,6 +6924,7 @@ int main(int argc, char** argv) {
         o.batch_mtp = m != BatchMtpMode::kOff;
     }
     if (const char* v = std::getenv("STRATA_PLE_DIRECT"); v && *v) {   // --ple-direct / --ple-mmap override it
+        ple_set = true;
         std::string m(v);
         for (char& c : m) c = (char) std::tolower((unsigned char) c);
         if (m == "1" || m == "on" || m == "true") o.ple_direct = 1;
@@ -7148,6 +7147,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "--ple-io takes auto, mmap, ram or direct\n");
                 return 2;
             }
+            ple_set = true;
             o.ple_lock = mode == "ram";
             o.ple_direct = mode == "direct" ? 1 : mode == "auto" ? -1 : 0;
         }
@@ -7778,6 +7778,7 @@ int main(int argc, char** argv) {
             const auto defaults = SpecAuto::startup(int64_t(free_bytes >> 20),
                                                     file_error ? 0 : int64_t(model_bytes >> 20), o.vram_reserve_mib,
                                                     Engine::external_drafter(o.draft_model));
+            if (!ple_set) o.ple_direct = -1;  // Auto 3 decides after expert placement.
             if (!batch_set) o.prompt_batch = defaults.batch;
             if (!workers_set) o.threads = Engine::auto_workers(o.stay_near);
             if (!adaptive_set) o.adaptive_vram = true;
@@ -8003,7 +8004,8 @@ int main(int argc, char** argv) {
             cal.auto3 = auto3;
             key.i64("universal", auto3);
             key.i64("swap_adaptive", o.swap_adaptive);
-            key.i64("ple", o.ple_direct);
+            // Calibrate the reader actually opened, including a failed direct open.
+            key.i64("ple", auto3 ? int(ss.auto_target->uses_direct_ple()) : o.ple_direct);
             if (const char* q = std::getenv("STRATA_POLY_DF2_QUANT")) key.str("df2_quant", q);
             if (const char* v = std::getenv("STRATA_POLY_DF2_VOCAB")) key.str("df2_vocab", v);
             if (const char* v = std::getenv("STRATA_AUTO_DF2_WINDOW")) key.str("df2_window", v);

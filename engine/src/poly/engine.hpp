@@ -218,11 +218,9 @@ struct Options {
                                   ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
     int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared cold-block pool: 0 = off (static per-sequence cold tier),
                                   ///< -1 = auto, > 0 = MiB cap (--basinkv-pool-mib, --basinkv-paged = auto). CUDA/Metal.
-    /// 1 = --ple-direct: a qwen4exp PLE n-gram table read row by row from disk through the Direct row reader (the
-    /// Flash Next engine's own, F_NOCACHE on macOS); 0 (--ple-mmap) = the table is mapped on host, as before; -1 =
-    /// auto (STRATA_PLE_DIRECT=auto): direct when host RAM < table + 8 GiB.  0 is the default, 1 on SYCL: mapped,
-    /// the table's speed there followed how much of its 10.7 GB the page cache kept (an Arc B390 4K prompt at 628 to
-    /// 1185 tokens/s mapped, 1120 to 1175 direct, the same logits bits).
+    /// Qwen4 PLE: 1 reads rows directly from disk (default on SYCL), 0 maps the file.
+    /// -1 selects automatically. Auto 3 checks free memory after placing experts.
+    /// Outside Auto 3, auto uses direct when host RAM is below table size + 8 GiB.
 #if defined(STRATA_GPU_SYCL)
     int ple_direct = 1;
 #else

@@ -50,6 +50,7 @@ public:
     size_t commit_auto_basin();
     bool can_tile_read(int64_t first, int64_t end) const;
     bool begin_read_tiles(int64_t end);
+    bool uses_direct_ple() const { return ple_direct_; }
     int64_t auto_ple_us() const { return ple_gather_us_.load(std::memory_order_relaxed); }
     int dflash2_read_limit() const;
     Qwen4Taps* enable_diagnostic_taps(const char* path) {
@@ -529,7 +530,8 @@ private:
     void attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_done = false, bool k_rope_done = false);
     void idx_store_pool(Block& B, CacheSlot& S, int64_t pos, int n);
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
-    void start_ple_warmer();
+    bool open_ple_reader(size_t cache_rows, bool after_placement);
+    void finish_ple_setup();
     void stop_ple_warmer();
     void store_ring(CacheSlot& S, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, int n);

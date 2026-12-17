@@ -95,6 +95,7 @@ These examples use the original single-file IQ2_XS model and a DFlash2 draft dir
 `--serve` starts the native worker protocol. For one greedy request, replace `--serve` with `--tokens "@prompt.ids" --max-new 129 --temperature 0`. The file contains comma-separated token IDs. The 8,448-token context used here fits an 8,192-token prompt and a 129-token answer.
 
 - Leave `--window` and `--kv` unset. On compatible CUDA devices, `auto-start version=3` reports the CPU threads, prompt batch, VRAM reserve and window limit. `--window auto3` sets a three-row cap and disables Auto 3 sizing.
+- Auto 3 chooses how to read the Qwen4 embedding table (PLE) after placing the experts. Look for `auto-ple io=direct` or `auto-ple io=mmap` in the startup log. No extra flag is needed.
 - Reuse the same calibration directory across launches. The default is the user cache. Set `--spec-auto-dir DIR` to isolate a run or `--spec-auto-dir -` to learn in memory only. Look for `loaded=1` on reuse.
 - Use one device and one sequence. Omit `--dflash2-auto`, `--no-draft` and batch mode. Reused prefixes keep their KV format. See [Auto 3 settings](docs/QWEN4_POLY.md#auto-3-for-single-sequence-qwen4) for calibration, memory limits and diagnostics.
 

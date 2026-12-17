@@ -1,0 +1,8 @@
+{
+  "checked_rows": 134672,
+  "checked_bytes": 18315392,
+  "batches": 103,
+  "mismatches": 0,
+  "output_sha256": "23c8fac08f1cd39a2921ee39fea54e7b419146ecaeb9d06aba8925c10195ba8a",
+  "input_sha256": "10dadbb5a7e0863a02c2cf41b1df30d2e3ce787bfe5346330b42b3b919ec8f68"
+}

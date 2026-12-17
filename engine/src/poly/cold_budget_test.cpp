@@ -1,6 +1,7 @@
 #include "strata/poly/cold_budget.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -229,6 +230,25 @@ void test_plan_pool_classes_no_wrap_or_hang() {
         compute_bounded_pinned_plan(std::numeric_limits<size_t>::max(), false, {{4096, oc4k}}, cands, 32);
     CHECK(p3.pool_total_slots == std::numeric_limits<size_t>::max() / 4096);
     CHECK(p3.pool_alloc_bytes == p3.pool_total_slots * size_t(4096));
+}
+
+void test_auto_ple() {
+    // Same Q8 table and device, different available memory or pending CPU experts.
+    constexpr size_t table = 20752 * MiB;
+    constexpr size_t reader = 144 * MiB;
+    CHECK(plan_auto_ple(16 * GiB, table, 0, reader) == PlePlan::Direct);
+    CHECK(plan_auto_ple(32 * GiB, table, 0, reader) == PlePlan::WarmMap);
+    CHECK(plan_auto_ple(27 * GiB, table, 4 * GiB, reader) == PlePlan::Direct);
+    CHECK(plan_auto_ple(27 * GiB, table, 0, reader) == PlePlan::WarmMap);
+    CHECK(plan_auto_ple(table + 4 * GiB, table, 0, reader) == PlePlan::Direct);
+    CHECK(plan_auto_ple(table + 4 * GiB + 1, table, 0, reader) == PlePlan::WarmMap);
+    CHECK(plan_auto_ple(64 * GiB, table, 0, reader, 16 * GiB) == PlePlan::Direct);
+    CHECK(plan_auto_ple(64 * GiB, table, 0, reader, reader - 1) == PlePlan::LazyMap);
+    CHECK(plan_auto_ple(0, table, 0, reader) == PlePlan::LazyMap);
+    CHECK(plan_auto_ple(reader, table, 0, reader) == PlePlan::LazyMap);
+    CHECK(plan_auto_ple(8 * GiB, table, 0, SIZE_MAX) == PlePlan::LazyMap);
+    CHECK(plan_auto_ple(8 * GiB, table, SIZE_MAX, reader) == PlePlan::LazyMap);
+    CHECK(plan_auto_ple(8 * GiB, 0, 0, reader) == PlePlan::LazyMap);
 }
 
 void test_should_warm_ple_table() {
@@ -494,7 +514,12 @@ void test_plan_unbounded_cold_pool_bound_multi_class() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    test_auto_ple();
+    if (argc == 2 && std::strcmp(argv[1], "--ple") == 0) {
+        test_should_warm_ple_table();
+        return failed ? 1 : 0;
+    }
     test_windows_soft_mmap();
     test_warm_pin_budget();
     test_bounded_pinned_coexistence_no_quarter_split();

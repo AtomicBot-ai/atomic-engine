@@ -365,15 +365,26 @@ The minimum age ranges from 4 to 32 samples. With a reused prefix or
 missing prompt timings, Auto 3 uses generation speed alone. It skips
 these probes when the output limit is below 32 tokens.
 
-When a Qwen4 PLE table is memory-mapped, Auto 3 can read its pages in
-the background to reduce later disk stalls. It starts only if both the
-physical RAM estimate and the decoder's available memory cover the table,
-pending CPU experts and 4 GiB of headroom. On Linux this includes
-`memory.high` as well as `memory.max`. A missing decoder estimate skips
-the optional read. Every 128 MiB the worker checks whether the remaining
-pages still fit with that reserve. The log shows `auto-ple skipped=budget`
-when the read never starts and `auto-ple stopped=budget` when it stops
-early. The model can still read any page on demand.
+Auto 3 chooses how to read the Qwen4 n-gram embedding table (PLE) once
+per load, after placing the experts. The usual `--spec-auto` command
+is sufficient. The decision uses the smaller of available physical RAM
+and decoder headroom. On Linux this accounts for `memory.high` as well
+as `memory.max`. Explicit PLE settings still take precedence.
+
+| Startup log | What the worker does |
+| --- | --- |
+| `auto-ple io=mmap reason=fits` | Warm file-backed pages in the background when the table fits alongside pending CPU experts and a 4 GiB reserve. |
+| `auto-ple io=direct reason=budget` | Read requested rows from storage through a bounded cache when the full table would crowd out other allocations. |
+| `auto-ple io=mmap reason=lazy` | Let the OS fetch rows on demand when the headroom is unknown or too small for the reader. |
+| `auto-ple io=mmap reason=fallback` | Keep the mapping if the direct reader cannot start. |
+
+The worker checks the reserve every 128 MiB while warming. A log entry
+of `auto-ple stopped=budget` means that later reads will fetch the
+remaining pages on demand. The worker keeps separate timing profiles
+for direct and mapped reads, including when a direct open falls back
+to the mapping. The table precision stays as supplied in the model.
+See [54 CUDA requests at 16 and 32 GiB worker budgets](bench-results/2026-12-17-qwen4-auto3-ple/README.md)
+for reader choices, memory peaks and the limits of the measurements.
 
 For adaptive greedy DFlash2 with some experts off the GPU, Auto adjusts
 proposal confidence during each answer. The first three guesses and the
@@ -667,31 +678,21 @@ include scratch space, recurrent state and the expert cache.
   lookup. Warm-up and file caching can affect these times. After warm-up,
   43 tokens took 221 ms on the revised path and 220 ms on CPU. Both generated the same
   32 tokens and reproduced a 16-token continuation after restoring 74 tokens.
-* On CUDA and Metal, `--ple-io direct` reads only requested PLE rows from the model file
-  through a separate I/O thread. It reads up to 128 tokens per chunk and
-  caches 65,536 quantized rows in RAM by default. Set `STRATA_PLE_CACHE_ROWS`
-  to a decimal number from 0 to 67,108,864 to change the limit. The cache
-  rounds down to groups of eight. Zero disables it. Invalid values warn
-  and keep the default. Larger caches must fit the host budget or leave
-  3 GiB free when there is no managed budget. The model file stays mapped. This option
-  bypasses the parallel mapped gather and does not lock the table. An unsupported
-  direct read fails explicitly. Use `mmap` on filesystems without direct I/O.
-  The exit log lists requests, cache hits, reads, bytes and time spent waiting.
-  On Mac this uses `F_NOCACHE` on a separate file descriptor. Keep
-  `STRATA_METAL_GPU_PLE` off. It requires the mapped table.
-  With `STRATA_QWEN4_PLE_AHEAD=1`, a single-sequence prompt starts one
-  read for up to 1,024 tokens before the first layer. Continuations skip
-  the first two tokens during read-ahead because their history is on the GPU.
-  With Qwen4 MTP, the same switch also fetches rows for the current draft
-  chain. Each round starts from the tokens already emitted. A rejected
-  guess can warm the row cache but cannot change the saved history.
-  The actual lookup still uses the device state. Read-ahead is off by
-  default and skips batch requests and co-reads.
+* `--ple-io direct` reads requested PLE rows through a separate I/O thread.
+  The cache defaults to 1,048,576 quantized rows. With a 128-element Q8_0 row,
+  the payload takes 136 MiB plus keys and read buffers. `STRATA_PLE_CACHE_ROWS`
+  accepts 0 to 67,108,864 rows, rounded down to groups of eight. Zero disables
+  the cache. An open failure falls back to the mapped table. An I/O failure
+  after the reader opens stops the request. The exit log reports row hits,
+  disk reads and wait time. Use `STRATA_QWEN4_PLE_AHEAD` to control read-ahead.
+  It defaults to off on Windows and on elsewhere. On Metal, GPU table access
+  requires a mapped table.
 * `--ple-io ram` requires the entire table to stay in physical RAM. Startup fails if the OS refuses
   the lock. Compact needs about 10.73 GiB for this table alone.
-* The default `--ple-io auto` attempts the lock only when available host memory exceeds the GGUF
-  size by 4 GiB. It falls back to mmap. Check the startup line for the actual choice. Poly budgets
-  its expert cache after this decision.
+* `--ple-io auto` is the [Auto 3 default](#auto-3-for-single-sequence-qwen4).
+  Outside Auto 3, explicitly selecting `auto` uses direct reads when total
+  host RAM is below the table size plus 8 GiB. Without a setting, those
+  runs use mapped reads except on SYCL, which defaults to direct reads.
 * CUDA can select MTP automatically as described above. Metal keeps it off by default.
   With MTP enabled, the embedded layer proposes one token from the full
   vocabulary. The trunk verifies it. Rejected rows are discarded. No extra download is needed.

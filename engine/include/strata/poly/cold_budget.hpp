@@ -54,6 +54,20 @@ inline bool should_warm_ple_table(size_t avail_phys_bytes, size_t ple_bytes, siz
     return avail_phys_bytes > need;
 }
 
+// A mapped table can fault in individual rows without a full warm-up. Keep that
+// fallback when the headroom is unknown or even the bounded reader cannot fit.
+enum class PlePlan { WarmMap, Direct, LazyMap };
+
+inline PlePlan plan_auto_ple(size_t available, size_t table, size_t pending_experts,
+                             size_t reader_bytes, size_t managed_room = SIZE_MAX) {
+    if (table <= managed_room && should_warm_ple_table(available, table, pending_experts))
+        return PlePlan::WarmMap;
+    if (table && reader_bytes < table && reader_bytes <= managed_room &&
+        available > saturating_add_sz(pending_experts, reader_bytes))
+        return PlePlan::Direct;
+    return PlePlan::LazyMap;
+}
+
 struct PinnedRamBudget {
     size_t effective_avail_bytes = 0;
     size_t safe_avail_phys_bytes = 0;
