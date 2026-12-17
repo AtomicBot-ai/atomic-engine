@@ -128,6 +128,78 @@ void check_work(const std::filesystem::path& dir) {
     std::filesystem::remove(path);
 }
 
+void check_mtp_widths(const std::filesystem::path& dir) {
+    const P::Choice mtp{P::bin(8192,true),P::Mtp,"test"};
+    const auto path = dir/"spec-v4-93.txt";
+    P p;
+    assert(!p.open(dir,93));
+    P::Curve cost;
+    cost.bind(0.);
+    auto answer=[&](int band, int progress) {
+        auto w=p.mtp_window(mtp,band,cost);
+        assert(!w.prior && !w.legacy);
+        std::array<int,9> hist{};
+        for (int i=0;i<16;++i) {
+            for (auto* curve : {&cost,&w.serial}) {
+                curve->add(2,2,10.);
+                curve->add(3,progress,12.);
+            }
+            ++hist[2]; ++hist[3];
+        }
+        const int steps=16*(2+progress);
+        assert(p.observe(mtp,steps+1,352.,true,48,true));
+        p.commit_curve(mtp,cost);
+        assert(p.record_work(mtp,band,hist,steps+1,steps-32,&w.serial));
+    };
+    answer(2,3);
+    answer(0,1);
+    assert(p.save());
+    P again;
+    assert(again.open(dir,93));
+    // Both groups share the latest timings but only their own progress.
+    auto wide=again.mtp_window(mtp,2,cost), narrow=again.mtp_window(mtp,0,cost);
+    assert(wide.prior==32 && narrow.prior==32);
+    // A cold profile used to close widths 4..8 forever after just a
+    // few bad three-row rounds. Give the other widths a chance.
+    assert(wide.limit(cost,8,29)==8 && narrow.limit(cost,8,29)==8);
+    assert(narrow.limit(cost,3,29)==2 && wide.limit(cost,3,29)==3);
+    for (int i=0;i<4;++i) narrow.serial.add(4,1,14.);
+    assert(narrow.limit(cost,8,29)==2);
+    assert(narrow.limit(cost,8,64)==8 && wide.limit(cost,2,29)==2);
+    assert(!again.mtp_window(mtp,3,cost).prior && !again.mtp_window(mtp,-1,cost).prior);
+    assert(!again.mtp_window({mtp.bucket+1,P::Mtp,"test"},2,cost).prior);
+    // A discarded answer or rejected histogram cannot change the prior.
+    narrow.serial.add(3,3,12.);
+    assert(!again.record_work(mtp,0,std::array<int,9>{},129,0,&narrow.serial));
+    assert(again.mtp_window(mtp,0,cost).prior==32);
+    auto moved=cost;
+    moved.bind(.4);
+    assert(!again.mtp_window(mtp,2,moved).prior);
+    again.commit_curve(mtp,moved);
+    moved.add(3,1,16.);
+    assert(!again.mtp_window(mtp,2,moved).prior);
+
+    std::ifstream in(path);
+    const std::string file((std::istreambuf_iterator<char>(in)),{});
+    in.close();
+    const auto tail=file.find("mtp-v1");
+    assert(tail!=std::string::npos);
+    std::ofstream(path)<<file.substr(0,tail)<<"mtp-v1\n65 1\n";
+    assert(!again.open(dir,93));
+    std::ofstream(path)<<file.substr(0,tail);
+    assert(again.open(dir,93));
+    const auto old=again.mtp_window(mtp,2,cost);
+    assert(!old.prior && !old.legacy); // work-v1 alone has no per-width yields
+    std::ofstream(path)<<file.substr(0,file.find("work-v1"));
+    assert(again.open(dir,93));
+    auto legacy=again.mtp_window(mtp,2,cost);
+    assert(legacy.legacy && !legacy.prior);
+    assert(legacy.limit(cost,8,29)==8); // unlabelled slow history cannot cap
+    legacy.serial=narrow.serial;
+    assert(legacy.limit(wide.serial,8,29)==8 && legacy.widened==1);
+    std::filesystem::remove(path);
+}
+
 void check_band_probes(const std::filesystem::path& dir) {
     constexpr int n=8192, out=129;
     const int bin=P::bin(n,true);
@@ -192,6 +264,7 @@ int main(int argc, char** argv) {
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!std::filesystem::create_directories(dir)) return 2;
     check_work(dir);
+    check_mtp_widths(dir);
     check_band_probes(dir);
     const auto small = P::startup(3500,8192,-1,true), large = P::startup(20000,32768,-1,true);
     const auto offloaded = P::startup(7068,23107,-1,true);

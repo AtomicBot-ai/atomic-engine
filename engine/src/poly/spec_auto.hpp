@@ -164,7 +164,7 @@ public:
         }
         // Limit serial MTP only after real slower wide rounds. Keep
         // occasional full-width opportunities as machine load changes.
-        int serial_limit(int limit, int64_t produced) const {
+        int serial_limit(int limit, int64_t produced, bool check_wider = false) const {
             if ((produced/8)%8 == 0) return limit;
             int best = 1;
             double rate = 0.;
@@ -174,9 +174,16 @@ public:
                 if (r.tokens/r.ms > rate) { best=i+1; rate=r.tokens/r.ms; }
             }
             if (!rate) return limit;
+            int cut = limit;
             for (int i=std::max(2,best); i<std::min(limit,8); ++i) {
                 const auto& r=rows[i];
-                if (r.samples >= 4 && r.tokens/r.ms < rate*0.90) return i;
+                if (r.samples < 4 || r.tokens/r.ms >= rate*0.90) continue;
+                // A dip at one width says little about the untried widths
+                // above it. Before excluding several widths from training,
+                // require a second slow width. The last width stands alone.
+                if (cut < limit) return cut;
+                if (!check_wider || i+1 == limit) return i;
+                cut = i;
             }
             return limit;
         }
@@ -239,10 +246,17 @@ public:
         Curve curve;
         std::array<Work,bands> work{};
     };
+    // Keep progress per width separate from timing. Two texts can take
+    // equally long to check but commit very different numbers of tokens.
+    struct MtpProgress {
+        std::array<double,8> tokens{};
+        std::array<unsigned,8> samples{};
+    };
     struct Bucket {
         uint64_t clock = 0;
         int64_t denied = 0;
         std::array<Sample, Count> scores{};
+        std::array<MtpProgress,bands> mtp{};
     };
     struct Choice {
         int bucket;
@@ -293,8 +307,45 @@ public:
         return result;
     }
 
+    struct MtpWindow {
+        Curve serial;
+        bool grouped = false, legacy = false;
+        unsigned prior = 0, capped = 0, widened = 0;
+
+        int limit(const Curve& cost, int ceiling, int64_t produced) {
+            int rows = serial.serial_limit(ceiling, produced, grouped && !legacy);
+            // A pre-band profile may keep a wide window open on the
+            // first request. Never import its unlabelled acceptance.
+            if (legacy && rows < ceiling) {
+                const int old = cost.serial_limit(ceiling, produced);
+                if (old > rows) { rows = old; ++widened; }
+            }
+            if (rows < ceiling) ++capped;
+            return rows;
+        }
+    };
+
+    MtpWindow mtp_window(Choice c, int band, const Curve& cost) const {
+        MtpWindow result;
+        if (c.mode != Mtp || band < 0 || band >= bands) return result;
+        result.grouped = true;
+        const auto& b = buckets_[c.bucket];
+        const auto& s = b.scores[Mtp];
+        if (s.curve.spill != cost.spill) return result;
+        const auto& history = b.mtp[band];
+        for (int i=0; i<8; ++i) {
+            if (!history.samples[i] || !cost.rows[i].samples) continue;
+            result.serial.rows[i] = {cost.rows[i].ms, history.tokens[i], history.samples[i]};
+            result.prior += history.samples[i];
+        }
+        result.legacy = !result.prior && cost.confidence(8) > 0. &&
+            std::none_of(s.work.begin(),s.work.end(),[](const Work& w) { return w.known(); });
+        return result;
+    }
+
     template<size_t N>
-    bool record_work(Choice c, int band, const std::array<int,N>& windows, int64_t tokens, int64_t accepted) {
+    bool record_work(Choice c, int band, const std::array<int,N>& windows, int64_t tokens, int64_t accepted,
+                     const Curve* serial = nullptr) {
         static_assert(N >= 9);
         if (c.mode == Native || band < 0 || band >= bands || tokens < min_tokens || accepted < 0) return false;
         int64_t count = 0, capacity = 0;
@@ -307,6 +358,13 @@ public:
         const double alpha = work.known() ? 0.4 : 1.;
         for (int i=0; i<8; ++i)
             work.passes[i] += alpha*(double(windows[i+1])/(tokens-1)-work.passes[i]);
+        if (c.mode == Mtp && serial) {
+            auto& history = buckets_[c.bucket].mtp[band];
+            for (int i=0; i<8; ++i) {
+                history.tokens[i] = serial->rows[i].tokens;
+                history.samples[i] = serial->rows[i].samples;
+            }
+        }
         return true;
     }
     static constexpr int skip = 12;
@@ -515,7 +573,10 @@ public:
     }
     void commit_curve(Choice c, const Curve& curve) {
         auto& sample = buckets_[c.bucket].scores[c.mode];
-        if (sample.curve.spill != curve.spill) sample.work = {};
+        if (sample.curve.spill != curve.spill) {
+            sample.work = {};
+            if (c.mode == Mtp) buckets_[c.bucket].mtp = {};
+        }
         sample.curve = curve;
     }
 
@@ -611,6 +672,21 @@ public:
                     if (count > 1.000001 || (count && capacity < 0.999999)) return false;
                 }
             }
+            // Optional, in the same order as the observed MTP work bands.
+            if (in >> marker) {
+                if (marker != "mtp-v1") return false;
+                for (auto& b : staged) for (int k=0; k<bands; ++k) {
+                    if (!b.scores[Mtp].work[k].known()) continue;
+                    auto& h = b.mtp[k];
+                    for (int i=0; i<8; ++i) {
+                        auto& n = h.samples[i];
+                        auto& t = h.tokens[i];
+                        if (!(in >> n >> t) || n > 64 || !std::isfinite(t) ||
+                            (n ? t < 1. || t > i+1 : t != 0.)) return false;
+                    }
+                }
+                if (in >> marker) return false;
+            }
         }
         buckets_ = staged;
         return true;
@@ -643,6 +719,14 @@ public:
             for (const auto& b : buckets_) for (const auto& s : b.scores) if (s.last) {
                 for (const auto& mix : s.work)
                     for (double n : mix.passes) out << n << ' ';
+                out << '\n';
+            }
+            bool header = false;
+            for (const auto& b : buckets_) for (int k=0; k<bands; ++k) {
+                if (!b.scores[Mtp].work[k].known()) continue;
+                if (!header) { out << "mtp-v1\n"; header = true; }
+                const auto& h = b.mtp[k];
+                for (int i=0; i<8; ++i) out << h.samples[i] << ' ' << h.tokens[i] << ' ';
                 out << '\n';
             }
         }

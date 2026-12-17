@@ -303,6 +303,24 @@ per output interval. Older profiles use measured speed until the engine
 has enough data. The `auto-work` line reports the band and estimated
 generation speeds. Zero means no estimate yet.
 
+For serial MTP, Auto 3 remembers how many tokens each window width
+committed in the same repetition band, context range and KV layout.
+It combines this history with measured times for that layout. Before
+excluding several widths, it looks for a slowdown at two different
+widths with at least four samples each. It can drop the widest setting
+alone on its own evidence. The confidence check on each draft stays
+active. Occasional rounds lift the learned cap. A large change in expert
+residency resets the history. Short prompts without a band learn within
+one answer.
+
+The optional `mtp-v1` section holds averages and sample counts by width.
+Old profiles still load. If a profile has MTP timings but no labelled
+MTP work, its estimates can keep a wider window open until the first
+band is measured. Only observations from the current band enter its
+history. In the `auto-mtp` log, `prior` counts restored samples,
+`capped` counts rounds limited by the width policy and `widened` counts
+rounds where the older profile relaxed that limit.
+
 For prompts over 4096 tokens, Auto 3 considers a probe after every four
 samples in the same context range and KV layout. It tries unmeasured
 modes first. If DFlash2 is the only mode measured so far and the current

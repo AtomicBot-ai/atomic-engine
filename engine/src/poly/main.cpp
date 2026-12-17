@@ -1698,7 +1698,8 @@ struct Session {
         const bool card_picks =
             greedy && !follow && !reads_logits && (target_only || !engine.drafts() || engine.guesses_at_once());
         wide.start();
-        SpecAuto::Curve curve, serial;
+        SpecAuto::Curve curve;
+        SpecAuto::MtpWindow mtp_widths;
         std::array<int, strata::spec::DraftPolicy::kMaxT + 1> windows{};
         const auto initial_stats = calibration && calibration->auto3 ? engine.stats() : strata::poly::Stats{};
         // Update a private copy. Failed or cancelled answers never persist
@@ -1813,6 +1814,8 @@ struct Session {
             }
             const double spill = (fit_windows || offload_window) ? std::clamp(1. - cache_frac_now, 0., 1.) : 0.;
             if (fit_windows) curve.bind(spill);
+            if (fit_windows && choice.mode == SpecAuto::Mtp)
+                mtp_widths = calibration->rates[calibration->active].mtp_window(choice, band, curve);
             // Estimate the cost of a cold row from residency and relative
             // host/device bandwidth. Actual timings replace this weak prior.
             double prior = 0.15;
@@ -1983,8 +1986,8 @@ struct Session {
                 if (calibration && calibration->auto3 && !target_only) {
                     bound = int(std::min<int64_t>({most, calibration->limit, max_new-r.produced,
                                                   engine.max_context()-draft_pos}));
-                    // Acceptance from earlier answers must not cap this answer's MTP width.
-                    if (fit_windows && choice.mode == SpecAuto::Mtp) bound = serial.serial_limit(bound, r.produced);
+                    if (fit_windows && choice.mode == SpecAuto::Mtp)
+                        bound = mtp_widths.limit(curve, bound, r.produced);
                 }
                 const bool room = bound > 1 && draft_pos + bound <= engine.max_context();
                 int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
@@ -2419,7 +2422,7 @@ struct Session {
                     if (fit_windows && cost > 0. && learn && bound > 1) {
                         const double ms = ms_since(round);
                         curve.add(1, 1, ms);
-                        if (choice.mode == SpecAuto::Mtp) serial.add(1, 1, ms);
+                        if (choice.mode == SpecAuto::Mtp) mtp_widths.serial.add(1, 1, ms);
                     }
                     if ((use_dcut && calibration) || fit_windows) {
                         ++windows[1];
@@ -2727,7 +2730,7 @@ struct Session {
                 const bool win_recorded = engine.took_record();
                 if (fit_windows && learn && more && !win_recorded && !use.lookup && !active_tree) {
                     curve.add(use.t, right+1, win_round_ms);
-                    if (choice.mode == SpecAuto::Mtp) serial.add(use.t, right+1, win_round_ms);
+                    if (choice.mode == SpecAuto::Mtp) mtp_widths.serial.add(use.t, right+1, win_round_ms);
                 }
                 if (!win_recorded && !use.lookup && use.t == most && most >= 8) {
                     ema_win8_ms = 0.85 * ema_win8_ms + 0.15 * win_round_ms;
@@ -2775,6 +2778,9 @@ struct Session {
                 std::fprintf(stderr, "strata-poly: auto-text checked=%u matched=%u extra=%u extra_hits=%u wider=%u shorter=%u\n",
                              text_calibration.checked,text_calibration.matched,text_calibration.extra,
                              text_calibration.extra_hits,text_calibration.wider,text_calibration.shorter);
+            if (fit_windows && choice.mode == SpecAuto::Mtp)
+                std::fprintf(stderr, "strata-poly: auto-mtp band=%d prior=%u legacy=%d capped=%u widened=%u\n",
+                             band, mtp_widths.prior, int(mtp_widths.legacy), mtp_widths.capped, mtp_widths.widened);
             if (fit_windows)
                 std::fprintf(stderr, "strata-poly: auto-fit mode=%s limit=%d prior=%.4f history=%.4f slope=%.4f samples=%u,%u,%u,%u,%u,%u,%u,%u\n",
                              SpecAuto::name(choice.mode), calibration->limit, prior, pricing.confidence, curve.slope(prior,priced),
@@ -2822,7 +2828,7 @@ struct Session {
                 rates.record_cost(choice, cal.peak, r.resume == 0 ? n : 0, r.prompt_ms);
                 if (fit_windows) {
                     rates.commit_curve(choice, curve);
-                    rates.record_work(choice, band, windows, r.produced, r.guessed_right);
+                    rates.record_work(choice, band, windows, r.produced, r.guessed_right, &mtp_widths.serial);
                 }
                 std::fprintf(stderr, "strata-poly: auto-cost kv=%s mode=%s ram_peak_mib=%lld gpu_peak_mib=%lld "
                                      "decode_start_mib=%lld decode_end_mib=%lld\n",
