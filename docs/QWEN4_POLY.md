@@ -287,6 +287,16 @@ prefixes keep their layout. Calibration and periodic probes can be slower.
 Changes in cache precision, expert placement or window can change tokens
 even at temperature zero.
 
+When a Qwen4 PLE table is memory-mapped, Auto 3 can read its pages in
+the background to reduce later disk stalls. It starts only if both the
+physical RAM estimate and the decoder's available memory cover the table,
+pending CPU experts and 4 GiB of headroom. On Linux this includes
+`memory.high` as well as `memory.max`. A missing decoder estimate skips
+the optional read. Every 128 MiB the worker checks whether the remaining
+pages still fit with that reserve. The log shows `auto-ple skipped=budget`
+when the read never starts and `auto-ple stopped=budget` when it stops
+early. The model can still read any page on demand.
+
 For adaptive greedy DFlash2 with some experts off the GPU, Auto adjusts
 proposal confidence during each answer. The first three guesses and the
 rest of the block learn separately. Only the matching prefix and the

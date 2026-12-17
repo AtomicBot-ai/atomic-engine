@@ -3953,7 +3953,16 @@ void Qwen4::start_ple_warmer() {
         ple_warmer_.joinable())
         return;
     const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
-    const size_t avail = host_ram_available();
+    // Auto 3 can lose DFlash2 if the warmer spends memory the decoder
+    // cannot use (e.g. between memory.high and memory.max on Linux).
+    // Keep the existing physical ceiling and skip optional work if the
+    // decoder cannot measure its headroom.
+    const auto warm_room = [this]() -> size_t {
+        const size_t physical = host_ram_available();
+        if (!opt_.auto_window) return physical;
+        return std::min<uint64_t>(physical, effective_host_avail_bytes().value_or(0));
+    };
+    const size_t avail = warm_room();
     const size_t pending_cold = pending_cold_expert_ram_bytes();
     // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
     // holds the entire PLE table alongside pending cold routed experts plus >= 4 GiB headroom.
@@ -3963,6 +3972,18 @@ void Qwen4::start_ple_warmer() {
                          avail >> 20, total >> 20, pending_cold >> 20);
         return;
     }
+    // Prefill can take RAM while the warmer runs. Stop as soon as the
+    // remaining table would cut into the reserve. The load-time pending
+    // estimate can already be resident, so don't charge it a second time.
+    const auto can_continue = [this, total, warm_room](size_t off) {
+        if (off % (size_t(128) << 20) != 0) return true;
+        const size_t room = warm_room();
+        if (!opt_.auto_window) return room > kPleWarmHeadroomBytes;
+        if (should_warm_ple_table(room, total - off, 0)) return true;
+        std::fprintf(stderr, "strata-poly: auto-ple stopped=budget free_mib=%zu remaining_mib=%zu\n",
+                     room >> 20, (total - off) >> 20);
+        return false;
+    };
 #if defined(_WIN32) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (opt_.auto_kv && total >= (size_t(1) << 30)) {
         // Windows faults a cold GGUF mapping synchronously. Independent
@@ -3973,7 +3994,7 @@ void Qwen4::start_ple_warmer() {
             width = std::clamp(std::atoi(v), 1, 8);
         const uint8_t* base = ple_table_;
         ple_warm_stop_.store(false, std::memory_order_relaxed);
-        ple_warmer_ = std::thread([this, base, total, width] {
+        ple_warmer_ = std::thread([this, base, total, width, can_continue] {
             const auto t = std::chrono::steady_clock::now();
             constexpr size_t chunk = size_t(4) << 20;
             std::atomic<size_t> cursor{0}, finished{0};
@@ -3982,7 +4003,7 @@ void Qwen4::start_ple_warmer() {
                 while (!ple_warm_stop_.load(std::memory_order_relaxed)) {
                     const size_t off = cursor.fetch_add(chunk, std::memory_order_relaxed);
                     if (off >= total) break;
-                    if ((off % (size_t(128)<<20)) == 0 && host_ram_available() <= kPleWarmHeadroomBytes) {
+                    if (!can_continue(off)) {
                         ple_warm_stop_.store(true, std::memory_order_relaxed);
                         break;
                     }
@@ -4008,7 +4029,7 @@ void Qwen4::start_ple_warmer() {
 #endif
     ple_warm_stop_.store(false, std::memory_order_relaxed);
     const uint8_t* base = ple_table_;
-    ple_warmer_ = std::thread([this, base, total] {
+    ple_warmer_ = std::thread([this, base, total, can_continue] {
         constexpr size_t kChunk = size_t(4) << 20;
 #if defined(__APPLE__)
         const size_t pg = (size_t) std::max<long>(getpagesize(), 4096);
@@ -4018,6 +4039,7 @@ void Qwen4::start_ple_warmer() {
         volatile uint8_t sink = 0;
         for (size_t off = 0; off < total; off += kChunk) {
             if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
+            if (opt_.auto_window && off && !can_continue(off)) break;
             const size_t len = std::min(kChunk, total - off);
 #if defined(__linux__) || defined(__APPLE__)
             const uintptr_t a = (uintptr_t) (base + off) & ~(uintptr_t) (pg - 1);
