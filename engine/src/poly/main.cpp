@@ -816,12 +816,13 @@ struct Session {
     // The target, both resident drafters and their shared KV are already
     // charged. Learn remaining decode headroom after releasing prefill rows.
     bool select_spec(SpecAuto::Choice& choice, int64_t prompt, int64_t output, bool greedy,
-                     int64_t reused, bool& learn, bool unsupported) {
+                     int64_t reused, bool& learn, bool unsupported, int band) {
         auto& cal = *calibration;
         cal.measuring = false;
         cal.peak = {};
         auto free = spec_memory();
         const int bucket = SpecAuto::bin(prompt, greedy);
+        const auto forecast = SpecAuto::forecast(cal.rates, bucket, band);
         cal.limit = most;
         const int64_t expected = std::max<int64_t>(1, std::min<int64_t>(output, engine.max_context()-prompt));
         const auto choose = [&](int kv) {
@@ -832,7 +833,7 @@ struct Session {
             if (cal.explicit_floor) need.ram = std::max(need.ram, df2_policy.required_mib(prompt));
             const bool df2 = auto_target->has_dflash2() && prompt <= df2_policy.max_context && free.fits(need);
             if (cal.auto_kv) return rates.transfer(prompt, greedy, mtp, df2, cal.rates[0],
-                                                    cal.auto3 ? expected : 0, reused != 0);
+                                                    cal.auto3 ? expected : 0, reused != 0, forecast[kv]);
             return rates.choose(prompt, greedy, mtp, df2);
         };
         const bool layout_pinned = unsupported || reused || engine.pos() || kept.pinned_count() || flags.o.park_mib ||
@@ -844,7 +845,7 @@ struct Session {
         if (cal.auto_kv && learn && output >= SpecAuto::min_tokens && !layout_pinned && free.fits(spec_floor())) {
             const int64_t end = std::min<int64_t>(engine.max_context(), prompt + std::min<int64_t>(output, engine.max_context()));
             const auto room = engine.auto_room(end);
-            const auto cost = [&](int k) { return cal.rates[k].latency(choose(k), prompt, end-prompt); };
+            const auto cost = [&](int k) { return cal.rates[k].latency(choose(k), prompt, end-prompt, forecast[k]); };
             const double fp_ms = cost(0), basin_ms = cost(1), hybrid_ms = cost(2);
             const auto& hw = cal.hw;
             // Host and PCIe bandwidth bound expert misses. Explore a live
@@ -897,6 +898,11 @@ struct Session {
                          (long long) room.kv_mib, (long long) room.arena_mib, engine.cached_experts());
         }
         choice = choose(cal.active);
+        if (band >= 0) {
+            const auto& f = forecast[cal.active];
+            std::fprintf(stderr, "strata-poly: auto-work band=%d kv=%s dflash2_tps=%.2f mtp_tps=%.2f favorable=%d\n",
+                         band, SpecAuto::kv_name(cal.active), f.tps[SpecAuto::Dflash], f.tps[SpecAuto::Mtp], int(f.favorable));
+        }
         if (!free.fits(spec_floor())) {
             learn = false;
             choice.mode = SpecAuto::Native;
@@ -1390,8 +1396,10 @@ struct Session {
         bool learn = calibration && !follow && !grammar && !prefill_only;
         bool target_only = !calibration && auto_target && !select_dflash2(n, false);
         r.resume = kept.resume(ids, prefill_only);
+        const int band = learn && calibration->auto3 && greedy && pictures.at.empty() && !policy.fixed()
+                         ? SpecAuto::text_band(ids) : -1;
         if (calibration) target_only = !select_spec(choice, n, max_new, greedy, r.resume, learn,
-                                                     !pictures.at.empty() || !co_read.empty() || between || extra_marks);
+                                                     !pictures.at.empty() || !co_read.empty() || between || extra_marks, band);
         const auto check_pressure = [&]() {
             if (calibration) {
                 if (!target_only || choice.mode == SpecAuto::Native)
@@ -1690,7 +1698,8 @@ struct Session {
         const bool card_picks =
             greedy && !follow && !reads_logits && (target_only || !engine.drafts() || engine.guesses_at_once());
         wide.start();
-        SpecAuto::Curve curve;
+        SpecAuto::Curve curve, serial;
+        std::array<int, strata::spec::DraftPolicy::kMaxT + 1> windows{};
         const auto initial_stats = calibration && calibration->auto3 ? engine.stats() : strata::poly::Stats{};
         // Update a private copy. Failed or cancelled answers never persist
         // width measurements. A memory fallback also invalidates the sample.
@@ -1836,7 +1845,7 @@ struct Session {
             Guesses::TextCalibration text_calibration;
             const bool price_text = local_window && fit_windows && !grammar;
             guesses.reset_mtp_request();
-            std::array<int, strata::spec::DraftPolicy::kMaxT + 1> windows{}, matches{};
+            std::array<int, strata::spec::DraftPolicy::kMaxT + 1> matches{};
             std::array<double, strata::spec::DraftPolicy::kMaxT + 1> elapsed{};
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
@@ -1974,7 +1983,8 @@ struct Session {
                 if (calibration && calibration->auto3 && !target_only) {
                     bound = int(std::min<int64_t>({most, calibration->limit, max_new-r.produced,
                                                   engine.max_context()-draft_pos}));
-                    if (fit_windows && choice.mode == SpecAuto::Mtp) bound = curve.serial_limit(bound, r.produced);
+                    // Acceptance from earlier answers must not cap this answer's MTP width.
+                    if (fit_windows && choice.mode == SpecAuto::Mtp) bound = serial.serial_limit(bound, r.produced);
                 }
                 const bool room = bound > 1 && draft_pos + bound <= engine.max_context();
                 int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
@@ -2406,7 +2416,11 @@ struct Session {
                         text_calibration.observe(dp, text_available, 0, 0, t == d[0]);
                     const double cost = count(1, 1);
                     policy.observe(false, 1, 0, 0, cost);
-                    if (fit_windows && cost > 0. && learn && bound > 1) curve.add(1, 1, ms_since(round));
+                    if (fit_windows && cost > 0. && learn && bound > 1) {
+                        const double ms = ms_since(round);
+                        curve.add(1, 1, ms);
+                        if (choice.mode == SpecAuto::Mtp) serial.add(1, 1, ms);
+                    }
                     if ((use_dcut && calibration) || fit_windows) {
                         ++windows[1];
                         elapsed[1] += ms_since(round);
@@ -2711,8 +2725,10 @@ struct Session {
                     elapsed.at(use.t) += win_round_ms;
                 }
                 const bool win_recorded = engine.took_record();
-                if (fit_windows && learn && more && !win_recorded && !use.lookup && !active_tree)
+                if (fit_windows && learn && more && !win_recorded && !use.lookup && !active_tree) {
                     curve.add(use.t, right+1, win_round_ms);
+                    if (choice.mode == SpecAuto::Mtp) serial.add(use.t, right+1, win_round_ms);
+                }
                 if (!win_recorded && !use.lookup && use.t == most && most >= 8) {
                     ema_win8_ms = 0.85 * ema_win8_ms + 0.15 * win_round_ms;
                     const double rtps = (double) (right + 1) * 1000.0 / std::max(0.5, win_round_ms);
@@ -2804,7 +2820,10 @@ struct Session {
             if (free.ram >= 0) cal.peak.include(cal.start.above(free));
             if (rates.observe(choice, r.produced, ms, std::strcmp(r.finish, "cancel") != 0, r.guessed, time_full_decode)) {
                 rates.record_cost(choice, cal.peak, r.resume == 0 ? n : 0, r.prompt_ms);
-                if (fit_windows) rates.commit_curve(choice, curve);
+                if (fit_windows) {
+                    rates.commit_curve(choice, curve);
+                    rates.record_work(choice, band, windows, r.produced, r.guessed_right);
+                }
                 std::fprintf(stderr, "strata-poly: auto-cost kv=%s mode=%s ram_peak_mib=%lld gpu_peak_mib=%lld "
                                      "decode_start_mib=%lld decode_end_mib=%lld\n",
                              SpecAuto::kv_name(cal.active), SpecAuto::name(choice.mode), (long long) cal.peak.ram,

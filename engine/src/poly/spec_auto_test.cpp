@@ -57,6 +57,77 @@ void check_long_refresh() {
     assert(pick(slow) == P::Mtp);    // bounded delay, even for an expensive probe
 }
 
+void check_work(const std::filesystem::path& dir) {
+    std::vector<int32_t> text(8192);
+    for (int i=0; i<8192; ++i) text[i] = i;
+    assert(P::text_band(text)==0 && P::text_band({1,2,3})==-1);
+    std::copy_n(text.begin(),512,text.end()-512);
+    assert(P::text_band(text)==0); // Outside the 4096-token history.
+    std::fill(text.end()-512,text.end(),19);
+    assert(P::text_band(text)==3);
+
+    P layouts[3];
+    auto& dense=layouts[P::Dense];
+    constexpr int n=8192, out=129;
+    const int bin=P::bin(n,true);
+    const P::Choice df{bin,P::Dflash,"measured"};
+    auto add = [&](P& p, int band, int rounds, double price, P::Mode m=P::Dflash) {
+        P::Choice c{bin,m,"measured"};
+        assert(p.observe(c,out,rounds*price,true,rounds*3,true));
+        p.record_cost(c,{},n,5000.);
+        P::Curve curve;
+        curve.bind(.7);
+        for (int i=0;i<rounds;++i) curve.add(4,128/rounds,price);
+        p.commit_curve(c,curve);
+        std::array<int,9> windows{};
+        windows[4]=rounds;
+        assert(!p.record_work(c,band,windows,out,129-rounds));
+        assert(p.record_work(c,band,windows,out,128-rounds));
+    };
+    assert(!dense.open(dir,91));
+    add(dense,3,32,20.);
+    add(dense,0,128,20.);
+    add(layouts[P::Basin],3,32,25.);
+    // Raw averages prefer Basin. Pricing both histories on the same
+    // number of passes prefers Dense for either text.
+    auto easy=P::forecast(layouts,bin,3), hard=P::forecast(layouts,bin,0);
+    assert(dense.latency(df,n,out)>layouts[1].latency(df,n,out));
+    assert(dense.latency(df,n,out,easy[0])==5640. && layouts[1].latency(df,n,out,easy[1])==5800.);
+    assert(dense.latency(df,n,out,hard[0])==7560. && layouts[1].latency(df,n,out,hard[1])==8200.);
+    assert(easy[0].favorable && !hard[0].favorable && !P::forecast(layouts,bin,1)[0].favorable);
+    assert(!P::forecast(layouts,bin,-1)[0].tps[P::Dflash]);
+    assert(!P::forecast(layouts,bin+1,3)[0].tps[P::Dflash]);
+    add(dense,0,128,20.);
+    add(dense,0,128,20.);
+    auto pick=[&](int band) {
+        return dense.transfer(n,true,true,true,dense,out,false,P::forecast(layouts,bin,band)[0]).mode;
+    };
+    assert(pick(0)==P::Mtp && pick(3)==P::Dflash);
+    for (int i=0;i<3;++i) add(dense,3,32,20.);
+    assert(pick(3)==P::Mtp); // bounded even on a run of favorable prompts
+    add(dense,0,64,20.,P::Mtp);
+    assert(dense.observe({bin,P::Native,"refresh"},out,3200.,true,0,true));
+    assert(pick(3)==P::Dflash && pick(0)==P::Mtp);
+    assert(dense.save());
+    P restored[3];
+    assert(restored[0].open(dir,91));
+    assert(P::forecast(restored,bin,3)[0].tps[P::Dflash]==200.);
+    assert(P::forecast(restored,bin,0)[0].tps[P::Dflash]==50.);
+    const auto path=dir/"spec-v4-91.txt";
+    std::ifstream in(path);
+    std::string file((std::istreambuf_iterator<char>(in)),{});
+    in.close();
+    const auto tail=file.find("work-v1");
+    assert(tail!=std::string::npos);
+    std::ofstream(path)<<file.substr(0,tail)<<"work-v1\n-1\n";
+    P damaged;
+    assert(!damaged.open(dir,91));
+    std::ofstream(path)<<file.substr(0,tail);
+    assert(damaged.open(dir,91) && damaged.latency(df,n,out)==dense.latency(df,n,out));
+    assert(!damaged.bucket(bin).scores[P::Dflash].work[3].known());
+    std::filesystem::remove(path);
+}
+
 int main(int argc, char** argv) {
     check_auto_offload();
     check_long_refresh();
@@ -64,6 +135,7 @@ int main(int argc, char** argv) {
     const auto dir = std::filesystem::path(argv[1]) / ("auto-spec-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!std::filesystem::create_directories(dir)) return 2;
+    check_work(dir);
     const auto small = P::startup(3500,8192,-1,true), large = P::startup(20000,32768,-1,true);
     const auto offloaded = P::startup(7068,23107,-1,true);
     assert(offloaded.batch == 256 && offloaded.limit == 6);

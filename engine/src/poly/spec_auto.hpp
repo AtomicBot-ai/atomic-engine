@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace strata::poly {
 
@@ -180,12 +181,63 @@ public:
             return limit;
         }
     };
+    // Predict verification work separately from the price of execution.
+    // Only a coarse repetition band survives this request. Sorting the
+    // triples with their positions also counts repeats inside the tail.
+    static constexpr int bands = 4;
+    static int text_band(const std::vector<int32_t>& ids) {
+        constexpr int tail = 512;
+        if (ids.size() < tail + 2) return -1;
+        const int n = int(std::min<size_t>(4096, ids.size()));
+        const auto* p = ids.data() + ids.size() - n;
+        std::vector<std::array<int32_t,4>> triples;
+        triples.reserve(n-2);
+        for (int i=2; i<n; ++i) triples.push_back({p[i-2],p[i-1],p[i],i});
+        std::sort(triples.begin(),triples.end());
+        int repeats = 0;
+        for (size_t i=1; i<triples.size(); ++i) {
+            const auto& t = triples[i];
+            if (t[3] >= n-tail && std::equal(t.begin(),t.begin()+3,triples[i-1].begin())) ++repeats;
+        }
+        return std::min(bands-1, repeats*bands/tail);
+    }
+
+    // Passes of each width per output interval. A missed draft costs a
+    // pass too. No guessed-token count is used as a time measurement.
+    struct Work {
+        std::array<double,8> passes{};
+        bool known() const {
+            for (double n : passes) if (n > 0.) return true;
+            return false;
+        }
+        // Use the fitted line only where the other layout has little
+        // evidence for a width. Prices are in ms per committed token.
+        double cost(const Curve& curve) const {
+            const double slope = curve.slope(0.15,8);
+            double ms = 0., units = 0.;
+            for (int i=0; i<8; ++i) {
+                const auto& r = curve.rows[i];
+                const unsigned n = std::min(8u,r.samples);
+                ms += n*r.ms;
+                units += n*(1.+i*slope);
+            }
+            if (!units) return 0.;
+            double total = 0.;
+            for (int i=0; i<8; ++i) {
+                const auto& r = curve.rows[i];
+                const double trust = std::min(4u,r.samples)/4.;
+                total += passes[i]*(trust*r.ms + (1.-trust)*(1.+i*slope)*ms/units);
+            }
+            return total;
+        }
+    };
     struct Sample {
         double tps = 0;
         uint64_t last = 0;
         Memory peak;
         double prompt_ms_per_token = 0;
         Curve curve;
+        std::array<Work,bands> work{};
     };
     struct Bucket {
         uint64_t clock = 0;
@@ -197,6 +249,64 @@ public:
         Mode mode;
         const char* reason;
     };
+    struct Forecast {
+        std::array<double,Count> tps;
+        bool favorable;
+        Forecast() : tps{}, favorable(false) {}
+        double rate(const Bucket& b, Mode m) const {
+            return tps[m] > 0. ? tps[m] : b.scores[m].tps;
+        }
+    };
+
+    // Compare layouts on the same work for each drafter. An unseen band
+    // borrows the pooled mix until we have observed its first answer.
+    static std::array<Forecast,3> forecast(const SpecAuto (&profiles)[3], int bin, int band) {
+        std::array<Forecast,3> result{};
+        if (band < 0 || band >= bands) return result;
+        for (Mode m : {Mtp,Dflash}) {
+            Work pooled, matched;
+            int all = 0, hits = 0;
+            for (const auto& p : profiles) {
+                const auto& samples = p.buckets_[bin].scores[m].work;
+                for (int k=0; k<bands; ++k) {
+                    if (!samples[k].known()) continue;
+                    ++all;
+                    if (k == band) ++hits;
+                    for (int i=0; i<8; ++i) {
+                        pooled.passes[i] += samples[k].passes[i];
+                        if (k == band) matched.passes[i] += samples[k].passes[i];
+                    }
+                }
+            }
+            if (!all) continue;
+            for (int kv=0; kv<3; ++kv) {
+                const auto& sample = profiles[kv].buckets_[bin].scores[m];
+                if (!sample.last) continue;
+                const double mean = pooled.cost(sample.curve)/all;
+                const double ms = hits ? matched.cost(sample.curve)/hits : mean;
+                if (ms > 0.) result[kv].tps[m] = 1000./ms;
+                if (m == Dflash && hits && hits < all && ms < mean*0.97) result[kv].favorable = true;
+            }
+        }
+        return result;
+    }
+
+    template<size_t N>
+    bool record_work(Choice c, int band, const std::array<int,N>& windows, int64_t tokens, int64_t accepted) {
+        static_assert(N >= 9);
+        if (c.mode == Native || band < 0 || band >= bands || tokens < min_tokens || accepted < 0) return false;
+        int64_t count = 0, capacity = 0;
+        for (int i=1; i<=8; ++i) {
+            count += windows[i];
+            capacity += int64_t(i)*windows[i];
+        }
+        if (count != tokens-1-accepted || capacity < tokens-1) return false;
+        auto& work = buckets_[c.bucket].scores[c.mode].work[band];
+        const double alpha = work.known() ? 0.4 : 1.;
+        for (int i=0; i<8; ++i)
+            work.passes[i] += alpha*(double(windows[i+1])/(tokens-1)-work.passes[i]);
+        return true;
+    }
     static constexpr int skip = 12;
     static constexpr int min_tokens = skip + 20;
     // Auto 3 predicts time from the first emitted token to the last.
@@ -219,7 +329,7 @@ public:
         return {floor.ram + extra.ram, floor.gpu + extra.gpu};
     }
 
-    Choice choose(int64_t prompt, bool greedy, bool mtp, bool df2) const {
+    Choice choose(int64_t prompt, bool greedy, bool mtp, bool df2, const Forecast& f = {}) const {
         const int index = bin(prompt, greedy);
         const auto& b = buckets_[index];
         Mode best = Native, oldest = Native;
@@ -228,12 +338,12 @@ public:
             const auto& s = b.scores[m];
             if (!s.last) return {index, m, "calibrate"};
             if (s.last < b.scores[oldest].last) oldest = m;
-            if (s.tps > b.scores[best].tps) best = m;
+            if (f.rate(b,m) > f.rate(b,best)) best = m;
         }
         // Avoid paying speculative overhead for marginal wins. Periodically
         // re-sample alternatives even if an early sample was slow.
         if (b.clock - b.scores[oldest].last >= 12) return {index, oldest, "refresh"};
-        if (b.scores[best].tps <= 1.03 * b.scores[Native].tps) best = Native;
+        if (f.rate(b,best) <= 1.03 * f.rate(b,Native)) best = Native;
         return {index, best, "measured"};
     }
 
@@ -255,10 +365,12 @@ public:
             cost = cost ? 0.6 * cost + 0.4 * prompt_ms / prompt : prompt_ms / prompt;
         }
     }
-    double latency(Choice c, int64_t prompt, int64_t output) const {
-        const auto& s = buckets_[c.bucket].scores[c.mode];
-        if (!s.tps || !s.prompt_ms_per_token) return std::numeric_limits<double>::infinity();
-        return prompt * s.prompt_ms_per_token + 1000. * std::max<int64_t>(0, output - 1) / s.tps;
+    double latency(Choice c, int64_t prompt, int64_t output, const Forecast& f = {}) const {
+        const auto& b = buckets_[c.bucket];
+        const double tps = f.rate(b,c.mode);
+        const double prefill = b.scores[c.mode].prompt_ms_per_token;
+        if (!tps || !prefill) return std::numeric_limits<double>::infinity();
+        return prompt * prefill + 1000. * std::max<int64_t>(0, output - 1) / tps;
     }
     enum Layout { Dense, Basin, Hybrid };
     static const char* kv_name(int layout) {
@@ -269,17 +381,22 @@ public:
     // prompts start with the best nearby measurement rather than requiring
     // three full prefills just to enable speculation.
     Choice transfer(int64_t prompt, bool greedy, bool mtp, bool df2, const SpecAuto& ref,
-                    int64_t output = 0, bool reused = false) const {
+                    int64_t output = 0, bool reused = false, const Forecast& f = {}) const {
         const int i = bin(prompt, greedy);
         if (prompt <= 4096) {
-            auto c = choose(prompt, greedy, mtp, df2);
+            auto c = choose(prompt, greedy, mtp, df2, f);
             if (!output || reused || std::strcmp(c.reason, "measured") != 0) return c;
-            return fastest(c, prompt, output, mtp, df2);
+            return fastest(c, prompt, output, mtp, df2, f);
         }
         const auto& b = buckets_[i];
         const auto enabled = [&](Mode m) { return m == Native || (m == Mtp ? mtp : df2); };
         const Mode initial = df2 ? Dflash : mtp ? Mtp : Native;
-        const bool refresh = b.clock && b.clock % 4 == 0 && (!output || output >= min_tokens);
+        // If only DFlash2 has run, spend the first probe on a less
+        // favorable request when possible. Never skip the whole interval.
+        const bool first = output && df2 && b.clock >= 4 && b.clock < 8 &&
+                           !b.scores[Mtp].last && !b.scores[Native].last;
+        const bool due = first ? (!f.favorable || b.clock == 7) : b.clock && b.clock % 4 == 0;
+        const bool refresh = due && (!output || output >= min_tokens);
         if (refresh) {
             Mode oldest = initial;
             for (Mode m : {Mtp, Native, Dflash})
@@ -290,17 +407,20 @@ public:
         }
         for (int j = i; j >= (greedy ? 0 : 8); --j) {
             for (const SpecAuto* data : {this, &ref}) {
-                const auto& s = data->buckets_[j].scores;
+                const auto& src = data->buckets_[j];
+                const auto& s = src.scores;
+                const bool local = j == i && data == this;
+                auto speed = [&](Mode m) { return local ? f.rate(src,m) : s[m].tps; };
                 Mode best = Native;
                 for (Mode m : {Mtp, Dflash})
-                    if (enabled(m) && s[m].tps > s[best].tps) best = m;
-                if (s[best].tps <= 0) continue;
-                if (s[best].tps <= s[Native].tps*1.03) best = Native;
+                    if (enabled(m) && speed(m) > speed(best)) best = m;
+                if (speed(best) <= 0) continue;
+                if (speed(best) <= speed(Native)*1.03) best = Native;
                 if (best == Native && !s[initial].last && initial != Native) continue;
-                Choice c{i, best, j == i && data == this ? "measured" : "transfer"};
-                if (!output || j != i || data != this) return c;
-                if (!reused) c = fastest(c, prompt, output, mtp, df2);
-                return refresh ? revisit(c, prompt, output, mtp, df2, reused) : c;
+                Choice c{i, best, local ? "measured" : "transfer"};
+                if (!output || !local) return c;
+                if (!reused) c = fastest(c, prompt, output, mtp, df2, f);
+                return refresh ? revisit(c, prompt, output, mtp, df2, reused, f) : c;
             }
         }
         return {i, initial, "cold"};
@@ -308,10 +428,10 @@ public:
 
     // Aim for 1% amortized exploration time across the two challengers.
     // Bound the delay so a single bad measurement cannot starve a mode.
-    Choice revisit(Choice best, int64_t prompt, int64_t output, bool mtp, bool df2, bool reused) const {
+    Choice revisit(Choice best, int64_t prompt, int64_t output, bool mtp, bool df2, bool reused, const Forecast& f) const {
         constexpr double budget = 0.01 / (Count - 1);
         const auto& b = buckets_[best.bucket];
-        const double baseline = latency(best, prompt, output);
+        const double baseline = latency(best, prompt, output, f);
         uint64_t oldest = 0;
         Choice probe = best;
         for (Mode m : {Mtp, Native, Dflash}) {
@@ -320,9 +440,9 @@ public:
             const auto& sample = b.scores[m];
             if (!sample.last) return other;
             // A reused prefix has no comparable full prefill timing.
-            const double cost = latency(other, prompt, output);
+            const double cost = latency(other, prompt, output, f);
             const double ratio = !reused && std::isfinite(baseline) && std::isfinite(cost)
-                ? cost / baseline : b.scores[best.mode].tps / sample.tps;
+                ? cost / baseline : f.rate(b,best.mode) / f.rate(b,m);
             const double gap = std::clamp((ratio - 1.) / budget, 4., 32.);
             const uint64_t age = b.clock - sample.last;
             if (age >= gap && age > oldest) {
@@ -335,13 +455,13 @@ public:
 
     // Prices from other lengths are not comparable for prefill. Only
     // compare complete measurements from the current input bin.
-    Choice fastest(Choice c, int64_t prompt, int64_t output, bool mtp, bool df2) const {
-        double best = latency(c,prompt,output);
+    Choice fastest(Choice c, int64_t prompt, int64_t output, bool mtp, bool df2, const Forecast& f = {}) const {
+        double best = latency(c,prompt,output,f);
         if (!std::isfinite(best)) return c;
         for (Mode m : {Native,Mtp,Dflash}) {
             if ((m==Mtp && !mtp) || (m==Dflash && !df2)) continue;
             const Choice other{c.bucket,m,"latency"};
-            const double time = latency(other,prompt,output);
+            const double time = latency(other,prompt,output,f);
             if (time < best * 0.99) { best = time; c = other; }
         }
         return c;
@@ -353,7 +473,9 @@ public:
         return max_width;
     }
     void commit_curve(Choice c, const Curve& curve) {
-        buckets_[c.bucket].scores[c.mode].curve = curve;
+        auto& sample = buckets_[c.bucket].scores[c.mode];
+        if (sample.curve.spill != curve.spill) sample.work = {};
+        sample.curve = curve;
     }
 
     struct DevicePlan {
@@ -431,6 +553,24 @@ public:
                 }
             }
         }
+        // A v4 reader stops after the curves. A v4 file without this
+        // optional tail continues to supply timings and memory estimates.
+        std::string marker;
+        if (in >> marker) {
+            if (marker != "work-v1") return false;
+            for (auto& b : staged) for (auto& s : b.scores) if (s.last) {
+                for (auto& mix : s.work) {
+                    double count = 0., capacity = 0.;
+                    for (int i=0; i<8; ++i) {
+                        double& n = mix.passes[i];
+                        if (!(in >> n) || !std::isfinite(n) || n < 0. || n > 1.) return false;
+                        count += n;
+                        capacity += (i+1)*n;
+                    }
+                    if (count > 1.000001 || (count && capacity < 0.999999)) return false;
+                }
+            }
+        }
         buckets_ = staged;
         return true;
     }
@@ -453,6 +593,17 @@ public:
                     out << ' ' << r.ms << ' ' << r.tokens << ' ' << r.samples;
             }
             out << '\n';
+        }
+        bool have_work = false;
+        for (const auto& b : buckets_) for (const auto& s : b.scores)
+            for (const auto& mix : s.work) have_work |= mix.known();
+        if (have_work) {
+            out << "work-v1\n";
+            for (const auto& b : buckets_) for (const auto& s : b.scores) if (s.last) {
+                for (const auto& mix : s.work)
+                    for (double n : mix.passes) out << n << ' ';
+                out << '\n';
+            }
         }
         out.close();
         if (out) std::filesystem::rename(tmp, file_, ec);

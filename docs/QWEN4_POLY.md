@@ -288,10 +288,28 @@ Changes in cache precision, expert placement or window can change tokens
 even at temperature zero.
 
 Auto 3 measures generation from the first emitted token to the last.
-It learns from completed answers of at least 32 tokens. For prompts over
-4096 tokens it considers a probe after every four samples in the same
-context range and KV layout. It tries unmeasured modes first. Once all
-eligible modes have samples, the estimated extra time for the whole
+It learns from completed answers of at least 32 tokens. For greedy text
+requests with adaptive windows and at least 514 input tokens, it estimates
+how many passes of each width the drafter will need per output token.
+It prices that same mix of passes on each KV layout using the layout's
+measured times. Prompt processing time is charged separately.
+
+The estimate groups prompts into four bands by the fraction of repeated
+three-token sequences in the last 512 tokens, looking back within the
+last 4096 tokens. This is a rough predictor. An unseen band borrows the
+average mix for that drafter in the same context range. The optional
+`work-v1` section in spec-v4 profiles stores only aggregate pass counts
+per output interval. Older profiles use measured speed until the engine
+has enough data. The `auto-work` line reports the band and estimated
+generation speeds. Zero means no estimate yet.
+
+For prompts over 4096 tokens, Auto 3 considers a probe after every four
+samples in the same context range and KV layout. It tries unmeasured
+modes first. If DFlash2 is the only mode measured so far and the current
+band is predicted to cost over 3% less per token than the pooled estimate,
+Auto 3 can postpone the first probe by up to three eligible samples.
+
+Once all eligible modes have samples, the estimated extra time for the whole
 request determines how long a slower mode waits before another probe.
 The minimum age ranges from 4 to 32 samples. With a reused prefix or
 missing prompt timings, Auto 3 uses generation speed alone. It skips
