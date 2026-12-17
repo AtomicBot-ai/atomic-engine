@@ -88,8 +88,7 @@ void check_work(const std::filesystem::path& dir) {
     add(dense,3,32,20.);
     add(dense,0,128,20.);
     add(layouts[P::Basin],3,32,25.);
-    // Raw averages prefer Basin. Pricing both histories on the same
-    // number of passes prefers Dense for either text.
+    // Basin has no hard example yet. Borrow only until its first sample.
     auto easy=P::forecast(layouts,bin,3), hard=P::forecast(layouts,bin,0);
     assert(dense.latency(df,n,out)>layouts[1].latency(df,n,out));
     assert(dense.latency(df,n,out,easy[0])==5640. && layouts[1].latency(df,n,out,easy[1])==5800.);
@@ -97,6 +96,15 @@ void check_work(const std::filesystem::path& dir) {
     assert(easy[0].favorable && !hard[0].favorable && !P::forecast(layouts,bin,1)[0].favorable);
     assert(!P::forecast(layouts,bin,-1)[0].tps[P::Dflash]);
     assert(!P::forecast(layouts,bin+1,3)[0].tps[P::Dflash]);
+    add(layouts[P::Basin],0,64,25.);
+    add(layouts[P::Hybrid],0,32,30.);
+    const auto separated=P::forecast(layouts,bin,0);
+    assert(dense.latency(df,n,out,separated[0])==7560.);
+    assert(layouts[1].latency(df,n,out,separated[1])==6600.);
+    assert(layouts[2].latency(df,n,out,separated[2])==5960.);
+    const auto unseen=P::forecast(layouts,bin,1);
+    assert(dense.latency(df,n,out,unseen[0])==6600.); // own mean of 32 and 128
+    assert(layouts[1].latency(df,n,out,unseen[1])==6200.); // own mean of 32 and 64
     add(dense,0,128,20.);
     add(dense,0,128,20.);
     auto pick=[&](int band) {
@@ -125,6 +133,63 @@ void check_work(const std::filesystem::path& dir) {
     std::ofstream(path)<<file.substr(0,tail);
     assert(damaged.open(dir,91) && damaged.latency(df,n,out)==dense.latency(df,n,out));
     assert(!damaged.bucket(bin).scores[P::Dflash].work[3].known());
+    std::filesystem::remove(path);
+}
+
+void check_layout_margin(const std::filesystem::path& dir) {
+    constexpr int n=8192, out=129;
+    const int bin=P::bin(n,true);
+    const P::Choice df{bin,P::Dflash,"measured"};
+    std::array<P::Estimate,3> prices{};
+    prices[0]={5971.99/n,1140.31/128};
+    prices[1]={5817.41/n,1254.08/128};
+    auto decide=[&](int fastest, const char* reason="time", int safe=n+out) {
+        P::DevicePlan plan{fastest,0,reason};
+        auto t=P::stabilize(plan,prices,n,out,safe,false);
+        return std::make_pair(plan,t);
+    };
+    // A 41 ms lead in a seven-second request is inside the initial margin.
+    const auto first=decide(P::Basin);
+    assert(first.first.layout==P::Dense && first.second.selection==1);
+    assert(std::strcmp(first.first.reason,"decode")==0);
+    for (const char* reason : {"probe_offload","reserve","backoff","explicit","probe_basin","probe"})
+        assert(!decide(P::Basin,reason).second.selection);
+    assert(!decide(P::Basin,"time",n).second.selection);
+
+    P p;
+    assert(!p.open(dir,94));
+    assert(p.observe(df,65,640.,true,32,true));
+    p.record_cost(df,{},n,6000.);
+    std::array<int,9> hist{};
+    hist[2]=32;
+    assert(p.record_work(df,2,hist,65,32));
+    const auto& t=first.second;
+    p.record_layout(df,2,t.before,t.selection,n,65,t.before.total(n,65)*.96);
+    assert(p.save());
+    P restored;
+    assert(restored.open(dir,94));
+    P::Forecast f;
+    f.band=2;
+    auto prior=restored.estimate(df,f);
+    assert(prior.selected==1 && std::abs(prior.error-.04)<1e-8);
+    f.band=0;
+    assert(!restored.estimate(df,f).selected && !restored.estimate(df,f).error);
+    prices[0].selected=prior.selected;
+    prices[0].error=prior.error;
+    prices[1].input=5660./n;
+    auto held=decide(P::Basin);
+    assert(held.first.layout==P::Dense && !std::strcmp(held.first.reason,"hold"));
+    assert(held.second.selection==2 && held.second.previous==P::Dense);
+    prices[0].error=.9;
+    prices[1].input=5300./n;
+    assert(decide(P::Basin).first.layout==P::Basin); // clear win despite outlier
+    prices[1]={5870./n,1254./128,0.,2};
+    assert(decide(P::Dense).first.layout==P::Basin); // can hold either layout
+    prices[1].input=0.;
+    assert(decide(P::Dense).first.layout==P::Dense); // no comparable prefill
+    const auto path=dir/"spec-v4-94.txt";
+    std::ofstream(path,std::ios::app)<<"partial";
+    assert(!restored.open(dir,94));
     std::filesystem::remove(path);
 }
 
@@ -264,6 +329,7 @@ int main(int argc, char** argv) {
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!std::filesystem::create_directories(dir)) return 2;
     check_work(dir);
+    check_layout_margin(dir);
     check_mtp_widths(dir);
     check_band_probes(dir);
     const auto small = P::startup(3500,8192,-1,true), large = P::startup(20000,32768,-1,true);

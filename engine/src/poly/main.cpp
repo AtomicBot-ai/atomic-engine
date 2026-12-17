@@ -775,6 +775,7 @@ struct Session {
 
     struct Calibration {
         SpecAuto rates[3];   // FP16, BasinKV, hybrid
+        SpecAuto::LayoutTrial kv_trial;
         Engine::AutoDevice hw{};
         bool force_hybrid = false;
         int64_t cut = 0, capacity = 0, tile_first = 0;
@@ -842,10 +843,14 @@ struct Session {
         if (cal.auto_kv) cal.active = auto_target->using_basin() ? SpecAuto::Basin : SpecAuto::Dense;
         cal.cut = cal.tile_first = 0;
         cal.trial = -1;
+        cal.kv_trial = {};
         if (cal.auto_kv && learn && output >= SpecAuto::min_tokens && !layout_pinned && free.fits(spec_floor())) {
             const int64_t end = std::min<int64_t>(engine.max_context(), prompt + std::min<int64_t>(output, engine.max_context()));
             const auto room = engine.auto_room(end);
-            const auto cost = [&](int k) { return cal.rates[k].latency(choose(k), prompt, end-prompt, forecast[k]); };
+            std::array<SpecAuto::Estimate,3> prices{};
+            for (int k=0; k<3; ++k)
+                prices[k] = cal.rates[k].estimate(choose(k),forecast[k]);
+            const auto cost = [&](int k) { return prices[k].total(prompt,end-prompt); };
             const double fp_ms = cost(0), basin_ms = cost(1), hybrid_ms = cost(2);
             const auto& hw = cal.hw;
             // Host and PCIe bandwidth bound expert misses. Explore a live
@@ -870,6 +875,17 @@ struct Session {
                 SpecAuto::compare_basin(most, cached, prompt, pressure, cal.force_hybrid,
                                         cal.rates[SpecAuto::Basin].bucket(bucket).clock))
                 plan = {SpecAuto::Basin, 0, "probe_offload"};
+            if (cal.auto3 && band >= 0 && !cal.force_hybrid) {
+                const int fastest = plan.layout;
+                cal.kv_trial = SpecAuto::stabilize(plan, prices, prompt, end-prompt, room.safe_rows,
+                                                   cal.rates[SpecAuto::Hybrid].blocked(bucket, room.capacity_mib));
+                const auto& t = cal.kv_trial;
+                if (t.selection)
+                    std::fprintf(stderr, "strata-poly: auto-kv-margin band=%d fastest=%s previous=%s margin_ms=%.2f "
+                                 "fp16_error=%.5f basin_error=%.5f hybrid_error=%.5f\n", band,
+                                 SpecAuto::kv_name(fastest), t.previous < 0 ? "none" : SpecAuto::kv_name(t.previous),
+                                 t.margin_ms, prices[0].error, prices[1].error, prices[2].error);
+            }
             const int prev = cal.active;
             cal.trial = bucket;
             cal.capacity = room.capacity_mib;
@@ -884,6 +900,7 @@ struct Session {
             const bool basin = auto_target->select_auto_kv(plan.layout == SpecAuto::Basin, extent);
             if (basin && plan.layout != SpecAuto::Basin) {
                 deny_spec_layout();
+                cal.kv_trial = {};
                 cal.active = SpecAuto::Basin;
             } else cal.cut = plan.cut;
             if (basin != (prev == SpecAuto::Basin)) engine.mind_vram();
@@ -2828,7 +2845,10 @@ struct Session {
                 rates.record_cost(choice, cal.peak, r.resume == 0 ? n : 0, r.prompt_ms);
                 if (fit_windows) {
                     rates.commit_curve(choice, curve);
-                    rates.record_work(choice, band, windows, r.produced, r.guessed_right, &mtp_widths.serial);
+                    if (rates.record_work(choice, band, windows, r.produced, r.guessed_right, &mtp_widths.serial)
+                        && !r.resume && cal.kv_trial.selection)
+                        rates.record_layout(choice, band, cal.kv_trial.before, cal.kv_trial.selection,
+                                            n, r.produced, r.prompt_ms + ms);
                 }
                 std::fprintf(stderr, "strata-poly: auto-cost kv=%s mode=%s ram_peak_mib=%lld gpu_peak_mib=%lld "
                                      "decode_start_mib=%lld decode_end_mib=%lld\n",

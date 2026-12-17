@@ -291,17 +291,36 @@ Auto 3 measures generation from the first emitted token to the last.
 It learns from completed answers of at least 32 tokens. For greedy text
 requests with adaptive windows and at least 514 input tokens, it estimates
 how many passes of each width the drafter will need per output token.
-It prices that same mix of passes on each KV layout using the layout's
-measured times. Prompt processing time is charged separately.
+FP16, BasinKV and hybrid each use their own pass counts and measured
+times. Prompt processing time is charged separately.
 
 The estimate groups prompts into four bands by the fraction of repeated
 three-token sequences in the last 512 tokens, looking back within the
-last 4096 tokens. This is a rough predictor. An unseen band borrows the
-average mix for that drafter in the same context range. The optional
+last 4096 tokens. This is a rough predictor. Until a layout has a sample
+for this band, Auto 3 can use another layout's pass counts for the same
+band and drafter. Otherwise it falls back to the current layout's mean
+across bands. The first local observation replaces the hint. The optional
 `work-v1` section in spec-v4 profiles stores only aggregate pass counts
 per output interval. Older profiles use measured speed until the engine
 has enough data. The `auto-work` line reports the band and estimated
 generation speeds. Zero means no estimate yet.
+
+When two KV layouts have similar predicted total times, Auto 3 keeps
+the last layout picked by timing for that band and context range. On
+the first comparison it prefers faster generation within the margin.
+The margin is the larger of the two recent prediction errors, bounded
+to 1–5% of the faster predicted total. A new error compares predicted
+and actual prompt plus generation time for the tokens actually emitted.
+It is the absolute difference divided by the larger time. After the
+first measurement each new error gets 40% weight. Required memory
+fallbacks, forced layouts and initial KV probes take precedence.
+
+The optional `kv-v1` section stores these errors and the order of
+successful timing decisions. Existing profiles load without it. Use a
+separate profile directory when comparing against older builds that
+do not understand the new section. The `auto-kv-margin` line shows the
+fastest prediction, previous choice and margin. In `auto-kv`, `hold`
+keeps the previous choice and `decode` breaks an initial near tie.
 
 For serial MTP, Auto 3 remembers how many tokens each window width
 committed in the same repetition band, context range and KV layout.

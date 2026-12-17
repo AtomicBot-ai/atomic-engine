@@ -213,11 +213,13 @@ public:
     // pass too. No guessed-token count is used as a time measurement.
     struct Work {
         std::array<double,8> passes{};
+        double error = 0.;       // Smoothed absolute relative latency error.
+        uint64_t selected = 0;   // Order of successful timed layout choices.
         bool known() const {
             for (double n : passes) if (n > 0.) return true;
             return false;
         }
-        // Use the fitted line only where the other layout has little
+        // Use the fitted line only where this layout has little
         // evidence for a width. Prices are in ms per committed token.
         double cost(const Curve& curve) const {
             const double slope = curve.slope(0.15,8);
@@ -273,36 +275,33 @@ public:
         }
     };
 
-    // Compare layouts on the same work for each drafter. An unseen band
-    // borrows the pooled mix until we have observed its first answer.
+    // Both the continuation and the number of passes can change with KV.
+    // A matching band in another layout is a cold-start hint only. Never
+    // mix its counts into a measured band or the layout's own baseline.
     static std::array<Forecast,3> forecast(const SpecAuto (&profiles)[3], int bin, int band) {
         std::array<Forecast,3> result{};
         if (band < 0 || band >= bands) return result;
         for (auto& f : result) f.band = band;
-        for (Mode m : {Mtp,Dflash}) {
-            Work pooled, matched;
-            int all = 0, hits = 0;
-            for (const auto& p : profiles) {
-                const auto& samples = p.buckets_[bin].scores[m].work;
-                for (int k=0; k<bands; ++k) {
-                    if (!samples[k].known()) continue;
-                    ++all;
-                    if (k == band) ++hits;
-                    for (int i=0; i<8; ++i) {
-                        pooled.passes[i] += samples[k].passes[i];
-                        if (k == band) matched.passes[i] += samples[k].passes[i];
-                    }
+        for (int kv=0; kv<3; ++kv) for (Mode m : {Mtp,Dflash}) {
+            const auto& s = profiles[kv].buckets_[bin].scores[m];
+            if (!s.last) continue;
+            Work pool;
+            int count = 0;
+            for (const auto& w : s.work) if (w.known()) {
+                ++count;
+                for (int i=0; i<8; ++i) pool.passes[i] += w.passes[i];
+            }
+            const auto* match = &s.work[band];
+            if (!match->known()) {
+                for (const auto& p : profiles) {
+                    const auto& hint = p.buckets_[bin].scores[m].work[band];
+                    if (hint.known()) { match = &hint; break; }
                 }
             }
-            if (!all) continue;
-            for (int kv=0; kv<3; ++kv) {
-                const auto& sample = profiles[kv].buckets_[bin].scores[m];
-                if (!sample.last) continue;
-                const double mean = pooled.cost(sample.curve)/all;
-                const double ms = hits ? matched.cost(sample.curve)/hits : mean;
-                if (ms > 0.) result[kv].tps[m] = 1000./ms;
-                if (m == Dflash && hits && hits < all && ms < mean*0.97) result[kv].favorable = true;
-            }
+            const double mean = count ? pool.cost(s.curve)/count : 0.;
+            const double ms = match->known() ? match->cost(s.curve) : mean;
+            if (ms > 0.) result[kv].tps[m] = 1000./ms;
+            if (m == Dflash && ms > 0. && ms < mean*0.97) result[kv].favorable = true;
         }
         return result;
     }
@@ -425,12 +424,41 @@ public:
             cost = cost ? 0.6 * cost + 0.4 * prompt_ms / prompt : prompt_ms / prompt;
         }
     }
-    double latency(Choice c, int64_t prompt, int64_t output, const Forecast& f = {}) const {
+    struct Estimate {
+        double input = 0., decode = 0., error = 0.;
+        uint64_t selected = 0;
+        double total(int64_t prompt, int64_t output) const {
+            if (!input || !decode) return std::numeric_limits<double>::infinity();
+            return prompt*input + std::max<int64_t>(0, output-1)*decode;
+        }
+    };
+    Estimate estimate(Choice c, const Forecast& f) const {
         const auto& b = buckets_[c.bucket];
         const double tps = f.rate(b,c.mode);
-        const double prefill = b.scores[c.mode].prompt_ms_per_token;
-        if (!tps || !prefill) return std::numeric_limits<double>::infinity();
-        return prompt * prefill + 1000. * std::max<int64_t>(0, output - 1) / tps;
+        const auto& s = b.scores[c.mode];
+        Estimate e{s.prompt_ms_per_token, tps > 0. ? 1000./tps : 0.};
+        if (f.band >= 0 && f.band < bands) {
+            e.error = s.work[f.band].error;
+            for (const auto& mode : b.scores)
+                e.selected = std::max(e.selected, mode.work[f.band].selected);
+        }
+        return e;
+    }
+    double latency(Choice c, int64_t prompt, int64_t output, const Forecast& f = {}) const {
+        return estimate(c,f).total(prompt,output);
+    }
+    // Use the pre-request forecast with the number of tokens actually
+    // emitted. An early EOS is not a prediction error.
+    void record_layout(Choice c, int band, const Estimate& before, uint64_t selection,
+                       int64_t prompt, int64_t output, double actual_ms) {
+        if (band < 0 || band >= bands || !selection || prompt <= 0 || output < min_tokens ||
+            !(actual_ms > 0.) || !std::isfinite(actual_ms)) return;
+        auto& w = buckets_[c.bucket].scores[c.mode].work[band];
+        const double predicted = before.total(prompt,output);
+        if (!w.known() || !std::isfinite(predicted)) return;
+        const double miss = std::abs(predicted-actual_ms)/std::max(predicted,actual_ms);
+        w.error = w.selected ? 0.6*w.error + 0.4*miss : miss;
+        w.selected = selection;
     }
     enum Layout { Dense, Basin, Hybrid };
     static const char* kv_name(int layout) {
@@ -585,6 +613,53 @@ public:
         int64_t cut;
         const char* reason;
     };
+    // A worker can start on BasinKV for every request. Use the last
+    // successful timing decision across restarts, not the initial binding.
+    struct LayoutTrial {
+        Estimate before{};
+        uint64_t selection = 0;
+        double margin_ms = 0.;
+        int previous = -1;
+    };
+    static LayoutTrial stabilize(DevicePlan& plan, const std::array<Estimate,3>& prices,
+                                 int64_t prompt, int64_t output, int64_t safe, bool hybrid_blocked) {
+        LayoutTrial trial;
+        if (std::strcmp(plan.reason,"time") || safe < prompt+output) return trial;
+        const int64_t cut = std::min(prompt-1, safe/256*256);
+        const auto feasible = [&](int k) {
+            return (k != Hybrid || (!hybrid_blocked && cut >= 2048)) &&
+                std::isfinite(prices[k].total(prompt,output));
+        };
+        const int best = plan.layout;
+        if (!feasible(best)) return trial;
+        const double fastest = prices[best].total(prompt,output);
+        int pick = best;
+        uint64_t latest = 0;
+        for (int k=0; k<3; ++k) {
+            latest = std::max(latest,prices[k].selected);
+            if (!feasible(k)) continue;
+            if (prices[k].selected && (trial.previous < 0 ||
+                prices[k].selected > prices[trial.previous].selected)) trial.previous = k;
+        }
+        // Bound noise protection so one anomalous response cannot lock
+        // out a sustained improvement. Break a first tie by decode time.
+        for (int k=0; k<3; ++k) {
+            if (k == best || !feasible(k) || (trial.previous >= 0 && trial.previous != k)) continue;
+            const double tolerance = std::clamp(std::max(prices[best].error,prices[k].error),0.01,0.05);
+            const double margin = fastest*tolerance;
+            if (trial.previous == k || pick == best) trial.margin_ms = margin;
+            if (prices[k].total(prompt,output)-fastest > margin) continue;
+            if (trial.previous == k || prices[k].decode < prices[pick].decode) {
+                pick = k;
+                trial.margin_ms = margin;
+            }
+        }
+        if (pick != best)
+            plan = {pick, pick == Hybrid ? cut : 0, trial.previous == pick ? "hold" : "decode"};
+        trial.before = prices[pick];
+        trial.selection = latest+1;
+        return trial;
+    }
     static DevicePlan plan(int64_t prompt, int64_t end, int64_t safe, bool force, bool pressure,
                            bool dense_blocked, bool hybrid_blocked, double dense, double basin, double hybrid) {
         // Only switch between read() calls. The last row is evaluated on
@@ -673,8 +748,8 @@ public:
                 }
             }
             // Optional, in the same order as the observed MTP work bands.
-            if (in >> marker) {
-                if (marker != "mtp-v1") return false;
+            bool more = bool(in >> marker);
+            if (more && marker == "mtp-v1") {
                 for (auto& b : staged) for (int k=0; k<bands; ++k) {
                     if (!b.scores[Mtp].work[k].known()) continue;
                     auto& h = b.mtp[k];
@@ -685,6 +760,16 @@ public:
                             (n ? t < 1. || t > i+1 : t != 0.)) return false;
                     }
                 }
+                more = bool(in >> marker);
+            }
+            if (more) {
+                if (marker != "kv-v1") return false;
+                for (auto& b : staged) for (auto& s : b.scores)
+                    for (auto& w : s.work) if (w.known()) {
+                        if (!(in >> w.selected >> w.error) || w.selected > (uint64_t(1)<<62) ||
+                            !std::isfinite(w.error) || w.error < 0. || w.error > 1. ||
+                            (!w.selected && w.error)) return false;
+                    }
                 if (in >> marker) return false;
             }
         }
@@ -728,6 +813,15 @@ public:
                 const auto& h = b.mtp[k];
                 for (int i=0; i<8; ++i) out << h.samples[i] << ' ' << h.tokens[i] << ' ';
                 out << '\n';
+            }
+            bool have_selection = false;
+            for (const auto& b : buckets_) for (const auto& s : b.scores)
+                for (const auto& w : s.work) have_selection |= w.selected != 0;
+            if (have_selection) {
+                out << "kv-v1\n";
+                for (const auto& b : buckets_) for (const auto& s : b.scores)
+                    for (const auto& w : s.work) if (w.known())
+                        out << w.selected << ' ' << w.error << '\n';
             }
         }
         out.close();
