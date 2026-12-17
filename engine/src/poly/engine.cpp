@@ -2,6 +2,7 @@
 // routed experts (the cache, the CPU, a prompt batch), the sequence's state, and the calls that feed tokens.
 #include "engine.hpp"
 #include "bell_limits.hpp"
+#include "spec_auto.hpp"
 #include "cold_lut_cache.hpp"
 #include "basinkv.hpp"
 #include "device_pick.hpp"
@@ -2025,6 +2026,7 @@ bool Engine::vpool_release(size_t target_bytes, size_t* released_out) {
 // What the attention caches take for one step of their growth (cover() maps kv_grow() rows at a time across active
 // and parked sequences): the room the pool keeps for the next one.
 size_t Engine::kv_step_bytes() const {
+    if (opt_.auto_kv && opt_.basinkv) return 0;
     if (!vmm_ || !opt_.kv_grow) return 0;
     const size_t unit = pg_ ? pg_ : (grain_ ? grain_ : 1);
     const int64_t grow = kv_grow();
@@ -3687,6 +3689,9 @@ void Engine::cover(int64_t end) {
 }
 
 void Engine::cover_rows(int64_t end) {
+    // The alternate FP16 addresses are reserved but not backed in BasinKV mode.
+    // The shared QSA index is a fixed sequence allocation in both layouts.
+    if (opt_.auto_kv && opt_.basinkv) return;
     if (opt_.basinkv_pool_mib != 0 && !in_step_ && !map_only_ && end > pos_ && bound_ >= 0) {
         // Paged BasinKV: prefill, solo decode and row loads promise their cold blocks before writing any.
         const int seq = bound_;
@@ -4226,6 +4231,12 @@ size_t Engine::release_card_kv() {
         return freed;
     }
 #endif
+    return retire_dense_rows();
+}
+
+// Also used by the single-device Auto path after all layers have been
+// committed to the replacement pool. Preserve positions and recurrent state.
+size_t Engine::retire_dense_rows() {
     if (!kv_.empty()) {
         OnCard here(device_, split_);
         finish_async_loan_return(true);
@@ -4469,7 +4480,8 @@ void Engine::load_shape() {
     n_layer_ = shape_i("block_count") - (nextn ? (int) nextn->u : 0);
     const bool ext_block_drafter = !opt_.draft_model.empty() && !dg_;
     const bool keep_embedded_draft =
-        hybrid_df2_enabled() && opt_.batch > 0 && !split_ && ext_block_drafter && batch_mtp_enabled();
+        ext_block_drafter && !split_ &&
+        (opt_.spec_auto || (hybrid_df2_enabled() && opt_.batch > 0 && batch_mtp_enabled()));
     if (opt_.draft && opt_.window != 1 && (!ext_block_drafter || keep_embedded_draft)) {
         const std::string probe = blk(n_layer_, "nextn.eh_proj.weight");
         if (dg_ && dg_->find(probe)) block_ = dg_.get();
@@ -4656,6 +4668,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const MetaValue* arch = file.get("general.architecture");
     const std::string name = arch ? arch->s : std::string();
     Options o = given;
+    if (o.spec_auto && name != "qwen4exp") throw std::invalid_argument("--spec-auto requires Qwen4");
 #if defined(STRATA_GPU_SYCL)
     // Qwen4 on SYCL has no DFlash2 drafter yet (its kernels are not ported): a --draft-model is dropped and the draft
     // block (MTP) guesses instead.
@@ -5214,6 +5227,82 @@ std::optional<uint64_t> Engine::effective_host_avail_bytes() const {
 #else
     return strata::core::available_host_bytes();
 #endif
+}
+
+int Engine::auto_workers(bool stay_near) { return default_threads(stay_near); }
+bool Engine::external_drafter(const std::string& path) { return !path.empty() && is_external_draft(path); }
+
+bool Engine::auto_kv_supported() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    int device = 0, vmm = 0;
+    CUdevice dev{};
+    return cudaGetDevice(&device) == cudaSuccess && cuDeviceGet(&dev, device) == CUDA_SUCCESS &&
+           cuDeviceGetAttribute(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev) == CUDA_SUCCESS && vmm;
+#else
+    return false;
+#endif
+}
+
+Engine::AutoDevice Engine::probe_auto_device() {
+    AutoDevice h;
+    h.experts = n_expert_ * n_moe_;
+    for (const auto& k : kv_) if (k.per) h.row_bytes += k.bytes / k.per;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    OnCard here(device_, split_);
+    size_t free = 0, total = 0;
+    ck(cudaMemGetInfo(&free, &total), "Auto hardware probe");
+    h.total_mib = int64_t(total >> 20);
+    h.h2d_gbs = h2d_gbps_;
+    const auto avail = effective_host_avail_bytes();
+    if (free < (384ull << 20) || !avail || *avail < (512ull << 20)) return h;
+    if (h.h2d_gbs <= 0) h.h2d_gbs = probe_h2d_gbps();
+    // Bound discovery to two 16 MiB tiles. A tight card can skip the
+    // bandwidth probe without losing capacity checks or real timing data.
+    constexpr size_t n = 16ull << 20;
+    std::vector<uint8_t> host(2*n, 1);
+    auto t0 = Clock::now();
+    for (int i = 0; i < 4; ++i) {
+        std::memcpy(host.data()+n, host.data(), n);
+        static volatile uint8_t observed;
+        observed = host[n + i];
+    }
+    h.host_gbs = 4.0*n / std::max(1., std::chrono::duration<double, std::nano>(Clock::now()-t0).count());
+    void* temp = nullptr;
+    if (cudaMalloc(&temp, 2*n) == cudaSuccess) {
+        auto* p = static_cast<uint8_t*>(temp);
+        bool ok = cudaMemsetAsync(p, 0, n, cs(st_)) == cudaSuccess && cudaStreamSynchronize(cs(st_)) == cudaSuccess;
+        t0 = Clock::now();
+        for (int i = 0; i < 8 && ok; ++i)
+            ok = cudaMemcpyAsync(p+n, p, n, cudaMemcpyDeviceToDevice, cs(st_)) == cudaSuccess;
+        if (cudaStreamSynchronize(cs(st_)) == cudaSuccess && ok)
+            h.device_gbs = 8.0*n / std::max(1., std::chrono::duration<double, std::nano>(Clock::now()-t0).count());
+        ck(cudaFree(temp), "Auto probe scratch");
+    } else (void) cudaGetLastError();
+#endif
+    return h;
+}
+
+Engine::AutoRoom Engine::auto_room(int64_t end) const {
+    // Mapped KV, unassigned pages and reclaimable expert slots can be
+    // repurposed. Keep the actual runtime reserve plus room for graph
+    // rebinding and the conversion tile. Include VMM growth and lookahead.
+    const int64_t arena = freeze_experts_ ? 0 : int64_t(arena_.mapped >> 20);
+    const int64_t cap = vram_free_mib() + arena + int64_t((total_kv_mapped_bytes()+vpool_bytes()) >> 20)
+                        - std::max(512, reserve_mib_) - 64;
+    const auto size = [&](int64_t n) {
+        const auto rows = kv_rows_for(n);
+        size_t bytes = 0;
+        for (const auto& k : kv_)
+            bytes += up_to(size_t((rows+k.per-1)/k.per)*k.bytes, pool_on_ ? pg_ : grain_);
+        return int64_t((bytes + ((1u<<20)-1)) >> 20);
+    };
+    int64_t lo = 0, hi = end;
+    while (lo < hi) {
+        const auto m = lo + (hi-lo+1)/2;
+        if (size(m) <= cap) lo = m;
+        else hi = m-1;
+    }
+    return {lo, size(end), arena, cap};
 }
 
 int64_t Engine::vram_free_mib() const {
@@ -5932,7 +6021,10 @@ void Engine::start_async_ranker() {
         const char* seed = std::getenv("STRATA_POLY_SWAP_SEED");
         p->warm.peak = std::min(n_swap_, kSwapTrades);
         p->warm.seed = seed && std::strcmp(seed, "1") == 0;
-        p->warm.steady = cap ? std::clamp(std::atoi(cap), 0, p->warm.peak) : 0;
+        // Keep the link probe's upload budget for the cold rounds. Afterwards
+        // leave half the queue available for synchronous reads and CPU misses.
+        const int steady = opt_.auto_window ? (p->warm.peak + 1) / 2 : 0;
+        p->warm.steady = cap ? std::clamp(std::atoi(cap), 0, p->warm.peak) : steady;
         if (p->warm.seed && !p->warm.steady) p->warm.steady = p->warm.peak;
     }
     p->worker = std::thread([this, p] {
@@ -8633,13 +8725,16 @@ void Engine::load(const Options& o) {
     const bool want_draft = opt_.draft && opt_.window != 1;
     const bool draft_gguf = want_draft && !opt_.draft_model.empty() && !is_external_draft(opt_.draft_model);
     const bool embedded_mtp = want_draft && (opt_.draft_model.empty() ||
-        (!draft_gguf && opt_.batch > 0 && !split_ && hybrid_df2_enabled() && batch_mtp_enabled()));
+        (!draft_gguf && !split_ && (opt_.spec_auto ||
+                                   (opt_.batch > 0 && hybrid_df2_enabled() && batch_mtp_enabled()))));
     Qwen4Fused fused = Qwen4Fused::none;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (const char* v = std::getenv("STRATA_POLY_QWEN4_FUSED"); v && *v) {
         if (std::strcmp(v, "gdn") == 0) fused = Qwen4Fused::gdn;
         else if (std::strcmp(v, "hc") == 0) fused = Qwen4Fused::hc;
         else if (std::strcmp(v, "1") == 0) fused = Qwen4Fused::all;
+    } else if (opt_.auto_window) {
+        fused = Qwen4Fused::all;  // the GGUF reader validates each available fused tensor
     }
 #endif
     gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty(), embedded_mtp, fused);
@@ -9094,6 +9189,8 @@ void Engine::load(const Options& o) {
         vmm_ = cuMemGetAllocationGranularity(&grain_, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS &&
                grain_ > 0;
     }
+    if (opt_.auto_kv && (!vmm_ || !opt_.kv_grow))
+        throw std::invalid_argument("--kv auto requires CUDA virtual memory and growable KV");
     pool_on_ = opt_.vram_pool && vmm_ && opt_.kv_grow;
     if (opt_.vram_pool && !pool_on_)
         std::fprintf(stderr, "strata-poly: --vram-pool needs VMM and growing attention caches: off\n");
@@ -9555,7 +9652,12 @@ void Engine::load(const Options& o) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         if (trim_stack_ && !all_cached() && !freeze_experts_) {
             h2d_gbps_ = probe_h2d_gbps();
-            if (h2d_gbps_ > 0.0 && h2d_gbps_ < 50.0) {
+            if (opt_.auto_window && n_layer_ == 40 && n_expert_ == 256 && n_used_ == 8 &&
+                !card_far_ && !std::getenv("STRATA_POLY_SWAP_STEADY")) {
+                swaps = SpecAuto::swap_capacity(swaps, h2d_gbps_, slot_max_);
+                std::fprintf(stderr, "strata-poly: auto-swaps h2d_gbs=%.2f slot_bytes=%zu peak=%d steady=%d\n",
+                             h2d_gbps_, slot_max_, swaps, (swaps + 1) / 2);
+            } else if (h2d_gbps_ > 0.0 && h2d_gbps_ < 50.0) {
                 swaps = std::max(8, (int) std::lround((double) swaps * h2d_gbps_ / 50.0));
                 std::fprintf(stderr, "strata-poly: STRATA_POLY_TRIM_STACK: PCIe H2D probe %.1f GB/s -> expert swaps %d "
                                      "(base %d)\n",
@@ -11081,8 +11183,9 @@ void Engine::note_host_ram_ok() {
     if (next_) next_->note_host_ram_ok();
 }
 
-size_t Engine::shrink_host_ram(size_t target_bytes) {
-    if (target_bytes == 0) return 0;
+// Only scratch owned by a completed read. Do not evict model pages, KV or
+// conversation checkpoints when finishing a normal speculative prefill.
+size_t Engine::release_prefill_buffers() {
     size_t freed = 0;
     drop_next_gather();
     if (!in_read_) {
@@ -11107,6 +11210,15 @@ size_t Engine::shrink_host_ram(size_t target_bytes) {
             }
             free_next_pin();
         }
+    }
+    return freed;
+}
+
+size_t Engine::shrink_host_ram(size_t target_bytes) {
+    if (target_bytes == 0) return 0;
+    size_t freed = release_prefill_buffers();
+    if (!in_read_) {
+        OnCard here(device_, split_);
 #if defined(STRATA_GPU_METAL)
         const size_t agg_b = agg_buffers_bytes();
         if (agg_b > 0 || metal_dq_cache_used_) {
@@ -22870,6 +22982,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         InReadGuard(const InReadGuard&) = delete;
         InReadGuard& operator=(const InReadGuard&) = delete;
     } in_read_guard(in_read_), in_co_read_guard(in_co_read_, n_co > 0);
+    struct TileGuard {
+        Engine& e;
+        bool active;
+        ~TileGuard() { if (active) e.discard_read_tiles(); }
+    } tile_guard{*this, tiled_read_end_ != 0};
     const int lead = bound_;
     int all = n;   // the rows of the read and its co-reads
     for (int j = 0; j < n_co; ++j) {
@@ -22986,8 +23103,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
         hold(lead);
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + n);
-        else cover(pos_ + n);
+        else if (!tiled_read_end_) cover(pos_ + n);
     }
+    if (tiled_read_end_ && (n_co || next_ || !draft_ || !reads_by_layer() || all_cached() || !mmq_ ||
+                           n_calls < 2 || all < opt_.stage_ahead || pos_ + n != tiled_read_end_))
+        throw std::logic_error("Auto KV tile requires a single layer-major read");
     if (n_co == 0) read_begins(tokens, n);
     // On several cards, each reads through its own layers and hands the rows on, and `turn` hears of a card's
     // turns as its share of the model's layers: [lo_, to).
@@ -23243,6 +23363,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 }
             }
 #endif
+            if (tiled_read_end_) open_read_tile(il);
             if (k == 0 && il < n_layer_ && cross_layer_prefetch)
                 prefetch_layer_cold_experts(il);
 #if defined(STRATA_GPU_METAL)
@@ -23505,6 +23626,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                        "read");
                 if (!last || p + 2 < n_packs) fetch(p + 2 < n_packs ? p + 2 : p % 2);
             }
+            if (tiled_read_end_) seal_read_tile();
         }
         if (host && !uma_res) ck(cudaStreamSynchronize(cs(rs_)), "read");
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
@@ -23549,6 +23671,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         if (!next_->read(tokens, n, on.data(), n_marks, asked)) return false;
     }
     if (n_co == 0 && n > 0) on_read_done(pos0, n);
+    tile_guard.active = false;  // commit_auto_basin validates the full set of layers
     pos_ = pos0 + n;
     if (!draft_) draft_pos_ = pos_;
     stats_.tokens += n;
@@ -24213,7 +24336,7 @@ void Engine::zero_draft_gap(int64_t from, int64_t to) {
     if (!draft_ || to <= from) return;
     cover(to);
     for (const Buf& b : bufs_) {
-        if (!b.draft || !b.p) continue;
+        if (!b.draft || !b.p || (opt_.auto_kv && opt_.basinkv && b.per)) continue;
         if (b.per > 0) {
             const size_t first_slot = (size_t) (from / b.per);
             const size_t end_slot = (size_t) ((to + b.per - 1) / b.per);

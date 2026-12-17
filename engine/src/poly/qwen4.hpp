@@ -41,6 +41,17 @@ class Qwen4 final : public Engine {
     friend struct DraftHeadTestAccess;
 public:
     ~Qwen4() override;
+    bool has_dflash2() const { return df2_ != nullptr && !dmtp_; }
+    void pause_dflash2(bool pause);
+    bool has_embedded_mtp() const { return draft_ && block_layer_ && !dmtp_; }
+    void select_auto_drafter(bool use_df2);
+    bool using_basin() const { return basinkv_on(); }
+    bool select_auto_kv(bool basin, int64_t end);
+    size_t commit_auto_basin();
+    bool can_tile_read(int64_t first, int64_t end) const;
+    bool begin_read_tiles(int64_t end);
+    int64_t auto_ple_us() const { return ple_gather_us_.load(std::memory_order_relaxed); }
+    int dflash2_read_limit() const;
     Qwen4Taps* enable_diagnostic_taps(const char* path) {
         if (n_embd_ != 2048 || n_layer_ != 40 || loop_on() || split_ || draft_ || opt_.graphs)
             throw std::invalid_argument("Qwen4 tap capture needs a plain 40-layer target without graphs or drafting");
@@ -557,6 +568,17 @@ private:
 
     std::vector<Block> blocks_;
     std::vector<CacheSlot> slots_;
+    struct ReadTile {
+        uint16_t *pair = nullptr, *keys = nullptr, *vals = nullptr;
+        CacheSlot* slot = nullptr;
+        int64_t first = 0;
+        size_t bytes = 0;
+        int sealed = 0;
+        double seal_ms = 0;
+    } tile_;
+    void open_read_tile(int il) override;
+    void seal_read_tile() override;
+    void discard_read_tiles() noexcept override;
     std::vector<bool> rec_layers_;
     std::vector<int> compress_ratios_;
     GrWeights out_hc_;
@@ -650,6 +672,7 @@ private:
     bool all_layers_moe_combine_ok_ = false;
     std::atomic<bool> ple_warm_stop_{false};
     std::thread ple_warmer_;
+    std::atomic<int64_t> ple_gather_us_{0};
     std::unique_ptr<Workers> ple_workers_;   ///< PLE row-gather pool: faults the table at a higher queue depth
     int prev_b6_rows_ = -1;
 
@@ -772,7 +795,7 @@ private:
     void prune_qsa_cow_orphans();   ///< drops the keys of snapshots the store no longer has
     std::vector<std::unique_ptr<BasinKvPool>> basinkvs_;
     BasinKvPool* basinkv_of(int seq) const noexcept {
-        return (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
+        return basinkv_on() && (seq >= 0 && (size_t) seq < basinkvs_.size()) ? basinkvs_[(size_t) seq].get() : nullptr;
     }
     BasinKvPool* basinkv_cur() const noexcept { return basinkv_of(bound()); }
     uint16_t* basin_stage_k_ = nullptr;
@@ -794,6 +817,8 @@ private:
 
     // Optional external DFlash2 speculative block drafter (--draft-model / --dflash2)
     std::unique_ptr<DFlash2Drafter> df2_;
+    bool df2_paused_ = false;
+    void reset_df2_context();
     std::vector<int> df2_tap_slot_;
     bool df2_tap_block_input_ = false;
     float* h_df2_ring_ = nullptr;

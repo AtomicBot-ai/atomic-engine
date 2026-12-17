@@ -244,6 +244,55 @@ skip it.
 Use `STRATA_POLY_TRACE_STAGE_RING=1` to compare `stage-next` uploads with
 `stage-next reuse` records.
 
+### Auto 3 for single-sequence Qwen4
+
+Use `--spec-auto` on the native worker. Give it an external DFlash2
+folder to include that drafter in its choices. Embedded MTP requires
+the corresponding tensors in the model.
+
+```powershell
+.\strata-poly.exe --spec-auto --model $model --qwen4-dflash2 $draft --tokens "@prompt.ids" --max-context 8448 --max-new 129 --temperature 0
+```
+
+For the worker protocol, use `--serve` in place of the one-shot input.
+Leave the window unset or use `--window auto`. The older `--window auto3`
+sets a three-row cap. On CUDA with virtual memory and growable KV,
+`--spec-auto` selects adaptive KV by default. A fixed window or explicit
+cache layout preserves manual sizing. Other backends keep their existing
+KV path. This mode requires a single device, drafting enabled and lookup
+disabled. It cannot be combined with batch mode, DMTP or `--dflash2-auto`.
+
+The `auto-start version=3` line shows the chosen worker count, prompt
+batch, VRAM reserve and maximum window. Explicit settings for those
+resources take precedence. Free VRAM and the specified GGUF file's size
+give an initial ceiling of 4, 6 or 8 rows including the anchor. With a
+sharded model this estimate uses only the supplied file. The allocation
+does not guarantee that the model will fit.
+
+On eligible Qwen4 MoE models, Auto sizes the expert upload queue from
+measured host-to-device bandwidth and expert size, then reduces traffic
+after warm-up. With under 75% of experts resident and a window over four,
+greedy DFlash2 can propose a wider block and check a four-row prefix
+first. The verifier can extend it when confidence and measured cost
+justify the extra work. On compatible INT8 BasinKV runs up to six rows,
+QSA defers selection until the number of committed tokens is known.
+
+Auto measures real requests. It compares available drafters and learns
+the cost of each window by context range and KV layout. With many experts
+on the CPU and a fresh prompt over 4096 tokens it can try BasinKV and
+FP16 on successive requests. It compares estimated prompt plus generation
+time for the requested length. Memory pressure can trigger a switch from
+FP16 to BasinKV during prefill or disable speculation. Pinned or reused
+prefixes keep their layout. Calibration and periodic probes can be slower.
+Changes in cache precision, expert placement or window can change tokens
+even at temperature zero.
+
+Profiles store timings, memory usage and counters without prompt or
+response text. On Windows the default directory is
+`%LOCALAPPDATA%\Atomic\spec`. On Linux it is `$XDG_CACHE_HOME/atomic/spec`
+or `~/.cache/atomic/spec`. Use `--spec-auto-dir DIR` to isolate profiles or
+`--spec-auto-dir -` to keep them in memory. Look for `loaded=1` on reuse.
+
 ### Comparing CPU and CUDA IQ expert results
 
 On AVX2 hosts with CUDA, set `STRATA_POLY_CPU_IQ_Q81=1` before launch to
@@ -267,8 +316,9 @@ CUDA dot products on controlled inputs without loading a model.
 
 Set `STRATA_POLY_QWEN4_FUSED=1` before starting the worker to use the combined
 Gated DeltaNet (GDN) and hyper-connection matrices already stored in the GGUF.
-Use `gdn` or `hc` to enable just one group. Leave the variable unset or use
-`0` for the previous split views. The model file stays unchanged. Tensors
+Use `gdn` or `hc` to enable just one group. With the variable unset, Auto 3
+enables both groups when available and manual mode keeps split views.
+Use `0` to force split views. The model file stays unchanged. Tensors
 stored separately continue to use separate projections.
 
 When all recurrent layers are eligible, the log reports

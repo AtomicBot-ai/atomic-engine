@@ -6601,6 +6601,32 @@ void BasinKvPool::export_rows_f16(int32_t layer, int32_t first, int32_t count,
     }
 }
 
+void BasinKvPool::import_device_f16(int32_t layer, const uint16_t* keys, const uint16_t* values,
+                                    int32_t count, void* stream) {
+    impl_->validate_layer(layer);
+    if (!keys || !values || count < 1 || count > impl_->cfg.max_seq_len || seq_len(layer) != 0)
+        throw std::invalid_argument("BasinKV: invalid live cache import");
+    ScopedDevice dev(impl_->cfg.device_id);
+    const auto ms = to_stream(stream);
+    const int stride = impl_->cfg.n_head_kv * impl_->cfg.head_dim;
+    const int chunk = std::min(count, 4096);
+    // Reuse a single pair of staging tiles across layers. The existing seal
+    // path builds the host INT8 store, index, tail and resident page tables.
+    auto* k = static_cast<float*>(impl_->ensure_io_scratch(size_t(2) * chunk * stride * sizeof(float)));
+    auto* v = k + size_t(chunk) * stride;
+    for (int first = 0; first < count; first += chunk) {
+        const int rows = std::min(count - first, chunk);
+        const int64_t n = int64_t(rows) * stride;
+        const size_t off = size_t(first) * stride;
+        const unsigned blocks = unsigned((n + 255) / 256);
+        f16_to_f32_kernel<<<blocks, 256, 0, ms>>>(reinterpret_cast<const half*>(keys + off), k, n);
+        f16_to_f32_kernel<<<blocks, 256, 0, ms>>>(reinterpret_cast<const half*>(values + off), v, n);
+        bck(cudaGetLastError(), "live KV conversion");
+        append_prefill_chunk_f32(layer, k, v, first, rows, stream);
+    }
+    if (seq_len(layer) != count) throw std::logic_error("BasinKV: incomplete live cache import");
+}
+
 void BasinKvPool::import_rows_f16(int32_t layer, const uint16_t* src_k_host, const uint16_t* src_v_host,
                                   int32_t first, int32_t count, void* main_stream) {
     impl_->validate_layer(layer);

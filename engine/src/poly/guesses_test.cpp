@@ -136,10 +136,73 @@ Cases cases() {
     return c;
 }
 
+// Single-sequence DFlash2 with three possible drafts and heavy CPU offload.
+void test_offloaded_windows() {
+    const float sure[] = {1.f, 1.f, 1.f};
+    const float mixed[] = {0.82f, 0.75f, 0.58f};
+    const float weak[] = {0.02f, 0.02f, 0.02f};
+    DraftPolicy policy{4};
+    const Guesses::BlockPricing pricing{0.8};
+    const auto choose = [&](double step, const float* p, int limit = 3) {
+        Guesses g;
+        for (int width = 1; width <= 4; ++width) {
+            g.begin(true, policy, true);
+            g.choose_block(sure, 3, 2., 0, -1., &pricing);
+            g.end(width, 1, 12. + step*(width-1), false);
+        }
+        g.begin(true, policy, true);
+        return g.choose_block(p, limit, 2., 0, -1., &pricing);
+    };
+    const int cheap = choose(1., mixed), costly = choose(9., mixed);
+    check(costly < cheap && cheap == 3, "offload responds to measured cost", cheap - costly);
+    const int full = choose(9., sure), none = choose(1., weak), tail = choose(1., sure, 1);
+    check(full == 3, "high confidence fills four rows", full);
+    check(none == 0, "avoid weak offloaded drafts", none);
+    check(tail == 1, "short tail stays within budget", tail);
+
+    // The automatic base has four rows, including the anchor. Only a
+    // profitable extension may spend the two remaining DFlash2 proposals.
+    DraftPolicy six{6};
+    const float strong[] = {1.f,1.f,1.f,1.f,1.f};
+    const float fade[] = {1.f,1.f,1.f,0.2f,1.f};
+    const auto split = [&](const float* p, int n, double threshold, const Guesses::BlockPricing* costs) {
+        Guesses g;
+        g.begin(true, six, true);
+        return g.choose_block(p,n,1.0,4,threshold,costs);
+    };
+    check(split(strong,5,0.55,&pricing) == 5, "automatic split can fill six rows", 0);
+    check(split(fade,5,0.55,&pricing) == 3, "weak fourth draft stays within base", 0);
+    check(split(strong,2,0.55,&pricing) == 2, "short completion limits Auto", 0);
+    check(split(strong,5,-1.,nullptr) == 3, "manual four-row ceiling", 0);
+    check(split(strong,5,0.55,nullptr) == 5, "manual extension remains available", 0);
+    auto warm = pricing;
+    warm.slope = 0.30;
+    warm.confidence = 0.85;
+    warm.prices[4] = warm.prices[5] = 1.20;
+    check(split(strong,5,0.55,&warm) == 3, "expensive extensions lose to the base", 0);
+    warm.prices[5] = 0.95;
+    check(split(strong,5,0.55,&warm) == 5, "skip a slow intermediate width", 0);
+}
+
+void test_stale_auto_price() {
+    DraftPolicy policy{6};
+    Guesses g;
+    Guesses::BlockPricing warm{0.8, 0.30, 0.85};
+    warm.prices[4] = warm.prices[5] = 1.20;
+    const float sure[] = {1.f,1.f,1.f,1.f,1.f};
+    for (int i = 1; i <= Guesses::kFresh + 1; ++i) {
+        g.begin(true, policy, true);
+        const int sent = g.choose_block(sure, 5, 1., 4, 0.55, &warm);
+        check(sent == (i <= Guesses::kFresh ? 3 : 5), "stale price can no longer block a width", sent);
+    }
+}
+
 }  // namespace
 
 #ifndef GUESSES_TEST_NO_MAIN
 int main() {
+    test_offloaded_windows();
+    test_stale_auto_price();
     const Cases c = cases<Guesses>();
     const double alone = 1000.0 / Machine().one;   // tokens a second without a guess
     check(c.steady > 0.8, "on a machine as it is, most rounds have a guess", c.steady);

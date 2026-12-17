@@ -241,6 +241,10 @@ struct Options {
     int partial_window = 0;       ///< --partial-window: 0 (off) or 2..8, the window a partial-cache Metal start takes
                                   ///< in place of metal_auto_window()'s 2 (wide_cap.hpp); explicit --window wins
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1
+    bool hybrid_kv = false;       ///< Prefer FP16 read followed by a single transfer to BasinKV.
+    bool auto_kv = false;         ///< CUDA Qwen4, select FP16 or BasinKV at a fresh request boundary
+    bool auto_window = false;     ///< Auto 3 chooses the allocation before load and prices each decode width
+    bool spec_auto = false;       ///< single-sequence Qwen4: retain embedded MTP alongside the external drafter
     int draft_vocab = -1;         ///< the guesses come from the vocabulary's first this many tokens; 0: all of it;
                                   ///< -1: as many as the architecture's vocabulary has in order of use (guess_vocab())
     std::string draft_vocab_file; ///< opt-in curated draft vocabulary file (raw little-endian int32 token IDs, e.g.
@@ -415,7 +419,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 32;
+constexpr uint32_t kPolyEngineAbiRev = 33;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -850,6 +854,20 @@ public:
     /// first card's reserve and the least that one of them has free.
     int reserve_mib() const { return reserve_mib_; }
     int64_t vram_free_mib() const;
+    struct AutoDevice {
+        double host_gbs = 0, device_gbs = 0, h2d_gbs = 0;
+        int64_t row_bytes = 0, total_mib = 0;
+        int experts = 0;
+    };
+    static int auto_workers(bool stay_near);
+    static bool auto_kv_supported();
+    static bool external_drafter(const std::string& path);
+    int expert_swap_capacity() const { return n_swap_; }
+    AutoDevice probe_auto_device();
+    struct AutoRoom {
+        int64_t safe_rows, kv_mib, arena_mib, capacity_mib;
+    };
+    AutoRoom auto_room(int64_t end) const;
     int64_t vram_used_mib() const;
     /// Reclaimable RAM on small balanced Metal hosts, system availability elsewhere.
     std::optional<uint64_t> effective_host_avail_bytes() const;
@@ -881,6 +899,7 @@ public:
     /// beside the host RAM floor.  Only a warning; nothing changes.
     void warn_host_ram_config() const;
     void note_host_ram_ok();
+    size_t release_prefill_buffers();
     size_t shrink_host_ram(size_t target_bytes = SIZE_MAX);
     bool uses_mapped_cold_experts() const { return soft_mmap_ || (next_ && next_->uses_mapped_cold_experts()); }
     static int metal_auto_window(int default_window, bool has_recurrent, bool partial_cache, bool auto_enabled) {
@@ -992,6 +1011,12 @@ protected:
     /// Lifecycle hooks for external block drafters that track target hidden-state taps across calls.
     virtual void on_trunk_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_eval_done(int64_t pos0, int n) { (void) pos0; (void) n; }
+    // A final layer-major read may borrow one full KV pair instead of
+    // extending every attention layer. Only active for a guarded handoff.
+    int64_t tiled_read_end_ = 0;
+    virtual void open_read_tile(int) {}
+    virtual void seal_read_tile() {}
+    virtual void discard_read_tiles() noexcept {}
     virtual void on_read_done(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_end_read() {}
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
@@ -1821,6 +1846,7 @@ protected:
     int grow_from_pool();
     size_t trim_card_kv(int64_t end);
     size_t release_card_kv();
+    size_t retire_dense_rows();
     int64_t kv_rows_for(int64_t end) const;   ///< the rows cover() maps for `end`
     int64_t kv_grow() const;    ///< cover()'s step: kKvGrow, or kKvGrowBatch with batch slots off Metal
     int64_t kv_ahead() const;   ///< and the rows it maps past the call's

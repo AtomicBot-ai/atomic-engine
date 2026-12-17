@@ -7,6 +7,8 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "qwen4.hpp"
+#include "df2_auto.hpp"
+#include "spec_auto.hpp"
 #include "basinkv.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
@@ -100,6 +102,7 @@ using strata::poly::KvFmt;
 using strata::poly::Options;
 using strata::poly::CheckpointDtype;
 using strata::poly::SnapDtype;
+using strata::poly::SpecAuto;
 using Clock = std::chrono::steady_clock;
 
 bool parse_batch_mtp_mode(const std::string& raw, BatchMtpMode& out) {
@@ -767,6 +770,194 @@ struct CacheFlags {
 
 struct Session {
     strata::poly::Qwen4Taps* external_probe = nullptr;
+    strata::poly::Qwen4* auto_target = nullptr;
+    strata::poly::DFlash2Auto df2_policy;
+
+    struct Calibration {
+        SpecAuto rates[3];   // FP16, BasinKV, hybrid
+        Engine::AutoDevice hw{};
+        bool force_hybrid = false;
+        int64_t cut = 0, capacity = 0, tile_first = 0;
+        int trial = -1;
+        SpecAuto::Memory start{}, peak{};
+        bool auto_kv = false, measuring = false, auto3 = false;
+        int limit = 8;
+        int active = 0;
+        bool explicit_floor = false;
+        Guesses mtp_guesses;
+        // A hybrid prefill changes both the attention path and the number
+        // of resident experts. Never train a dense window on its costs.
+        std::array<std::array<Guesses, 8>, 3> df2_guesses;  // KV layout, greedy context bin
+        strata::spec::DraftPolicy mtp_policy;
+        bool mtp_selected = false;
+        explicit Calibration(int width) : mtp_policy(width) {}
+    };
+    std::unique_ptr<Calibration> calibration;
+
+    void deny_spec_layout() {
+        if (!calibration || calibration->trial < 0 || calibration->active == SpecAuto::Basin) return;
+        auto& c = *calibration;
+        auto& data = c.rates[c.active];
+        data.reject(c.trial, c.capacity);
+        std::fprintf(stderr, "strata-poly: auto-backoff kv=%s bucket=%d capacity_mib=%lld saved=%d\n",
+                     SpecAuto::kv_name(c.active), c.trial, (long long)c.capacity, int(data.save()));
+        c.trial = -1;
+    }
+
+    SpecAuto::Memory spec_memory() const {
+        const auto free = engine.effective_host_avail_bytes();
+        return {free ? int64_t(*free >> 20) : -1, engine.vram_free_mib()};
+    }
+
+    SpecAuto::Memory spec_floor() const {
+        return {std::max<int64_t>(2048, flags.min_free_mib), 256};
+    }
+
+    // The target, both resident drafters and their shared KV are already
+    // charged. Learn remaining decode headroom after releasing prefill rows.
+    bool select_spec(SpecAuto::Choice& choice, int64_t prompt, int64_t output, bool greedy,
+                     int64_t reused, bool& learn, bool unsupported) {
+        auto& cal = *calibration;
+        cal.measuring = false;
+        cal.peak = {};
+        auto free = spec_memory();
+        const int bucket = SpecAuto::bin(prompt, greedy);
+        cal.limit = most;
+        const int64_t expected = std::max<int64_t>(1, std::min<int64_t>(output, engine.max_context()-prompt));
+        const auto choose = [&](int kv) {
+            const auto& rates = cal.rates[kv];
+            const bool mtp = auto_target->has_embedded_mtp() && mtp_window > 1 &&
+                             free.fits(rates.need(bucket, SpecAuto::Mtp, spec_floor()));
+            auto need = rates.need(bucket, SpecAuto::Dflash, spec_floor());
+            if (cal.explicit_floor) need.ram = std::max(need.ram, df2_policy.required_mib(prompt));
+            const bool df2 = auto_target->has_dflash2() && prompt <= df2_policy.max_context && free.fits(need);
+            if (cal.auto_kv) return rates.transfer(prompt, greedy, mtp, df2, cal.rates[0],
+                                                    cal.auto3 ? expected : 0, reused != 0);
+            return rates.choose(prompt, greedy, mtp, df2);
+        };
+        const bool layout_pinned = unsupported || reused || engine.pos() || kept.pinned_count() || flags.o.park_mib ||
+                            flags.o.auto_prefix_mib || !flags.o.disk_dir.empty() || !flags.conv_cache_dir.empty() ||
+                            !pin_dir.empty() || !this->pinned.empty();
+        if (cal.auto_kv) cal.active = auto_target->using_basin() ? SpecAuto::Basin : SpecAuto::Dense;
+        cal.cut = cal.tile_first = 0;
+        cal.trial = -1;
+        if (cal.auto_kv && learn && output >= SpecAuto::min_tokens && !layout_pinned && free.fits(spec_floor())) {
+            const int64_t end = std::min<int64_t>(engine.max_context(), prompt + std::min<int64_t>(output, engine.max_context()));
+            const auto room = engine.auto_room(end);
+            const auto cost = [&](int k) { return cal.rates[k].latency(choose(k), prompt, end-prompt); };
+            const double fp_ms = cost(0), basin_ms = cost(1), hybrid_ms = cost(2);
+            const auto& hw = cal.hw;
+            // Host and PCIe bandwidth bound expert misses. Explore a live
+            // conversion only if the cache displaced by KV is substantial.
+            const double feed = std::min(hw.host_gbs > 0 ? hw.host_gbs : 16., hw.h2d_gbs > 0 ? hw.h2d_gbs : 16.);
+            const double limit = hw.device_gbs > 4.*feed ? 0.40 : 0.60;
+            const bool pressure = room.kv_mib >= limit*std::max<int64_t>(1, room.capacity_mib);
+            auto plan = SpecAuto::plan(prompt, end, room.safe_rows, cal.force_hybrid, pressure,
+                cal.rates[0].blocked(bucket, room.capacity_mib), cal.rates[2].blocked(bucket, room.capacity_mib),
+                fp_ms, basin_ms, hybrid_ms);
+            // A second real request after a costly hybrid transfer can
+            // measure direct BasinKV. Never explore under a forced layout.
+            // If dense KV cannot fit, keep a working hybrid route instead
+            // of spending another long prefill on an unnecessary probe.
+            if (cal.auto3 && pressure && room.safe_rows >= end && !cal.force_hybrid && std::isfinite(hybrid_ms) &&
+                !std::isfinite(basin_ms) && !cal.rates[SpecAuto::Basin].bucket(bucket).clock)
+                plan = {SpecAuto::Basin, 0, "probe_basin"};
+            // On partial-residency GPUs compare direct QSA with FP16 even
+            // when KV itself is small. Never override a memory fallback.
+            const double cached = hw.experts > 0 ? double(engine.cached_experts()) / hw.experts : 1.;
+            if (cal.auto3 && plan.layout == SpecAuto::Dense && room.safe_rows >= end &&
+                SpecAuto::compare_basin(most, cached, prompt, pressure, cal.force_hybrid,
+                                        cal.rates[SpecAuto::Basin].bucket(bucket).clock))
+                plan = {SpecAuto::Basin, 0, "probe_offload"};
+            const int prev = cal.active;
+            cal.trial = bucket;
+            cal.capacity = room.capacity_mib;
+            cal.active = plan.layout;
+            // The final layer-major read can finish dense attention with
+            // just one temporary K/V pair. Keep the old cut as fallback.
+            const int64_t span = engine.max_read();
+            const int64_t first = ((prompt-2)/span)*span;
+            if (plan.layout == SpecAuto::Hybrid && plan.cut < prompt-1 && plan.cut > first &&
+                auto_target->can_tile_read(first, prompt-1)) cal.tile_first = first;
+            const int64_t extent = cal.tile_first ? cal.tile_first : plan.cut ? plan.cut : end;
+            const bool basin = auto_target->select_auto_kv(plan.layout == SpecAuto::Basin, extent);
+            if (basin && plan.layout != SpecAuto::Basin) {
+                deny_spec_layout();
+                cal.active = SpecAuto::Basin;
+            } else cal.cut = plan.cut;
+            if (basin != (prev == SpecAuto::Basin)) engine.mind_vram();
+            free = spec_memory();
+            std::fprintf(stderr, "strata-poly: auto-kv kv=%s requested=%s changed=%d fp16_ms=%.2f basin_ms=%.2f "
+                                 "hybrid_ms=%.2f trial=%s prompt=%lld output=%lld safe=%lld cut=%lld "
+                                 "capacity_mib=%lld kv_mib=%lld arena_mib=%lld experts=%d\n",
+                         SpecAuto::kv_name(cal.active), SpecAuto::kv_name(plan.layout), int(basin != (prev == SpecAuto::Basin)),
+                         std::isfinite(fp_ms) ? fp_ms : -1., std::isfinite(basin_ms) ? basin_ms : -1.,
+                         std::isfinite(hybrid_ms) ? hybrid_ms : -1., plan.reason, (long long) prompt, (long long) output,
+                         (long long) room.safe_rows, (long long) cal.cut, (long long) cal.capacity,
+                         (long long) room.kv_mib, (long long) room.arena_mib, engine.cached_experts());
+        }
+        choice = choose(cal.active);
+        if (!free.fits(spec_floor())) {
+            learn = false;
+            choice.mode = SpecAuto::Native;
+            choice.reason = free.ram < 0 ? "ram_unknown" : free.ram < spec_floor().ram ? "ram" : "vram";
+        }
+        if (cal.mtp_selected != (choice.mode == SpecAuto::Mtp)) {
+            std::swap(shared_guesses, cal.mtp_guesses);
+            std::swap(policy, cal.mtp_policy);
+            cal.mtp_selected = !cal.mtp_selected;
+            sync_policy_all_cached();
+        }
+        auto_target->select_auto_drafter(choice.mode == SpecAuto::Dflash);
+        auto& rates = cal.rates[cal.active];
+        const auto mtp = rates.need(bucket, SpecAuto::Mtp, spec_floor());
+        const auto df2 = rates.need(bucket, SpecAuto::Dflash, spec_floor());
+        std::fprintf(stderr, "strata-poly: spec-auto phase=prefill mode=%s reason=%s bucket=%d prompt=%lld "
+                             "free_mib=%lld gpu_free_mib=%lld block=%d kv=%s pinned=%d "
+                             "mtp_ram=%lld mtp_gpu=%lld df2_ram=%lld df2_gpu=%lld\n",
+                     SpecAuto::name(choice.mode), choice.reason, choice.bucket, (long long) prompt,
+                     (long long) free.ram, (long long) free.gpu, int(engine.guesses_at_once()),
+                     SpecAuto::kv_name(cal.active), int(layout_pinned), (long long) mtp.ram, (long long) mtp.gpu,
+                     (long long) (cal.explicit_floor ? std::max(df2.ram, df2_policy.required_mib(prompt)) : df2.ram),
+                     (long long) df2.gpu);
+        return choice.mode != SpecAuto::Native;
+    }
+
+    bool check_spec_memory(SpecAuto::Choice choice, bool& learn) {
+        auto& cal = *calibration;
+        const auto free = spec_memory();
+        const bool first = !cal.measuring;
+        if (first) {
+            cal.start = free;
+            cal.measuring = true;
+        }
+        if (free.ram >= 0) cal.peak.include(cal.start.above(free));
+        if (choice.mode == SpecAuto::Native) return false;
+        // At admission reserve the observed extra cost. Once decoding, it
+        // is already reflected in free memory, so only enforce the floor.
+        const auto need = first ? cal.rates[cal.active].need(choice.bucket, choice.mode, spec_floor()) : spec_floor();
+        if (cal.auto3) cal.limit = std::min(cal.limit, SpecAuto::limit(most, free, spec_floor()));
+        if (free.fits(need)) return true;
+        learn = false;
+        auto_target->select_auto_drafter(false);
+        std::fprintf(stderr, "strata-poly: spec-auto phase=decode mode=native reason=%s bucket=%d "
+                             "free_mib=%lld gpu_free_mib=%lld\n",
+                     free.ram < 0 ? "ram_unknown" : free.ram < need.ram ? "ram" : "vram",
+                     choice.bucket, (long long) free.ram, (long long) free.gpu);
+        return false;
+    }
+
+    bool select_dflash2(int64_t prompt, bool decoding) {
+        const auto available = engine.effective_host_avail_bytes();
+        const char* reason = df2_policy.bypass(prompt, available, decoding);
+        if (decoding && !reason) return true;
+        auto_target->pause_dflash2(reason != nullptr);
+        std::fprintf(stderr, "strata-poly: df2-auto phase=%s mode=%s reason=%s prompt=%lld free_mib=%lld required_mib=%lld\n",
+                     decoding ? "decode" : "prefill", reason ? "native" : "dflash2", reason ? reason : "eligible",
+                     (long long) prompt, available ? (long long) (*available >> 20) : -1LL,
+                     (long long) (decoding ? df2_policy.decode_floor_mib : df2_policy.required_mib(prompt)));
+        return !reason;
+    }
     // PrefaultPool calls admit() on its worker while the session polls the same pressure policy.
     struct RamPolicy : strata::core::HostRamPressurePolicy {
         using HostRamPressurePolicy::HostRamPressurePolicy;
@@ -800,7 +991,7 @@ struct Session {
     std::vector<int32_t> repeats_synced;
     strata::poly::ContextSuffixAutomaton sam;
     strata::spec::DraftPolicy policy;
-    Guesses guesses;                      // whether the block is asked in a round, and for how many (guesses.hpp)
+    Guesses shared_guesses;               // whether the block is asked in a round, and for how many (guesses.hpp)
     // --partial-window: the window tokens the block's guesses may fill, from 2 up while they are right (wide_cap.hpp).
     // One for the Session, so for every request and room of --serve: each answer starts at 2, and what it learned of
     // the machine (the hold, the means) stays.  The batch slots' step() rounds do not go through it.
@@ -863,7 +1054,7 @@ struct Session {
             const float frac = std::clamp((spill - 0.15f) / 0.65f, 0.0f, 1.0f);
             cpu_scale = 1.0f + 0.5f * frac;
         }
-        guesses.set_mtp_cpu_scale(cpu_scale);
+        shared_guesses.set_mtp_cpu_scale(cpu_scale);
     }
 
     static uint64_t min_free_mib_to_bytes(int64_t mib) {
@@ -1190,10 +1381,23 @@ struct Session {
                     PolyGrammarState* grammar = nullptr) {
         Result r;
         const int64_t n = (int64_t) ids.size();
+        const auto ple_start = calibration && calibration->auto_kv ? auto_target->auto_ple_us() : 0;
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
         engine.images(pictures.at.data(), (int) pictures.at.size());
         drain_completed_prefix_saves();
+        SpecAuto::Choice choice{};
+        const bool greedy = Sampler::greedy(s);
+        bool learn = calibration && !follow && !grammar && !prefill_only;
+        bool target_only = !calibration && auto_target && !select_dflash2(n, false);
         r.resume = kept.resume(ids, prefill_only);
+        if (calibration) target_only = !select_spec(choice, n, max_new, greedy, r.resume, learn,
+                                                     !pictures.at.empty() || !co_read.empty() || between || extra_marks);
+        const auto check_pressure = [&]() {
+            if (calibration) {
+                if (!target_only || choice.mode == SpecAuto::Native)
+                    target_only = !check_spec_memory(choice, learn);
+            } else if (auto_target && !target_only) target_only = !select_dflash2(n, true);
+        };
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = ms_since(t0);
@@ -1242,6 +1446,24 @@ struct Session {
         engine.begin_swap_prompt(!pictures_any && co_read.empty() && !prefill_only && n - r.resume >= engine.max_rows());
         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
         for (int64_t i = r.resume; i < n;) {
+            // Commit a completed tiled read even if cancellation arrived
+            // after its last layer. Only the pool has all of those rows.
+            if (calibration && calibration->cut > 0 && i == calibration->cut) {
+                const auto t = Clock::now();
+                engine.end_read();
+                const auto scratch = engine.release_prefill_buffers();
+                const int before = engine.cached_experts();
+                const auto freed = auto_target->commit_auto_basin();
+                calibration->cut = 0;
+                sync_policy_all_cached();
+                engine.set_prompt_end_hint(n);
+                if (on_cache_change && *on_cache_change) (*on_cache_change)();
+                std::fprintf(stderr, "strata-poly: auto-hybrid rows=%lld remaining=%lld ms=%.3f kv_mib=%llu "
+                                     "scratch_mib=%llu before_experts=%d after_experts=%d gpu_free_mib=%lld\n",
+                             (long long)i, (long long)(n-i), ms_since(t), (unsigned long long)(freed >> 20),
+                             (unsigned long long)(scratch >> 20), before, engine.cached_experts(),
+                             (long long)engine.vram_free_mib());
+            }
             if (stop.load()) {
                 r.finish = "cancel";
                 break;
@@ -1261,8 +1483,19 @@ struct Session {
             }
             const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, n - 1) - i;
             const bool text = !pictures_any || text_run >= engine.max_rows();
-            const int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
-                                                    text ? engine.max_read() : engine.max_rows(), most});
+            int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
+                                              text ? engine.max_read() : engine.max_rows(), most});
+            if (auto_target && text && room > engine.max_rows())
+                room = std::min<int64_t>(room, auto_target->dflash2_read_limit());
+            if (calibration && calibration->cut > i) {
+                if (calibration->tile_first && calibration->tile_first == i && i + room == n-1 &&
+                    auto_target->begin_read_tiles(n-1)) {
+                    std::fprintf(stderr, "strata-poly: auto-tail first=%lld old_cut=%lld new_cut=%lld\n",
+                                 (long long)i, (long long)calibration->cut, (long long)(n-1));
+                    calibration->cut = n-1;
+                }
+                room = std::min(room, calibration->cut-i);
+            }
             const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
             kept.before(i, last);
             if (text && !last) {
@@ -1316,6 +1549,14 @@ struct Session {
         }
         engine.end_read();
         if (std::strcmp(r.finish, "cancel") != 0) engine.finish_swap_prompt();
+        if (calibration) {
+            const auto before = spec_memory();
+            const auto bytes = engine.release_prefill_buffers();
+            const auto after = spec_memory();
+            std::fprintf(stderr, "strata-poly: auto-release bytes=%llu before_mib=%lld after_mib=%lld\n",
+                         (unsigned long long) bytes, (long long) before.ram, (long long) after.ram);
+        }
+        const auto ple_read = calibration && calibration->auto_kv ? auto_target->auto_ple_us() : 0;
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
@@ -1369,10 +1610,11 @@ struct Session {
         };
         std::vector<int32_t> history = kept.seq();
         std::replace_if(history.begin(), history.end(), [](int32_t t) { return t < 0; }, pad);
-        static const bool omni_tree_on = [] {
+        static const bool omni_tree_enabled = [] {
             const char* v = std::getenv("STRATA_POLY_OMNI_TREE");
             return !(v != nullptr && v[0] == '0');
         }();
+        const bool omni_tree_on = !calibration && omni_tree_enabled;
         if (look) {
             const size_t prev_n = repeats_synced.size();
             const bool prefix_ok =
@@ -1389,7 +1631,9 @@ struct Session {
                 repeats_synced = history;
             }
         }
-        if (omni_tree_on && most > 1) sam.sync_to(history.data(), (int) history.size());
+        if (max_new > 0) check_pressure();
+        Clock::time_point sample_start{}, sample_end{};
+        if (!target_only && omni_tree_on && most > 1) sam.sync_to(history.data(), (int) history.size());
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             int32_t tok = 0;
@@ -1422,13 +1666,17 @@ struct Session {
             on_token(t);
             if (flush) flush_tokens();
             ++r.produced;
+            if (learn) {
+                sample_end = Clock::now();
+                if (r.produced == SpecAuto::skip) sample_start = sample_end;
+            }
             flush_decode_window(false);
             history.push_back(t);
             if (look) {
                 repeats.append(t);
                 repeats_synced.push_back(t);
             }
-            if (omni_tree_on && most > 1) sam.push(t);
+            if (!target_only && omni_tree_on && most > 1) sam.push(t);
             if (is_eos(t)) r.finish = "stop";
             else if (stop.load()) r.finish = "cancel";
             else return r.produced < max_new;
@@ -1439,8 +1687,16 @@ struct Session {
         // prompt (RTX 5090, UD-Q3_K_M).  With grammar active, optimistic try_accept_greedy() keeps GPU argmax on
         // the fast path and falls back to on-demand logits only on grammar violations.
         const bool card_picks =
-            Sampler::greedy(s) && !follow && !reads_logits && (!engine.drafts() || engine.guesses_at_once());
+            greedy && !follow && !reads_logits && (target_only || !engine.drafts() || engine.guesses_at_once());
         wide.start();
+        SpecAuto::Curve curve;
+        const auto initial_stats = calibration && calibration->auto3 ? engine.stats() : strata::poly::Stats{};
+        // Update a private copy. Failed or cancelled answers never persist
+        // width measurements. A memory fallback also invalidates the sample.
+        const bool fit_windows = calibration && calibration->auto3 && !target_only && greedy && learn &&
+            !policy.fixed() && (choice.mode == SpecAuto::Mtp || (card_picks && Guesses::dcut_enabled()));
+        if (fit_windows)
+            curve = calibration->rates[calibration->active].bucket(choice.bucket).scores[choice.mode].curve;
         if (max_new > 0) {
             const int burst_max = engine.max_burst_window();
             const bool burst_allowed = engine.can_burst_window() && burst_max > engine.max_window();
@@ -1465,30 +1721,6 @@ struct Session {
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
             const bool use_dcut = engine.guesses_at_once() && !engine.is_dmtp_active() && !use_leviathan &&
                                   Guesses::dcut_enabled();
-            // --window reserves both buffers up front. Leave the DFlash2 head at this width and
-            // restrict only the rows submitted to the target. No mid-request CUDA graph invalidation.
-            int verify_base = 0;
-            double extend_p = -1.0;
-            bool trace_tail = false;
-            if (const char* v = std::getenv("STRATA_POLY_DF2_VERIFY_ROWS"); v && *v && use_dcut &&
-                engine.has_own_blocks() && engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0 &&
-                !look && !omni_tree_on && !follow && !external_probe && !wide.active() && !grammar &&
-                s.temperature <= 0.0f && !engine.tree_verify_supported() && most <= 8) {
-                char* end = nullptr;
-                const long rows = std::strtol(v, &end, 10);
-                if (*end || rows < 2 || rows > most) throw std::invalid_argument("DF2 verify rows must be in [2, window]");
-                verify_base = (int) rows;
-                const char* x = std::getenv("STRATA_POLY_DF2_EXTEND_P");
-                if (x && *x) {
-                    extend_p = std::strtod(x, &end);
-                    if (*end || !(extend_p >= 0.0 && extend_p <= 1.0))
-                        throw std::invalid_argument("DF2 extension probability must be in [0, 1]");
-                }
-                const char* trace = std::getenv("STRATA_POLY_DF2_TAIL_TRACE");
-                trace_tail = trace && std::strcmp(trace, "1") == 0;
-                if (trace_tail) draft_trace.reserve(128);
-                std::fprintf(stderr, "LTUNE df2 rows=%d base=%d extend_p=%.3f\n", most, verify_base, extend_p);
-            }
             static const bool chain_cascade_on = [] {
                 const char* v = std::getenv("STRATA_POLY_CHAIN_CASCADE");
                 return !(v != nullptr && v[0] == '0');
@@ -1530,13 +1762,97 @@ struct Session {
                 ~DrawCtxGuard() { strata::poly::dflash2_draw_context().clear(); }
             } draw_ctx_guard;
             strata::poly::dflash2_draw_context().clear();
+            static const bool smooth_windows = [] {
+                const char* v = std::getenv("STRATA_AUTO_DF2_WINDOW");
+                return !v || *v != '0';
+            }();
+            // Sample residency after the final KV handoff. A wider window
+            // chosen on a previous request must not override --window 4.
+            const bool adaptive = smooth_windows && use_dcut && card_picks && !target_only && calibration &&
+                choice.mode == SpecAuto::Dflash && !policy.fixed() && !all_cached_now;
+            const bool offload_window = adaptive && most == 4 && engine.max_window() == 4 && cache_frac_now < 0.75f;
+            const bool local_window = adaptive && (calibration->auto3 || offload_window ||
+                (calibration->active == SpecAuto::Dense && cache_frac_now >= 0.75f && most == 8));
+            // --window reserves both buffers up front. Leave the DFlash2 head at this width and
+            // restrict only the rows submitted to the target. No mid-request CUDA graph invalidation.
+            int verify_base = 0;
+            double extend_p = -1.0;
+            bool trace_tail = false;
+            const bool auto_split = local_window && fit_windows && SpecAuto::split_window(most, cache_frac_now);
+            const char* verify_rows = std::getenv("STRATA_POLY_DF2_VERIFY_ROWS");
+            const bool explicit_rows = verify_rows && *verify_rows;
+            if ((explicit_rows || auto_split) && use_dcut &&
+                engine.has_own_blocks() && engine.meta_u("qwen4exp.hyper_connection.count", 0) > 0 &&
+                !look && !omni_tree_on && !follow && !external_probe && !wide.active() && !grammar &&
+                s.temperature <= 0.0f && !engine.tree_verify_supported() && most <= 8) {
+                char* end = nullptr;
+                const long rows = explicit_rows ? std::strtol(verify_rows, &end, 10) : 4;
+                if ((explicit_rows && *end) || rows < 2 || rows > most) throw std::invalid_argument("DF2 verify rows must be in [2, window]");
+                verify_base = (int) rows;
+                if (!explicit_rows) extend_p = 0.55;
+                const char* x = std::getenv("STRATA_POLY_DF2_EXTEND_P");
+                if (x && *x) {
+                    extend_p = std::strtod(x, &end);
+                    if (*end || !(extend_p >= 0.0 && extend_p <= 1.0))
+                        throw std::invalid_argument("DF2 extension probability must be in [0, 1]");
+                }
+                const char* trace = std::getenv("STRATA_POLY_DF2_TAIL_TRACE");
+                trace_tail = trace && std::strcmp(trace, "1") == 0;
+                if (trace_tail) draft_trace.reserve(128);
+                std::fprintf(stderr, "LTUNE df2 rows=%d base=%d extend_p=%.3f\n", most, verify_base, extend_p);
+            }
+            const double spill = (fit_windows || offload_window) ? std::clamp(1. - cache_frac_now, 0., 1.) : 0.;
+            if (fit_windows) curve.bind(spill);
+            // Estimate the cost of a cold row from residency and relative
+            // host/device bandwidth. Actual timings replace this weak prior.
+            double prior = 0.15;
+            if (fit_windows) {
+                const auto& hw = calibration->hw;
+                const double feed = std::min(hw.host_gbs, hw.h2d_gbs);
+                const double penalty = feed > 0 && hw.device_gbs > 0
+                    ? hw.device_gbs / (hw.device_gbs + feed) : 1.;
+                prior = 0.15 + 0.10 * spill * penalty;
+            }
+            // The request-local verifier already prices each round. Blend
+            // in independent history only from earlier completed requests.
+            // Avoid counting the first noisy observations twice.
+            const int priced = fit_windows ? calibration->limit : most;
+            const double history_weight = curve.confidence(priced);
+            const double historical_slope = history_weight > 0. ? curve.slope(prior, priced) : 0.;
+            const auto prices = curve.prices(historical_slope, priced);
+            if (local_window && history_weight > 0.)
+                std::fprintf(stderr, "strata-poly: auto-price history=%.4f slope=%.4f factors=%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
+                             history_weight, historical_slope, prices[0], prices[1], prices[2], prices[3],
+                             prices[4], prices[5], prices[6], prices[7]);
+            const double offload = fit_windows && cache_frac_now >= 0.75f ? 0. : spill;
+            Guesses::BlockPricing pricing{offload, historical_slope, history_weight, prices};
+            auto& guesses = local_window
+                ? calibration->df2_guesses.at(calibration->active).at(SpecAuto::bin(n, true)) : shared_guesses;
+            if (fit_windows && choice.mode == SpecAuto::Mtp)
+                guesses.set_mtp_cpu_scale(float(1. + 0.5*spill));
             guesses.reset_mtp_request();
+            std::array<int, strata::spec::DraftPolicy::kMaxT + 1> windows{}, matches{};
+            std::array<double, strata::spec::DraftPolicy::kMaxT + 1> elapsed{};
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
+            int64_t next_ram_check = 32;
             while (show(t)) {
                 maybe_shrink_host_ram(false);
+                // Only change modes at a committed token boundary. Never wake the
+                // drafter mid-answer after skipping part of its input.
+                if (auto_target && (calibration || !target_only) && r.produced >= next_ram_check) {
+                    next_ram_check = r.produced + 32;
+                    check_pressure();
+                }
+                if (target_only) {
+                    if (card_picks) engine.eval_picks(grammar != nullptr);
+                    engine.eval(&t, 1, true);
+                    kept.read(&t, 1);
+                    t = card_picks ? pick_picked_eval() : pick(engine.logits());
+                    continue;
+                }
                 if (external_probe) {
                     if (external_probe->positions() != engine.pos()) throw std::logic_error("DFlash2 tap position mismatch");
                     // Do not let a rejected row wrap around the four raw QSA keys.
@@ -1649,7 +1965,13 @@ struct Session {
                         }
                     }
                 }
-                const bool room = draft_pos + most <= engine.max_context();
+                int bound = most;
+                if (calibration && calibration->auto3 && !target_only) {
+                    bound = int(std::min<int64_t>({most, calibration->limit, max_new-r.produced,
+                                                  engine.max_context()-draft_pos}));
+                    if (fit_windows && choice.mode == SpecAuto::Mtp) bound = curve.serial_limit(bound, r.produced);
+                }
+                const bool room = bound > 1 && draft_pos + bound <= engine.max_context();
                 int offered = look && room ? repeats.propose(most - 1, w + 1) : 0;
                 int match = repeats.last_match();
                 int sam_k = 0;
@@ -1758,7 +2080,8 @@ struct Session {
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
-                const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
+                const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9) &&
+                                    (!offload_window || max_new - r.produced > 1);
                 const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
@@ -1775,7 +2098,7 @@ struct Session {
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
                 int drafts_called = 0;
                 if (ask) {
-                    const int max_d = std::min(wide.active() ? std::min(most, wide.cap()) : most, block_window) - 1;
+                    const int max_d = std::min(wide.active() ? std::min(bound, wide.cap()) : bound, block_window) - 1;
                     int n_d = 0;
                     if (engine.guesses_at_once()) {
                         auto& dctx = strata::poly::dflash2_draw_context();
@@ -1839,9 +2162,11 @@ struct Session {
                         int usable = avail;
                         // The target contributes the last prediction. No draft row beyond
                         // remaining - 1 can advance this response.
-                        if (verify_base)
+                        if (verify_base || local_window)
                             usable = (int) std::min<int64_t>(avail, std::max<int64_t>(0, max_new - r.produced - 1));
-                        n_d = guesses.choose_block(dp, usable, ask_ms, verify_base, extend_p);
+                        if (pricing.confidence && !curve.confidence(priced)) pricing.confidence = 0.;
+                        n_d = guesses.choose_block(dp, usable, ask_ms, verify_base, extend_p,
+                                                   local_window ? &pricing : nullptr);
                         if (trace_tail && draft_trace.size() < 256) {
                             DraftTrace row{r.produced - 1, avail, n_d, {}, {}};
                             double joint = 1.0;
@@ -2069,7 +2394,13 @@ struct Session {
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
                     t = card_picks ? pick_picked_eval() : pick(engine.logits());
-                    policy.observe(false, 1, 0, 0, count(1, 1));
+                    const double cost = count(1, 1);
+                    policy.observe(false, 1, 0, 0, cost);
+                    if (fit_windows && cost > 0. && learn && bound > 1) curve.add(1, 1, ms_since(round));
+                    if ((use_dcut && calibration) || fit_windows) {
+                        ++windows[1];
+                        elapsed[1] += ms_since(round);
+                    }
                     if (lookup_aimd) aimd_win = most;
                     if (wide.active()) wide.saw(false, 1, 0, 0, 0.0, 1);
                     continue;
@@ -2078,7 +2409,7 @@ struct Session {
                 // When Block 1 produced a full confident block (use.t == most == 8, greedy T=0, linear),
                 // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
                 // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
-                if (chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
+                if (!fit_windows && chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
                     s.temperature <= 0.0f && card_picks && use.t == most && most >= 8 && engine.can_burst_window() &&
                     engine.max_burst_window() >= 15) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
@@ -2358,7 +2689,14 @@ struct Session {
                 if (use_dcut && !use.lookup && dcut_sent > 0) guesses.observe_block(use.t - 1, right);
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
                 const double win_round_ms = ms_since(round);
+                if ((use_dcut && calibration) || fit_windows) {
+                    ++windows.at(use.t);
+                    matches.at(use.t) += right + (more ? 0 : 1);
+                    elapsed.at(use.t) += win_round_ms;
+                }
                 const bool win_recorded = engine.took_record();
+                if (fit_windows && learn && more && !win_recorded && !use.lookup && !active_tree)
+                    curve.add(use.t, right+1, win_round_ms);
                 if (!win_recorded && !use.lookup && use.t == most && most >= 8) {
                     ema_win8_ms = 0.85 * ema_win8_ms + 0.15 * win_round_ms;
                     const double rtps = (double) (right + 1) * 1000.0 / std::max(0.5, win_round_ms);
@@ -2401,6 +2739,22 @@ struct Session {
                     prefetched_pos = engine.pos();
                 }
             }
+            if (fit_windows)
+                std::fprintf(stderr, "strata-poly: auto-fit mode=%s limit=%d prior=%.4f history=%.4f slope=%.4f samples=%u,%u,%u,%u,%u,%u,%u,%u\n",
+                             SpecAuto::name(choice.mode), calibration->limit, prior, pricing.confidence, curve.slope(prior,priced),
+                             curve.rows[0].samples, curve.rows[1].samples, curve.rows[2].samples, curve.rows[3].samples,
+                             curve.rows[4].samples, curve.rows[5].samples, curve.rows[6].samples, curve.rows[7].samples);
+            if (fit_windows || (use_dcut && calibration && choice.mode == SpecAuto::Dflash)) {
+                std::fprintf(stderr, "strata-poly: auto-window local=%d spill=%.3f kv=%s widths=%d,%d,%d,%d,%d,%d,%d,%d "
+                             "accepted=%d,%d,%d,%d,%d,%d,%d,%d ms=%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+                             int(local_window), spill, SpecAuto::kv_name(calibration->active),
+                             windows[1], windows[2], windows[3], windows[4],
+                             windows[5], windows[6], windows[7], windows[8],
+                             matches[1], matches[2], matches[3], matches[4],
+                             matches[5], matches[6], matches[7], matches[8],
+                             elapsed[1], elapsed[2], elapsed[3], elapsed[4],
+                             elapsed[5], elapsed[6], elapsed[7], elapsed[8]);
+            }
         }
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
@@ -2409,6 +2763,39 @@ struct Session {
             for (int i = 0; i < row.count; ++i)
                 std::fprintf(stderr, " %d:%.6f", row.ids[i], row.joint[i]);
             std::fputc('\n', stderr);
+        }
+        if (calibration && calibration->auto3) {
+            const auto stats = engine.stats();
+            const auto cpu = std::max<int64_t>(0,stats.cpu_experts-initial_stats.cpu_experts);
+            const auto gpu = std::max<int64_t>(0,stats.gpu_experts-initial_stats.gpu_experts);
+            std::fprintf(stderr, "strata-poly: auto-load cpu_experts=%lld gpu_experts=%lld cpu_ms=%.2f route_wait_ms=%.2f\n",
+                         (long long)cpu, (long long)gpu, std::max(0.,stats.cpu_ms-initial_stats.cpu_ms),
+                         std::max(0.,stats.route_wait_ms-initial_stats.route_wait_ms));
+        }
+        if (calibration && calibration->auto_kv)
+            std::fprintf(stderr, "strata-poly: auto-gather input_ms=%.3f output_ms=%.3f experts=%d\n",
+                         double(ple_read-ple_start)/1000., double(auto_target->auto_ple_us()-ple_read)/1000.,
+                         engine.cached_experts());
+        if (learn && r.produced >= SpecAuto::min_tokens) {
+            const double ms = std::chrono::duration<double, std::milli>(sample_end - sample_start).count();
+            auto& cal = *calibration;
+            auto& rates = cal.rates[cal.active];
+            const auto free = spec_memory();
+            if (free.ram >= 0) cal.peak.include(cal.start.above(free));
+            if (rates.observe(choice, r.produced, ms, std::strcmp(r.finish, "cancel") != 0, r.guessed)) {
+                rates.record_cost(choice, cal.peak, r.resume == 0 ? n : 0, r.prompt_ms);
+                if (fit_windows) rates.commit_curve(choice, curve);
+                std::fprintf(stderr, "strata-poly: auto-cost kv=%s mode=%s ram_peak_mib=%lld gpu_peak_mib=%lld "
+                                     "decode_start_mib=%lld decode_end_mib=%lld\n",
+                             SpecAuto::kv_name(cal.active), SpecAuto::name(choice.mode), (long long) cal.peak.ram,
+                             (long long) cal.peak.gpu, (long long) cal.start.ram, (long long) free.ram);
+                const auto& scores = rates.bucket(choice.bucket).scores;
+                std::fprintf(stderr, "strata-poly: spec-auto phase=sample mode=%s bucket=%d accepted=%lld offered=%lld "
+                                     "tps=%.3f native=%.3f mtp=%.3f dflash2=%.3f\n",
+                             SpecAuto::name(choice.mode), choice.bucket, (long long) r.guessed_right, (long long) r.guessed,
+                             1000. * (r.produced - SpecAuto::skip) / ms, scores[0].tps, scores[1].tps, scores[2].tps);
+                if (!rates.save()) std::fprintf(stderr, "strata-poly: cannot persist --spec-auto profile\n");
+            }
         }
         return r;
     }
@@ -5479,6 +5866,8 @@ int serve(Session& ss) {
             }
         } catch (const std::exception& e) {
             if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+            if (std::strstr(e.what(), "out of memory") || std::strstr(e.what(), "not enough VRAM"))
+                ss.deny_spec_layout();
             pictures.release_views();
             if (failed) return 1;   // step() said ERR: the slots' sequences are in no known state
             // --basinkv-pool-mib: other sequences the pool lost blocks of start again too (sequence 0 below)
@@ -5883,6 +6272,17 @@ void usage() {
         "  --qwen4-mtp            enable embedded draft, default lookup 0\n"
         "  --mtp-hnorm MODE       auto, stream or pooled\n"
         "  --qwen4-dflash2 PATH   alias for --draft-model\n"
+        "  --spec-auto           solo Qwen4: learn native/MTP/DFlash2 and use Auto 3 on compatible CUDA\n"
+        "                         add --qwen4-dflash2 DIR for DFlash2. No default input cap in this mode\n"
+        "  --kv auto              with --spec-auto, choose FP16, BasinKV-QSA or hybrid by device and timings\n"
+        "                         omit --window for Auto 3.0 device sizing and persistent width calibration\n"
+        "                         (CUDA, fresh solo requests only, retains a reused prefix layout)\n"
+        "  --kv hybrid            prefer live FP16 to BasinKV conversion with the same memory guards\n"
+        "  --spec-auto-dir DIR    calibration cache directory (default user cache, - for memory only)\n"
+        "  --dflash2-auto         solo Qwen4: choose DFlash2 or native per prompt, keeping weights loaded\n"
+        "  --dflash2-max-context N  inclusive input token cap for --dflash2-auto (default 32768)\n"
+        "  --dflash2-min-free-mib N  start with N MiB free (default 6144, +2048 above 16K inputs)\n"
+        "                         below 4096 MiB during decode, pause until the next prompt\n"
         "  --auto8                --window auto8 (adaptive cap, also auto3, auto4 and tree8)\n"
         "  --no-basinkv           disable sparse offload, --basinkv-index qsa selects the learned index\n"
         "  --horizon / --no-horizon   selective QSA or exact long prefill\n"
@@ -6399,6 +6799,10 @@ int main(int argc, char** argv) {
 #endif
     Sampling s;
     bool want_serve = false;
+    bool explicit_kv = false;
+    bool df2_auto = false, df2_limits = false, df2_cap_set = false, df2_floor_set = false, explicit_basin = false;
+    std::string spec_dir;
+    strata::poly::DFlash2Auto df2_policy;
     bool want_grammar = true;
     if (const char* v = std::getenv("STRATA_POLY_GRAMMAR"); v && *v) {
         std::string g(v);
@@ -6411,6 +6815,7 @@ int main(int argc, char** argv) {
     long long max_new = 32;
     int top_probs = 0, lookup = 3, image_pad = -1, check = 0;
     bool lookup_set = false, scripted = false, probe = false;
+    bool batch_set = false, workers_set = false, adaptive_set = false;
     bool stagger = false;   // --check-stagger
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
     bool want_draft_screen = env_flag_truthy("STRATA_POLY_DRAFT_SCREEN");
@@ -6566,7 +6971,7 @@ int main(int argc, char** argv) {
         }
 #endif
         else if (a == "--max-context") o.max_context = std::atoi(val());
-        else if (a == "--threads") o.threads = std::atoi(val());
+        else if (a == "--threads") { o.threads = std::atoi(val()); workers_set = true; }
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--vram-pool") o.vram_pool = true;
         else if (a == "--vram-physical" || a == "--vram-pool-physical") o.vram_physical = true;
@@ -6623,7 +7028,7 @@ int main(int argc, char** argv) {
             }
             kv_block_stage_arg = (int) n;
         }
-        else if (a == "--basinkv" || a == "--kv-sparse") o.basinkv = true;
+        else if (a == "--basinkv" || a == "--kv-sparse") explicit_basin = o.basinkv = true;
         else if (a == "--basinkv-resident") o.basinkv_resident = std::atoi(val());
         else if (a == "--basinkv-cap") o.basinkv_cap = std::atoi(val());
         else if (a == "--basinkv-index") {
@@ -6631,11 +7036,14 @@ int main(int argc, char** argv) {
             o.basinkv_qsa = o.basinkv_index == "qsa";
             if (o.basinkv_qsa) o.basinkv_index = "quest";  // fallback on non-indexed layers
         }
-        else if (a == "--no-basinkv") { o.basinkv = false; o.basinkv_qsa = false; o.qsa_prefill = 0; }
+        else if (a == "--no-basinkv") { explicit_basin = true; o.basinkv = false; o.basinkv_qsa = false; o.qsa_prefill = 0; }
         else if (a == "--basinkv-batch-graphs") o.graphs = true;
         else if (a == "--horizon") { o.basinkv = o.basinkv_qsa = true; o.qsa_prefill = 1; }
         else if (a == "--no-horizon") o.qsa_prefill = 0;
-        else if (a == "--adaptive-vram" || a == "--no-adaptive-vram") o.adaptive_vram = a == "--adaptive-vram";
+        else if (a == "--adaptive-vram" || a == "--no-adaptive-vram") {
+            o.adaptive_vram = a == "--adaptive-vram";
+            adaptive_set = true;
+        }
         else if (a == "--basinkv-kv-quant") o.basinkv_kv_quant = val();
         else if (a == "--basinkv-hot-quant") o.basinkv_hot_quant = val();
         else if (a == "--basinkv-qsa") o.basinkv_qsa = true;
@@ -6679,8 +7087,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--ple-gguf") o.ple_gguf = val();
         else if (a == "--kv") {
+            explicit_kv = true;
             const std::string fmt = val();
-            if (fmt == "fp16") o.kv_format = KvFmt::kFp16;
+            o.hybrid_kv = fmt == "hybrid";
+            o.auto_kv = fmt == "auto" || o.hybrid_kv;
+            if (o.auto_kv || fmt == "fp16") o.kv_format = KvFmt::kFp16;
             else if (fmt == "q8_0") o.kv_format = KvFmt::kQ8_0;
             else if (fmt == "q4_0") o.kv_format = KvFmt::kQ4_0;
             else if (fmt == "int8") o.kv_format = KvFmt::kInt8;
@@ -6708,6 +7119,23 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--lookup") { lookup = std::atoi(val()); lookup_set = true; }
+        else if (a == "--spec-auto") o.spec_auto = true;
+        else if (a == "--spec-auto-dir") spec_dir = val();
+        else if (a == "--dflash2-auto") df2_auto = true;
+        else if (a == "--dflash2-max-context" || a == "--dflash2-min-free-mib") {
+            const char* text = val();
+            const char* end = text + std::strlen(text);
+            const bool context = a == "--dflash2-max-context";
+            int& limit = context ? df2_policy.max_context : df2_policy.min_free_mib;
+            const auto parsed = std::from_chars(text, end, limit);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || limit < (context ? 1 : df2_policy.decode_floor_mib)) {
+                std::fprintf(stderr, "strata-poly: %s requires an integer >= %d\n", a.c_str(), context ? 1 : 4096);
+                return 2;
+            }
+            df2_limits = true;
+            df2_cap_set |= context;
+            df2_floor_set |= !context;
+        }
         else if (a == "--qwen4-dflash2-probe") probe = true;
         else if (a == "--qwen4-mtp") { o.draft = true; if (!lookup_set) lookup = 0; }
         else if (a == "--mtp-hnorm") {
@@ -6983,7 +7411,7 @@ int main(int argc, char** argv) {
             draw_temp_scale = x;
         }
         else if (a == "--batch-mtp-cap") { if (!set_mtp_cap(val())) return 2; }
-        else if (a == "--prompt-batch") o.prompt_batch = std::atoi(val());
+        else if (a == "--prompt-batch") { o.prompt_batch = std::atoi(val()); batch_set = true; }
         else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
         else if (a == "--stage-fit") { o.stage_fit = true; o.stage_fit_explicit = true; }
         else if (a == "--no-stage-fit") { o.stage_fit = false; o.stage_fit_explicit = true; }
@@ -7088,6 +7516,52 @@ int main(int argc, char** argv) {
         o.graphs = o.draft = false;
         lookup = 0;
         o.window = probe ? (o.window ? o.window : 4) : 1;
+    }
+    // A standalone --spec-auto can use adaptive KV on compatible CUDA
+    // devices. Preserve every explicit layout and the non-CUDA paths.
+    if (o.spec_auto && o.window == 0 && !explicit_kv && !explicit_basin && !o.basinkv && !o.basinkv_pool_mib &&
+        !o.kv_resident && !o.kv_block_cache && kv_block_stage_arg < 0 && o.kv_grow &&
+        o.basinkv_hot_quant == "fp16" && o.basinkv_kv_quant == "int8" && Engine::auto_kv_supported())
+        o.auto_kv = true;
+    if (o.auto_kv) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP)
+        std::fprintf(stderr, "strata-poly: --kv auto currently requires CUDA\n");
+        return 2;
+#endif
+        if (!o.spec_auto || explicit_basin || o.basinkv || o.basinkv_pool_mib || o.kv_resident ||
+            o.basinkv_hot_quant != "fp16" || o.basinkv_kv_quant != "int8" || !o.kv_grow) {
+            std::fprintf(stderr, "strata-poly: --kv auto requires --spec-auto and standard growable KV "
+                                 "without a forced BasinKV mode or paged pool\n");
+            return 2;
+        }
+        o.basinkv = o.basinkv_qsa = true;
+    }
+    if (!spec_dir.empty() && !o.spec_auto) {
+        std::fprintf(stderr, "strata-poly: --spec-auto-dir requires --spec-auto\n");
+        return 2;
+    }
+    if (o.spec_auto) {
+        const char* dmtp = std::getenv("STRATA_POLY_DMTP_DIR");
+        if (df2_auto || !o.draft || !o.dmtp_dir.empty() || (dmtp && *dmtp) || o.window == 1 || o.batch ||
+            check || !o.layer_split.empty() || probe || (lookup_set && lookup != 0)) {
+            std::fprintf(stderr, "strata-poly: --spec-auto requires solo Qwen4 with draft enabled, lookup 0, "
+                                 "window > 1 and no DMTP or --dflash2-auto\n");
+            return 2;
+        }
+        if (!df2_cap_set) df2_policy.max_context = INT_MAX;
+        lookup = 0;
+    }
+    if (df2_limits && !df2_auto && !o.spec_auto) {
+        std::fprintf(stderr, "strata-poly: DFlash2 limits require --dflash2-auto or --spec-auto\n");
+        return 2;
+    }
+    if (df2_auto) {
+        if (o.draft_model.empty() || !o.draft || !o.dmtp_dir.empty() || o.window == 1 || o.batch ||
+            check || !o.layer_split.empty() || probe) {
+            std::fprintf(stderr, "strata-poly: --dflash2-auto requires one Qwen4 sequence with a DFlash2 drafter and window > 1\n");
+            return 2;
+        }
+        if (!lookup_set) lookup = 0;
     }
     if (scripted && (check <= 0 || !o.batch_mtp || want_serve)) {
         std::fprintf(stderr, "--check-batch-accept requires --check-batch with --batch-mtp and --tokens\n");
@@ -7224,8 +7698,30 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    const bool auto3 = o.spec_auto && o.auto_kv && o.window == 0;
+    o.auto_window = auto3;
     std::unique_ptr<Engine> loaded;
     try {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        if (auto3) {
+            size_t free_bytes = 0, total = 0;
+            if (cudaMemGetInfo(&free_bytes, &total) != cudaSuccess)
+                throw std::runtime_error("Auto 3.0 cannot read CUDA memory capacity");
+            std::error_code file_error;
+            const auto model_bytes = std::filesystem::file_size(session_path(o.model), file_error);
+            const auto defaults = SpecAuto::startup(int64_t(free_bytes >> 20),
+                                                    file_error ? 0 : int64_t(model_bytes >> 20), o.vram_reserve_mib,
+                                                    Engine::external_drafter(o.draft_model));
+            if (!batch_set) o.prompt_batch = defaults.batch;
+            if (!workers_set) o.threads = Engine::auto_workers(o.stay_near);
+            if (!adaptive_set) o.adaptive_vram = true;
+            if (o.vram_reserve_mib < 0) o.vram_reserve_mib = defaults.reserve;
+            if (o.expert_swaps < 0) o.swap_adaptive = true;
+            o.window = defaults.limit;
+            std::fprintf(stderr, "strata-poly: auto-start version=3 free_mib=%lld batch=%d workers=%d reserve=%d limit=%d\n",
+                         (long long)(free_bytes >> 20), o.prompt_batch, o.threads, o.vram_reserve_mib, o.window);
+        }
+#endif
         check_options_abi(o, "main");
         // Upload control vectors before Engine::open() captures any CUDA graph.
         std::string cvec_err;
@@ -7355,6 +7851,12 @@ int main(int argc, char** argv) {
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
         Session ss(engine, eos, cache, lookup);
+        if (df2_auto) {
+            ss.auto_target = dynamic_cast<strata::poly::Qwen4*>(&engine);
+            if (!ss.auto_target || !ss.auto_target->has_dflash2() || ss.most <= 1)
+                throw std::invalid_argument("--dflash2-auto requires an active Qwen4 DFlash2 drafter");
+            ss.df2_policy = df2_policy;
+        }
         if (taps_path && *taps_path) {
             auto* target = dynamic_cast<strata::poly::Qwen4*>(&engine);
             if (!target || (probe && engine.max_window() < 2))
@@ -7364,6 +7866,94 @@ int main(int argc, char** argv) {
         }
         ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
                           want_lookup_aimd, batch_mtp_cap);
+        if (o.spec_auto) {
+            ss.auto_target = dynamic_cast<strata::poly::Qwen4*>(&engine);
+            if (!ss.auto_target) throw std::invalid_argument("--spec-auto requires Qwen4");
+            ss.df2_policy = df2_policy;
+            ss.calibration = std::make_unique<Session::Calibration>(ss.most);
+            ss.calibration->mtp_guesses = ss.shared_guesses;
+            strata::core::SessionIdentityBuilder key(session_binds(engine));
+            key.str("model", o.model);
+            key.str("drafter", o.draft_model);
+            key.i64("threads", engine.threads());
+            // A changed split, accumulation order or cache policy changes both
+            // accepted prefixes and timings. Isolate these from older v4 files.
+            key.i64("expert_swaps", engine.expert_swap_capacity());
+            key.i64("hybrid", o.hybrid_kv);
+            for (const char* name : {"STRATA_POLY_SWAP_STEADY", "STRATA_POLY_SWAP_SEED",
+                                     "STRATA_POLY_WARM_SWAP_HALF", "STRATA_POLY_WARM_SWAP_TRADES",
+                                     "STRATA_POLY_DF2_VERIFY_ROWS", "STRATA_POLY_DF2_EXTEND_P",
+                                     "STRATA_POLY_QSA_COMMIT", "STRATA_POLY_QWEN4_FUSED",
+                                     "STRATA_POLY_GDN_RO_VERIFY", "STRATA_POLY_CPU_IQ_Q81",
+                                     "STRATA_POLY_CPU_IQ2XS_EXACT", "STRATA_POLY_AUTO_PROFILE",
+                                     "STRATA_POLY_DCUT_FORCE_MAX", "STRATA_POLY_DCUT_MIN_SLOPE", "STRATA_DCUT"}) {
+                if (const char* value = std::getenv(name); value && *value) key.str(name, value);
+            }
+            if (!o.auto_kv) key.i64("experts", engine.cached_experts());
+            key.i64("window", ss.most);
+            key.i64("mtp_window", ss.mtp_window);
+            key.i64("vocab", o.draft_vocab);
+            key.i64("basin", o.basinkv);
+            key.i64("leviathan", ss.leviathan);
+            key.i64("context", engine.max_context());
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            int dev = 0;
+            cudaDeviceProp prop{};
+            if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+                key.str("gpu", prop.name);
+                key.u64("vram", prop.totalGlobalMem);
+            } else spec_dir = "-";
+#else
+            spec_dir = "-";   // no stable adapter identity here yet
+#endif
+            std::filesystem::path dir;
+            if (spec_dir.empty()) {
+#ifdef _WIN32
+                if (const char* base = std::getenv("LOCALAPPDATA")) dir = std::filesystem::path(base) / "Atomic" / "spec";
+#else
+                if (const char* base = std::getenv("XDG_CACHE_HOME")) dir = std::filesystem::path(base) / "atomic" / "spec";
+                else if (const char* home = std::getenv("HOME")) dir = std::filesystem::path(home) / ".cache/atomic/spec";
+#endif
+            } else if (spec_dir != "-") dir = session_path(spec_dir);
+            auto& cal = *ss.calibration;
+            cal.active = ss.auto_target->using_basin();
+            cal.force_hybrid = o.hybrid_kv;
+            if (o.auto_kv) {
+                const auto t = Clock::now();
+                cal.hw = engine.probe_auto_device();
+                key.i64("logical_cpus", std::thread::hardware_concurrency());
+                key.i64("row", cal.hw.row_bytes);
+                key.i64("batch", engine.max_rows());
+                key.i64("reserve", engine.reserve_mib());
+                key.i64("adaptive", o.adaptive_vram);
+                std::fprintf(stderr, "strata-poly: auto-device vram_mib=%lld free_ram_mib=%lld cpus=%u "
+                                     "host_gbs=%.2f device_gbs=%.2f h2d_gbs=%.2f kv_row=%lld experts=%d total=%d "
+                                     "reserve_mib=%d probe_ms=%.2f\n",
+                             (long long)cal.hw.total_mib, (long long)ss.spec_memory().ram, std::thread::hardware_concurrency(),
+                             cal.hw.host_gbs, cal.hw.device_gbs, cal.hw.h2d_gbs, (long long)cal.hw.row_bytes,
+                             engine.cached_experts(), cal.hw.experts, engine.reserve_mib(), ms_since(t));
+            }
+            cal.auto_kv = o.auto_kv;
+            cal.auto3 = auto3;
+            key.i64("universal", auto3);
+            key.i64("swap_adaptive", o.swap_adaptive);
+            key.i64("ple", o.ple_direct);
+            if (const char* q = std::getenv("STRATA_POLY_DF2_QUANT")) key.str("df2_quant", q);
+            if (const char* v = std::getenv("STRATA_POLY_DF2_VOCAB")) key.str("df2_vocab", v);
+            if (const char* v = std::getenv("STRATA_AUTO_DF2_WINDOW")) key.str("df2_window", v);
+            cal.explicit_floor = df2_floor_set;
+            key.i64("kv_auto", o.auto_kv);
+            key.i64("resident", o.basinkv_resident);
+            key.i64("qsa", o.basinkv_qsa);
+            key.str("host_quant", o.basinkv_kv_quant);
+            bool loaded = false;
+            for (int layout = 0; layout < 3; ++layout)
+                if (cal.auto_kv || layout == cal.active)
+                    loaded |= cal.rates[layout].open(dir, key.digest() ^ uint64_t(layout));
+            std::fprintf(stderr, "strata-poly: spec-auto phase=init profile=%llu loaded=%d mtp=%d dflash2=%d\n",
+                         (unsigned long long) key.digest(), int(loaded), int(ss.auto_target->has_embedded_mtp()),
+                         int(ss.auto_target->has_dflash2()));
+        }
         ss.init_grammar(o.model, want_grammar);
         engine.set_host_min_free_bytes(ss.ram_policy ? ss.ram_policy->soft_floor_bytes() : 0);
         engine.warn_host_ram_config();
@@ -7372,7 +7962,7 @@ int main(int argc, char** argv) {
         ss.trace_events = want_trace_events;
         if (engine.drafts() && !engine.guesses_at_once() && ss.mtp_window != kBlockWindow)
             std::fprintf(stderr, "strata-poly: MTP window %d (cumulative confidence threshold %.2f)\n",
-                         ss.mtp_window, ss.guesses.mtp_threshold());
+                         ss.mtp_window, ss.shared_guesses.mtp_threshold());
         if (want_leviathan)
             std::fprintf(stderr,
                          "strata-poly: Leviathan exact rejection sampling enabled (draw_temp_scale=%.2f, "

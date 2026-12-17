@@ -19,6 +19,7 @@
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 
@@ -196,12 +197,20 @@ public:
         return true;
     }
 
+    // Auto calibrates relative costs for one layout and context range. Keep
+    // them separate from the absolute millisecond budget of manual split windows.
+    struct BlockPricing {
+        double spill = 0., slope = 0., confidence = 0.;
+        std::array<double, 8> prices{};
+    };
+
     /// AngelSpec D-cut: given an at-once block drafter's n draft probabilities p[0..n-1] (computed in `ask_ms` ms, or
     /// 0 when fused into the prior verify pass), choose the verification depth k in [0, n] maximizing expected
     /// tokens / ms using online per-position confidence calibration and measured verify latencies.
     // A nonzero base_rows restricts D-cut to the short window (anchor included). A negative
     // extend_p disables growth. Longer candidates come from the same draft already computed.
-    int choose_block(const float* p, int n, double ask_ms, int base_rows = 0, double extend_p = -1.0) {
+    int choose_block(const float* p, int n, double ask_ms, int base_rows = 0, double extend_p = -1.0,
+                     const BlockPricing* pricing = nullptr) {
         n = std::clamp(n, 0, kMaxD);
         round_ask_ms_ += ask_ms;
         if (!fixed_) {
@@ -234,7 +243,15 @@ public:
         // Estimate marginal verify cost per extra token from fresh measured latencies
         const double step = fixed_ ? (0.25 * one_) : estimate_step_ms(base + 1);
         const double ask_base = (!fixed_ && fresh(asked_at_)) ? ask_ms_ : 0.0;
+        // Partial GPU residency: page faults and CPU expert misses can make a
+        // wide verify appear cheaper than every shorter prefix. Fit a shared
+        // marginal cost instead. Only relative cost matters to the argmax.
+        const double spill = pricing ? pricing->spill : 0.;
+        double slope = pricing && !fixed_ ? block_slope(n, spill) : 0.;
+        if (pricing && slope > 0. && pricing->confidence > 0.)
+            slope += pricing->confidence * (pricing->slope - slope);
         auto cost_for = [&](int t) -> double {
+            if (slope > 0.) return 1. + slope * (t - 1);
             if (t <= 1) return ask_base + one_;
             if (!fixed_ && knows(t)) return ask_base + ms_[t];
             if (fixed_) return ask_base + one_ + step * double(t - 1);
@@ -267,31 +284,49 @@ public:
         double joint = 1.0;
         double exp_tok = 1.0;
         double best_tokens = exp_tok;
-        for (int k = 1; k <= base; ++k) {
-            const double pk = std::clamp(double(p[k - 1]) * cal(k - 1), 0.0, 0.995);
+        for (int k = 1; k <= n; ++k) {
+            const bool extra = k > base;
+            if (extra && (!best_k || extend_p < 0.)) break;
+            // Probability from the proposal head is conditional on its
+            // shortlist. For the second half of a block, use the DFlash2
+            // acceptance bins as an upper bound before online calibration.
+            double prob = p[k-1];
+            if (slope > 0. && k >= (spill > 0. ? 2 : 4))
+                prob = std::min(prob, double(draft_cum_acc(DraftCumTable::Dflash2, p[k-1])));
+            const double pk = std::clamp(prob * cal(k - 1), 0.0, 0.995);
             joint *= pk;
+            if (extra && !(joint >= extend_p)) break;
             exp_tok += joint;
-            const double rate = exp_tok / std::max(1e-6, cost_for(1 + k));
-            if (rate > best_rate) {
-                best_rate = rate;
-                best_k = k;
-                best_tokens = exp_tok;
-            }
-        }
-        if (best_k > 0 && extend_p >= 0.0) {
-            // A cold four-row sample can cost more than a warm six-row pass. Compare the whole
-            // extension to the current choice, even when an intermediate width lost. Require
-            // fresh endpoint costs to skip a width, otherwise probe one row at a time.
-            for (int k = base + 1; k <= n; ++k) {
-                joint *= std::clamp(double(p[k - 1]) * cal(k - 1), 0.0, 0.995);
-                if (!(joint >= extend_p)) break;
-                exp_tok += joint;
+            if (extra && !pricing) {
+                // In manual mode keep the existing 100 token/s budget. Require
+                // measured endpoints to jump over an unprofitable width.
                 if (!fixed_ && knows(best_k + 1) && knows(k + 1)) {
-                    // At 100 tok/s each additional expected ID pays for at most 10 ms.
                     if (ms_[k + 1] - ms_[best_k + 1] >= 10.0 * (exp_tok - best_tokens)) continue;
                 } else if (k > best_k + 1) {
                     continue;
                 }
+                best_k = k;
+                best_tokens = exp_tok;
+                continue;
+            }
+            // In Auto compare the entire extension using the same fitted
+            // cost curve as the shorter prefixes, including per-width prices.
+            // Prefer a small set of reusable CUDA graph widths on close
+            // decisions, while retaining every width for a clear win.
+            const bool uncommon = slope > 0. && n == 7 && k != 1 && k != 3 && k != n;
+            // Graph preference is a cold prior. Once this particular
+            // width has enough samples, charge its measured cost instead.
+            double factor = uncommon ? 1.05 : 1.;
+            if (pricing && slope > 0. && pricing->confidence > 0. && k < int(pricing->prices.size()) &&
+                pricing->prices[k] > 0.) {
+                // Expire a penalty that has prevented a fresh timing of
+                // this width. It still has to win on fitted cost and confidence.
+                const bool stale = pricing->prices[k] > 1. && round_ > kFresh && !knows(k + 1);
+                if (!stale) factor = 1. + pricing->confidence * (pricing->prices[k] - 1.);
+            }
+            const double rate = exp_tok / std::max(1e-6, cost_for(1 + k)) / factor;
+            if (rate > best_rate) {
+                best_rate = rate;
                 best_k = k;
                 best_tokens = exp_tok;
             }
@@ -444,6 +479,37 @@ private:
     bool fresh(long long at) const { return at && round_ - at <= kFresh; }
     bool knows(int t) const { return t >= 1 && t <= spec::DraftPolicy::kMaxT && fresh(at_[t]); }
     double cal(int i) const { return std::clamp((acc_sum_[i] + 8.0) / (pred_sum_[i] + 8.0), 0.75, 1.15); }
+    // Estimate total round time a + b * drafts from fresh verify times
+    // including the same draft overhead at each width. Anchor the fit with
+    // two pseudo-observations one row either side of the mean. This gives
+    // the cold-start slope until at least two widths have been observed.
+    double block_slope(int n, double spill) const {
+        // With most experts in host RAM, a new row may need additional
+        // CPU expert work. Blend the GPU prior with the 0.25 unmeasured
+        // step, then allow real timings to move beyond the GPU ceiling.
+        const double prior = 0.15 + 0.10 * std::clamp(spill, 0., 1.);
+        const double ceiling = spill > 0. ? 0.55 : 0.25;
+        double sx = 0, sy = 0, sxx = 0, sxy = 0;
+        int count = 0;
+        const double draft = fresh(asked_at_) ? ask_ms_ : 0.;
+        for (int i = 0; i <= n; ++i) {
+            if (!knows(i+1) || ms_[i+1] <= 0.) continue;
+            const double y = ms_[i+1] + draft;
+            sx += i;
+            sy += y;
+            sxx += i*i;
+            sxy += i*y;
+            ++count;
+        }
+        if (count < 2) return prior;
+        const double x = sx/count, y = sy/count;
+        const double b0 = y * prior / (1. + x * prior);
+        const double b = (sxy - sx*y + 2.*b0) / (sxx - sx*x + 2.);
+        const double a = y - b*x;
+        // A single slow width must neither price out all drafts nor
+        // encourage verifying the whole block regardless of confidence.
+        return a > 0. ? std::clamp(b/a, 0.10, ceiling) : ceiling;
+    }
     double estimate_step_ms(int max_t) const {
         int hi = -1;
         for (int t = std::min(max_t, spec::DraftPolicy::kMaxT); t >= 2; --t)

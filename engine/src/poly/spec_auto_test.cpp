@@ -1,0 +1,162 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "spec_auto.hpp"
+#include <cassert>
+#include <fstream>
+using P = strata::poly::SpecAuto;
+
+void check_auto_offload() {
+    assert(P::swap_capacity(64,12.4,1u<<20) == 64);
+    assert(P::swap_capacity(64,4.,1u<<20) == 32);
+    assert(P::swap_capacity(64,4.,2u<<20) == 16);
+    assert(P::swap_capacity(64,0.,1u<<20) == 64);
+    assert(P::swap_capacity(8,0.1,2u<<20) == 8);
+    assert(P::compare_basin(6,0.32,8192,false,false,0));
+    assert(!P::compare_basin(6,0.32,8192,false,false,1));
+    assert(!P::compare_basin(6,0.32,4096,false,false,0));
+    assert(!P::compare_basin(6,0.32,8192,true,false,0));
+    assert(!P::compare_basin(6,0.32,8192,false,true,0));
+    assert(!P::compare_basin(8,0.99,8192,false,false,0));
+}
+
+int main(int argc, char** argv) {
+    check_auto_offload();
+    if (argc != 2) return 2;
+    const auto dir = std::filesystem::path(argv[1]) / ("auto-spec-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!std::filesystem::create_directories(dir)) return 2;
+    const auto small = P::startup(3500,8192,-1,true), large = P::startup(20000,32768,-1,true);
+    const auto offloaded = P::startup(7068,23107,-1,true);
+    assert(offloaded.batch == 256 && offloaded.limit == 6);
+    assert(P::startup(7068,23107).limit == 4);  // no block drafter
+    assert(P::startup(16384,16384).limit == 8);
+    assert(P::startup(12288,20480,3072,true).limit == 6);
+    assert(P::startup(12288,20480,3072,true).reserve == 3072);
+    assert(P::startup(24576,0,-1,true).limit == 4);
+    assert(small.batch < large.batch && small.limit == 4 && large.limit == 8);
+    assert(small.reserve > 0);
+    assert(P::split_window(6,0.30) && P::split_window(8,0.60));
+    assert(!P::split_window(4,0.30) && !P::split_window(8,0.95));
+    using M = P::Memory;
+    assert(P::limit(6, M{8000,2000}, M{2000,256}) == 6);
+    assert(P::limit(6, M{8000,500}, M{2000,256}) == 4);
+    assert(P::limit(8, M{8000,2000}, M{2000,256}) == 8);
+    assert(P::limit(8, M{2600,2000}, M{2000,256}) == 4);
+    assert(P::limit(8, M{8000,300}, M{2000,256}) == 2);
+    assert(P::limit(8, M{1900,300}, M{2000,256}) == 1);
+    P::Curve cold;
+    for (int i=0; i<10; ++i) cold.add(4,3,14.);
+    assert(cold.confidence(8)==0.);
+    for (int i=0; i<4; ++i) cold.add(2,2,10.);
+    assert(cold.confidence(8)>0. && cold.confidence(8)<0.5 && cold.confidence(2)==0.);
+    // A single fast 8-row capture should never set its price. A
+    // repeated, dominated width should cost more than its linear fit.
+    P::Curve measured_widths;
+    measured_widths.rows[1]={12.4,1.57,13};
+    measured_widths.rows[2]={13.3,2.43,7};
+    measured_widths.rows[3]={15.9,2.0,25};
+    measured_widths.rows[7]={5.,8.,1};
+    auto prices=measured_widths.prices(.17,8);
+    assert(prices[2]<1. && prices[3]>1. && prices[7]==0.);
+    assert(measured_widths.prices(.17,2)[1]==0.);
+    for (auto& r : measured_widths.rows) r.ms*=2.;
+    assert(measured_widths.prices(.17,8)==prices);
+    P::Curve f;
+    f.bind(0.33);
+    assert(f.slope(0.18,8)==0.18);
+    for (int i=0; i<10; ++i)
+        for (int t=1; t<=8; ++t) f.add(t, std::min(t,2), 10.+(t-1)*4.);
+    assert(f.slope(0.18,8)>0.34 && f.serial_limit(8,12)==2);
+    assert(f.serial_limit(8,64)==8);
+    auto drift = f;
+    for (int i=0; i<3; ++i) drift.add(1,1,100.);
+    assert(drift.rows[7].samples==0);
+    f.add(8,9,1.);
+    assert(f.rows[7].samples==10);
+    P p;
+    assert(!p.open(dir, 57));
+    auto next = [&]() { return p.choose(1024, true, true, true); };
+    auto record = [&](double ms) { assert(p.observe(next(),112,ms,true,next().mode == P::Native ? 0 : 20)); };
+    assert(next().mode == P::Native);
+    assert(!p.observe(next(),31,2,true,0) && !p.observe(next(),112,100,false,0));
+    record(1000);
+    assert(next().mode == P::Mtp && !p.observe(next(),112,500,true,0));
+    record(700);
+    assert(next().mode == P::Dflash);
+    assert(p.choose(1024,true,true,false).mode == P::Mtp);
+    record(800);
+    assert(next().mode == P::Mtp);
+    assert(p.choose(1024,true,false,true).mode == P::Dflash);
+    assert(p.choose(1024,true,false,false).mode == P::Native);
+    assert(p.choose(2049,true,true,true).mode == P::Native);
+    assert(p.choose(1024,false,true,true).mode == P::Native);
+    p.record_cost({0,P::Native,""}, {50,40}, 1024, 1024);
+    p.record_cost({0,P::Mtp,""}, {60,30}, 1024, 1500);
+    p.record_cost({0,P::Dflash,""}, {120,100}, 1024, 1900);
+    const P::Memory floor{2560,256};
+    assert(p.need(0,P::Mtp,floor).ram==2570 && p.need(0,P::Mtp,floor).gpu==256);
+    assert(p.need(0,P::Dflash,floor).ram==2630 && p.need(0,P::Dflash,floor).gpu==316);
+    p.commit_curve({0,P::Dflash,""}, f);
+    assert(p.fastest({0,P::Mtp,""},1024,10,true,true).mode==P::Native);
+    assert(p.fastest({0,P::Native,""},1024,1000,true,true).mode==P::Mtp);
+    assert(p.save());
+    P reload;
+    assert(reload.open(dir,57) && reload.choose(1024,true,true,true).mode==P::Mtp);
+    assert(reload.need(0,P::Dflash,floor).ram==2630);
+    auto loaded = reload.bucket(0).scores[P::Dflash].curve;
+    assert(loaded.rows[7].samples==10 && loaded.slope(0.18,8)==f.slope(0.18,8));
+    assert(!reload.bucket(0).scores[P::Mtp].curve.rows[7].samples);
+    assert(!reload.bucket(1).scores[P::Dflash].curve.rows[7].samples);
+    loaded.bind(.8);
+    assert(!loaded.rows[7].samples && loaded.confidence(8)==0.);
+    assert(reload.latency(next(),1024,101)==2200);
+    const P::Choice measured{0,P::Native,"measured"}, probe{0,P::Mtp,"calibrate"};
+    assert(P::layout(0,false,measured,probe,100,200)==1);
+    assert(P::layout(1,true,measured,probe,100,200)==1);
+    assert(P::layout(0,true,measured,probe,100,200)==0);
+    assert(P::layout(1,false,measured,measured,100,200)==0);
+    assert(P::layout(0,false,measured,measured,200,100)==1);
+    const double inf = std::numeric_limits<double>::infinity();
+    const auto pick = [&](int safe, bool force, bool risk, bool blocked, double fp, double hy) {
+        return P::plan(131072,131201,safe,force,risk,blocked,false,fp,220000,hy);
+    };
+    assert(pick(131201,false,false,false,inf,inf).layout==P::Dense);
+    assert(pick(131201,false,true,false,91000,inf).layout==P::Hybrid);
+    assert(pick(131201,false,true,false,91000,92000).layout==P::Dense);
+    assert(pick(131201,false,true,false,91000,87000).layout==P::Hybrid);
+    assert(pick(131201,true,false,false,91000,inf).cut==131071);
+    auto guarded = pick(118783,false,false,false,91000,inf);
+    assert(guarded.layout==P::Hybrid && guarded.cut==118528);
+    assert(pick(1024,false,false,false,91000,inf).layout==P::Basin);
+    assert(pick(131201,false,true,true,91000,inf).layout==P::Basin);
+    assert(reload.transfer(65536,true,true,true,reload).mode==P::Mtp);
+    assert(reload.transfer(65536,true,false,true,reload).mode==P::Dflash ||
+           reload.transfer(65536,true,false,true,reload).mode==P::Native);
+    assert(reload.transfer(65536,true,false,false,reload).mode==P::Native);
+    reload.reject(6,2700);
+    assert(reload.save());
+    P restored;
+    assert(restored.open(dir,57) && restored.blocked(6,2800) && !restored.blocked(6,3000));
+    assert(!restored.blocked(5,2700));
+    P other;
+    assert(!other.open(dir,58));
+    for (int i=0;i<10;++i) record(700);
+    assert(next().mode == P::Native);
+    record(1000);
+    assert(next().mode == P::Mtp);
+    record(700);
+    assert(next().mode == P::Dflash);
+    record(300);
+    assert(next().mode == P::Dflash);
+    P tie;
+    assert(tie.observe(tie.choose(1,true,true,false),112,1000,true,0));
+    assert(tie.observe(tie.choose(1,true,true,false),112,980,true,12));
+    assert(tie.choose(1,true,true,false).mode==P::Native);
+    std::ofstream(dir/"spec-v4-57.txt") << "57 4 2";
+    P partial;
+    assert(!partial.open(dir,57) && partial.choose(1,true,true,true).mode==P::Native);
+    std::filesystem::remove(dir/"spec-v4-57.txt");
+    std::filesystem::remove(dir);
+    return 0;
+}

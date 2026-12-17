@@ -407,6 +407,10 @@ public:
     /// When `defer_hot_rebuild` is true (intermediate multi-pack prefill chunks past `W * B`),
     /// skips `rebuild_hot_slab_for_len()` while keeping cold blocks and open-tail rows valid for
     /// exact `materialize_range_f16()` attention until the final pack rebuilds the hot slab once.
+    // Import contiguous NHD rows directly from a live CUDA FP16 cache.
+    void import_device_f16(int32_t layer, const uint16_t* keys, const uint16_t* values,
+                           int32_t count, void* stream);
+
     void append_prefill_chunk_f32(int32_t layer, const float* k_f32, const float* v_f32,
                                   int32_t start_pos, int32_t n_tokens, void* main_stream = nullptr,
                                   bool defer_hot_rebuild = false);
