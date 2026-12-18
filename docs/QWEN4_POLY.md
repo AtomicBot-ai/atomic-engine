@@ -269,6 +269,13 @@ give an initial ceiling of 4, 6 or 8 rows including the anchor. With a
 sharded model this estimate uses only the supplied file. The allocation
 does not guarantee that the model will fit.
 
+On Windows with an RTX 4070 Laptop GPU and external DFlash2, Auto 3
+uses a 1024-token prompt batch when the normal batch is 256 and the
+context and VRAM budget allow it. The draft window and VRAM reserve
+keep their original sizing. Frozen placement and an explicit host budget
+keep the previous default. Set `--prompt-batch` to override the size or
+`STRATA_POLY_AUTO_PREFILL=legacy` to restore the previous sizing.
+
 On eligible Qwen4 MoE models, Auto sizes the expert upload queue from
 measured host-to-device bandwidth and expert size, then reduces traffic
 after warm-up. With under 75% of experts resident and a window over four,

@@ -7766,6 +7766,7 @@ int main(int argc, char** argv) {
     }
     const bool auto3 = o.spec_auto && o.auto_kv && o.window == 0;
     o.auto_window = auto3;
+    bool enlarged_prompt = false;
     std::unique_ptr<Engine> loaded;
     try {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
@@ -7775,11 +7776,27 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Auto 3.0 cannot read CUDA memory capacity");
             std::error_code file_error;
             const auto model_bytes = std::filesystem::file_size(session_path(o.model), file_error);
+            const bool external = Engine::external_drafter(o.draft_model);
             const auto defaults = SpecAuto::startup(int64_t(free_bytes >> 20),
                                                     file_error ? 0 : int64_t(model_bytes >> 20), o.vram_reserve_mib,
-                                                    Engine::external_drafter(o.draft_model));
+                                                    external);
             if (!ple_set) o.ple_direct = -1;  // Auto 3 decides after expert placement.
-            if (!batch_set) o.prompt_batch = defaults.batch;
+            if (!batch_set) {
+                o.prompt_batch = defaults.batch;
+#ifdef _WIN32
+                const char* pf = std::getenv("STRATA_POLY_AUTO_PREFILL");
+                const char* repeat = std::getenv("STRATA_POLY_REPEATABLE");
+                if ((!pf || !*pf) && (!repeat || std::strcmp(repeat, "1")) && !o.host_budget_bytes &&
+                    !o.freeze_experts && !std::getenv("STRATA_FREEZE_EXPERTS") && !std::getenv("STRATA_GPU_EXPERTS")) {
+                    int dev = 0;
+                    cudaDeviceProp prop{};
+                    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+                        o.prompt_batch = SpecAuto::default_prompt_batch(defaults, prop.name, external,
+                                                                       o.max_context, int64_t(free_bytes >> 20));
+                    enlarged_prompt = o.prompt_batch != defaults.batch;
+                }
+#endif
+            }
             if (!workers_set) o.threads = Engine::auto_workers(o.stay_near);
             if (!adaptive_set) o.adaptive_vram = true;
             if (o.vram_reserve_mib < 0) o.vram_reserve_mib = defaults.reserve;
@@ -8003,6 +8020,8 @@ int main(int argc, char** argv) {
             cal.auto_kv = o.auto_kv;
             cal.auto3 = auto3;
             key.i64("universal", auto3);
+            // Keep the previous 256-row timing history separate from the new profile.
+            if (enlarged_prompt) key.i64("prompt_rows", engine.max_rows());
             key.i64("swap_adaptive", o.swap_adaptive);
             // Calibrate the reader actually opened, including a failed direct open.
             key.i64("ple", auto3 ? int(ss.auto_target->uses_direct_ple()) : o.ple_direct);

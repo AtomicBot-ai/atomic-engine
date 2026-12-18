@@ -321,7 +321,23 @@ void check_band_probes(const std::filesystem::path& dir) {
     std::filesystem::remove(dir/"spec-v4-92.txt");
 }
 
+void check_prompt_1024() {
+    const char* gpu = "NVIDIA GeForce RTX 4070 Laptop GPU";
+    const auto cfg = P::startup(7068, 14818, -1, true);
+    assert(cfg.batch == 256 && cfg.reserve == 1280 && cfg.limit == 6);
+    assert(P::default_prompt_batch(cfg, gpu, true, 8448, 7068) == 1024);
+    assert(P::default_prompt_batch(cfg, gpu, true, 1023, 7068) == 256);
+    assert(P::default_prompt_batch(cfg, gpu, false, 8448, 7068) == 256);
+    assert(P::default_prompt_batch(cfg, "NVIDIA GeForce RTX 4070", true, 8448, 7068) == 256);
+    const auto tight = P::startup(7068, 14818, 4608, true);
+    assert(P::default_prompt_batch(tight, gpu, true, 8448, 7068) == 256);
+    const auto large = P::startup(23151, 14818, -1, true);
+    assert(P::default_prompt_batch(large, "NVIDIA GeForce RTX 5090 Laptop GPU", true, 8448, 23151) == 512);
+}
+
 int main(int argc, char** argv) {
+    check_prompt_1024();
+    if (argc == 2 && std::string(argv[1]) == "--auto3-1024") return 0;
     check_auto_offload();
     check_long_refresh();
     if (argc != 2) return 2;

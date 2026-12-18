@@ -57,6 +57,17 @@ public:
         }
         return {batch, reserve, limit};
     }
+    // Keep the reserve and draft window from startup(). On the 4070 Laptop,
+    // a 1024-row GSQ read fit without borrowing from the expert cache.
+    static int default_prompt_batch(Startup defaults, const char* gpu, bool external,
+                                    int context, int64_t free_mib) {
+        constexpr int rows = 1024;
+        // Allow 1.4 MiB per row and leave half the non-reserve memory available.
+        if (defaults.batch == 256 && external && std::strstr(gpu, "RTX 4070 Laptop GPU") &&
+            context >= rows && (free_mib - defaults.reserve) * 10 >= rows * 28)
+            return rows;
+        return defaults.batch;
+    }
     static bool split_window(int rows, double cached_fraction) {
         return rows > 4 && cached_fraction < 0.75;
     }
