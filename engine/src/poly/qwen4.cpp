@@ -47,6 +47,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 #if defined(__APPLE__)
 #include <sys/mman.h>
@@ -3914,15 +3915,15 @@ void Qwen4::on_loaded() {
 bool Qwen4::open_ple_reader(size_t cache_rows, bool after_placement) {
     std::string path;
     uint64_t offset;
+    int file = -1;
     if (ple_gg_) {
         // load_geometry has already validated this tensor in the override.
         path = ple_gg_->path();
         offset = ple_gg_->data_start() + ple_gg_->find("per_layer_token_embd.weight")->offset;
     } else {
-        const auto [file, off] = gg_->place(ple_table_);
+        std::tie(file, offset) = gg_->place(ple_table_);
         if (file < 0) return false;
         path = gg_->paths()[(size_t) file];
-        offset = off;
     }
     auto reader = std::make_unique<strata::ngram::PleReader>();
     std::string err;
@@ -3949,6 +3950,14 @@ bool Qwen4::open_ple_reader(size_t cache_rows, bool after_placement) {
     ple_direct_ = true;
     drop_ple_mmap_pages(ple_table_, ple_table_bytes_);
     ple_table_ = nullptr;
+#ifdef _WIN32
+    if (file > 0 && gg_->release_ple_mapping((size_t) file)) {
+        // Auto placement can switch to direct reads after the expert file list was built.
+        views_.erase(std::remove_if(views_.begin(), views_.end(),
+                                    [&](const FileView& view) { return view.path == path; }), views_.end());
+        std::fprintf(stderr, "strata-poly: qwen4: released dedicated PLE shard mapping for direct reads\n");
+    }
+#endif
     std::fprintf(stderr, "strata-poly: qwen4: PLE table read through the direct row reader\n");
     return true;
 }

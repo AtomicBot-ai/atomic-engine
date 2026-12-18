@@ -380,19 +380,59 @@ public:
         return it == where_.end() ? nullptr : it->second.t;
     }
     const uint8_t* data(const TensorInfo& t) const { return where_.at(t.name).file->tensor_data(t); }
-    /// Each file's mapped bytes, in the order of paths(); {nullptr, 0} for a file without tensors.
+    /// Each file's mapped bytes, in the order of paths(); {nullptr, 0} for a file without mapped tensors.
     std::vector<std::pair<const uint8_t*, size_t>> views() const {
         std::vector<std::pair<const uint8_t*, size_t>> out;
         for (const auto& f : files_) {
-            if (f->tensors().empty()) {
+            if (f->tensors().empty() || !f->mapped_base()) {
                 out.emplace_back(nullptr, 0);
                 continue;
             }
-            const TensorInfo& t = f->tensors()[0];
-            out.emplace_back(f->tensor_data(t) - f->data_start() - t.offset, (size_t) f->file_size());
+            out.emplace_back(f->mapped_base(), (size_t) f->file_size());
         }
         return out;
     }
+    std::vector<ModelFileEdges> edges() const {
+        std::vector<ModelFileEdges> result;
+        for (const auto& f : files_) {
+            if (f->tensors().empty()) {
+                result.push_back({0, 0, nullptr, nullptr});
+                continue;
+            }
+            const size_t size = (size_t) f->file_size();
+            const size_t edge = std::min(size, kIdentityEdge);
+            if (const auto* base = f->mapped_base()) {
+                result.push_back({size, edge, base, base + (size - edge)});
+            } else {
+                result.push_back({size, edge, ple_edges_.data(), ple_edges_.data() + edge});
+            }
+        }
+        return result;
+    }
+#ifdef _WIN32
+    // A mapped file makes NTFS serialize unbuffered reads. Preserve the bytes used by
+    // session_binds and derive_disk_identity before retiring a dedicated secondary shard.
+    bool release_ple_mapping(size_t index) {
+        if (index == 0 || index >= files_.size() || !ple_edges_.empty()) return false;
+        auto& f = *files_[index];
+        constexpr auto name = "per_layer_token_embd.weight";
+        const uint8_t* base = f.mapped_base();
+        if (!base || f.stored_tensor_count() != 1 || !f.find(name)) return false;
+        const size_t size = (size_t) f.file_size();
+        const size_t edge = std::min(size, kIdentityEdge);
+        std::vector<uint8_t> saved;
+        try {
+            saved.resize(2 * edge);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        std::memcpy(saved.data(), base, edge);
+        std::memcpy(saved.data() + edge, base + (size - edge), edge);
+        if (!f.release_single_tensor_mapping(name)) return false;
+        ple_edges_.swap(saved);
+        return true;
+    }
+#endif
     /// The file a byte of the mapped model is in, by its place in paths(), and its offset from that file's first
     /// byte; {-1, 0} when it is in none of them.
     std::pair<int, uint64_t> place(const uint8_t* p) const {
@@ -429,6 +469,8 @@ private:
         const TensorInfo* t;
         const GgufFile* file;
     };
+    static constexpr size_t kIdentityEdge = 1u << 20;
+    std::vector<uint8_t> ple_edges_;
     std::vector<std::unique_ptr<GgufFile>> files_;
     std::vector<std::string> paths_;
     std::unordered_map<std::string, Where> where_;
