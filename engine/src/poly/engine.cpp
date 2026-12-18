@@ -4428,6 +4428,10 @@ std::vector<std::pair<const uint8_t*, size_t>> Engine::model_views() const {
     return gg_ ? gg_->views() : std::vector<std::pair<const uint8_t*, size_t>>{};
 }
 
+std::vector<ModelFileEdges> Engine::model_edges() const {
+    return gg_ ? gg_->edges() : std::vector<ModelFileEdges>{};
+}
+
 int64_t Engine::meta_u(const char* key, int64_t fallback) const {
     const MetaValue* v = gg_ ? gg_->get(key) : nullptr;
     return v && v->is_num() ? (int64_t) v->u : fallback;

@@ -3048,11 +3048,10 @@ uint64_t session_binds(const Engine& engine) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (strata::kernels::cvec_enabled()) b.u64("control_vector", cvec_digest);
 #endif
-    for (const auto& [data, size] : engine.model_views()) {
-        const size_t edge = std::min<size_t>(size, 1u << 20);
+    for (const auto& [size, edge, head, tail] : engine.model_edges()) {
         b.u64("size", size);
-        b.bytes("head", data, edge);
-        b.bytes("tail", data + (size - edge), edge);
+        b.bytes("head", head, edge);
+        b.bytes("tail", tail, edge);
     }
     b.i64("kv", engine.kv_format());
     b.u64("row", engine.row_bytes());

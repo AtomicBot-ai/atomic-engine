@@ -451,7 +451,23 @@ public:
         auto it = meta_.find(key);
         return it == meta_.end() ? nullptr : &it->second;
     }
-    const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
+    const uint8_t* mapped_base() const { return base_; }
+    const uint8_t* tensor_data(const TensorInfo& t) const {
+        if (!base_) throw std::logic_error("GGUF mapping released: " + path_);
+        return base_ + data_start_ + t.offset;
+    }
+
+#ifdef _WIN32
+    // Keep the parsed directory alive. The caller must retire all pointers into the view first.
+    bool release_single_tensor_mapping(const char* name) {
+        // The visible directory may have filtered out draft tensors.
+        if (!base_ || stored_count_ != 1 || tensors_.size() != 1 || tensors_.front().name != name) return false;
+        if (!UnmapViewOfFile(base_)) return false;
+        base_ = nullptr;
+        close();
+        return true;
+    }
+#endif
 
 private:
     void open(bool include_draft, const GgufFile* metadata_shard, Qwen4Fused fused) {
@@ -497,6 +513,8 @@ private:
         if (base_) UnmapViewOfFile(base_);
         if (map_) CloseHandle((HANDLE)map_);
         if (file_) CloseHandle((HANDLE)file_);
+        base_ = nullptr;
+        map_ = file_ = nullptr;
 #else
         if (base_) munmap((void*)base_, size_);
         if (fd_ >= 0) ::close(fd_);

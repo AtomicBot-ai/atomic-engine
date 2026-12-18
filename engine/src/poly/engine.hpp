@@ -56,6 +56,14 @@ class GgufFile;
 
 namespace strata::poly {
 
+// The session and conversation formats hash these two samples, even for direct-only files.
+struct ModelFileEdges {
+    size_t size;
+    size_t edge;
+    const uint8_t* head;
+    const uint8_t* tail;
+};
+
 class Shards;
 class DenseTc;
 struct Likeliest;
@@ -544,8 +552,9 @@ public:
     int64_t pos() const { return pos_; }
     int64_t meta_u(const char* key, int64_t fallback) const;
     /// The mapped bytes of each of the model's files, the one with the metadata first; {nullptr, 0} for a file
-    /// without tensors.
+    /// without mapped tensors.
     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
+    std::vector<ModelFileEdges> model_edges() const;
     /// --kv as load() settled it, as a number: a session file is bound to it.
     int kv_format() const { return (int) opt_.kv_format; }
     /// What --kv asked for, in the two short forms an architecture's code reads: the int8 codes/delta cache
