@@ -57,22 +57,19 @@ def check_arch(path, platform):
 def check_poly_cuda_kernels(path):
     """Check nvcc device entry names retained for CUDA registration in PE and ELF.
 
-    The anonymous namespace contains a compiler-generated hash. Match the
-    enclosing namespace and kernel name on the same symbol, ignoring that hash.
-    A plain q4_lite build lacks the separate Qwen4 namespace. Older general
-    builds have only the original attention implementation.
+    Poly now owns the attention and mixer implementations. Match each template
+    in strata::poly, allowing nvcc's variable anonymous namespace suffix.
     """
-    prefix = rb"_ZN6strata7kernels"
-    qwen = prefix + rb"5qwen4"
+    prefix = rb"_ZN6strata4poly[0-9]+_GLOBAL__N__[a-zA-Z0-9_]*"
     entries = (
-        ("general attention", prefix + rb"(?!5qwen4)", rb"17attn_chunk_kernel"),
-        ("Qwen4 fused mixer", qwen, rb"17gr_down_v3_kernel"),
-        ("Qwen4 sparse attention", qwen, rb"17attn_chunk_kernel"),
+        ("general attention", rb"17attn_score_kernel"),
+        ("Qwen4 fused mixer", rb"23q4_gr_fused_down_kernel"),
+        ("Qwen4 sparse attention", rb"20attn_chunk_v2_kernel"),
     )
     with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
         missing = [
-            label for label, namespace, kernel in entries
-            if not re.search(namespace + rb"[a-zA-Z0-9_]*" + kernel + rb"I", image)
+            label for label, kernel in entries
+            if not re.search(prefix + kernel + rb"I", image)
         ]
     require(not missing, f"{path.name} lacks CUDA kernels: {', '.join(missing)}")
     print(f"{path.name} contains general attention and both Qwen4 CUDA specializations")

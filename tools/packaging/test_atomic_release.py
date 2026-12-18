@@ -12,9 +12,9 @@ import atomic_release as release
 
 # Representative nvcc registration names. The compiler hash varies by build.
 CUDA_ENTRIES = (
-    b"_ZN6strata7kernels51_GLOBAL__N__abc17attn_chunk_kernelILi0E",
-    b"_ZN6strata7kernels5qwen450_GLOBAL__N__def17gr_down_v3_kernelILi1E",
-    b"_ZN6strata7kernels5qwen457_GLOBAL__N__ghi17attn_chunk_kernelILi0E",
+    b"_ZN6strata4poly43_GLOBAL__N__d13b15d1_10_kernels_cu_34a0089e17attn_score_kernelILb0E",
+    b"_ZN6strata4poly50_GLOBAL__N__aac2ce76_17_qwen4_gr_fused_cu_9246ef9f23q4_gr_fused_down_kernelILi14E",
+    b"_ZN6strata4poly48_GLOBAL__N__5a8c4884_15_qwen4_qsa_tc_cu_9b37efd920attn_chunk_v2_kernelILi0E",
 )
 
 
