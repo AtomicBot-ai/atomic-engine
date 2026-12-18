@@ -69,14 +69,19 @@ UD_SHARDS = {
 # Smaller architectures use strata-poly, not the fixed Qwen3.8 Metal window.
 # Keep their files, revisions, sizes and checksums in setup.py's single catalog.
 # The native port is opt-in through --family; the existing Qwen3.8 defaults stay unchanged.
-MAC_POLY_FAMILIES = tuple(f for f, d in S.FAMILIES.items() if d.get("engine") == "poly")
+def _shared_families() -> dict:
+    return {**S.FAMILIES, **getattr(S, "QWEN4_FAMILIES", {})}
+
+
+MAC_POLY_FAMILIES = tuple(f for f, d in _shared_families().items() if d.get("engine") == "poly")
 
 
 def smaller_model_catalog() -> dict:
     """The small strata-poly families available in the shared installer."""
     catalog = {}
+    shared = _shared_families()
     for family in MAC_POLY_FAMILIES:
-        fam = S.FAMILIES[family]
+        fam = shared[family]
         catalog[family] = {
             "title": fam["title"],
             "engine": "strata-poly",
@@ -112,7 +117,7 @@ for _model, _spec in S.family_models("qwen4").items():
 def model_catalog() -> dict:
     """All installer choices, keyed by family and then quantization (never quant alone)."""
     result = {}
-    for family, fam in {**S.FAMILIES, **S.OWN_PATH_FAMILIES}.items():
+    for family, fam in {**S.FAMILIES, **S.OWN_PATH_FAMILIES, **getattr(S, "QWEN4_FAMILIES", {})}.items():
         engine = "strata-q36" if family in S.OWN_PATH_FAMILIES else (
             "strata-poly" if fam.get("engine") == "poly" else "strata")
         models = fam["models"] if family in S.OWN_PATH_FAMILIES else S.family_models(family)
@@ -123,7 +128,7 @@ def model_catalog() -> dict:
 def model_shard_names(model: str, family: str | None = None) -> list[str]:
     """The chosen family's files in order (shard 1 first); ready packs use their manifest instead."""
     family = family or MAC_MODELS[model].get("family", "qwen")
-    fam = S.FAMILIES[family]
+    fam = _shared_families()[family]
     if family == "gyro":                                   # agentionai's one file (the n-gram table is inside it)
         return [S.model_file(fam, model, 1)]
     if fam.get("feed"):                                    # a model of the signed feed: its files as the feed names them
@@ -469,40 +474,55 @@ def write_poly_config(cfg_path, cfg, a, model):
 
 def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     """Shared GGUF catalog and server, with native strata-poly Metal kernels."""
-    fam = S.FAMILIES[a.family]
+    fam = _shared_families()[a.family]
     sizes = S.family_models(a.family)
-    custom = getattr(a, "_custom_shards", None)
-    if a.model and a.model not in sizes:
-        S.fail(f"{fam['title']} has no {a.model} file", "choose one of: " + ", ".join(sizes))
-    # Unified memory is shared by the mapped weights, GPU buffers and macOS.
-    # Prefer a smaller download; do not apply the discrete-VRAM sizing rule.  A family that names the sizes run on a
-    # Mac ("mac_measured", largest first) gets the first of them that fits this Mac's memory.
-    measured = fam.get("mac_measured") or ()
-    fits = lambda m: sizes[m]["download_gb"] + OVERHEAD_GB <= info["ram_gb"] * GIB_GB   # noqa: E731
-    smallest = min(sizes, key=lambda m: sizes[m]["download_gb"])
-    model = a.model or next((m for m in measured if m in sizes and fits(m)), smallest)
-    if not a.model and not a.yes:
-        names = list(sizes)
-        for i, m in enumerate(names, 1):
-            S.say(f"  {i}) {m}: {sizes[m]['download_gb']:.1f} GB"
-                  + (", not measured on a Mac" if measured and m not in measured else ""))
-        model = names[int(S.ask("Which size?", [str(i) for i in range(1, len(names)+1)],
-                                str(names.index(model)+1), a.yes))-1]
-    if measured and model not in measured:
-        S.warn(f"{model} has not been measured on a Mac ({' and '.join(measured)} have)")
-    d = sizes[model]
+    custom_shards = list(getattr(a, "_custom_shards", None) or ())
+    if custom_shards:
+        model = a.model or S.custom_gguf_tag(custom_shards, "custom")
+        d = sizes.get(model) or next(iter(sizes.values()))
+        size_gb = sum(f.stat().st_size for f in custom_shards if f.is_file()) / 1e9
+    else:
+        if a.model and a.model not in sizes:
+            S.fail(f"{fam['title']} has no {a.model} file", "choose one of: " + ", ".join(sizes))
+        # Unified memory is shared by the mapped weights, GPU buffers and macOS.
+        # Prefer a smaller download; do not apply the discrete-VRAM sizing rule.  A family that names the sizes run on a
+        # Mac ("mac_measured", largest first) gets the first of them that fits this Mac's memory.
+        measured = fam.get("mac_measured") or ()
+        fits = lambda m: sizes[m]["download_gb"] + OVERHEAD_GB <= info["ram_gb"] * GIB_GB   # noqa: E731
+        smallest = min(sizes, key=lambda m: sizes[m]["download_gb"])
+        # Qwen4 on 32 GB and more: a larger quant by RAM.  Below that, the measured list as for the others.
+        ram_gb = float(info.get("ram_gb") or 0.0)
+        if a.model:
+            model = a.model
+        elif a.family in S.QWEN4_FAMILIES and ram_gb >= 48.0 and "UD-Q4_K_XL" in sizes:
+            model = "UD-Q4_K_XL"
+        elif a.family in S.QWEN4_FAMILIES and ram_gb >= 32.0 and "UD-Q3_K_XL" in sizes:
+            model = "UD-Q3_K_XL"
+        else:
+            model = next((m for m in measured if m in sizes and fits(m)), smallest)
+        if not a.model and not a.yes:
+            names = list(sizes)
+            for i, m in enumerate(names, 1):
+                S.say(f"  {i}) {m}: {sizes[m]['download_gb']:.1f} GB"
+                      + (", not measured on a Mac" if measured and m not in measured else ""))
+            model = names[int(S.ask("Which size?", [str(i) for i in range(1, len(names)+1)],
+                                    str(names.index(model)+1), a.yes))-1]
+        if measured and model not in measured:
+            S.warn(f"{model} has not been measured on a Mac ({' and '.join(measured)} have)")
+        d = sizes[model]
+        size_gb = d["download_gb"]
     S.warn("strata-poly on Metal is experimental: kernel parity checks pass; broader full-model validation is pending (docs/MAC.md)")
-    size_gb = sum(f.stat().st_size for f in custom) / 1e9 if custom else d["download_gb"]
     if size_gb + OVERHEAD_GB > info["ram_gb"] * GIB_GB:
         S.warn("the model plus working memory may exceed this Mac's unified memory")
-    # Remove the shard suffix without treating a decimal point in the model name as an extension.
-    base_name = S.SHARD_NAME.sub(".gguf", custom[0].name)[:-5] if custom else None
-    tag = fam["tag"] + (base_name or model)
-    # The tag also names the generated shell script and the config it invokes.
-    if custom and (base_name.lower() in {m.lower() for m in sizes}
-                   or not all(c.isalnum() or c in "._- " for c in base_name)):
-        tag = fam["tag"] + "local-" + hashlib.sha256(base_name.encode()).hexdigest()[:16]
-    ctx = a.context or 8192
+    custom_base = S.custom_gguf_tag(custom_shards, model) if custom_shards else None
+    tag = fam["tag"] + (custom_base or model)
+    if a.context:
+        ctx = a.context
+    elif a.family in S.QWEN4_FAMILIES:
+        ram_gb = float(info.get("ram_gb") or 0.0)
+        ctx = 131072 if ram_gb >= 96.0 else 32768 if ram_gb >= 32.0 else 8192
+    else:
+        ctx = 8192
     if ctx <= 0:
         S.fail("--context must be positive")
     vision = a.vision in ("yes", "gpu", "cpu")
@@ -520,13 +540,13 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         S.fail(f"{fam['title']} has no image encoder")
     vision_gpu = vision and not cpu_tower and a.vision != "cpu"
     models_root = Path(a.models_dir) if a.models_dir else data / "models"
-    if custom:
-        files = custom
-        folder = files[0].parent
+    if custom_shards:
+        folder = custom_shards[0].parent
+        files = custom_shards
     else:
         folder = Path(a.gguf_dir) if a.gguf_dir else models_root / tag
         files = [folder / S.model_file(fam, model, i) for i in range(1, S.model_shards(fam, model)+1)]
-    if (custom or a.gguf_dir) and not a.update:
+    if (a.gguf_dir or custom_shards) and not a.update:
         for file in files:
             if not file.is_file():
                 S.fail(f"missing local model: {file}")
@@ -549,53 +569,99 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 S.fail(f"model downloads disabled; missing complete file: {path}")
             path.parent.mkdir(parents=True, exist_ok=True)
             S.download(url, path)
-        S.verify_sha256(path, *fam["sha256"][path.name])
+        pin = (d.get("sha256") or {}).get(path.name) or S.shard_pin(fam, path.name)
+        S.verify_sha256(path, *pin)
         return path
 
     S.step(5, f"{fam['title']} {model}")
     cfg_path = config_path(tag)
     previous = P.read_config(cfg_path)
+    prev_args = previous.get("args")
+    prev_list = prev_args if isinstance(prev_args, list) and all(isinstance(x, str) for x in prev_args) else []
+    small_inkling = P.is_small_mac_inkling(a.family, info["ram_gb"])
     if getattr(a, "no_draft", False) or getattr(a, "mtp", None) == "off":
         draft_on = False
     elif getattr(a, "mtp", None) == "on":
         draft_on = True
     else:
-        prev_args = previous.get("args")
-        draft_on = previous.get("mtp") is not False and not (
-            isinstance(prev_args, list) and "--no-draft" in prev_args)
+        if previous.get("mtp") is False or "--no-draft" in prev_list:
+            draft_on = False
+        elif previous.get("mtp") is True or P.flag_value(prev_list, "--draft-model") is not None:
+            draft_on = True
+        else:
+            draft_on = not small_inkling
     par = getattr(a, "parallel", None)
     eff_parallel = 1 if fam.get("one_request") else max(
         1, par if par is not None else int(previous.get("parallel") or 1))
     if a.family == "qwen4-poly":
         draft_on = a.mtp == "on" and not getattr(a, "no_draft", False)
     use_draft = draft_on and not (a.family == "inkling" and eff_parallel >= 2)
-    if custom:
+    base = d.get("hf", fam["hf"]).format(q=model)
+    if custom_shards:
         for file in files:
             S.ok(f"using custom GGUF: {file}")
     else:
-        base = d.get("hf", fam["hf"]).format(q=model)
         for file in files:
-            asset(file, base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
+            pin = S.shard_pin(fam, file.name)
+            if (fam.get("arch") == "qwen4exp" and file.name.endswith("00002-of-00002.gguf")
+                    and pin is not None and not a.gguf_dir and not file.is_file()):
+                # Share the identical 11.52 GB IQ4_NL or 21.76 GB Q8_0 PLE shard across Qwen4 tiers via hardlink
+                # (a tier of another family counts too: the GSQ-RCO builds' n-gram table is Unsloth's UD-Q6_K_XL /
+                #  UD-Q8_K_XL shard 2, and a tuple's own name matches at once when only its finish mark is there)
+                same_names = {k for k, v in fam["sha256"].items() if v == pin and k.endswith("00002-of-00002.gguf")}
+                cands = list(models_root.glob("qwen4-*/Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                cands += list(models_root.glob("qwen4-gsq-swift-*/Swift-Qwen4-35B-A3B-*-00002-of-00002.gguf"))
+                other = [p for p in cands
+                         if p.name != file.name
+                         and ((p.name in same_names and (S.done(p) or S.whole_shard(p)))
+                              or f"sha256 {pin[1]}" in (S.mark_text(p) or ""))]
+                if other:
+                    try:
+                        file.parent.mkdir(parents=True, exist_ok=True)
+                        os.link(other[0], file)
+                        S.mark(file)
+                        S.ok(f"{file.name} shared with {other[0].parent.name} (identical PLE shard)")
+                        S.verify_sha256(file, *pin)
+                        continue
+                    except OSError:
+                        pass
+            asset(file, S.shard_url(fam, model, file.name) if fam.get("shard2_file")
+                  else base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
     S.check_shards(files)
     draft = None
-    if use_draft and d.get("draft_model"):
+    dflash2_on = use_draft and getattr(a, "drafter", None) == "dflash2" and bool(fam.get("dflash2_files"))
+    if dflash2_on:
+        dflash2_dir = data / "drafters" / "qwen4-dflash2"
+        dflash2_dir.mkdir(parents=True, exist_ok=True)
+        for fname, (fsize, fsha) in fam["dflash2_files"].items():
+            dst = dflash2_dir / fname
+            if not (dst.exists() and S.done(dst)):
+                if a.no_download_models:
+                    S.fail(f"model downloads disabled; missing DFlash2 drafter file: {dst}")
+                S.download(fam["dflash2_hf"] + fname, dst, f"DFlash2 drafter ({fname})")
+            S.verify_sha256(dst, fsize, fsha)
+        draft = dflash2_dir / "model.safetensors"
+        S.ok(f"DFlash2 drafter: {dflash2_dir}")
+    elif custom_shards and use_draft and fam.get("arch") == "qwen4exp":
+        embedded, mtp_sidecar = S.qwen4_mtp_sidecar(files)
+        if mtp_sidecar is not None:
+            draft = mtp_sidecar
+            S.ok(f"drafter: MTP sidecar {mtp_sidecar.name} (--draft-model)")
+        elif not embedded:
+            S.warn(f"{files[0].name} has no draft block of its own and no mtp-*.gguf of this model is beside it: "
+                   "it runs without drafting")
+    elif use_draft and d.get("draft_model"):
         draft_name = Path(d["draft_model"]).name
         draft = folder / draft_name
-        if custom:
-            if draft.is_file():
-                S.verify_sha256(draft, *fam["sha256"][draft.name], own=True)
-            else:
+        if custom_shards:
+            if not draft.is_file():
                 draft = None
-                draft_on = False
-                S.warn(f"No local {draft_name}. Running without drafting.")
         else:
             if a.gguf_dir and not draft.is_file() and not getattr(a, "no_download_models", False):
                 draft = models_root / tag / draft_name
             draft_base = (d.get("draft_hf") or (d["hf"] if "hf" in d else fam.get("draft_hf", fam["hf"]))).format(q=model)
             draft = asset(draft, draft_base + d["draft_model"])
-    if custom and d.get("draft") != "own" and fam.get("draft"):
-        draft_on = False
-    elif use_draft and d.get("draft") != "own" and fam.get("draft"):
+    if use_draft and not custom_shards and d.get("draft") != "own" and fam.get("draft"):
         draft = S.find_in([data, *elsewhere], fam["draft"]) or data / fam["draft"]
         if not draft.is_file():
             if a.no_download_models:
@@ -604,16 +670,13 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         S.run([sys.executable, str(ROOT.parent / "terminal" / "tools" / "glm_draft_fetch.py"), "verify", "--out", str(draft)])
     mmproj = vexe = None
     if vision:
-        if custom:
-            mmproj = folder / fam["mmproj"]
-            if not mmproj.is_file():
-                candidates = [p for p in folder.glob("*.gguf") if p.is_file() and "mmproj" in p.name.lower()]
-                if len(candidates) != 1:
-                    S.fail(f"provide one local mmproj file beside {files[0].name} or use --vision no")
-                mmproj = candidates[0]
-            S.check_shards([mmproj])
+        local_mm = next((p for p in sorted(folder.glob("*.gguf")) if "mmproj" in p.name.lower()), None) if custom_shards else None
+        if local_mm is not None:
+            mmproj = local_mm
+            S.ok(f"using {mmproj}")
         else:
-            mmproj = asset(folder / fam["mmproj"], fam["mmproj_hf"] + fam["mmproj"])
+            mmproj_dst = (models_root / tag / fam["mmproj"]) if custom_shards else (folder / fam["mmproj"])
+            mmproj = asset(mmproj_dst, fam["mmproj_hf"] + fam["mmproj"])
         vexe = build_vision(llama)
 
     S.step(6, "preparing the tokenizer")
@@ -633,7 +696,7 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             args.append("--qwen4-metal-fast")
     if draft:
         args += ["--draft-model", str(draft)]
-    elif not draft_on and (d.get("draft") == "own" or fam.get("draft")):
+    elif not draft_on and (d.get("draft") == "own" or fam.get("draft") or fam.get("arch") == "qwen4exp"):
         args.append("--no-draft")
     if fam.get("tail_skip"):
         args += ["--tail-skip", str(fam["tail_skip"])]
@@ -645,13 +708,16 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             if value < 0:
                 S.fail(f"{flag} cannot be negative")
             args += [flag, str(value)]
-    model_name = base_name.lower() if base_name else f"{fam['name']}-{model.lower()}"
+    model_name = custom_base.lower() if custom_base else f"{fam['name']}-{model.lower()}"
     cfg = mac_config(exe, args, pack, model_name, tag, a.port or 8080)
-    cfg["display_name"] = base_name or f"{fam['title']} {model}"
+    if fam.get("arch"):
+        cfg["arch"] = fam["arch"]
+    cfg["display_name"] = custom_base if custom_base else f"{fam['title']} {model}"
     if not draft_on:
         cfg["mtp"] = False
-    elif a.family == "qwen4-poly":
-        # An earlier --mtp off must not survive an explicit or fast-preset enable.
+    elif dflash2_on:
+        cfg["drafting"] = "dflash2"
+    elif small_inkling:
         cfg["mtp"] = True
     for key in ("host", "api_key"):
         if getattr(a, key):
@@ -670,20 +736,70 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         if not vision_gpu:
             cfg["vision"]["threads"] = info.get("perf_cores") or max(1, (os.cpu_count() or 8) // 2)
     S.poly_kv_whole(cfg)
-    P.apply_options(cfg["args"], a, previous)
+    P.apply_options(cfg["args"], a, previous, family=a.family, ram_gb=info["ram_gb"], parallel=eff_parallel)
     headers, why = P.read_headers([*files, *([draft] if draft and draft.suffix.lower() == ".gguf" else [])])
-    error = P.kv_header_error(headers, getattr(a, "poly_kv", None))
-    if error:
-        S.fail(error)
+    kv_eff = P.flag_value(cfg["args"], "--kv")
+    kv_err = P.kv_header_error(headers, kv_eff)
+    if kv_err:
+        prev_kv = P.flag_value(prev_list, "--kv")
+        if getattr(a, "poly_kv", None) is not None or prev_kv == kv_eff:
+            S.fail(kv_err)
+        P.strip_flag(cfg["args"], "--kv", takes_value=True)
+        S.warn(f"skipped automatic --kv {kv_eff}: {kv_err}")
+        kv_eff = None
+    if a.family == "inkling" and eff_parallel >= 2 and kv_eff in ("q8_0", "q4_0"):
+        S.warn(f"--parallel {eff_parallel} with --kv {kv_eff}: Inkling 2 runs one sequence at a time with --kv {kv_eff} (batching disabled)")
+    try:
+        prompt_batch = int(P.flag_value(cfg["args"], "--prompt-batch", 1024))
+    except (TypeError, ValueError):
+        prompt_batch = 1024
+    if vision and a.family == "inkling":
+        vis_max = cfg["vision"]["max_tokens"]
+        if a.vision_tokens is None and prompt_batch > 0 and vis_max > prompt_batch:
+            cfg["vision"]["max_tokens"] = prompt_batch
+        elif a.vision_tokens is not None and vis_max > prompt_batch:
+            if (getattr(a, "prompt_batch", None) is None and
+                    P.flag_value(prev_list, "--prompt-batch") is None and vis_max <= 4096):
+                P.strip_flag(cfg["args"], "--prompt-batch", takes_value=True)
+                cfg["args"].extend(("--prompt-batch", str(vis_max)))
+                prompt_batch = vis_max
+            else:
+                S.warn(f"--vision-tokens {vis_max} exceeds --prompt-batch {prompt_batch}: "
+                       "large pictures may fail unless --prompt-batch is raised")
     estimate = P.estimate(headers, ctx, kv=P.flag_value(cfg["args"], "--kv", "auto"),
                           memory=P.flag_value(cfg["args"], "--metal-memory", "balanced"),
-                          parallel=cfg.get("parallel", previous.get("parallel", 1)), draft=draft_on)
+                          parallel=eff_parallel, draft=use_draft,
+                          prompt_batch=prompt_batch)
     if why:
         estimate["reason"] = why
     P.report(estimate, S.say)
     if P.flag_value(cfg["args"], "--metal-memory") == "balanced":
         S.say("  balanced KV grows in 4096-token steps with 1024 tokens ahead, up to the chosen context")
-    write_poly_config(cfg_path, cfg, a, model)
+    def after_carry(done: dict) -> None:
+        if a.family == "inkling" and "reasoning_effort" not in done:
+            done["reasoning_effort"] = S.inkling_default_effort(model)
+
+        def drop_flag(flag: str, *, takes_value: bool) -> None:
+            if isinstance(done.get("args"), list):
+                P.strip_flag(done["args"], flag, takes_value=takes_value)
+            if isinstance(done.get("user_args"), list):
+                P.strip_flag(done["user_args"], flag, takes_value=takes_value)
+                if not done["user_args"]:
+                    done.pop("user_args", None)
+
+        opt = getattr(a, "metal_optimize", None)
+        if opt is not None:
+            drop_flag("--no-metal-optimize" if opt else "--metal-optimize", takes_value=False)
+        if draft_on:
+            if a.family == "qwen4-poly":
+                done["mtp"] = True
+            elif not small_inkling:
+                done.pop("mtp", None)
+            drop_flag("--no-draft", takes_value=False)
+        else:
+            drop_flag("--draft-model", takes_value=True)
+
+    S.write_setup_config(cfg_path, cfg, explicit=S.explicit_args(a) + P.explicit_args(a), after_carry=after_carry)
     script = S.write_run_script(tag, cfg_path, cfg["port"], cfg.get("open_browser") is True)
     S.ok(f"start script: {script.name}")
     return 0 if a.no_start else start(cfg_path, a.port, a.browser is not False)
@@ -816,6 +932,7 @@ def main(argv=None) -> int:
     ap.add_argument("--host")
     ap.add_argument("--api-key")
     ap.add_argument("--draft-vocab", choices=list(S.DRAFT_VOCABS))
+    ap.add_argument("--drafter", choices=["mtp", "dflash2"], default=None)
     ap.add_argument("--qwen4-metal-fast", action="store_true", help="run Qwen4 Poly with Metal optimizations and embedded MTP (disable with --mtp off)")
     ap.add_argument("--ple-io", choices=["auto", "mmap", "ram"], default="auto")
     ap.add_argument("--mtp", choices=["on", "off"])

@@ -6,7 +6,7 @@ Atomic Engine is an open-source inference engine by [AtomicBot](https://github.c
 
 Instead of requiring the entire model to fit on the GPU, Atomic Engine makes use of GPU memory, system RAM and SSD-backed weights. The goal is not just to load a large model, but to keep it responsive during real workloads, including long prompts and multi-turn conversations.
 
-[Quick start](#quick-start) · [DFlash2](#qwen4-dflash2) · [Benchmarks](#benchmarks) · [Models](#which-model-should-i-pick) · [Architecture](#how-does-it-work) · [Documentation](#documentation) · [Acknowledgments](#acknowledgments)
+[Quick start](#quick-start) · [Auto 3](#qwen4-auto-3) · [DFlash2](#qwen4-dflash2) · [Benchmarks](#benchmarks) · [Models](#which-model-should-i-pick) · [Architecture](#how-does-it-work) · [Documentation](#documentation) · [Acknowledgments](#acknowledgments)
 
 ## What Atomic Engine focuses on
 
@@ -72,11 +72,38 @@ With the embedded MTP weights and device verification available, the worker choo
 
 Existing launch scripts keep explicit flags. Remove saved `--kv fp16`, `--window 2` and `--lookup 0` to allow automatic selection. To reproduce the earlier native KV configuration, use `--no-basinkv --kv fp16 --window 2 --lookup 0 --draft-vocab 0`. Use `--no-adaptive-vram` to disable borrowing. Changing attention or verification width can change the generated text.
 
+<a id="qwen4-auto-3"></a>
+
+### Qwen4 on CUDA with Auto 3
+
+Use `--spec-auto` to let a single Qwen4 worker choose between native decoding, embedded MTP and an optional DFlash2 draft. Build the worker from this checkout using the [CUDA instructions above](#qwen4-on-cuda-with-mtp). The r7 release predates this option. Check that `strata-poly --help` lists `--spec-auto`.
+
+These examples use the original single-file IQ2_XS model and a DFlash2 draft directory containing `model.safetensors`. To let Auto 3 choose between embedded MTP and native decoding, omit `--qwen4-dflash2` and its path. Replace the model path with the first shard if using a split GGUF.
+
+**Windows (PowerShell)**
+
+```powershell
+.\build\qwen4-cuda\strata-poly.exe --serve --spec-auto --model "$HOME\Models\Qwen4-35B-A3B-AD-IQ2_XS.gguf" --qwen4-dflash2 "$HOME\Models\draft" --max-context 8448
+```
+
+**Linux**
+
+```sh
+./build/qwen4-cuda/strata-poly --serve --spec-auto --model "$HOME/Models/Qwen4-35B-A3B-AD-IQ2_XS.gguf" --qwen4-dflash2 "$HOME/Models/draft" --max-context 8448
+```
+
+`--serve` starts the native worker protocol. For one greedy request, replace `--serve` with `--tokens "@prompt.ids" --max-new 129 --temperature 0`. The file contains comma-separated token IDs. The 8,448-token context used here fits an 8,192-token prompt and a 129-token answer.
+
+- Leave `--window` and `--kv` unset. On compatible CUDA devices, `auto-start version=3` reports the CPU threads, prompt batch, VRAM reserve and window limit. `--window auto3` sets a three-row cap and disables Auto 3 sizing.
+- Auto 3 chooses how to read the Qwen4 embedding table (PLE) after placing the experts. Look for `auto-ple io=direct` or `auto-ple io=mmap` in the startup log. No extra flag is needed.
+- Reuse the same calibration directory across launches. The default is the user cache. Set `--spec-auto-dir DIR` to isolate a run or `--spec-auto-dir -` to learn in memory only. Look for `loaded=1` on reuse.
+- Use one device and one sequence. Omit `--dflash2-auto`, `--no-draft` and batch mode. Reused prefixes keep their KV format. See [Auto 3 settings](docs/QWEN4_POLY.md#auto-3-for-single-sequence-qwen4) for calibration, memory limits and diagnostics.
+
 <a id="qwen4-dflash2"></a>
 
 ### Qwen4 with DFlash2
 
-Use DFlash2 for a single greedy text request. For the HTTP server, conversations, images or sampling, leave DFlash2 off. MTP is the default CUDA choice when available. Compare both on your own prompts, since a longer draft helps only when enough consecutive tokens match.
+The following examples select DFlash2 directly for a single greedy text request. For the HTTP server, conversations, images or sampling, leave this manual mode off. MTP is the default CUDA choice when available. Compare both on your own prompts, since a longer draft helps only when enough consecutive tokens match.
 
 1. Use Atomic Engine r4 or newer, or build the CUDA worker above. Check that `strata-poly --help` lists `--qwen4-dflash2`.
 2. Use the main Qwen4 GGUF and download the separate [Gufo Q4_K_M DFlash2 GGUF](https://huggingface.co/gufo-org/Qwen4-35B-A3B-DFlash2-GGUF/resolve/main/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf) (about 240 MB). The example uses the first shard of AD-IQ3_S. To use the BF16 selector, download the [RadixArk Q4-K-Mixed drafter](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF/resolve/bb40ef2c0b76d81df43724f2b0e3477badaee437/dflash2/dflash2-Qwen4-35B-A3B-Q4-K-Mixed.gguf) and set the draft path below to that file.
@@ -188,6 +215,23 @@ On Windows, run `Invoke-RestMethod http://127.0.0.1:8080/v1/models` in another P
 <a id="qwen4-cuda-results"></a>
 
 ## Benchmarks
+
+<a id="auto-3-results"></a>
+
+### Qwen4-35B-A3B IQ2_XS · r7 and Auto 3 on CUDA
+
+[Production r7](https://github.com/AtomicBot-ai/atomic-engine/releases/tag/atomic-v0.1.66-r7) used embedded MTP. [Auto 3](#qwen4-auto-3) on `bbb9c2547` could also choose DFlash2 or native decoding. Each GPU ran the same three 8,192-token prompts three times per build, with 129 generated tokens per request. Rates use the combined decode time of all nine requests. The last column reads r7 → Auto 3.
+
+| GPU | r7 (tok/s) | Auto 3 (tok/s) | Change | Runs ≥100 tok/s (out of 9) |
+| --- | ---: | ---: | ---: | ---: |
+| RTX 4070 Laptop 8 GB | 59.72 | 91.00 | +52.4% | 0 → 5 |
+| RTX 4060 Ti 16 GB | 106.21 | 122.04 | +14.9% | 6 → 8 |
+| RTX 4070 12 GB | 113.23 | 134.60 | +18.9% | 6 → 8 |
+| RTX 3090 24 GB | 137.64 | 190.66 | +38.5% | 9 → 9 |
+
+On the 4070 Laptop, faster generation saved 0.74 s per answer, while processing the 8,192-token prompt took 0.77 s longer. The two phases together took 7.31 s on r7 and 7.35 s on Auto 3.
+
+These are single-request measurements from 17 December 2026. Auto 3 started with an empty timing profile on each machine. Both builds used the same target GGUF on each host. The Windows and Linux files have different MTP heads. Output tokens varied, and some prompts ran slower. See the [per-prompt results, startup times and all 72 runs](docs/bench-results/2026-12-17-qwen4-auto3/README.md).
 
 ### Qwen4-35B-A3B on 7 NVIDIA GPUs · Atomic Engine vs llama.cpp vs Strata
 
@@ -335,6 +379,8 @@ We have enormous respect for both projects and their contributors. Thank you for
 ## Credits and license
 
 Atomic Engine is developed by [AtomicBot](https://github.com/AtomicBot-ai), building on the work of PolyStrata and Strata. The runtime also uses parts of [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp). We thank its maintainers and contributors for their foundational work on local model inference and quantization.
+
+Thanks to the [Extensa contributors](https://github.com/dialectmaterial/extensa/tree/fd80c0393bd8c1a0768f5ecacaa1e640eb483474). We studied their Qwen4 implementation when designing our experiments on expert cache warm-up, swap budgets and separate DFlash2 proposal and verification windows.
 
 The Qwen4 model is by the Qwen team; the GGUFs used in the Qwen4 benchmarks are distributed by [AtomicChat](https://huggingface.co/collections/AtomicChat/qwen-4-35b-a3b). The inherited model integrations also build on the work of the Qwen team, Liquid AI, Google, DeepSeek, Recursive, Thinking Machines, GrootTeam, Aleph Alpha, DiffuSpace, ornith-ai, OpenBMB, Tencent, and model quantizers and contributors including ISTA-DASLab, UkisAI, neuralll, Unsloth, patrickbdevaney, bartowski, Hob-forge, maternion, IsValorum, mudler, peculiar-ragdoll and iMilnb.
 

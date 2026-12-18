@@ -34,7 +34,7 @@
    "available": true,
    "error": null
   },
-  "engine_launch_command": "/bin/bash -c cd ~/Strata && echo /home/dgbox/Strata/strata-test-200k-kvpref.json > try-config && sudo -n systemctl restart strata.service && for i in $(seq 1 60); do curl -s -m 5 http://127.0.0.1:8080/health | grep -q '\"loaded\": true' && break; sleep 5; done; curl -s -m 5 http://127.0.0.1:8080/health; echo; tr '\\0' '\\n' < /proc/$(pgrep -f \"engine/strata --serve\" | head -1)/cmdline | grep -c STRATA || true; echo \"--- замер 32k/128k с KV_PREFETCH=1 ---\"; timeout 1200 .venv/bin/python -u ~/scripts/strata-bench.py kvpref-check --style code --lengths 32k,128k --no-gen-case 2>&1 | tail -12",
+  "engine_launch_command": "/bin/bash -c cd ~/Strata && echo /home/dgbox/Strata/strata-test-200k-kvpref.json > try-config && sudo -n systemctl restart strata.service && for i in $(seq 1 60); do curl -s -m 5 http://127.0.0.1:8080/health | grep -q '\"loaded\": true' && break; sleep 5; done; curl -s -m 5 http://127.0.0.1:8080/health; echo; tr '\\0' '\\n' < /proc/$(pgrep -f \"engine/strata --serve\" | head -1)/cmdline | grep -c STRATA || true; echo \"--- 32k/128k measurement with KV_PREFETCH=1 ---\"; timeout 1200 .venv/bin/python -u ~/scripts/strata-bench.py kvpref-check --style code --lengths 32k,128k --no-gen-case 2>&1 | tail -12",
   "model_files": [],
   "server_config_path": "/home/dgbox/Strata/strata-test-200k-kvpref.json",
   "server_config": {
@@ -137,7 +137,7 @@
   },
   "peak_vram_used_mib": 22040,
   "peak_ram_used_kib": 6587012,
-  "note": "пик — максимум опросов каждые 2 с во время замеров"
+  "note": "Peak sampled every 2 s during measurement"
  },
  "results": [
   {

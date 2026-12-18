@@ -6,7 +6,7 @@ from tokenizers import Tokenizer
 tok = Tokenizer.from_file(sys.argv[1])
 P = [
     ("en", "Explain how a hash table handles collisions, in about 150 words."),
-    ("ru", "Объясни простыми словами, как работает рекурсия в программировании, и приведи пример на Python."),
+    ("uk", "Поясни простими словами, як працює рекурсія у програмуванні, і наведи приклад на Python."),
     ("zh", "请用中文简单解释一下什么是机器学习，以及它和传统编程的区别。"),
     ("es", "Escribe un párrafo sobre la importancia de dormir bien y cómo afecta al rendimiento diario."),
     ("de", "Erkläre mir den Unterschied zwischen einem Prozess und einem Thread in einem Betriebssystem."),

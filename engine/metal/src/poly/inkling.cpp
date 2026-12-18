@@ -11,12 +11,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
-#include <cstdio>
 #include <cstdint>
-#include <string_view>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace strata::poly {
 namespace {
@@ -154,8 +153,7 @@ void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, fl
     a.lb = lb;
     const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::R,
                                        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
-    const size_t sizes[6] = {8ULL * size_t(n) * size_t(rows), out ? 4ULL * size_t(n) * size_t(rows) : 0ULL,
-                             0ULL, 0ULL,
+    const size_t sizes[6] = {8ULL * size_t(n) * size_t(rows), out ? 4ULL * size_t(n) * size_t(rows) : 0ULL, 0ULL, 0ULL,
                              (scales && scales->ids) ? 4ULL * size_t(rows) : 0ULL,
                              q8 ? kernels::native_q8_1_bytes(n, rows) : 0ULL};
     run("ink_situ", a, stream, {blocks(n, 64), uint32_t(rows), 1}, 64, 0, {a.p, 6, true, nullptr, modes, sizes});
@@ -467,9 +465,9 @@ void ink_control3_gate_rows(const float* const* cur, const float* const* msg, co
     }
     static const bool fast_ctrl = [] {
         const char* v = std::getenv("STRATA_METAL_FAST_CTRL");
-        return v && std::string_view(v) == "1";
+        return !(v && std::string_view(v) == "0");
     }();
-    bool use_v4 = fast_ctrl && (rank % 4) == 0 && rank > 0;
+    bool use_v4 = fast_ctrl && (rank % 4) == 0 && rank <= 128;
     if (use_v4) {
         const uintptr_t mask = bf16 ? 7u : 15u;
         for (int j = 0; j < count; ++j)
@@ -478,11 +476,6 @@ void ink_control3_gate_rows(const float* const* cur, const float* const* msg, co
                 use_v4 = false;
     }
     if (use_v4) {
-        static const bool announced = [] {
-            std::fprintf(stderr, "strata-poly: Metal vector Inkling controller active\n");
-            return true;
-        }();
-        (void) announced;
         run(bf16 ? "ink_control3_gate_bf16_v4" : "ink_control3_gate_f32_v4", a, stream,
             {blocks((size_t) n, 32), uint32_t(rows), 1}, 256, 0, {refs, size_t(6 * count), true, nullptr, modes, sizes});
         return;
@@ -1056,33 +1049,6 @@ void ink_defer_add_rows(const float* def, float* dst, const float* prev_w, const
 // online softmax: no scores are written out
 size_t ink_attend_floats(int, int, int, int64_t) { return 1; }
 
-void ink_attend_chunk(const InkAttn& c, void* stream) {
-    if (c.rows < 1 || c.n_kv < 1 || c.n_head < 1 || c.n_head % c.n_kv ||
-        (c.dim != 64 && c.dim != 128) || c.n_rel < 1 || c.n_rel > 32 ||
-        c.window || c.ring || c.hot_cap || c.at || c.kvq4 || c.kvq8 || c.kv8 || c.q8 ||
-        !c.chunk_ml || c.pos < 0 || c.chunk_start < 0 || c.chunk_start >= c.chunk_end ||
-        c.chunk_end > INT32_MAX || c.chunk_first != (c.chunk_start == 0))
-        throw std::invalid_argument("ink_attend_chunk: expected contiguous FP16 full attention and a valid range");
-    Args a;
-    const void* p[] = {c.q, c.r, c.sink, c.keys, c.vals, c.rel_bias, c.gate, c.out, nullptr, c.chunk_ml};
-    std::copy(p, p + 10, a.p);
-    a.n[0] = c.rows, a.n[1] = c.n_head, a.n[2] = c.n_kv, a.n[3] = c.dim, a.n[4] = c.n_rel, a.n[5] = c.extent;
-    a.n[6] = int(c.chunk_start), a.n[7] = int(c.chunk_end), a.n[8] = 1;
-    a.n[10] = c.chunk_first, a.n[11] = c.chunk_last;
-    a.f[0] = c.scale;
-    a.pos = c.pos;
-    const size_t heads = size_t(c.rows) * c.n_head;
-    const size_t kv = size_t(c.chunk_end - c.chunk_start) * c.n_kv * c.dim * 2;
-    const size_t sizes[] = {heads * c.dim * 4, heads * c.n_rel * 4, heads * 4, kv, kv, 0, 0,
-                            heads * c.dim * 4, 0, heads * 8};
-    using A = gpu::metal::Access;
-    const A modes[] = {A::R, A::R, A::R, A::R, A::R, A::R, A::R, A::RW, A::R, A::RW};
-    const uint32_t groups = uint32_t(std::min<int64_t>(16, (c.chunk_end - c.chunk_start + 15) / 16));
-    run(c.dim == 64 ? "ink_attn_64_chunk" : "ink_attn_128_chunk", a, stream,
-        {uint32_t(c.n_head), uint32_t(c.rows), 1}, groups * 32, groups * (c.dim + 2) * sizeof(float),
-        {a.p, 10, true, nullptr, modes, sizes});
-}
-
 void ink_attend(const InkAttn& c, void* stream) {
     if (c.rows <= 0) return;
     if (c.n_kv < 1 || c.n_head % c.n_kv != 0 || (c.dim != 64 && c.dim != 128) || c.n_rel < 1 || c.n_rel > 32)
@@ -1092,8 +1058,6 @@ void ink_attend(const InkAttn& c, void* stream) {
     const int fmt = c.kvq4 ? 3 : c.kvq8 ? 2 : c.kv8 ? 1 : 0;
     if (c.hot_cap > 0) {
         if (fmt != 0) throw std::invalid_argument("ink_attend: BasinKV hot slab requires FP16");
-        if (c.rows != 1 || c.window || c.ring || (!c.hot_eff_pos && (c.pos < 0 || c.pos >= c.hot_cap)))
-            throw std::invalid_argument("ink_attend: BasinKV needs one full-attention token and a valid hot position");
         if ((c.hot_cap & 15) != 0) throw std::invalid_argument("ink_attend: BasinKV hot_cap must be a multiple of 16");
     }
     Args a;

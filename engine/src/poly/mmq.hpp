@@ -58,12 +58,27 @@ public:
              int64_t ld_dst, void* stream, const int32_t* from = nullptr);
 
     /// mul() over n matrices that need not lie `stride` apart: matrix e at w + at[e] bytes (n values on the device,
-    /// multiples of 16), for a matrix of ggml_type with w_cols columns where int8() is true or Metal mm_rows() is active.
-    /// All Metal matrices must share one allocation. Each row's product is
+    /// multiples of 16), for a matrix of ggml_type with w_cols columns where int8() is true.  Each row's product is
     /// mul()'s to the bit: it does not depend on which matrices share the launch.  Throws std::runtime_error.
     void mul_at(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols, int n, const void* xq,
                 const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
                 int64_t ld_dst, void* stream, const int32_t* from = nullptr);
+
+#if defined(STRATA_GPU_SYCL)
+    /// mul_swiglu() takes a gate_up matrix of ggml_type [w_rows, w_cols] (gate rows, then as many up rows).
+    static bool swiglu_fits(int ggml_type, int64_t w_rows, int64_t w_cols);
+    /// mul() of such a matrix (ids as mul()'s, no `from`) whose products go straight through swiglu_clamp_i8_rows() with
+    /// no expert scales: its halves into xq_out as that kernel writes them for out_rows rows, the floats not written.
+    void mul_swiglu(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                    const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* xq_out,
+                    int64_t out_rows, float limit, void* stream);
+    /// mul_half() takes a matrix of ggml_type [w_rows, w_cols] (STRATA_SYCL_MOE_HALF=1 only: a change of bits).
+    static bool half_fits(int ggml_type, int64_t w_rows, int64_t w_cols);
+    /// mul() (ids as mul()'s, no `from`) with each sum written as a half into dst_halves, ld_dst halves a row.
+    void mul_half(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
+                  const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, void* dst_halves,
+                  int64_t ld_dst, void* stream);
+#endif
 
     /// What a mul() with a matrix of ggml_type, [w_rows, w_cols], of up to `rows` rows takes on the card beside its
     /// arguments: floats for its products when they go to dst by ids or to rows not 16-byte aligned (ld_dst), and
@@ -76,6 +91,7 @@ public:
     /// given before the first mul(), so that a product allocates nothing.  Without them mul() allocates its own,
     /// outside what the caller counted.  `blas` stays the caller's to destroy; a product sets it to its stream.
     void give(float* y, size_t floats, void* dq, size_t halves, void* blas);
+    /// Explicit cuBLAS workspace attached after every cublasSetStream (STRATA_POLY_TRIM_STACK=1).
     void set_blas_workspace(void* ws, size_t bytes) {
         blas_ws_ = ws;
         blas_ws_bytes_ = bytes;

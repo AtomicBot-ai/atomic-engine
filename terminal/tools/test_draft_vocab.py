@@ -47,7 +47,7 @@ class Coverage(unittest.TestCase):
         self.assertIn("arabic", DV.scripts_of("مرحبا"))
         self.assertIn("arabic", DV.scripts_of("پژوهش"))       # Persian/Urdu letters
         self.assertNotIn("arabic", DV.scripts_of("hello world"))
-        self.assertNotIn("arabic", DV.scripts_of("привет"))
+        self.assertNotIn("arabic", DV.scripts_of("вітаю"))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,36 @@
+{
+  "release": "atomic-v0.1.66-r7",
+  "production_commit": "a03c157fe791671eecac525e67e6c53d21592c6a",
+  "auto3_commit": "bbb9c2547c2c663774b746aaf9178bf329ae7101",
+  "cuda_release_archives": {
+    "atomic-engine-0.1.66-linux-x86_64-cuda13.tar.gz": "06936276bd65e1f36d96ba51e1316296a05c675b2fb5b1e701ba9caf60274253",
+    "atomic-engine-0.1.66-windows-x86_64-cuda13.zip": "e814bb62c6696f66d8eba94dd42433689203afaa653fba5343e3eae35237ea01"
+  },
+  "windows_GGUF": "25aeccd8ed49780348d9f926efc6c87090d09f29e73f61d256cbf6a2be580f52",
+  "linux_GGUF": "2298949351f0f3ee9b2d8b4006fcc7618aa0fe9284c77f957106ba83faa31de6",
+  "dflash2_model_safetensors": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+  "expert_profile": "0a5ee0343db538771e86d7f49f20e4357d5022797467a8166eb6188e5542dcb4",
+  "input_ids": {
+    "code": "7e4ebfb05de0a6b78ca2a103093f83d53b6efc94703e5a25bfd636abee98fa23",
+    "events": "4aea50370509542e69fc5afde4bc64f93e729ab1ade4e9a8bc56470bbba52045",
+    "manual": "10dadbb5a7e0863a02c2cf41b1df30d2e3ce787bfe5346330b42b3b919ec8f68"
+  },
+  "worker_sha256": {
+    "legion": {
+      "r7": "33ebc88a3583c87abd4506afe37fdd15dc77d0ed01719046d24dfe485373fb69",
+      "auto3": "e105cc3e5961dd4dc1a595cd5f02668d1f5449e7d4f8c1c527a9ddf6d4fcc7f9"
+    },
+    "4060": {
+      "r7": "c1fc09e793476e1fe9ad5d94e18879f89cad5ae5d25898f3f6484bd49dc0fe36",
+      "auto3": "5218fce4e7d771172112f263cdd5db0d02b7a3b9ecc13e21be90ec229436773b"
+    },
+    "4070": {
+      "r7": "c1fc09e793476e1fe9ad5d94e18879f89cad5ae5d25898f3f6484bd49dc0fe36",
+      "auto3": "d848cdb7ddd32b51e5a84a3965b49d873bc505d0013b5c2dba3539907ffcca50"
+    },
+    "3090": {
+      "r7": "c1fc09e793476e1fe9ad5d94e18879f89cad5ae5d25898f3f6484bd49dc0fe36",
+      "auto3": "42ed159b1000c3e08001298b13bf1dadb627937004cb508e62b2d9769e609c77"
+    }
+  }
+}

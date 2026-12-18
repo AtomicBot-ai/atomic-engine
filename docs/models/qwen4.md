@@ -5,6 +5,17 @@ For Windows with 8 GB VRAM and 16 GB RAM, follow the
 The `qwen4-poly` family supports automatic MTP on single-GPU CUDA with an embedded draft block.
 See [Poly engine settings](../QWEN4_POLY.md) for CUDA and Metal.
 
+## Additional strata-poly downloads
+
+The AtomicChat catalog keeps its existing names. For the other Qwen4 files use the matching family.
+All three use the same `strata-poly` executable as `qwen4-poly`. Setup pins the file sizes and SHA-256 digests.
+
+| Setup family | Repository | Revision |
+| --- | --- | --- |
+| `qwen4-unsloth` | Unsloth | `3260a77d6f04ad2a5b227b1915b6a1d148140fad` |
+| `qwen4-gsq` | ISTA-DASLab GSQ-RCO | `5ad37d0645bfce69cab202c1077fad1243e25bed` |
+| `qwen4-gsq-swift` | UkisAI Swift GSQ-RCO | `e7d39139c8de44ba535ae9b10c56bfa34870f160` |
+
 ## Strata engine (family qwen4)
 
 Experimental text generation with the [AtomicChat GGUF files](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF/tree/68efc5e44f4c93ea83c72e6716c3e5d6d097511d).

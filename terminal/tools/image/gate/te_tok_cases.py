@@ -74,7 +74,7 @@ def cases(gguf_literals: list[str]) -> list[tuple[str, bytes]]:
         "u_arabic": "قطة تجلس على النافذة ١٢٣ ٤٥", "u_hebrew": "חתול יושב על החלון 2024",
         "u_mixed_rtl": "the word \u202ereversed\u202c and שלום with مرحبا in English",
         "u_devanagari": "बिल्ली खिड़की पर बैठी है", "u_thai": "แมวนั่งอยู่บนหน้าต่าง",
-        "u_cyrillic_greek": "Кошка сидит на окне. Η γάτα κάθεται",
+        "u_cyrillic_greek": "Кішка сидить на вікні. Η γάτα κάθεται",
         "u_digits": "０１２３ ²³ ½ ⅓ Ⅻ ⑳ ٣ ৫ 𝟙𝟚", "u_spaces": "a\u00a0b\u3000c\u2028d\u0085e\u200bf\ufeffg\u2009h\u202fi",
         "u_casefold": "IT'S it'\u017f IT'S DON'T I'LL WE'VE YOU'RE I'M I'D 'K '\u212a \u0130stanbul ß ﬁ",
         "u_controls": "a\x01b\x07c\x1fd\x7fe", "u_tabs_newlines": "a\tb\r\nc\rd\n\ne \n f",
@@ -99,7 +99,7 @@ def cases(gguf_literals: list[str]) -> list[tuple[str, bytes]]:
     pool = (list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") * 6 + list("0123456789") * 3 +
             list(" " * 20) + list(".,;:!?'\"-_/()[]{}<>|\\@#$%^&*+=~`") + ["\n", "\r", "\t", "\r\n"] +
             list("猫犬東京日本語中文한국어ひらがなカタカナ") + ["🐱", "👍🏽", "👨\u200d👩\u200d👧", "🇯🇵", "❤️", "\u0301", "\u0308", "\u0335"] +
-            list("قطةשלוםКошкаγάτα") + ["\u00a0", "\u3000", "\u2028", "\u200b", "\u017f", "\u212a", "\u0130", "ß", "ﬁ", "²", "½", "٣", "０"] +
+            list("قطةשלוםКішкаγάτα") + ["\u00a0", "\u3000", "\u2028", "\u200b", "\u017f", "\u212a", "\u0130", "ß", "ﬁ", "²", "½", "٣", "０"] +
             ["BREAK", "(", ")", "(x:1.3)", "[", "]", ":0.5)", "\\(", "<|im_", "|>", "<|im_start|>", "<|im_end|>", "<think>",
              "'s", "'S", "'ll", "'re"])
     rng = random.Random(20261111)

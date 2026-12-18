@@ -36,11 +36,27 @@ bool mm_rows_active(int64_t cols);
 bool gemm_bf16(const uint16_t* w, const float* x, const void* x_h, void* scratch_h, size_t scratch_bytes,
                float* y, int n_in, int n_out, int rows_per_x, int rows, void* stream);
 void to_half(const float* x, void* out_h, int64_t cols, int64_t ld, int64_t rows, void* stream);
+bool metal_moe_mpp_ready_for(int gu_type, int d_type, int n_expert, int n_embd, int n_ff) noexcept;
+bool metal_moe_mpp_run(const void* const* table, int gu_type, int d_type,
+                       size_t up_off, size_t down_off, int n_expert, int n_used,
+                       int n_embd, int n_ff, int n, float clamp_limit,
+                       const float* xn, const int32_t* ids, float* dx, void* stream,
+                       const float* d_wts = nullptr, float* fo = nullptr, bool* combined = nullptr);
+bool metal_moe_mpp_verify_run(const void* const* table, int gu_type, int d_type,
+                              size_t up_off, size_t down_off, int n_expert, int n_used,
+                              int n_embd, int n_ff, int n, float clamp_limit,
+                              const float* xn, const int32_t* ids, float* dx, void* stream);
 #else
 inline bool mm_rows_active(int64_t) { return false; }
 #endif
 /// n BF16 values as floats, for gemm_f32.
 void bf16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);
+/// n IEEE-754 FP16 values as floats (for FP16 rollback snapshot restore).
+void f16_to_f32(const uint16_t* w, float* out, size_t n, void* stream);
+/// Rollback snapshot element format for GDN/PLE recurrent state snapshots (Options::snap_dtype).
+inline constexpr int kSnapF32  = 0;
+inline constexpr int kSnapFP16 = 1;
+inline constexpr int kSnapBF16 = 2;
 /// Before a Q8_1 quantization whose blocks keep their sums in halves (llama.cpp's MMQ for Q4_K, Q5_K, Q2_K, Q4_1,
 /// Q5_1 and IQ1_S rows; Mmq::half_sums()): each of the rows of x (ld floats apart, width values) whose sums or
 /// values would leave a half's range is divided by a power of two, and factor[r] holds it (1 for the others).  A
@@ -242,21 +258,43 @@ void scale_expert_rows(const float* gate_up, float* out, int n, int rows, const 
 /// swiglu_clamp for rows that each hold n gate values and then n up values; out has n values a row.
 void swiglu_clamp_rows(const float* gate_up, float* out, int n, int rows, float limit, void* stream,
                        const ExpertScales* scales = nullptr);
+#if !defined(STRATA_GPU_METAL)
+/// swiglu_clamp_rows fused with Q8_1 quantization directly into q8 (requires n % 32 == 0, bitwise native_quantize_q8_1).
+void swiglu_clamp_q8_rows(const float* gate_up, void* q8, int n, int rows, float limit, void* stream,
+                          const ExpertScales* scales = nullptr);
+#endif
 #if defined(STRATA_GPU_METAL)
 bool situ_half_rows(const float* gate_up, void* out_h, int n, int rows, float beta, float lb, void* stream,
                     const ExpertScales* scales = nullptr);
+bool swiglu_clamp_half(const float* gate, const float* up, void* out_h, int n, float limit, void* stream);
 bool swiglu_clamp_half_rows(const float* gate_up, void* out_h, int n, int rows, float limit, void* stream,
                             const ExpertScales* scales = nullptr);
 bool geglu_half_rows(const float* gate_up, void* out_h, int n, int rows, void* stream,
                      const ExpertScales* scales = nullptr);
+/// Fused unclamped SwiGLU + Q8_1 quantization over interleaved [rows, 2*n] gate|up rows (n a multiple of 32),
+/// writing contiguous Q8_1 blocks into `q` (identical to swiglu_clamp_rows(..., 0) + native_quantize_q8_1).
+void swiglu_rows_quantize_q8_1(const float* gate_up, void* q, int n, int rows, void* stream);
+/// Layer-local bounded FP16 dense dequant cache (STRATA_METAL_DQ_CACHE=1, STRATA_METAL_DQ_CACHE_MIB).
+void dq_cache_validate_env();
+void dq_cache_begin_layer(void* stream);
+void dq_cache_pause(void* stream);
+void dq_cache_resume(void* stream);
+void dq_cache_end_read(void* stream);
+void dq_cache_free(void* stream = nullptr);
 #else
 inline bool situ_half_rows(const float*, void*, int, int, float, float, void*, const ExpertScales* = nullptr) { return false; }
 inline bool swiglu_clamp_half_rows(const float*, void*, int, int, float, void*, const ExpertScales* = nullptr) { return false; }
 inline bool geglu_half_rows(const float*, void*, int, int, void*, const ExpertScales* = nullptr) { return false; }
+inline void dq_cache_validate_env() {}
+inline void dq_cache_begin_layer(void*) {}
+inline void dq_cache_pause(void*) {}
+inline void dq_cache_resume(void*) {}
+inline void dq_cache_end_read(void*) {}
+inline void dq_cache_free(void* = nullptr) {}
 #endif
 /// Inkling 2's activation (SiTU) for the same rows: out = beta * tanh(gate / beta) * sigmoid(gate) * lb * tanh(up /
 /// lb), each row's gate and up values times its expert's scales first.  Declared here because the experts' shared
-/// code calls it (Engine::situ_beta_); on Metal, out may be null when q8 receives the packed rows.
+/// code calls it (Engine::situ_beta_); the kernel is inkling2.cu's, and Metal has none.
 void situ_rows(const float* gate_up, float* out, int n, int rows, float beta, float lb, void* stream, void* q8,
                const ExpertScales* scales = nullptr);
 /// swiglu_clamp_rows, its rows written straight into xq as gemm_iq_i8_quantize writes them (n a multiple of 32),
@@ -269,25 +307,55 @@ void geglu(const float* gate, const float* up, float* out, int n, void* stream);
 void geglu_rows(const float* gate_up, float* out, int n, int rows, void* stream, const ExpertScales* scales = nullptr);
 /// w[r] *= scale[ids[r]] for `rows` weights: the down scales of ExpertScales' experts, on their routing weights.
 void expert_weights(float* w, const float* scale, const int32_t* ids, int rows, void* stream);
-inline constexpr int kGateSoftmaxLogitAdd = 4;
 /// The routing of `rows` tokens from their router scores (n_expert a token, times in_scale), as an architecture's
 /// route() does it on the host: probabilities by `gate` (0 softmax, 1 sigmoid, 2 sqrt(softplus), 3 sigmoid with the
-/// pick on the bare scores), the n_used largest of the probabilities plus `bias` (null: none), the lower expert
-/// first among equals; their weights are the probabilities, with `norm` divided by their sum (ggml's floor under
-/// it), times escale[expert] (null: none), times w_scale (0: not).  ids and w: n_used a token, on the card.  Gate 3
-/// is llama.cpp's SIGMOID_LOGIT_ADD, Kolibri 1's: the weights are sigmoid(scores) and the pick is scores + bias.
-/// Gate 4 selects on scores + bias, then normalizes the original selected logits (Qwen cache bias, norm=true).
+/// pick on the bare scores, 4 softmax over only the chosen experts with the pick on scaled scores + bias), the n_used
+/// largest of the probabilities plus `bias` (null: none), the lower expert first among equals; their weights are the
+/// probabilities, with `norm` divided by their sum (ggml's floor under it), times escale[expert] (null: none), times
+/// w_scale (0: not).  ids and w: n_used a token, on the card.  Gate 3 is llama.cpp's SIGMOID_LOGIT_ADD, Kolibri 1's:
+/// the weights are sigmoid(scores) and the pick is scores + bias.  Gate 4 (kGateSoftmaxLogitAdd) is --cache-bias for
+/// softmax routers: pick Top-K on `logits * in_scale + bias`, then compute final weights via softmax over ONLY the
+/// chosen `n_used` unbiased scaled logits `exp(raw[id_k] - mx_chosen) / sum`, matching CPU Engine::route_cached().
+/// When `bias_from_rank > 0` (opt-in --cache-bias-from-rank), slots `[0, bias_from_rank)` pick strictly on unbiased
+/// scaled logits, slots `[bias_from_rank, n_used)` pick on biased scores among remaining experts and are re-sorted
+/// descending by unbiased scaled logit (ties: lower index).
 /// Throws std::invalid_argument past 512 experts.
+inline constexpr int kGateSoftmaxLogitAdd = 4;
+/// Opt-in GPU-native pruning (Metal): when gpu_route_top > 0 or gpu_skip_weight > 0, pruned slots receive
+/// ids[k] = -1 and w[k] = 0.0f (keeping at least gpu_skip_min experts when gpu_skip_weight > 0); with tail_renorm,
+/// kept weights are renormalized to preserve routing energy.  When skip_cnt is non-null (two uint32_t device
+/// counters), atomically adds [n_skipped, n_used] per row.  Default arguments take the bit-identical path.
 void route_rows(const float* logits, int n_expert, int n_used, int rows, int gate, float in_scale, const float* bias,
-                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-/// CUDA gate 4 with the first keep choices unbiased. Sort the remaining choices by raw score.
-void route_rows_ranked(const float* logits, int n_expert, int n_used, int rows, int keep,
-                       const float* bias, int32_t* ids, float* w, void* stream);
-#endif
+                const float* escale, bool norm, float w_scale, int32_t* ids, float* w, void* stream,
+                int gpu_route_top = 0, float gpu_skip_weight = 0.0f, int gpu_skip_min = 2,
+                bool tail_renorm = false, uint32_t* skip_cnt = nullptr, int bias_from_rank = 0);
+/// Two-pass batch-consensus softmax routing for decode rows (chunked in blocks of up to 16 rows):
+/// Pass 1 picks each row's unbiased Top-`bias_from_rank` experts and unions all cold misses (`slots[e] == nullptr`)
+/// into `C_forced`. Pass 2 picks each row's remaining tail slots `[bias_from_rank, n_used)` using
+/// `logits * in_scale + (slots[e] != nullptr ? vram_bias : (e in C_forced ? consensus_bias : 0))`, re-sorts the tail
+/// descending by unbiased scaled logit (ties: lower index), and computes softmax weights over ONLY the chosen `n_used`
+/// unbiased scaled logits. Matches CPU Engine::route_consensus().
+void route_rows_consensus(const float* logits, const void* const* slots, int n_expert, int n_used, int rows,
+                          float in_scale, float vram_bias, float consensus_bias, int bias_from_rank, bool norm,
+                          float w_scale, int32_t* ids, float* w, void* stream);
 /// acc[t] += sum over k < n_used of w[t * n_used + k] * x[t * n_used + k], for rows of n values: a token's
 /// weighted experts added to its row.
 void moe_sum(const float* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+#if defined(STRATA_GPU_SYCL)
+/// moe_sum() of x as halves (Mmq::mul_half()'s rows), the same order of sums
+void moe_sum_half(const void* x, const float* w, float* acc, int n, int n_used, int rows, void* stream);
+#endif
+#if defined(STRATA_GPU_METAL)
+/// Race-free gather-accumulate across unique token rows `tok_ids[0..n_tok)`:
+///   acc[tok_ids[i]][c] += sum_{p = tok_off[i]}^{tok_off[i+1]-1} row_w[p] * dx[row_idx[p]][c]
+/// Every `tok_ids[i]` must be unique in `[0, acc_rows)`, eliminating atomics and write races.
+void moe_gather_add(const float* dx, const int32_t* tok_ids, const int32_t* tok_off,
+                    const int32_t* row_idx, const float* row_w, float* acc,
+                    int n_embd, int n_tok, int n_rows, int acc_rows, void* stream);
+/// Gathers `n_rows` FP16 rows of length `n_embd` from `src_f16[row_ids[r]]` into contiguous `dst_f16[r]`.
+void gather_half(const void* src_f16, const int32_t* row_ids, void* dst_f16,
+                 int n_embd, int n_rows, int src_rows, void* stream);
+#endif
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read
@@ -338,19 +406,27 @@ struct ExpertBell {
 };
 /// Picks ids[0..rows*n_used) with weights w at layer `layer`: the ones in [0, n_expert) whose slots[] entry is null,
 /// at a place under skip_from, go into the bell, x (rows*n floats) into hx, and the bell rings (seq[0] counts the
-/// rings; seq[1] is this one, or 0 when there is none).  One block.  CUDA and HIP.
-void bell_ring(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used, int skip_from,
+/// rings; seq[1] is this one, or 0 when there is none).  When tail_renorm is true and any cold miss is skipped by
+/// skip_from, surviving GPU hits in w[] and surviving CPU jobs in bell->w[] are renormalized per row to preserve the
+/// original pre-scale routing weight sum (escale: optional per-expert post-routing scale such as Gemma 4; the scale
+/// is divided out to get the pre-scale weight).  One block.  CUDA and HIP.
+void bell_ring(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used, int skip_from,
                int layer, const float* x, float* hx, int n, ExpertBell* bell, uint32_t* seq, void* stream,
-               int rows = 1);
+               int rows = 1, bool tail_renorm = false, const float* escale = nullptr);
 /// Where seq[1] is a ring: wait until the bell's ack is that ring (or abort is set), then acc += hy (n floats).
 void bell_add(const ExpertBell* bell, const uint32_t* seq, const float* hy, float* acc, int n, void* stream);
+/// Wait for raw CPU down projections and fill the missed slots before moe_sum (CUDA only).
+void scatter_iq(const ExpertBell* bell, const uint32_t* seq, const float* cpu, const int32_t* ids, float* down,
+                int dim, int used, void* stream);
 /// Doorbell ring with Expert Deferral: misses in [0, n_expert) whose min rank across the call's rows is >= defer_from
 /// go into the deferred share (seq[3]), the rest into the immediate share (seq[1]); seq[2] (previous layer's pending
 /// deferred ring) is preserved for bell_add_defer().  Pass defer_from >= n_used on layers that must not defer (e.g.
-/// the last MoE layer).
-void bell_ring_defer(const void* const* slots, const int32_t* ids, const float* w, int n_expert, int n_used,
+/// the last MoE layer).  When tail_renorm is true, surviving GPU hits in w[] and both immediate and deferred CPU jobs
+/// are renormalized per row.
+void bell_ring_defer(const void* const* slots, const int32_t* ids, float* w, int n_expert, int n_used,
                      int skip_from, int defer_from, int layer, const float* x, float* hx0, float* hx1, int n,
-                     ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1);
+                     ExpertBell* bell, uint32_t* seq, void* stream, int rows = 1, bool tail_renorm = false,
+                     const float* escale = nullptr);
 /// Doorbell merge with Expert Deferral: waits for seq[2] (previous layer's deferred share in hy_def0/1, added onto
 /// def_acc) and seq[1] (current layer's immediate share in hy_imm, added onto imm_acc), then advances seq[2] = seq[3],
 /// seq[3] = 0, seq[1] = 0.
@@ -394,6 +470,12 @@ void metal_bell_ring(const void* const* table, const int32_t* ids, float* wts, c
 /// `prev_bell_cpu_def` into `fo` when prev_slot != nullptr && prev_slot->has_def_cpu != 0.
 void metal_bell_add(const MetalBellSlot* slot, const float* bell_cpu, float* fo, int total_floats, void* stream,
                     const MetalBellSlot* prev_slot = nullptr, const float* prev_bell_cpu_def = nullptr);
+/// Qwen4 deferred doorbell merge: adds `bell_cpu` into `fo` when slot->has_cpu != 0, and scatters
+/// `prev_bell_cpu_def` directly into `r` using `prev_inj` (previous layer's saved `gr_inj_ffn_`) when
+/// prev_slot != nullptr && prev_slot->has_def_cpu != 0.
+void metal_bell_add_q4_defer(const MetalBellSlot* slot, const float* bell_cpu, float* fo,
+                             const MetalBellSlot* prev_slot, const float* prev_bell_cpu_def,
+                             float* r, const float* prev_inj, int n_embd, int hc, int rows, void* stream);
 #endif
 /// copy2() with a third run.  CUDA and HIP only.
 void copy3(const void* x0, void* y0, int n0, const void* x1, void* y1, int n1, const void* x2, void* y2, int n2,
@@ -601,7 +683,8 @@ void mul_softplus(float* acc, const float* g, int n, int rows, int g_stride, boo
 /// tokens to go back to (gdn_step too): `snaps` has a bit for each token that leaves it, and the states lie in
 /// the tokens' order, `stride` floats apart.
 void conv4_silu(const float* x, float* state, const float* w, float* out, int channels, int rows, void* stream,
-                float* snap = nullptr, size_t stride = 0, unsigned snaps = 0);
+                void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 /// LFM2's gated short convolution (llama.cpp's shortconv block between its two projections).  bcx: B, C and x of a
 /// token, `channels` values each, as the in_proj writes them.  out = C * conv3(B * x), `channels` values a token,
 /// a causal convolution of three taps w (3, channels).  state: the 2 B * x before the call a channel, oldest
@@ -616,36 +699,8 @@ void shortconv(const float* bcx, float* state, const float* w, float* out, int c
 /// out = rms_norm(o) * o_norm * silu(z), n_head * dim values a token.  qkv, alpha and beta are overwritten.
 void gdn_step(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
               const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
-              float norm_eps, void* stream, float* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
-              bool sigmoid_gate = false);
-
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-// Qwen4 only. One to eight rows. With snapshots, save each proper prefix, stride floats apart.
-void qwen4_gdn_decode(const float* proj, float* past, const float* conv, float* qkv,
-                      float* alpha, float* beta, const float* dt, const float* a, float* state,
-                      const float* z, const float* norm, float* out, int rows, float eps, void* stream,
-                      float* conv_snap, float* state_snap, void* packed = nullptr, size_t stride = 0, unsigned parents = 0,
-                      const long long* live_parents = nullptr);
-// Two contiguous activation rows, one token per independent sequence.
-struct Qwen4GdnPair {
-    float* past[2];
-    float* state[2];
-};
-void qwen4_gdn_decode_two_seqs(const float* proj, Qwen4GdnPair slots, const float* conv, float* qkv,
-                              float* alpha, float* beta, const float* dt, const float* a,
-                              const float* z, const float* norm, float* out, float eps, void* stream,
-                              void* packed = nullptr);
-void qwen4_stream_q8(float* residual, const float* scale, const float* add, const float* inject,
-                     float* norm, void* packed, int rows, void* stream);
-void qwen4_mix_q8(const float* norm, const float* gate, float* out, void* packed, int rows, void* stream);
-// The shared expert has one FP32 gate per 2048-element row.
-void qwen4_shared_gate(const float* weight, const float* input, float* output, int rows, void* stream);
-void qwen4_swiglu_q8(const float* gate, const float* up, float limit, void* packed, int count, void* stream);
-// Consecutive expert rows hold gate then up. Width must be a multiple of 32.
-void qwen4_expert_swiglu_q8(const float* gate_up, void* packed, int width, int rows, float limit,
-                            void* stream, const ExpertScales& scales);
-void qwen4_gate_q8(const float* att, const float* gate, void* packed, int count, void* stream);
-#endif
+              float norm_eps, void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+              int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
 /// The rows of several sequences in one call, each with a recurrent state of its own: sequence k has rows
 /// [first[k], first[k] + rows[k]) of the call, its state in state[k], and snap[k], when not null, takes the state as
 /// it is after its first row (a token and its guess).  CUDA only.
@@ -654,7 +709,9 @@ struct SeqStates {
     int n = 0;
     int first[kMax] = {}, rows[kMax] = {};
     float* state[kMax] = {};
-    float* snap[kMax] = {};
+    void* snap[kMax] = {};
+    int snap_fmt = 0;
+    uint32_t* snap_ovf = nullptr;
 };
 /// conv4_silu() and gdn_step() for each sequence of `seqs`, in one launch a kernel where they launched one a
 /// sequence: each sequence's values are the bits a call of its own gives.  rows: all of the call's.
@@ -664,6 +721,15 @@ void shortconv_seqs(const float* bcx, const SeqStates& seqs, const float* w, flo
 void gdn_step_seqs(float* qkv, float* alpha, float* beta, const float* dt, const float* a, const SeqStates& seqs,
                    const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
                    float norm_eps, void* stream);
+/// Qwen4's GDN variant: identical to gdn_step() / gdn_step_seqs(), except the output gate is sigmoid(z) instead of
+/// silu(z).
+void gdn_step_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a, float* s,
+                      const float* z, const float* o_norm, float* out, int dim, int n_head, int k_heads, int rows,
+                      float norm_eps, void* stream, void* snap = nullptr, size_t stride = 0, unsigned snaps = 0,
+                      int snap_fmt = 0, uint32_t* snap_ovf = nullptr);
+void gdn_step_seqs_sigmoid(float* qkv, float* alpha, float* beta, const float* dt, const float* a,
+                           const SeqStates& seqs, const float* z, const float* o_norm, float* out, int dim,
+                           int n_head, int k_heads, int rows, float norm_eps, void* stream);
 /// conv4_silu() for a block of `rows` tokens that see each other (Clover's block guesses): a token's sum adds
 /// input t + d of the block times right[d - 1] for d = 1 to 3, right (3, channels).  The state is only read.
 void conv4_block_silu(const float* x, const float* state, const float* w, const float* right, float* out,
@@ -736,5 +802,50 @@ void dsv4_attend(const float* q, const uint16_t* raw, int ring, int window, cons
                  float scale, int64_t pos, int rows, void* stream, const long long* at = nullptr, int room = 0);
 /// y[g][t] = x[t][g] for `rows` tokens of `groups` groups of n values; with back, y[t][g] = x[g][t].
 void permute_groups(const float* x, float* y, int n, int groups, int rows, bool back, void* stream);
+
+#if defined(STRATA_GPU_METAL)
+struct MmvqIdsGuSwiglu {
+    const void* const* table;
+    const int32_t* ids;
+    std::size_t gate_offset;
+    std::size_t up_offset;
+    const void* x;
+    std::size_t x_stride;
+    int x_every;
+    void* q8_out;
+    void* group_buf = nullptr; ///< optional kMmvqIdsGroupBytes scratch for GPU expert dedup (count <= 256 Metal opt-in, <= 64 default/CUDA)
+    bool group_ready = false;  ///< true if native_mmvq_ids_group() already filled group_buf for this ids array
+};
+bool native_mmvq_ids_gu_swiglu_q8_supported(int ggml_type);
+bool native_mmvq_ids_gu_swiglu_q8(int ggml_type, const MmvqIdsGuSwiglu& ids, int count, int n_in, int n_ff,
+                                  void* stream);
+#endif
+
+/// Fused MoE gate_up + SiTU + Q8_1 quantization (Metal on-chip SRAM super-operator): reads x once for both gate and up
+/// (supporting either fused gate_up with table_u == table_g & offset_u == gu_bytes, or split gate/up tables of the same
+/// type), applies optional per-expert gate_s/up_s scales and SiTU(beta, lb), and writes Q8_1 blocks directly to q8_out.
+/// Rows with ids[r] < 0 are skipped cleanly (composable with GPU tail-skip).
+struct MmvqIdsGuSitu {
+    const void* const* table_g = nullptr;
+    const void* const* table_u = nullptr;
+    const int32_t* ids = nullptr;
+    std::size_t offset_g = 0;
+    std::size_t offset_u = 0;
+    const void* x = nullptr;
+    std::size_t x_stride = 0;
+    int x_every = 1;
+    void* q8_out = nullptr;
+    const float* gate_s = nullptr;
+    const float* up_s = nullptr;
+    float beta = 0.0f;
+    float lb = 0.0f;
+};
+#if defined(STRATA_GPU_METAL)
+bool native_mmvq_ids_gu_situ_q8_supported(int ggml_type);
+bool native_mmvq_ids_gu_situ_q8(int ggml_type, const MmvqIdsGuSitu& a, int count, int n_in, int n_ff, void* stream);
+#else
+inline bool native_mmvq_ids_gu_situ_q8_supported(int) { return false; }
+inline bool native_mmvq_ids_gu_situ_q8(int, const MmvqIdsGuSitu&, int, int, int, void*) { return false; }
+#endif
 
 }  // namespace strata::poly

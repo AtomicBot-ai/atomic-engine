@@ -404,7 +404,7 @@ inline float4 wval4_t(constant Args& a, int k, ulong i4) {
     return P<float4>(a, k)[i4];
 }
 
-// Vectorized ink_control3_gate for rank % 4 == 0 && rank < 128: 4 outputs per SIMD group (32 outputs per 256-thread TG),
+// Vectorized ink_control3_gate for rank % 4 == 0 && rank <= 128: 4 outputs per SIMD group (32 outputs per 256-thread TG),
 // 8 lanes per output loading ushort4/float4 (32 elements/iter -> 2 iterations for rank = 64 with 100% lane utilization).
 template <bool BF>
 kernel void ink_control3_gate_v4_t(constant Args& a [[buffer(0)]], uint2 grp [[threadgroup_position_in_grid]],
@@ -596,8 +596,9 @@ kernel void ink_defer_add_rows(constant Args& a [[buffer(0)]], uint2 gid [[threa
         dst[idx] += d;
         return;
     }
-    const float y = d * (1.0f + prev_w[ulong(c) * taps + (taps - 1)]) * a.f[0];
-    dst[idx] += y;
+    // Match ink_defer_add's one-token dot product before adding the residual.
+    const float acc = fma(d, prev_w[ulong(c) * taps + (taps - 1)], 0.0f);
+    dst[idx] = fma(d + acc, a.f[0], dst[idx]);
     device float* st = P<float>(a, 3 + t);
     if (st) st[ulong(taps - 2) * channels + c] += d;
 }
@@ -612,7 +613,11 @@ kernel void ink_moe_conv_add(constant Args& a [[buffer(0)]], uint i [[thread_pos
     device const int* ids = P<int>(a, 3);
     float s = 0;
     for (int k = 0; k < used; ++k) {
-        const float wk = scale ? w[k] * scale[ids[k]] : w[k];
+        const float w0 = w[k];
+        if (w0 == 0.0f) continue;
+        const int mid = ids ? ids[k] : 0;
+        if (ids && mid < 0) continue;
+        const float wk = scale ? w0 * scale[mid] : w0;
         s += wk * x[ulong(k) * channels + i];
     }
     device float* fo = P<float>(a, 4);
@@ -642,7 +647,11 @@ kernel void ink_moe_conv_add_rows(constant Args& a [[buffer(0)]], uint i [[threa
         float s = 0;
         const int base = t * used;
         for (int k = 0; k < used; ++k) {
-            const float wk = scale ? w[base + k] * scale[ids[base + k]] : w[base + k];
+            const float w0 = w[base + k];
+            if (w0 == 0.0f) continue;
+            const int mid = ids ? ids[base + k] : 0;
+            if (ids && mid < 0) continue;
+            const float wk = scale ? w0 * scale[mid] : w0;
             s += wk * x[ulong(base + k) * channels + i];
         }
         const ulong idx = ulong(t) * channels + i;
@@ -666,7 +675,11 @@ kernel void ink_moe_sum_rows(constant Args& a [[buffer(0)]], uint idx [[thread_p
     float s = 0.0f;
     const int base = t * used;
     for (int k = 0; k < used; ++k) {
-        const float wk = scale ? w[base + k] * scale[ids[base + k]] : w[base + k];
+        const float w0 = w[base + k];
+        if (w0 == 0.0f) continue;
+        const int mid = ids ? ids[base + k] : 0;
+        if (ids && mid < 0) continue;
+        const float wk = scale ? w0 * scale[mid] : w0;
         s += wk * x[ulong(base + k) * channels + i];
     }
     P<float>(a, 4)[idx] = 0.0f + s;
@@ -881,7 +894,11 @@ kernel void ink_moe_conv_mix_t(constant Args& a [[buffer(0)]], uint tid [[thread
         if (i >= n) break;
         float ms = 0;
         for (int k = 0; k < used; ++k) {
-            const float wk = mscale ? mw[k] * mscale[mids[k]] : mw[k];
+            const float w0 = mw[k];
+            if (w0 == 0.0f) continue;
+            const int mid = mids ? mids[k] : 0;
+            if (mids && mid < 0) continue;
+            const float wk = mscale ? w0 * mscale[mid] : w0;
             ms += wk * mx[ulong(k) * n + i];
         }
         const float f0 = 0.0f + ms;
@@ -1221,6 +1238,7 @@ struct SituArgs {
 kernel void ink_situ(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     const int i = g.x, r = g.y;
     if (i >= a.n) return;
+    if (a.p[4] && static_cast<device int*>(a.p[4])[r] < 0) return;
     device const float* row = static_cast<device float*>(a.p[0]) + ulong(r) * 2 * a.n;
     float sg = 1, su = 1;
     if (a.p[2] || a.p[3]) {
@@ -1240,6 +1258,7 @@ kernel void ink_situ(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_positi
 kernel void ink_situ_half(constant SituArgs& a [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
     const int i = g.x, r = g.y;
     if (i >= a.n) return;
+    if (a.p[4] && static_cast<device int*>(a.p[4])[r] < 0) return;
     device const float* row = static_cast<device float*>(a.p[0]) + ulong(r) * 2 * a.n;
     float sg = 1, su = 1;
     if (a.p[2] || a.p[3]) {
@@ -1309,7 +1328,7 @@ inline void ink_kv_load(device const uchar* cache, long cell, int nkv, int dim, 
     }
 }
 
-template <int PER, int G, int FMT, bool HOT = false, bool CHUNK = false>   // a lane's values of a head: dim / 8; G = max query heads per GQA tile (1..4)
+template <int PER, int G, int FMT, bool HOT = false>   // a lane's values of a head: dim / 8; G = max query heads per GQA tile (1..4)
 kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[threadgroup(0)]],
                      uint3 grp [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]], uint groups [[simdgroups_per_threadgroup]]) {
@@ -1321,10 +1340,6 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     const long p = ink_pos(a, t);
     long lo = HOT ? 0L : (window > 0 ? max(0L, p - window + 1) : 0);
     long hi = HOT ? (a.p[11] ? *P<long>(a, 11) : a.pos) : p;
-    if (CHUNK) {
-        lo = a.n[6];
-        hi = min(p, long(a.n[7]) - 1);
-    }
     if (splits > 1) {
         const long span = (hi - lo + splits) / splits, first = lo + long(z) * span;
         hi = min(hi, first + span - 1);
@@ -1348,23 +1363,20 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
         l[hp] = 0;
         for (int c = 0; c < PER; ++c) acc[hp][c] = 0;
     }
-    // Seed one partial sum with previous chunks. Even a query before this chunk
-    // must carry its sum forward and apply the gate on the last chunk.
-    if (CHUNK && !a.n[10] && sg == 0 && slot == 0) {
-        m[0] = P<float>(a, 9)[2 * head0];
-        l[0] = P<float>(a, 9)[2 * head0 + 1];
-        for (int c = 0; c < PER; ++c) acc[0][c] = P<float>(a, 7)[head0 * dim + l8 * PER + c];
-    }
     device const uchar* keys = P<uchar>(a, 3);
     device const uchar* vals = P<uchar>(a, 4);
     device const float* rel = P<float>(a, 5);
-    const long step = long(groups) * 4;
-    for (long j0 = lo + long(sg) * 4; j0 <= hi; j0 += step) {   // the same steps for the SIMD group's lanes
+    // A recorded decode sizes its launch for the room, not the current
+    // position. Keep the direct launch's order of keys within each SIMD
+    // group. Extra groups still participate in the barrier with an empty sum.
+    const uint active = !HOT && a.p[8] && a.n[0] == 1 && splits == 1
+        ? min(groups, max(uint(min(G, per)), uint((hi - lo + 16) / 16))) : groups;
+    const long step = long(active) * 4;
+    for (long j0 = lo + long(sg) * 4; sg < active && j0 <= hi; j0 += step) {
         const long j = j0 + slot;
         const bool valid = j <= hi;
         float k[PER], v[PER], rb[4];
-        const long cell = CHUNK ? (valid ? j : hi) - lo :
-                          ring > 0 ? (valid ? j : hi) % ring : (valid ? j : hi);
+        const long cell = ring > 0 ? (valid ? j : hi) % ring : (valid ? j : hi);
         ink_kv_load<PER, FMT>(keys, cell, nkv, dim, g, l8, k);
         ink_kv_load<PER, FMT>(vals, cell, nkv, dim, g, l8, v);
         long dist;
@@ -1428,7 +1440,7 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
     const int hp = sg;   // SIMD group hp joins head hp's
     float top = -INFINITY;
     for (uint s = 0; s < groups; ++s) top = max(top, sh[(ulong(s) * nh_tile + hp) * stride]);
-    if (splits <= 1 && (!CHUNK || a.n[11])) top = max(top, 0.0f);   // the extra term of score 0
+    if (splits <= 1) top = max(top, 0.0f);   // the extra term of score 0
     float total = 0;
     for (uint s = 0; s < groups; ++s) {
         threadgroup float* o = sh + (ulong(s) * nh_tile + hp) * stride;
@@ -1451,11 +1463,7 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
         }
         return;
     }
-    if (CHUNK && !a.n[11] && lane == 0) {
-        P<float>(a, 9)[2 * head] = top;
-        P<float>(a, 9)[2 * head + 1] = total;
-    }
-    if (!CHUNK || a.n[11]) total += exp(-top);
+    total += exp(-top);
     device const float* gate = P<float>(a, 6);
     for (int d = lane; d < dim; d += 32) {
         float sum = 0;
@@ -1463,18 +1471,12 @@ kernel void ink_attn(constant Args& a [[buffer(0)]], threadgroup float* sh [[thr
             threadgroup float* o = sh + (ulong(s) * nh_tile + hp) * stride;
             if (o[1] > 0) sum += o[2 + d] * exp(o[0] - top);
         }
-        if (CHUNK && !a.n[11]) {
-            P<float>(a, 7)[head * dim + d] = sum;
-            continue;
-        }
         float y = sum / total;
         if (gate) y *= sigm(gate[head * dim + d]);
         P<float>(a, 7)[head * dim + d] = y;
         if (a.p[10]) q8_put(P<uchar>(a, 10), int(head * dim) + d, y);
     }
 }
-template [[host_name("ink_attn_64_chunk")]] kernel decltype(ink_attn<8, 1, 0, false, true>) ink_attn<8, 1, 0, false, true>;
-template [[host_name("ink_attn_128_chunk")]] kernel decltype(ink_attn<16, 1, 0, false, true>) ink_attn<16, 1, 0, false, true>;
 #define INK_ATTN_GF(G, FMT) \
     template [[host_name("ink_attn_128_g_" #G "_" #FMT)]] kernel decltype(ink_attn<16, G, FMT, false>) ink_attn<16, G, FMT, false>; \
     template [[host_name("ink_attn_64_g_" #G "_" #FMT)]] kernel decltype(ink_attn<8, G, FMT, false>) ink_attn<8, G, FMT, false>;

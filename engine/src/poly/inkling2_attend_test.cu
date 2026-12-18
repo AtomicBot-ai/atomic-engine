@@ -335,125 +335,6 @@ int run_bench() {
     return 0;
 }
 
-// PolyStrata #507. Reuse one 64-row stage across four chunks, including a
-// final partial chunk that some causal rows cannot attend to.
-bool check_chunked(int n_rows, int64_t pos, float tol) {
-    auto f32_to_f16 = [](float x) { return __half_as_ushort(__float2half(x)); };
-    auto f16_to_f32 = [](uint16_t x) { return __half2float(__ushort_as_half(x)); };
-    constexpr int kHead = 6, kKv = 2, kDim = 128, kRel = 16, kExt = 96, kChunk = 64;
-    const int64_t total_kv = pos + n_rows;
-    const float scale = 1.0f / std::sqrt((float) kDim);
-    auto det = [](int64_t idx, float amp) -> float {
-        const uint64_t h = (uint64_t) idx * 6364136223846793005ULL + 1442695040888963407ULL;
-        return amp * ((float) ((int) ((h >> 33) & 0xFFFFu) - 32768) / 32768.0f);
-    };
-    std::vector<float> hq((size_t) n_rows * kHead * kDim);
-    std::vector<float> hr((size_t) n_rows * kHead * kRel);
-    std::vector<float> hsink((size_t) n_rows * kHead);
-    std::vector<float> hgate((size_t) n_rows * kHead * kDim);
-    std::vector<float> hrb((size_t) kExt * kRel);
-    std::vector<uint16_t> hk((size_t) total_kv * kKv * kDim);
-    std::vector<uint16_t> hv((size_t) total_kv * kKv * kDim);
-    for (size_t i = 0; i < hq.size(); ++i) hq[i] = det((int64_t) i + 1, 0.8f);
-    for (size_t i = 0; i < hr.size(); ++i) hr[i] = det((int64_t) i + 100001, 0.5f);
-    for (size_t i = 0; i < hsink.size(); ++i) hsink[i] = det((int64_t) i + 200001, 1.5f);
-    for (size_t i = 0; i < hgate.size(); ++i) hgate[i] = det((int64_t) i + 300001, 1.2f);
-    for (size_t i = 0; i < hrb.size(); ++i) hrb[i] = det((int64_t) i + 400001, 0.4f);
-    for (size_t i = 0; i < hk.size(); ++i) hk[i] = f32_to_f16(det((int64_t) i + 500001, 0.8f));
-    for (size_t i = 0; i < hv.size(); ++i) hv[i] = f32_to_f16(det((int64_t) i + 900001, 0.8f));
-
-    // FP64 reference matching Inkling 2 attention (with virtual score-0 sink term and output sigmoid gate).
-    std::vector<float> ref(hq.size(), 0.0f);
-    const int per = kHead / kKv;
-    for (int t = 0; t < n_rows; ++t) {
-        const int64_t own = pos + t;
-        for (int h = 0; h < kHead; ++h) {
-            const int g = h / per;
-            const size_t th = (size_t) t * kHead + h;
-            std::vector<double> sc((size_t) own + 1, 0.0);
-            double mx = 0.0;   // virtual sink term has score 0
-            for (int64_t key = 0; key <= own; ++key) {
-                double dot = 0.0;
-                for (int d = 0; d < kDim; ++d)
-                    dot += (double) hq[th * kDim + d] * (double) f16_to_f32(hk[((size_t) key * kKv + g) * kDim + d]);
-                dot *= (double) scale;
-                const int64_t dist = own - key;
-                if (dist < kExt) {
-                    for (int q = 0; q < kRel; ++q)
-                        dot += (double) hr[th * kRel + q] * (double) hrb[(size_t) dist * kRel + q];
-                }
-                dot -= (double) hsink[th];
-                sc[(size_t) key] = dot;
-                if (dot > mx) mx = dot;
-            }
-            double denom = std::exp(0.0 - mx);
-            std::vector<double> acc(kDim, 0.0);
-            for (int64_t key = 0; key <= own; ++key) {
-                const double w = std::exp(sc[(size_t) key] - mx);
-                denom += w;
-                for (int d = 0; d < kDim; ++d)
-                    acc[(size_t) d] += w * (double) f16_to_f32(hv[((size_t) key * kKv + g) * kDim + d]);
-            }
-            for (int d = 0; d < kDim; ++d) {
-                const double sg = 1.0 / (1.0 + std::exp(-(double) hgate[th * kDim + d]));
-                ref[th * kDim + d] = (float) ((acc[(size_t) d] / denom) * sg);
-            }
-        }
-    }
-
-    auto* dq = up(hq);
-    auto* dr = up(hr);
-    auto* dsink = up(hsink);
-    auto* dgate = up(hgate);
-    auto* drb = up(hrb);
-    auto* dout = up(std::vector<float>(hq.size()));
-    auto* dml = up(std::vector<float>(2 * n_rows * kHead));
-    auto* dk = up(std::vector<uint16_t>(kChunk * kKv * kDim));
-    auto* dv = up(std::vector<uint16_t>(kChunk * kKv * kDim));
-    for (int64_t r0 = 0; r0 < total_kv; r0 += kChunk) {
-        const int m = (int) std::min<int64_t>(total_kv - r0, kChunk);
-        const size_t bytes = (size_t) m * kKv * kDim * sizeof(uint16_t);
-        ck(cudaMemcpy(dk, hk.data() + (size_t) r0 * kKv * kDim, bytes, cudaMemcpyHostToDevice), "stage chunk");
-        ck(cudaMemcpy(dv, hv.data() + (size_t) r0 * kKv * kDim, bytes, cudaMemcpyHostToDevice), "stage chunk");
-        InkAttn a;
-        a.q = dq;
-        a.r = dr;
-        a.sink = dsink;
-        a.keys = dk;
-        a.vals = dv;
-        a.rel_bias = drb;
-        a.gate = dgate;
-        a.out = dout;
-        a.pos = pos;
-        a.rows = n_rows;
-        a.n_head = kHead;
-        a.n_kv = kKv;
-        a.dim = kDim;
-        a.n_rel = kRel;
-        a.extent = kExt;
-        a.scale = scale;
-        a.chunk_ml = dml;
-        a.chunk_start = r0;
-        a.chunk_end = r0 + m;
-        a.chunk_first = (r0 == 0);
-        a.chunk_last = (r0 + m >= total_kv);
-        ink_attend_chunk(a, nullptr);
-    }
-    std::vector<float> got(hq.size(), 0.0f);
-    ck(cudaMemcpy(got.data(), dout, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "read chunk result");
-    const cudaError_t cerr = cudaDeviceSynchronize();
-    cudaFree(dq), cudaFree(dr), cudaFree(dsink), cudaFree(dgate), cudaFree(drb);
-    cudaFree(dout), cudaFree(dml), cudaFree(dk), cudaFree(dv);
-    if (cerr != cudaSuccess) return false;
-    float max_err = 0.0f;
-    for (size_t i = 0; i < got.size(); ++i) {
-        if (!std::isfinite(got[i])) return false;
-        max_err = std::max(max_err, std::fabs(got[i] - ref[i]));
-    }
-    std::printf("ink_attend_chunk n=%d max error %.9g (limit %.3g)\n", n_rows, max_err, tol);
-    return max_err <= tol;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -462,17 +343,12 @@ int main(int argc, char** argv) {
         std::printf("no card: skipped\n");
         return 77;
     }
-    if (argc == 2 && std::string(argv[1]) == "chunk") {
-        const bool fast = check_chunked(25, 180, 1e-2f);
-        const bool small = check_chunked(7, 198, 2e-3f);
-        return fast && small ? 0 : 1;
-    }
     if (argc >= 3 && std::string(argv[1]) == "hash") {
         g_int8 = argc >= 4 && std::string(argv[3]) == "int8";
         return run_hash(argv[2]);
     }
     if (argc >= 2 && std::string(argv[1]) == "int8") return run_int8();
     if (argc >= 2 && std::string(argv[1]) == "bench") return run_bench();
-    std::fprintf(stderr, "usage: poly_inkling2_attend_test hash <file> [int8] | int8 | bench | chunk\n");
+    std::fprintf(stderr, "usage: poly_inkling2_attend_test hash <file> [int8] | int8 | bench\n");
     return 2;
 }

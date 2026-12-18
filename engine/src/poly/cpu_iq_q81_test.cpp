@@ -1,0 +1,110 @@
+// Manual CUDA check for the CPU IQ mode. No model file required.
+#include "cpu_iq_q81.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/quant/isa.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+namespace gpu = strata::kernels;
+namespace cpu = strata::poly::detail;
+
+void check(cudaError_t e) {
+    if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
+
+template<class T>
+struct Device {
+    T* p = nullptr;
+    explicit Device(size_t n) { check(cudaMalloc((void**) &p, n * sizeof(T))); }
+    ~Device() { cudaFree(p); }
+    Device(const Device&) = delete;
+    Device& operator=(const Device&) = delete;
+};
+
+template<int Type>
+bool compare(int dim, int rows, cudaStream_t stream) {
+    constexpr int outputs = 32;
+    constexpr int bytes = Type == 17 ? 74 : Type == 22 ? 82 : 98;
+    const int blocks = dim / 256;
+    const size_t stride = gpu::native_q8_1_bytes(dim);
+    std::mt19937 rng(Type * 1024 + dim);
+    std::vector<uint8_t> weights(outputs * blocks * bytes);
+    for (auto& b : weights) b = static_cast<uint8_t>(rng());
+    for (size_t b = 0; b < weights.size(); b += bytes) {
+        const uint16_t scale = static_cast<uint16_t>(0x1400 + (rng() & 1023));
+        std::memcpy(&weights[b], &scale, sizeof(scale));
+    }
+    // Known half ties, a zero block and varying exact binary scales. Avoid
+    // ambiguous roundoff at other boundaries in the CUDA fast divide.
+    std::vector<float> x(rows * dim);
+    for (int i = 32; i < rows * dim; i += 32) {
+        const float h = std::ldexp(1.f, -int(4 + rng() % 9));
+        x[i] = 127.f * h;
+        x[i + 1] = -1.5f * h;
+        x[i + 2] = 2.5f * h;
+        for (int j = 3; j < 32; ++j) x[i + j] = (int(rng() % 253) - 126) * h;
+    }
+    Device<uint8_t> w(weights.size()), q(rows * stride), groups(gpu::kMmvqIdsGroupBytes);
+    Device<float> a(x.size()), y(rows * outputs);
+    Device<const void*> table(1);
+    Device<int32_t> ids(rows);
+    check(cudaMemcpy(w.p, weights.data(), weights.size(), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(a.p, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(table.p, &w.p, sizeof(w.p), cudaMemcpyHostToDevice));
+    check(cudaMemsetAsync(ids.p, 0, rows * sizeof(int32_t), stream));
+    gpu::native_quantize_q8_1(a.p, q.p, dim, rows, stream);
+    const gpu::MmvqIds jobs{table.p, ids.p, 0, q.p, stride, 1, y.p, outputs, false, rows > 1 ? groups.p : nullptr};
+    if (!gpu::native_mmvq_ids(Type, jobs, rows, dim, outputs, stream)) throw std::runtime_error("IQ kernel unavailable");
+    check(cudaStreamSynchronize(stream));
+    std::vector<float> expected(rows * outputs);
+    check(cudaMemcpy(expected.data(), y.p, expected.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    std::vector<cpu::IqQ81Block> packed(rows * blocks);
+    std::vector<const void*> ptr(rows);
+    for (int i = 0; i < rows; ++i) {
+        cpu::quantize_iq_q81(x.data() + i * dim, packed.data() + i * blocks, dim);
+        ptr[i] = packed.data() + i * blocks;
+    }
+    int diff = 0;
+    for (int k = 0; k < outputs; ++k) {
+        const auto* row = weights.data() + k * blocks * bytes;
+        float actual[6];
+        if (rows == 1) cpu::iq_q81_one<Type>(dim, actual, row, ptr[0]);
+        else cpu::iq_q81_rows<Type>(dim, rows, actual, row, ptr.data());
+        for (int i = 0; i < rows; ++i) {
+            float solo;
+            cpu::iq_q81_one<Type>(dim, &solo, row, ptr[i]);
+            if (actual[i] != solo || actual[i] != expected[i * outputs + k]) ++diff;
+        }
+    }
+    std::printf("type %d dim %d rows %d: %d / %d different\n", Type, dim, rows, diff, rows * outputs);
+    return diff == 0;
+}
+}  // namespace
+
+int main() try {
+    int devices = 0;
+    if (!strata::quant::isa_ok(strata::quant::Isa::Avx2) || cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
+    cudaStream_t stream;
+    check(cudaStreamCreate(&stream));
+    bool ok = true;
+    for (int rows : {1, 6}) {
+        ok &= compare<17>(2048, rows, stream);
+        ok &= compare<22>(2048, rows, stream);
+        ok &= compare<22>(512, rows, stream);
+        ok &= compare<18>(512, rows, stream);
+    }
+    check(cudaStreamDestroy(stream));
+    return ok ? 0 : 1;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
+}

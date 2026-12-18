@@ -1,0 +1,27 @@
+{
+  "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+  "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+  "sha256": {
+    "trunk": "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033",
+    "ple_q8_0": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+    "draft": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+    "expert_profile": "0a5ee0343db538771e86d7f49f20e4357d5022797467a8166eb6188e5542dcb4",
+    "input": {
+      "code": "7e4ebfb05de0a6b78ca2a103093f83d53b6efc94703e5a25bfd636abee98fa23",
+      "events": "4aea50370509542e69fc5afde4bc64f93e729ab1ade4e9a8bc56470bbba52045",
+      "manual": "10dadbb5a7e0863a02c2cf41b1df30d2e3ce787bfe5346330b42b3b919ec8f68"
+    },
+    "cuda_source": {
+      "engine/include/strata/poly/cold_budget.hpp": "fdd03cfa86190ad03123c774e3c926411c983026be6aebf18c21fb75cf746ddf",
+      "engine/src/poly/main.cpp": "b57317393c7a3d4195957b6dbcb4eed25978b2c9f30ce07ad7fab9bbfa7da7a1",
+      "engine/src/poly/engine.hpp": "17fa9d7df1c25ceb5522052b96de25bb172ea17cec7e89f6e7397a51b4439eb3",
+      "engine/src/poly/qwen4.hpp": "18fb55e5608e6653c72980f750981a2f7c558a227cb70b9138869a47cbdce0d1",
+      "engine/src/poly/qwen4.cpp": "ac580f667b600c42686093e86574d8e1a04cca7ded93e13f30f5fa2aa00c45c5"
+    },
+    "worker": {
+      "3090": "352ff40e4d7e5e44fa9a88fbcc73a4268ecd34f8c57306abafec37fdb1b7ee82",
+      "4060": "cca9f91a3b6e21fbbf7bb4004dc8b891a90413ec54ee63b27774a0286d5ef068",
+      "4070": "06a5d1f5afb580c729f23e5e057d1519eed04520304083ac2ffbb788941c4129"
+    }
+  }
+}

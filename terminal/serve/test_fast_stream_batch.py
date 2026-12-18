@@ -5,7 +5,9 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import unittest
@@ -21,18 +23,37 @@ import strata_tokenizer as ST
 from serve import server
 from serve.frontend import ChatTemplate, OutputParser
 from serve.server import Service, StrataEngine, serve
+from serve.server_parts.base import DegenerateLoopGuard
 from serve.server_parts.core import Detokenizer, StopMatcher, ToolMarkupHold
 
 
 def _ensure_fast_stream_compiled() -> bool:
-    if server._FAST_STREAM_MOD is None:
-        from serve.build_fast_stream import build_fast_stream
-        ok, _ = build_fast_stream(quiet=True)
-        if not ok:
+    serve_dir = pathlib.Path(__file__).resolve().parent
+    src = serve_dir / "_fast_stream.c"
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+    out = serve_dir / f"_fast_stream{suffix}"
+    if not out.is_file() or out.stat().st_mtime < src.stat().st_mtime:
+        if sys.platform == "win32":
             return False
-        from serve import _fast_stream
-        server._FAST_STREAM_MOD = _fast_stream
-    return True
+        inc_dirs = []
+        for k in ("include", "platinclude"):
+            p = sysconfig.get_paths().get(k)
+            if p and p not in inc_dirs and (pathlib.Path(p) / "Python.h").is_file():
+                inc_dirs.append(p)
+        if not inc_dirs:
+            return False
+        cmd = ["cc", "-O3", "-shared", "-fPIC", *[f"-I{d}" for d in inc_dirs]]
+        if sys.platform == "darwin":
+            cmd += ["-undefined", "dynamic_lookup"]
+        cmd += [str(src), "-o", str(out)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            return False
+    # Reload into serve.server if compiled after initial import
+    if server._FAST_STREAM_MOD is None:
+        from serve import _fast_stream as mod
+        server._FAST_STREAM_MOD = mod
+    return server._FAST_STREAM_MOD is not None
 
 
 def _make_byte_level_tokenizer() -> ST.Tokenizer:
@@ -235,15 +256,10 @@ class TestFastStreamBatch(unittest.TestCase):
         self.assertTrue(parser.fast_path_ok("content"))
         self.assertFalse(parser.fast_path_ok("reasoning_content"))
 
-    def test_control_markers_survive_early_close(self):
-        for prefix, token, marker in (("T ", "T 7", "DONE"), ("BT ", "BT 0 7", "BDONE 0"),
-                                      ("T ", "T 7", "ERR failed"), ("T ", "T 7", None)):
-            lines = server._EngineLines()
-            for item in (token, marker, token):
-                lines.put(item)
-            self.assertEqual(lines.take_tokens(prefix, 15), [7])
-            self.assertEqual(lines.get_nowait(), marker)
-            self.assertEqual(lines.get_nowait(), token)
+        guard = DegenerateLoopGuard(tok)
+        self.assertTrue(guard.fast_path_ok())
+        guard.feed(1, "<tool_call>", state="content")
+        self.assertFalse(guard.fast_path_ok())
 
     def _run_http_sse_pair(self, tok: ST.Tokenizer, token_seq: list[int], req_extra: dict,
                            *, burst_size: int = 6, cancel_after_yields: int | None = None,

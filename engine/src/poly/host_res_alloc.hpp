@@ -2,8 +2,6 @@
 // lock-loop headroom checks, and host-registration overlap detection.
 #pragma once
 
-#include "host_budget.hpp"
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -12,11 +10,6 @@
 #include <string>
 
 namespace strata::poly {
-
-struct HostResDenied {
-    const char* reason;
-    size_t requested;
-};
 
 // Host-side buffer for Engine::read() residual packs (`h_res_`).
 //
@@ -28,15 +21,10 @@ struct HostResDenied {
 // Always resets (ptr, rows, pinned, bytes) before releasing or reallocating so a failure can never leave
 // a non-zero row count paired with a null pointer.
 struct HostResBuffer {
-    HostResBuffer() = default;
-    HostResBuffer(const HostResBuffer&) = delete;
-    HostResBuffer& operator=(const HostResBuffer&) = delete;
-
     float* ptr = nullptr;
     int rows = 0;
     bool pinned = false;
     size_t bytes = 0;
-    HostBudget* charged = nullptr;  // Engine owns the budget until after release().
 
     template <class FreePinned, class FreePageable>
     void release(FreePinned&& free_pinned, FreePageable&& free_pageable) noexcept {
@@ -45,27 +33,24 @@ struct HostResBuffer {
         ptr = nullptr;
         rows = 0;
         pinned = false;
-        const size_t held = bytes;
-        HostBudget* const owner = charged;
-        charged = nullptr;
         bytes = 0;
         if (!p) return;
         if (was_pinned) free_pinned(p);
         else free_pageable(p);
-        if (owner) owner->release(HostUse::scratch, held);
     }
 
     template <class AllocPinned, class FreePinned, class AllocPageable, class FreePageable, class OnFallback>
     float* ensure(int need_rows, int max_rows, size_t row_bytes, AllocPinned&& alloc_pinned,
                   FreePinned&& free_pinned, AllocPageable&& alloc_pageable, FreePageable&& free_pageable,
-                  OnFallback&& on_fallback, HostBudget* budget = nullptr) {
+                  OnFallback&& on_fallback, int gran = 4096) {
         if (need_rows <= 0 || max_rows < need_rows || row_bytes == 0)
             throw std::invalid_argument("invalid host residual buffer geometry");
         if (ptr && rows >= need_rows) return ptr;
 
         release(free_pinned, free_pageable);
 
-        const int64_t rounded = ((int64_t(need_rows) + 4095) / 4096) * 4096;
+        const int64_t g = gran > 0 ? gran : 4096;
+        const int64_t rounded = ((int64_t(need_rows) + g - 1) / g) * g;
         const int want_rows = (int) std::min<int64_t>(max_rows, rounded);
 
         auto calc_bytes = [&](int r) -> size_t {
@@ -76,38 +61,44 @@ struct HostResBuffer {
         };
 
         const size_t want_bytes = calc_bytes(want_rows);
-        // A budget refusal is an admission failure. Only driver allocation failures
-        // can trigger a retry. Keep the reservation through the pageable fallback.
-        const char* reason = nullptr;
-        if (budget && !budget->acquire(HostUse::scratch, want_bytes, &reason))
-            throw HostResDenied{reason, want_bytes};
-        struct Reservation {
-            HostBudget* budget;
-            size_t reserved;
-            ~Reservation() { if (budget && reserved) budget->release(HostUse::scratch, reserved); }
-        } reservation{budget, want_bytes};
         void* p = nullptr;
-        int count = want_rows;
+        size_t failed_bytes = want_bytes;
         int err = alloc_pinned(&p, want_bytes);
-        if ((err || !p) && want_rows > need_rows) {
-            count = need_rows;
+        if (err == 0 && p) {
+            ptr = (float*) p;
+            rows = want_rows;
+            pinned = true;
+            bytes = want_bytes;
+            return ptr;
+        }
+
+        // If rounding up crossed a driver cap (e.g. Windows WDDM refusing a 2 GiB single allocation),
+        // try exact `need_rows` pinned before dropping to pageable host memory.
+        const size_t exact_bytes = calc_bytes(need_rows);
+        if (want_rows > need_rows) {
             p = nullptr;
-            err = alloc_pinned(&p, calc_bytes(count));
+            failed_bytes = exact_bytes;
+            err = alloc_pinned(&p, exact_bytes);
+            if (err == 0 && p) {
+                ptr = (float*) p;
+                rows = need_rows;
+                pinned = true;
+                bytes = exact_bytes;
+                return ptr;
+            }
         }
-        const size_t actual = calc_bytes(count);
-        const bool page_locked = !err && p;
-        if (!page_locked) {
-            on_fallback(actual, err);
-            p = alloc_pageable(actual);
-            if (!p) throw std::runtime_error("out of host RAM for prompt residual buffer (" +
-                                             std::to_string(actual) + " bytes)");
+
+        on_fallback(failed_bytes, err);
+
+        void* const pb = alloc_pageable(exact_bytes);
+        if (!pb) {
+            throw std::runtime_error("out of host RAM for prompt residual buffer (" + std::to_string(exact_bytes) +
+                                     " bytes)");
         }
-        ptr = (float*) p;
-        rows = count;
-        pinned = page_locked;
-        bytes = actual;
-        charged = budget;
-        reservation.reserved -= actual;  // refund any unused rounding
+        ptr = (float*) pb;
+        rows = need_rows;
+        pinned = false;
+        bytes = exact_bytes;
         return ptr;
     }
 };

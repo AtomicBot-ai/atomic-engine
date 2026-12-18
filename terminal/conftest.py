@@ -44,7 +44,7 @@ def _fresh_host_memory():
 @_pytest.fixture(autouse=True)
 def _no_language_of_the_box():
     """The draft vocabulary follows the computer's languages (strata_control/drafting.py auto_vocab): a test that starts the drafter must not depend on the language, regional format or keyboards of the
-    box it runs on (a Windows PC with a Slovenian keyboard layout, a Russian runner). Every test starts on a computer that says no language; the tests about the rule give their own signals."""
+    box it runs on (a Windows PC with a Slovenian keyboard layout or a non-English system locale). Every test starts on a computer that says no language; the tests about the rule give their own signals."""
     try:
         from unittest import mock
         from strata_control import drafting

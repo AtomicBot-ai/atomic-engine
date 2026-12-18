@@ -42,7 +42,7 @@ Full server config: [config.json](config.json) (was at /home/dgbox/Strata/strata
 | gen-only | 163 | 0 | 1024 | 3 | 200.0 (range 194.1-213.8, n=3) | 133.0 (range 130.2-138.9, n=3) | 0.83 s (range 0.78-0.86, n=3) |
 
 - Total latency (client, wall): 4096-prompt - 4.37 s (range 4.14-4.51, n=3); 32768-prompt - 12.57 s (range 12.45-13.29, n=3); 131072-prompt - 44.72 s (range 43.84-45.66, n=3); gen-only - 8.46 s (range 8.21-8.68, n=3).
-- Memory: {"start_snapshot": {"vram_used_mib": 22022, "ram_used_kib": 5871364}, "peak_vram_used_mib": 22022, "peak_ram_used_kib": 6581284, "note": "пик — максимум опросов каждые 2 с во время замеров"}
+- Memory: {"start_snapshot": {"vram_used_mib": 22022, "ram_used_kib": 5871364}, "peak_vram_used_mib": 22022, "peak_ram_used_kib": 6581284, "note": "Peak sampled every 2 s during measurement"}
 - Every run with its draft statistics (accepted/total): [runs.json](runs.json).
 - Recall check (needle): [needles.json](needles.json).
 

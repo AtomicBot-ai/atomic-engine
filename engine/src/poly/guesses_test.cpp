@@ -136,10 +136,165 @@ Cases cases() {
     return c;
 }
 
+// Single-sequence DFlash2 with three possible drafts and heavy CPU offload.
+void test_offloaded_windows() {
+    const float sure[] = {1.f, 1.f, 1.f};
+    const float mixed[] = {0.82f, 0.75f, 0.58f};
+    const float weak[] = {0.02f, 0.02f, 0.02f};
+    DraftPolicy policy{4};
+    const Guesses::BlockPricing pricing{0.8};
+    const auto choose = [&](double step, const float* p, int limit = 3) {
+        Guesses g;
+        for (int width = 1; width <= 4; ++width) {
+            g.begin(true, policy, true);
+            g.choose_block(sure, 3, 2., 0, -1., &pricing);
+            g.end(width, 1, 12. + step*(width-1), false);
+        }
+        g.begin(true, policy, true);
+        return g.choose_block(p, limit, 2., 0, -1., &pricing);
+    };
+    const int cheap = choose(1., mixed), costly = choose(9., mixed);
+    check(costly < cheap && cheap == 3, "offload responds to measured cost", cheap - costly);
+    const int full = choose(9., sure), none = choose(1., weak), tail = choose(1., sure, 1);
+    check(full == 3, "high confidence fills four rows", full);
+    check(none == 0, "avoid weak offloaded drafts", none);
+    check(tail == 1, "short tail stays within budget", tail);
+
+    // The automatic base has four rows, including the anchor. Only a
+    // profitable extension may spend the two remaining DFlash2 proposals.
+    DraftPolicy six{6};
+    const float strong[] = {1.f,1.f,1.f,1.f,1.f};
+    const float fade[] = {1.f,1.f,1.f,0.2f,1.f};
+    const auto split = [&](const float* p, int n, double threshold, const Guesses::BlockPricing* costs) {
+        Guesses g;
+        g.begin(true, six, true);
+        return g.choose_block(p,n,1.0,4,threshold,costs);
+    };
+    check(split(strong,5,0.55,&pricing) == 5, "automatic split can fill six rows", 0);
+    check(split(fade,5,0.55,&pricing) == 3, "weak fourth draft stays within base", 0);
+    check(split(strong,2,0.55,&pricing) == 2, "short completion limits Auto", 0);
+    check(split(strong,5,-1.,nullptr) == 3, "manual four-row ceiling", 0);
+    check(split(strong,5,0.55,nullptr) == 5, "manual extension remains available", 0);
+    auto warm = pricing;
+    warm.slope = 0.30;
+    warm.confidence = 0.85;
+    warm.prices[4] = warm.prices[5] = 1.20;
+    check(split(strong,5,0.55,&warm) == 3, "expensive extensions lose to the base", 0);
+    warm.prices[5] = 0.95;
+    check(split(strong,5,0.55,&warm) == 5, "skip a slow intermediate width", 0);
+}
+
+void test_stale_auto_price() {
+    DraftPolicy policy{6};
+    Guesses g;
+    Guesses::BlockPricing warm{0.8, 0.30, 0.85};
+    warm.prices[4] = warm.prices[5] = 1.20;
+    const float sure[] = {1.f,1.f,1.f,1.f,1.f};
+    for (int i = 1; i <= Guesses::kFresh + 1; ++i) {
+        g.begin(true, policy, true);
+        const int sent = g.choose_block(sure, 5, 1., 4, 0.55, &warm);
+        check(sent == (i <= Guesses::kFresh ? 3 : 5), "stale price can no longer block a width", sent);
+    }
+}
+
+void test_text_depth() {
+    Guesses::TextCalibration full,shorter;
+    const float p[]={.7f,.7f,.7f,.7f,.7f,.7f,.7f};
+    for (int i=0;i<8;++i) {
+        full.observe(p,7,6,3,false);
+        shorter.observe(p,3,3,3,false);
+    }
+    check(full.probability(.7f,0)==shorter.probability(.7f,0),
+          "deep miss cannot penalize prefix",full.probability(.7f,0));
+    check(full.probability(.7f,3)<shorter.probability(.7f,3),
+          "deep miss lowers tail confidence",full.probability(.7f,3));
+    Guesses g;
+    DraftPolicy policy(8);
+    Guesses::TextCalibration text;
+    Guesses::BlockPricing pricing{0., .15, 1.};
+    pricing.prices[2] = 1.;
+    const float q[]={.99f,.34f,.01f,.01f,.01f,.01f,.01f};
+    auto choose=[&](){
+        g.begin(true,policy,true);
+        return g.choose_block(q, 7, 1., 0, -1., &pricing, &text);
+    };
+    int cold=choose();
+    g.end(3,3,14.,true);
+    int capture=choose();
+    g.end(3,3,14.,false);
+    int warm=choose();
+    check(cold==1 && capture==cold && warm==2,"drop capture surcharge after timing",warm);
+}
+
+void test_text_calibration() {
+    using Text = Guesses::TextCalibration;
+    Text text;
+    const float p[] = {.7f,.7f,.7f,.7f,.7f,.7f,.7f};
+    const auto choose = [&]() {
+        Guesses g;
+        DraftPolicy policy(4);
+        g.begin(true,policy,true);
+        const Guesses::BlockPricing pricing{.8, .33, .7};
+        return g.choose_block(p, 3, 1., 0, -1., &pricing, &text);
+    };
+    text.observe(p,7,3,1,true);
+    check(text.checked==2 && text.matched==1 && !text.extra, "ignore tail after mismatch", text.checked);
+    text.observe(p,7,0,0,false);
+    text.observe(p,7,2,2,true);
+    check(text.extra==2 && text.extra_hits==1 && text.checked==6, "bonus check including anchor", text.extra_hits);
+    text.observe(p,3,3,3,true);
+    check(text.checked==9 && text.extra==2, "no read past full block", text.checked);
+    for (int i=0;i<8;++i) text.observe(p,7,3,3,true);
+    const int easy=choose();
+    for (int i=0;i<12;++i) text.observe(p,7,3,0,false);
+    const int hard=choose();
+    check(easy>hard && easy<=3, "adapt to changed text with same timings", easy-hard);
+    check(text.probability(.999f,0)>.98, "preserve confident predictions",text.probability(.999f,0));
+    check(Text{}.probability(.7f,0)==.7f, "no previous answer influence", Text{}.probability(.7f,0));
+}
+
+
+void test_text_split() {
+    Guesses::BlockPricing pricing{.68, .18, .8};
+    const auto select = [&](const float* p, int n, Guesses::TextCalibration& text) {
+        Guesses g;
+        DraftPolicy policy(6);
+        g.begin(true, policy, true);
+        return g.choose_block(p, n, 1., 4, .55, &pricing, &text);
+    };
+    // A verified prefix can supply a free label for the first unverified
+    // proposal. Only the tail confidence should change at this boundary.
+    const float ambiguous[] = {.999f, .999f, .999f, .65f, .999f};
+    const float declining[] = {.999f, .999f, .999f, .75f, .999f};
+    Guesses::TextCalibration hits, misses;
+    check(select(ambiguous, 5, hits) == 3, "uncertain extension stays in base", 0);
+    check(select(declining, 5, misses) == 5, "credible extension can fill six rows", 0);
+    for (int i = 0; i < 12; ++i) {
+        hits.observe(ambiguous, 5, 3, 3, true);
+        misses.observe(declining, 5, 3, 3, false);
+    }
+    check(select(ambiguous, 5, hits) == 5 && hits.wider == 1, "corrected tail opens extension", hits.wider);
+    check(select(declining, 5, misses) == 3 && misses.shorter == 1, "corrected tail closes extension", misses.shorter);
+    check(select(ambiguous, 2, hits) <= 2, "calibration respects remaining token budget", 0);
+    check(hits.checked == 48 && hits.matched == 48 && hits.extra == 12 && hits.extra_hits == 12,
+          "only one free label per accepted prefix", hits.checked);
+
+    const float low[] = {.13f, .01f, .01f};
+    Guesses::TextCalibration anchor;
+    check(select(low, 3, anchor) == 0, "single row beats weak guesses at fitted cost", 0);
+    pricing.prices[0] = 1.15;
+    check(select(low, 3, anchor) == 1, "measured cost of a single row can change the choice", 0);
+}
+
 }  // namespace
 
 #ifndef GUESSES_TEST_NO_MAIN
 int main() {
+    test_text_depth();
+    test_text_calibration();
+    test_text_split();
+    test_offloaded_windows();
+    test_stale_auto_price();
     const Cases c = cases<Guesses>();
     const double alone = 1000.0 / Machine().one;   // tokens a second without a guess
     check(c.steady > 0.8, "on a machine as it is, most rounds have a guess", c.steady);

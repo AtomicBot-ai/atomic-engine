@@ -21,8 +21,38 @@ AD-Q5_K_M, AD-Q6_K and Q8_0. Keep both numbered Q8 files together. Directory che
 eight. See the benchmark results for the files actually run.
 
 The local server accepts OpenAI chat requests at `/v1/chat/completions` and Anthropic requests at
-`/v1/messages`. It serves one request at a time. Image input, external draft models, HIP and
-multiple GPUs are outside this port.
+`/v1/messages`. The current `strata-poly` binary contains the integrated scheduler, Qwen4 kernels,
+grammar support, and conversation cache. Build it normally with `STRATA_BUILD_POLY=ON`
+or `STRATA_METAL_POLY=ON` on macOS. Run the server from the same checkout.
+
+## KV cache and prefix checkpoints
+
+For a single CUDA or HIP Qwen4 sequence, add these flags to the existing engine command.
+
+```sh
+--max-context 132096 --kv q8_0 --kv-block-cache 1024 --kv-block-stage-above 16384
+```
+
+The cache holds 1024 four-token blocks per layer alongside a 4096-row ring. History stays in pinned
+host memory. The engine can use full GPU attention storage while reading a long prompt, then release
+pages before decoding. This can lower decode memory while leaving the peak during prefill unchanged.
+The supported KV types are `fp16`, `q8_0`, `q4_0` and `nvfp4`. Avoid `--kv-resident`, `--kv-whole`,
+`--batch` and `--basinkv` with this cache. To use the blocks from the beginning set the threshold to 0.
+For sparse selection with the model's learned index use `--basinkv --basinkv-qsa` instead.
+`--horizon` requests selective prefill and `--no-horizon` requests exact prefill.
+
+On Windows CUDA, `--host-budget-mib` caps managed host allocations, including expert storage,
+pinned scratch and conversation blobs. System headroom may reduce the requested expert budget.
+The engine reports the resulting budget on stderr. Other allocations can increase total process memory.
+
+With `--serve`, `--radix-prefix` and `--radix-fork-min` enable reuse across prompt branches.
+Disk-backed conversation and shared prefix directories use a fixed control-vector identity.
+Switching a control vector per request requires an in-memory cache and idle batch slots.
+
+## Earlier Atomic measurements
+
+The following settings and results describe the earlier implementations. Use the current binary's
+`--help` for current options. Use `--draft-model` for inference and [the external probe](QWEN4_DFLASH2_TAPS.md) for short fixtures. Adaptive window aliases now select caps for the common scheduler.
 
 <a id="automatic-windows-cuda-settings-for-iq2"></a>
 
@@ -213,6 +243,207 @@ for it. Reads below the threshold and calls using prefill cache bias
 skip it.
 Use `STRATA_POLY_TRACE_STAGE_RING=1` to compare `stage-next` uploads with
 `stage-next reuse` records.
+
+### Auto 3 for single-sequence Qwen4
+
+Use `--spec-auto` on the native worker. Give it an external DFlash2
+folder to include that drafter in its choices. Embedded MTP requires
+the corresponding tensors in the model.
+
+```powershell
+.\strata-poly.exe --spec-auto --model $model --qwen4-dflash2 $draft --tokens "@prompt.ids" --max-context 8448 --max-new 129 --temperature 0
+```
+
+For the worker protocol, use `--serve` in place of the one-shot input.
+Leave the window unset or use `--window auto`. The older `--window auto3`
+sets a three-row cap. On CUDA with virtual memory and growable KV,
+`--spec-auto` selects adaptive KV by default. A fixed window or explicit
+cache layout preserves manual sizing. Other backends keep their existing
+KV path. This mode requires a single device, drafting enabled and lookup
+disabled. It cannot be combined with batch mode, DMTP or `--dflash2-auto`.
+
+The `auto-start version=3` line shows the chosen worker count, prompt
+batch, VRAM reserve and maximum window. Explicit settings for those
+resources take precedence. Free VRAM and the specified GGUF file's size
+give an initial ceiling of 4, 6 or 8 rows including the anchor. With a
+sharded model this estimate uses only the supplied file. The allocation
+does not guarantee that the model will fit.
+
+On eligible Qwen4 MoE models, Auto sizes the expert upload queue from
+measured host-to-device bandwidth and expert size, then reduces traffic
+after warm-up. With under 75% of experts resident and a window over four,
+greedy DFlash2 can propose a wider block and check a four-row prefix
+first. The verifier can extend it when confidence and measured cost
+justify the extra work. On compatible INT8 BasinKV runs up to six rows,
+QSA defers selection until the number of committed tokens is known.
+
+Auto measures real requests. It compares available drafters and learns
+the cost of each window by context range and KV layout. With many experts
+on the CPU and a fresh prompt over 4096 tokens it can try BasinKV and
+FP16 on successive requests. It compares estimated prompt plus generation
+time for the requested length. Memory pressure can trigger a switch from
+FP16 to BasinKV during prefill or disable speculation. Pinned or reused
+prefixes keep their layout. Calibration and periodic probes can be slower.
+Changes in cache precision, expert placement or window can change tokens
+even at temperature zero.
+
+Auto 3 measures generation from the first emitted token to the last.
+It learns from completed answers of at least 32 tokens. For greedy text
+requests with adaptive windows and at least 514 input tokens, it estimates
+how many passes of each width the drafter will need per output token.
+FP16, BasinKV and hybrid each use their own pass counts and measured
+times. Prompt processing time is charged separately.
+
+The estimate groups prompts into four bands by the fraction of repeated
+three-token sequences in the last 512 tokens, looking back within the
+last 4096 tokens. This is a rough predictor. Until a layout has a sample
+for this band, Auto 3 can use another layout's pass counts for the same
+band and drafter. Otherwise it falls back to the current layout's mean
+across bands. The first local observation replaces the hint. The optional
+`work-v1` section in spec-v4 profiles stores only aggregate pass counts
+per output interval. Older profiles use measured speed until the engine
+has enough data. The `auto-work` line reports the band and estimated
+generation speeds. Zero means no estimate yet.
+
+When two KV layouts have similar predicted total times, Auto 3 keeps
+the last layout picked by timing for that band and context range. On
+the first comparison it prefers faster generation within the margin.
+The margin is the larger of the two recent prediction errors, bounded
+to 1–5% of the faster predicted total. A new error compares predicted
+and actual prompt plus generation time for the tokens actually emitted.
+It is the absolute difference divided by the larger time. After the
+first measurement each new error gets 40% weight. Required memory
+fallbacks, forced layouts and initial KV probes take precedence.
+
+The optional `kv-v1` section stores these errors and the order of
+successful timing decisions. Existing profiles load without it. Use a
+separate profile directory when comparing against older builds that
+do not understand the new section. The `auto-kv-margin` line shows the
+fastest prediction, previous choice and margin. In `auto-kv`, `hold`
+keeps the previous choice and `decode` breaks an initial near tie.
+
+For serial MTP, Auto 3 remembers how many tokens each window width
+committed in the same repetition band, context range and KV layout.
+It combines this history with measured times for that layout. Before
+excluding several widths, it looks for a slowdown at two different
+widths with at least four samples each. It can drop the widest setting
+alone on its own evidence. The confidence check on each draft stays
+active. Occasional rounds lift the learned cap. A large change in expert
+residency resets the history. Short prompts without a band learn within
+one answer.
+
+The optional `mtp-v1` section holds averages and sample counts by width.
+Old profiles still load. If a profile has MTP timings but no labelled
+MTP work, its estimates can keep a wider window open until the first
+band is measured. Only observations from the current band enter its
+history. In the `auto-mtp` log, `prior` counts restored samples,
+`capped` counts rounds limited by the width policy and `widened` counts
+rounds where the older profile relaxed that limit.
+
+For prompts over 4096 tokens, Auto 3 considers a probe after every four
+samples in the same context range and KV layout. It tries unmeasured
+modes first. If DFlash2 is the only mode measured so far and the current
+band is predicted to cost over 3% less per token than the pooled estimate,
+Auto 3 can postpone the first probe by up to three eligible samples.
+
+On long greedy text requests, Auto 3 also checks which repetition bands
+have measurements for both drafters on the same KV layout. After the
+first paired band, it can use the second probe early to try the missing
+drafter on another band. This counts toward the regular probe budget.
+With two paired bands, the initial native probe moves from the slot
+after eight samples to the one after twelve. Later probes can fill other
+gaps on the regular schedule. Look for `reason=band` in the prefill log.
+
+Auto 3 allows this extra comparison when the estimated time penalty
+is at most 25% for generation and 8% for the whole request. For reused
+prefixes or missing prompt times, it applies the 8% limit to generation
+alone. These are estimates. Actual probe times can exceed them.
+
+Once all eligible modes have samples, the estimated extra time for the whole
+request determines how long a slower mode waits before another probe.
+The minimum age ranges from 4 to 32 samples. With a reused prefix or
+missing prompt timings, Auto 3 uses generation speed alone. It skips
+these probes when the output limit is below 32 tokens.
+
+Auto 3 chooses how to read the Qwen4 n-gram embedding table (PLE) once
+per load, after placing the experts. The usual `--spec-auto` command
+is sufficient. The decision uses the smaller of available physical RAM
+and decoder headroom. On Linux this accounts for `memory.high` as well
+as `memory.max`. Explicit PLE settings still take precedence.
+
+| Startup log | What the worker does |
+| --- | --- |
+| `auto-ple io=mmap reason=fits` | Warm file-backed pages in the background when the table fits alongside pending CPU experts and a 4 GiB reserve. |
+| `auto-ple io=direct reason=budget` | Read requested rows from storage through a bounded cache when the full table would crowd out other allocations. |
+| `auto-ple io=mmap reason=lazy` | Let the OS fetch rows on demand when the headroom is unknown or too small for the reader. |
+| `auto-ple io=mmap reason=fallback` | Keep the mapping if the direct reader cannot start. |
+
+The worker checks the reserve every 128 MiB while warming. A log entry
+of `auto-ple stopped=budget` means that later reads will fetch the
+remaining pages on demand. The worker keeps separate timing profiles
+for direct and mapped reads, including when a direct open falls back
+to the mapping. The table precision stays as supplied in the model.
+See [54 CUDA requests at 16 and 32 GiB worker budgets](bench-results/2026-12-17-qwen4-auto3-ple/README.md)
+for reader choices, memory peaks and the limits of the measurements.
+
+For adaptive greedy DFlash2 with some experts off the GPU, Auto adjusts
+proposal confidence during each answer. The first three guesses and the
+rest of the block learn separately. Only the matching prefix and the
+first miss are useful for calibration. When the prefix matches completely,
+the target's next pick can also check one unused guess. This needs no
+extra model pass and does not add a token to the accepted draft count.
+The `auto-text` log includes these extra checks. Its `wider` and `shorter`
+counts compare corrected choices with the raw confidence at the same
+window costs and extension threshold. They do not measure speedup.
+
+Confidence resets for each answer. Saved spec-v4 profiles remain usable.
+Window prices use measured time, including single-row timings once four
+samples are available. The acceptance rate on an earlier answer no longer
+changes an individual window's price. Keep the bundled
+`qwen4exp-40x256.prof` next to the executable or in `terminal/data/profiles`
+for consistent initial expert placement.
+
+Profiles store timings, memory usage and counters without prompt or
+response text. On Windows the default directory is
+`%LOCALAPPDATA%\Atomic\spec`. On Linux it is `$XDG_CACHE_HOME/atomic/spec`
+or `~/.cache/atomic/spec`. Use `--spec-auto-dir DIR` to isolate profiles or
+`--spec-auto-dir -` to keep them in memory. Keep the same directory across
+launches and look for `loaded=1` on reuse. As each mode runs, new samples
+gradually replace the older spec-v4 speed estimates.
+
+### Comparing CPU and CUDA IQ expert results
+
+On AVX2 hosts with CUDA, set `STRATA_POLY_CPU_IQ_Q81=1` before launch to
+quantize CPU expert inputs in groups of 32 using Q8_1 scales. For IQ2_XS,
+IQ2_S and IQ3_XXS, the CPU then follows the CUDA integer operations and
+warp reduction order. Leave the variable unset or use `0` for the default.
+
+Use `STRATA_POLY_CPU_IQ_Q81=ordered` to also send each CPU expert's output
+to its original slot on the GPU. CUDA then applies router weights and sums
+all experts in router order. This adds host traffic and can slow decoding.
+It requires the regular single-GPU doorbell with at most 128 jobs, all three
+expert projections in the supported IQ formats, and no deferred, skipped,
+or T-MAC experts. Other paths retain their usual accumulation.
+
+This diagnostic can isolate changes due to expert placement. Different
+verification widths and floating-point rounding can still change greedy
+tokens. The optional `poly_cpu_iq_q81_test` build target compares CPU and
+CUDA dot products on controlled inputs without loading a model.
+
+### Optional fused Qwen4 weights on CUDA
+
+Set `STRATA_POLY_QWEN4_FUSED=1` before starting the worker to use the combined
+Gated DeltaNet (GDN) and hyper-connection matrices already stored in the GGUF.
+Use `gdn` or `hc` to enable just one group. With the variable unset, Auto 3
+enables both groups when available and manual mode keeps split views.
+Use `0` to force split views. The model file stays unchanged. Tensors
+stored separately continue to use separate projections.
+
+When all recurrent layers are eligible, the log reports
+`GDN read-only verify active`. This lets the verifier keep the recurrent state
+unchanged until it knows how many tokens to keep. Different matrix kernels
+can change rounding and the generated tokens even at temperature zero.
+Compare both input processing and generation on your own prompts.
 
 ### Automatic MTP width with a Q8_0 hot cache
 
@@ -447,31 +678,21 @@ include scratch space, recurrent state and the expert cache.
   lookup. Warm-up and file caching can affect these times. After warm-up,
   43 tokens took 221 ms on the revised path and 220 ms on CPU. Both generated the same
   32 tokens and reproduced a 16-token continuation after restoring 74 tokens.
-* On CUDA and Metal, `--ple-io direct` reads only requested PLE rows from the model file
-  through a separate I/O thread. It reads up to 128 tokens per chunk and
-  caches 65,536 quantized rows in RAM by default. Set `STRATA_PLE_CACHE_ROWS`
-  to a decimal number from 0 to 67,108,864 to change the limit. The cache
-  rounds down to groups of eight. Zero disables it. Invalid values warn
-  and keep the default. Larger caches must fit the host budget or leave
-  3 GiB free when there is no managed budget. The model file stays mapped. This option
-  bypasses the parallel mapped gather and does not lock the table. An unsupported
-  direct read fails explicitly. Use `mmap` on filesystems without direct I/O.
-  The exit log lists requests, cache hits, reads, bytes and time spent waiting.
-  On Mac this uses `F_NOCACHE` on a separate file descriptor. Keep
-  `STRATA_METAL_GPU_PLE` off. It requires the mapped table.
-  With `STRATA_QWEN4_PLE_AHEAD=1`, a single-sequence prompt starts one
-  read for up to 1,024 tokens before the first layer. Continuations skip
-  the first two tokens during read-ahead because their history is on the GPU.
-  With Qwen4 MTP, the same switch also fetches rows for the current draft
-  chain. Each round starts from the tokens already emitted. A rejected
-  guess can warm the row cache but cannot change the saved history.
-  The actual lookup still uses the device state. Read-ahead is off by
-  default and skips batch requests and co-reads.
+* `--ple-io direct` reads requested PLE rows through a separate I/O thread.
+  The cache defaults to 1,048,576 quantized rows. With a 128-element Q8_0 row,
+  the payload takes 136 MiB plus keys and read buffers. `STRATA_PLE_CACHE_ROWS`
+  accepts 0 to 67,108,864 rows, rounded down to groups of eight. Zero disables
+  the cache. An open failure falls back to the mapped table. An I/O failure
+  after the reader opens stops the request. The exit log reports row hits,
+  disk reads and wait time. Use `STRATA_QWEN4_PLE_AHEAD` to control read-ahead.
+  It defaults to off on Windows and on elsewhere. On Metal, GPU table access
+  requires a mapped table.
 * `--ple-io ram` requires the entire table to stay in physical RAM. Startup fails if the OS refuses
   the lock. Compact needs about 10.73 GiB for this table alone.
-* The default `--ple-io auto` attempts the lock only when available host memory exceeds the GGUF
-  size by 4 GiB. It falls back to mmap. Check the startup line for the actual choice. Poly budgets
-  its expert cache after this decision.
+* `--ple-io auto` is the [Auto 3 default](#auto-3-for-single-sequence-qwen4).
+  Outside Auto 3, explicitly selecting `auto` uses direct reads when total
+  host RAM is below the table size plus 8 GiB. Without a setting, those
+  runs use mapped reads except on SYCL, which defaults to direct reads.
 * CUDA can select MTP automatically as described above. Metal keeps it off by default.
   With MTP enabled, the embedded layer proposes one token from the full
   vocabulary. The trunk verifies it. Rejected rows are discarded. No extra download is needed.

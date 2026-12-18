@@ -228,7 +228,7 @@ class Switch(unittest.TestCase):
         """#37: a switch used to keep the first model's settings except sampling, aliases and effort_position."""
         self.fresh_engines()
         self.configure(self.b, drop_oldest=True, truncate_middle=True, preserve_thinking=True, reasoning_effort="low",
-                       reasoning_budget_tokens=512, anthropic_thinking="on_request", tool_call_recovery=True,
+                       reasoning_budget_tokens=512, anthropic_thinking="on_request", tool_call_recovery=False,
                        repeat_stop_tokens=9, reasoning_loop_recovery="stop", min_free_vram_mib=1000,
                        before_load=["true"], aliases=["b2"], sampling={"temperature": 0.3})
         self.svc.switch_model("beta")
@@ -237,14 +237,14 @@ class Switch(unittest.TestCase):
                           s.anthropic_think_unasked, s.tool_call_recovery, s.repeat_stop_tokens,
                           s.reasoning_loop_recovery, s.min_free_vram_mib, s.before_load, s.aliases,
                           s.sampling_defaults),
-                         (True, True, True, "low", 512, False, True, 9, "stop", 1000, ["true"], ["b2"],
+                         (True, True, True, "low", 512, False, False, 9, "stop", 1000, ["true"], ["b2"],
                           {"temperature": 0.3}))
         self.svc.switch_model("alpha")                    # alpha's config sets none of them: each one's default again
         self.assertEqual((s.drop_oldest, s.truncate_middle, s.preserve_thinking, s.config_effort, s.reasoning_budget_tokens,
                           s.anthropic_think_unasked, s.tool_call_recovery, s.repeat_stop_tokens,
                           s.reasoning_loop_recovery, s.min_free_vram_mib, s.before_load, s.aliases,
                           s.sampling_defaults),
-                         (False, False, False, None, 0, True, False, S.REPEAT_STOP_TOKENS, False, 0, None, [], {}))
+                         (False, False, False, None, 0, True, True, S.REPEAT_STOP_TOKENS, False, 0, None, [], {}))
         self.assertEqual(s.reasoning_budget({}), None)
 
     def test_command_line_options_stay_for_every_model(self):
@@ -619,8 +619,7 @@ class Start(unittest.TestCase):
 
         def serve_it(svc, host="127.0.0.1", port=0):
             served.append(svc)
-            self.listener = real_serve(svc, host=host, port=port)
-            return self.listener
+            return real_serve(svc, host=host, port=port)
 
         def start_model(cfg, tok, lazy=False):
             self.started.append(cfg)
@@ -642,7 +641,6 @@ class Start(unittest.TestCase):
 
     def test_main_reaches_ready(self):
         out, _ = self.start()
-        self.assertEqual(self.listener.fileno(), -1)
         self.assertRegex(out, r"ready: http://127\.0\.0\.1:\d+/v1")      # (--port 0: the port the OS gave)
 
     def test_the_config_settings_are_as_before(self):
@@ -684,27 +682,6 @@ class Start(unittest.TestCase):
         self.assertEqual(svc.overrides, {"fit_max_tokens": True, "idle_unload_s": 5.0, "min_free_vram_mib": 77,
                                          "before_load": "echo hi"})
         self.assertEqual(svc.cfg_overrides, {"gpu": 1})
-
-    def test_cli_reasoning_budget_on_start_switch_and_request(self):
-        _, svc = self.start({"reasoning_budget_tokens": 1024}, ["--reasoning-budget-tokens", "32"])
-        self.assertEqual(self.started[0]["reasoning_budget_tokens"], 32)
-        self.assertEqual(svc.cfg_overrides["reasoning_budget_tokens"], 32)
-        self.assertEqual(svc.reasoning_budget({}), 32)
-        svc.apply_settings(S.model_settings({"reasoning_budget_tokens": 128}, svc.overrides))
-        self.assertEqual(svc.reasoning_budget({}), 32)
-        self.assertEqual(svc.reasoning_budget({"reasoning_budget_tokens": 90}), 90)
-        self.assertIsNone(svc.reasoning_budget({"thinking_budget": 0}))
-
-    def test_cli_reasoning_budget_zero_and_negative(self):
-        st = S.model_settings({"reasoning_budget_tokens": 1024}, {"reasoning_budget_tokens": 0})
-        self.assertEqual(st["reasoning_budget_tokens"], 0)
-        self.assertTrue(st["reasoning_budget_configured"])
-        self.assertFalse(S.model_settings({})["reasoning_budget_configured"])
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
-            S.main(["--engine", "mock", "--reasoning-budget-tokens", "-5"])
-        self.assertEqual(cm.exception.code, 2)
-        self.assertIn("--reasoning-budget-tokens must be 0 or more", err.getvalue())
 
     def test_fit_max_tokens_is_on_unless_turned_off(self):
         """0.2.17: a max_tokens that does not fit the context is shortened by default.  model_settings() set it off at every

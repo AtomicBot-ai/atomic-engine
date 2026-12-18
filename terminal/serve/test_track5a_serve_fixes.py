@@ -153,7 +153,7 @@ class Issue6456Utf8ToolArgsTests(unittest.TestCase):
             "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "note": {"type": "string"}}},
         }]
         raw = ("<tool_call>\n<function=write_file>\n"
-               "<parameter=path>\nПапка/Отчёт.md\n</parameter>\n"
+               "<parameter=path>\nТека/Звіт.md\n</parameter>\n"
                "<parameter=note>\n中文 🚀\n</parameter>\n"
                "</function>\n</tool_call>")
         for width in (1, 4, len(raw)):
@@ -164,10 +164,10 @@ class Issue6456Utf8ToolArgsTests(unittest.TestCase):
                     evs.extend(p.feed(raw[i:i + width]))
                 evs.extend(p.finish())
                 arg_text = "".join(e.text for e in evs if e.kind == "tool_args")
-                self.assertNotIn("\\u041f", arg_text)
-                self.assertIn("Папка/Отчёт.md", arg_text)
+                self.assertNotIn("\\u0422", arg_text)
+                self.assertIn("Тека/Звіт.md", arg_text)
                 self.assertIn("中文 🚀", arg_text)
-                self.assertEqual(json.loads(arg_text), {"path": "Папка/Отчёт.md", "note": "中文 🚀"})
+                self.assertEqual(json.loads(arg_text), {"path": "Тека/Звіт.md", "note": "中文 🚀"})
 
 
 class Issue6459CodexCompactionTriggerTests(unittest.TestCase):

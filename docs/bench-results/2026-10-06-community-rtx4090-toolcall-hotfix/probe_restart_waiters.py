@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""#1012 на живом сервере: запрос ждёт движок, движок умирает во время чтения промпта.
+"""Exercise #1012 against a live server by stopping the engine during prefill.
 
-Что проверяем (из релиза v0.1.40.1): раньше запрос, дожидавшийся перезапуска мёртвого движка,
-висел навсегда или падал с `list.remove(x)`, а длинный промпт, который читался в момент смерти
-движка, завершался через ~300 с. Теперь тот же запрос либо продолжается с новым движком, либо
-заканчивается сразу с 503 («не отправлен» -> клиент может повторить).
-
-Ход: отправить длинный запрос -> через N секунд убить процесс движка -> смотреть, чем и когда
-закончится запрос. Сервер поднимает движок сам.
+Before v0.1.40.1, a request waiting for the engine to restart could hang
+or fail in list.remove(x). An interrupted prefill could take ~300 s to fail.
+The request should now resume on the new engine or immediately return HTTP 503
+so the client can retry. Time the response after stopping the engine N seconds
+into the request. The server restarts the engine automatically.
 
 usage: probe_restart_waiters.py [--kill-after 15] [--out results_restart.json]
 """
@@ -25,19 +23,19 @@ BASE = "http://127.0.0.1:8080"
 cfg = json.load(open(CFG, encoding="utf-8"))
 KEY, MODEL = cfg["api_key"], cfg.get("model_name", "strata")
 
-FILLER = ("Разбирается модуль разбора конфигурации: он читает список секций, проверяет обязательные поля и "
-          "собирает структуру настроек, которую дальше использует планировщик. Сбой на одной секции не должен "
-          "останавливать остальные, поэтому парсер собирает список замечаний. ")
+FILLER = ("The configuration parser reads the sections, checks the required fields and builds "
+          "the settings for the scheduler. If one section fails, the parser collects diagnostics "
+          "and continues processing the remaining sections. ")
 
 
 def big_prompt(tokens: int) -> str:
-    # ~0.28 токена на символ для русского текста
+    # Approximate length using the original 0.28 tokens per character.
     return (FILLER * (int(tokens / 0.28 / len(FILLER)) + 1))[:int(tokens / 0.28)]
 
 
 def send(rec, label, tokens):
     payload = json.dumps({"model": MODEL, "messages": [{"role": "user",
-                        "content": big_prompt(tokens) + "\n\nОтветь одним словом."}],
+                        "content": big_prompt(tokens) + "\n\nReply with one word."}],
                         "max_tokens": 32, "stream": True, "reasoning_effort": "none"}).encode()
     req = urllib.request.Request(BASE + "/v1/chat/completions", data=payload,
                                 headers={"Content-Type": "application/json",
@@ -96,7 +94,7 @@ def main():
     time.sleep(a.kill_after)
     killed = subprocess.run(["pkill", "-f", REPO + "/engine/strata"], capture_output=True, text=True)
     kill_at = round(time.time(), 3)
-    print(f"движок убит через {a.kill_after} с: pkill rc={killed.returncode} (pid до: {before})")
+    print(f"Stopped engine after {a.kill_after} s, pkill rc={killed.returncode} (previous PID {before})")
     for t in threads:
         t.join(timeout=420)
 
@@ -118,7 +116,7 @@ def main():
                                       f"tail -n 200 {REPO}/strata-200k.log | grep -iE 'engine|restart|503|died|wait' | tail -15"],
                                      capture_output=True, text=True).stdout}
     pathlib.Path(a.out).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-    print("записано:", a.out)
+    print("Wrote", a.out)
 
 
 if __name__ == "__main__":

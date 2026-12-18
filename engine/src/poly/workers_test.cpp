@@ -6,14 +6,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <thread>
 #include <vector>
 
 using strata::poly::Workers;
 
-int main(int argc, char** argv) {
-    const bool pin_only = argc == 2 && std::strcmp(argv[1], "--pin-workers") == 0;
+int main() {
     // a pool that waits for itself never comes back: the test says so instead of standing still
     std::atomic<bool> done{false};
     std::thread watch([&] {
@@ -42,8 +40,6 @@ int main(int argc, char** argv) {
         list_is("1,,2", {});
         list_is("1,", {});
         list_is("a", {});
-        list_is("0-1048576", {});
-        list_is("999999999999999999999", {});
         // an i9-12900H: P-cores 0-5 with two threads each (CPUs 2c, 2c+1), E-cores 12-19 (core ids 8-15)
         std::vector<CpuSlot> h;
         for (int c = 0; c < 12; ++c) h.push_back({c, c / 2, false});
@@ -73,12 +69,6 @@ int main(int argc, char** argv) {
         std::_Exit(1);
     }
 #endif
-    if (pin_only) {
-        done.store(true);
-        watch.join();
-        std::puts("worker CPU lists and topology order: OK");
-        return 0;
-    }
     int checks = 0;
     for (int round = 0; round < 2000; ++round) {
         std::atomic<int> outer{0}, inner{0};

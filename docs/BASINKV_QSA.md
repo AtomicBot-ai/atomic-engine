@@ -1,7 +1,11 @@
 # Qwen4 learned selection with BasinKV
 
-The CUDA worker uses the BasinKV INT8 archive, QSA selection
-and Horizon by default for compatible Qwen4 text requests. This includes
+The integrated worker enables BasinKV with `--basinkv`. Use `--basinkv-index qsa` for
+learned block selection or `--horizon` for QSA with selective prefill.
+
+## Earlier Atomic implementation
+
+The following defaults and measurements refer to the previous worker. This includes
 `--tokens` and the single-sequence `--serve` worker. The archive requires mapped
 host memory (UVA) and CUDA sparse attention. Changing KV format, attention
 or prompt batch can change generated tokens.
@@ -127,6 +131,14 @@ If auto stops drafting, it waits eight steps before checking for recovery.
 While conditions stay poor, it tries again every 64 eligible steps after
 that wait. Each slot still skips guesses in the last two positions of a
 16-token block, so a probe can run for just one of two active requests.
+
+With `--batch-mtp`, set `--batch-mtp-cap 1` to propose a second token
+for at most one request per step. Eligible requests take turns. The
+worker skips requests that are about to finish and reserves one row
+for every active request before assigning extra rows to proposals.
+The automatic partial-cache check still counts all active requests.
+Use 1 to 16, or 0 for the original uncapped scheduling (default).
+The command line overrides `STRATA_POLY_BATCH_MTP_CAP`.
 
 For one conversation with host-managed QSA, keep `--no-draft`.
 On device-managed QSA, you can

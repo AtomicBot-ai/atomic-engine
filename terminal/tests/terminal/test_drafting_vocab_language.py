@@ -1,6 +1,6 @@
 """The draft vocabulary follows the computer's languages when the person chose none (strata_control/drafting.py vocab_for_languages, os_language_signals, auto_vocab, apply).
 
-Measured on l620 (RESULTS-DRAFT-VOCAB.md): `cyrillic` Russian +26%, `latin` German / Spanish / French / Polish +8 to +12%, both within 0.3% of the default on English and code, and 12-16% slower on Chinese and
+Measured on l620 (RESULTS-DRAFT-VOCAB.md): `cyrillic` +26% on the Cyrillic sample, `latin` German / Spanish / French / Polish +8 to +12%, both within 0.3% of the default on English and code, and 12-16% slower on Chinese and
 Japanese than the default. So any Chinese / Japanese / Korean signal anywhere keeps the default."""
 
 from __future__ import annotations
@@ -32,12 +32,12 @@ class TheMapping(unittest.TestCase):
 
     TABLE = (
         # (ui, region, keyboards) -> choice
-        ((["en-US"], ["ru-RU"], []), "cyrillic"),            # an English Windows with a Russian regional format
+        ((["en-US"], ["bg-BG"], []), "cyrillic"),            # an English Windows with a Bulgarian regional format
         ((["de-DE"], ["de-DE"], []), "latin"),
         ((["de-DE"], [], []), "latin"),
         ((["en-US"], ["zh-CN"], []), "cjk"),                 # Chinese region, English display: the default
         ((["de-DE"], [], ["ja-JP"]), "cjk"),                 # a Japanese keyboard beside a German display: the default
-        ((["ru-RU"], ["zh-CN"], []), "cjk"),                 # CJK anywhere wins over everything
+        ((["bg-BG"], ["zh-CN"], []), "cjk"),                 # CJK anywhere wins over everything
         ((["en-US"], ["en-US"], ["en-US", "ko-KR"]), "cjk"),
         ((["C"], [], []), "cjk"),
         ((["POSIX"], ["C.UTF-8"], []), "cjk"),
@@ -66,12 +66,12 @@ class TheMapping(unittest.TestCase):
         ((["pl_PL.UTF-8"], [], []), "latin"),
         ((["fr_FR@euro"], [], []), "latin"),
         # both kinds present: the display language's script wins, then the regional format, then the keyboards
-        ((["de-DE"], ["ru-RU"], []), "latin"),
-        ((["ru-RU"], ["de-DE"], []), "cyrillic"),
-        ((["en-US"], ["de-DE"], ["ru-RU"]), "latin"),
-        ((["en-US"], ["ru-RU"], ["de-DE"]), "cyrillic"),
-        ((["en-US"], [], ["de-DE", "ru-RU"]), "latin"),
-        ((["en-US", "ru-RU", "de-DE"], [], []), "cyrillic"),
+        ((["de-DE"], ["bg-BG"], []), "latin"),
+        ((["bg-BG"], ["de-DE"], []), "cyrillic"),
+        ((["en-US"], ["de-DE"], ["bg-BG"]), "latin"),
+        ((["en-US"], ["bg-BG"], ["de-DE"]), "cyrillic"),
+        ((["en-US"], [], ["de-DE", "bg-BG"]), "latin"),
+        ((["en-US", "bg-BG", "de-DE"], [], []), "cyrillic"),
     )
 
     def test_the_table(self):
@@ -79,7 +79,7 @@ class TheMapping(unittest.TestCase):
             self.assertEqual(drafting.vocab_for_languages(*signals)[0], want, signals)
 
     def test_the_language_that_decided(self):
-        self.assertEqual(drafting.vocab_for_languages(["en-US"], ["ru-RU"]), ("cyrillic", "ru"))
+        self.assertEqual(drafting.vocab_for_languages(["en-US"], ["bg-BG"]), ("cyrillic", "bg"))
         self.assertEqual(drafting.vocab_for_languages(["de_DE.UTF-8"]), ("latin", "de"))
         self.assertEqual(drafting.vocab_for_languages(["sr-Latn-RS"]), ("latin", "sr"))
         self.assertEqual(drafting.vocab_for_languages(["en-US"], ["zh-CN"]), ("cjk", ""))
@@ -87,7 +87,7 @@ class TheMapping(unittest.TestCase):
 
     def test_tags(self):
         for tag, want in (("en", ""), ("en-US", ""), ("en-Latn-US", ""), ("C", ""), ("POSIX", ""), ("C.UTF-8", ""), ("", ""), (None, ""), ("zh-Hans", "cjk"), ("zh_TW.UTF-8", "cjk"),
-                          ("yue-HK", "cjk"), ("ja", "cjk"), ("ko_KR.eucKR", "cjk"), ("x-Jpan", "cjk"), ("ru", "cyrillic"), ("uz-Cyrl", "cyrillic"), ("uz", "latin"), ("de@euro", "latin"),
+                          ("yue-HK", "cjk"), ("ja", "cjk"), ("ko_KR.eucKR", "cjk"), ("x-Jpan", "cjk"), ("bg", "cyrillic"), ("uz-Cyrl", "cyrillic"), ("uz", "latin"), ("de@euro", "latin"),
                           ("ar", "arabic"), ("ar-SA", "arabic"), ("fa_IR.UTF-8", "arabic"), ("ur", "arabic"), ("pa-Arab", "arabic"),
                           ("nonsense", "")):
             self.assertEqual(drafting.script_of_language(tag), want, tag)
@@ -95,7 +95,7 @@ class TheMapping(unittest.TestCase):
 
 class ReadingTheComputer(unittest.TestCase):
     def test_linux_variables(self):
-        sig = drafting.os_language_signals({"LANG": "ru_RU.UTF-8"}, "Linux")
+        sig = drafting.os_language_signals({"LANG": "bg_BG.UTF-8"}, "Linux")
         self.assertEqual(drafting.vocab_for_languages(**sig)[0], "cyrillic")
         sig = drafting.os_language_signals({"LANG": "en_US.UTF-8", "LC_MESSAGES": "de_DE.UTF-8", "LANGUAGE": "de:en"}, "Linux")
         self.assertEqual(sig["ui"][0], "de")
@@ -169,10 +169,10 @@ class ThePickAtStart(unittest.TestCase):
             self.assertEqual(decision.vocab, "draft_vocab: " if False else f"draft vocabulary: draft_vocab.bin (the default)")
             self.assertNotIn("draft_vocab", cfg, "nothing is written to the config")
 
-    def test_a_russian_computer_gets_cyrillic_and_a_german_one_latin(self):
-        decision, cfg = self.start({"ui": ["en-US"], "region": ["ru-RU"]})
+    def test_a_bulgarian_computer_gets_cyrillic_and_a_german_one_latin(self):
+        decision, cfg = self.start({"ui": ["en-US"], "region": ["bg-BG"]})
         self.assertEqual(self.vocab_of(cfg), DATA / "draft_vocab_cyrillic.bin")
-        self.assertEqual(decision.vocab, "draft vocabulary: draft_vocab_cyrillic.bin (by this computer's language: ru)")
+        self.assertEqual(decision.vocab, "draft vocabulary: draft_vocab_cyrillic.bin (by this computer's language: bg)")
         decision, cfg = self.start({"ui": ["de-DE"]})
         self.assertEqual(self.vocab_of(cfg), DATA / "draft_vocab_latin.bin")
         self.assertEqual(decision.vocab, "draft vocabulary: draft_vocab_latin.bin (by this computer's language: de)")
@@ -183,40 +183,40 @@ class ThePickAtStart(unittest.TestCase):
         self.assertEqual((decision.drafter, decision.note), ("dflash2", ""))
 
     def test_a_cjk_signal_keeps_the_default(self):
-        for signals in ({"ui": ["en-US"], "region": ["zh-CN"]}, {"ui": ["de-DE"], "keyboards": ["ja-JP"]}, {"ui": ["ru-RU"], "keyboards": ["ko-KR"]}):
+        for signals in ({"ui": ["en-US"], "region": ["zh-CN"]}, {"ui": ["de-DE"], "keyboards": ["ja-JP"]}, {"ui": ["bg-BG"], "keyboards": ["ko-KR"]}):
             decision, cfg = self.start(signals)
             self.assertEqual(self.vocab_of(cfg), self.mtp / "draft_vocab.bin", signals)
 
     def test_a_saved_choice_always_wins_also_the_default_one(self):
         for saved in ("cjk", "en", "cyrillic", "fr", "latin", "arabic"):
-            decision, cfg = self.start({"ui": ["ru-RU"]}, {"draft_vocab": saved})
+            decision, cfg = self.start({"ui": ["bg-BG"]}, {"draft_vocab": saved})
             self.assertEqual(self.vocab_of(cfg), self.mtp / "draft_vocab.bin", saved)        # the copy setup put there; the pick does not touch it
             self.assertEqual(decision.vocab, "draft vocabulary: draft_vocab.bin (set by you)", saved)
 
     def test_the_persons_own_vocabulary_flag_wins(self):
         mine = self.data / "mine.bin"
         mine.write_bytes(struct.pack("<3i", 1, 2, 3))
-        decision, cfg = self.start({"ui": ["ru-RU"]}, args_extra=("--mtp-draft-vocab", str(mine)))
+        decision, cfg = self.start({"ui": ["bg-BG"]}, args_extra=("--mtp-draft-vocab", str(mine)))
         self.assertEqual(self.vocab_of(cfg), mine)
         self.assertEqual(decision.vocab, "draft vocabulary: mine.bin (set by you)")
-        decision, cfg = self.start({"ui": ["ru-RU"]}, {"user_args": ["--mtp-draft-vocab", str(mine)]})
+        decision, cfg = self.start({"ui": ["bg-BG"]}, {"user_args": ["--mtp-draft-vocab", str(mine)]})
         self.assertEqual(decision.vocab, "draft vocabulary: draft_vocab.bin (set by you)")
 
     def test_an_engine_that_takes_a_folder_keeps_the_folder(self):
-        decision, cfg = self.start({"ui": ["ru-RU"]}, form=drafting.FORM_DIR)
+        decision, cfg = self.start({"ui": ["bg-BG"]}, form=drafting.FORM_DIR)
         self.assertEqual(cfg["args"][cfg["args"].index("--mtp") + 1], str(self.mtp))
         self.assertNotIn("--mtp-draft-vocab", cfg["args"])
         self.assertTrue(decision.vocab.endswith("(the default)"))
 
     def test_a_missing_or_wrong_file_is_the_default_silently(self):
         with mock.patch.object(drafting, "shipped_vocab", return_value=self.data / "gone.bin"):
-            decision, cfg = self.start({"ui": ["ru-RU"]})
+            decision, cfg = self.start({"ui": ["bg-BG"]})
         self.assertEqual(self.vocab_of(cfg), self.mtp / "draft_vocab.bin")
         self.assertEqual((decision.drafter, decision.note), ("dflash2", ""))
         wrong = self.data / "wrong.bin"
         wrong.write_bytes(struct.pack("<3i", 1, 2, 999999))       # an id past the model's vocabulary: another tokenizer's file
         with mock.patch.object(drafting, "shipped_vocab", return_value=wrong):
-            decision, cfg = self.start({"ui": ["ru-RU"]})
+            decision, cfg = self.start({"ui": ["bg-BG"]})
         self.assertEqual(self.vocab_of(cfg), self.mtp / "draft_vocab.bin")
         self.assertEqual(decision.note, "")
 
@@ -229,7 +229,7 @@ class ThePickAtStart(unittest.TestCase):
         self.assertEqual(self.vocab_of(cfg), self.mtp / "draft_vocab.bin")
 
     def test_the_mtp_and_the_other_models_are_not_touched(self):
-        decision, cfg = self.start({"ui": ["ru-RU"]}, {"drafting": "mtp"})
+        decision, cfg = self.start({"ui": ["bg-BG"]}, {"drafting": "mtp"})
         self.assertEqual((decision.drafter, decision.vocab), ("mtp", ""))
         self.assertNotIn("--mtp-draft-vocab", cfg["args"])
 

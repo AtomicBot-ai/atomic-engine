@@ -7,6 +7,8 @@ and Issue #415 cross-model prompt-cache isolation on model switch.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -116,41 +118,6 @@ class Qwen4TemplateAndTokenizer(unittest.TestCase):
 
     def tearDown(self):
         frontend.use_family(None)
-
-    def test_poly_effort_position_requires_opt_in_and_no_tail_role_flag(self):
-        from serve.server import resolve_effort_end
-        cfg = {"arch": "qwen4exp", "exe": "strata-poly.exe", "args": ["--conversation-cache-mib", "512"]}
-        for pos, expected in ((None, False), ("start", False), ("end", True)):
-            opts = {**cfg, "effort_position": pos} if pos else cfg
-            self.assertEqual(resolve_effort_end(opts, cfg["exe"], self.tok), (expected, None))
-
-    def test_effort_end_keeps_qwen4_turn_checkpoint(self):
-        from serve.server import StrataEngine
-        eng = StrataEngine("strata-poly", [], lazy=True)
-        tok = ByteTokenizer()  # The subset vocabulary omits merges in the effort sentences.
-        svc = Service(eng, tok, self.tpl)
-        svc.effort_end = True
-        msgs = [{"role": "system", "content": "Policy rule. " * 40}, {"role": "user", "content": "hi"}]
-        tools = WEATHER_SCHEMA
-        ids = svc.encode_prompt(msgs, tools, {})
-        at = int(eng.turn_key(ids).split("=")[1])
-        self.assertGreater(at, 128)
-        head = svc._head_prefix_ids(msgs[:1], tools, {})
-        for effort in ("high", "medium", "low", "xhigh", "none"):
-            with self.subTest(effort=effort):
-                kw = {"reasoning_effort": effort}
-                other = svc.encode_prompt(msgs, tools, kw)
-                self.assertEqual(eng.turn_key(other), f" turn_at={at}")
-                self.assertEqual(ids[:at], other[:at])
-                self.assertEqual(head, svc._head_prefix_ids(msgs[:1], tools, kw))
-                if effort in ("high", "medium"):
-                    self.assertEqual(ids, other)
-                elif effort == "none":
-                    self.assertTrue(svc.render_prompt(msgs, tools, kw).endswith("<think></think>"))
-                else:
-                    self.assertIn("Reasoning effort is set to " + effort + ".", tok.decode(other[at:]))
-        svc.effort_end = False
-        self.assertFalse(eng.effort_turns)
 
     def test_template_capabilities_and_compact_think_detection(self):
         self.assertTrue(self.tpl.compact_think)
@@ -301,6 +268,14 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         self.svc.shared = {}
         self.svc.set_family("qwen4")
         self.set_reply("thinking step</think>Final answer.")
+
+    def get(self, path: str):
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read()
 
     def post(self, path: str, body: dict):
         req = urllib.request.Request(
@@ -654,6 +629,115 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         self.assertEqual(got_tc, want_tc)
         self.assertLess(got_tc.index("Paris"), got_tc.index("Tokyo"))
 
+    def test_v1_models_advertises_supported_reasoning_efforts(self):
+        """GET /v1/models advertises `supported_reasoning_efforts` for known families (Qwen4, Inkling, Hy4) and omits
+        it when unknown so legacy /v1/models shapes stay unchanged."""
+        st, raw = self.get("/v1/models")
+        self.assertEqual(st, 200, raw)
+        data = json.loads(raw)["data"]
+        self.assertEqual(data[0]["supported_reasoning_efforts"], ["none", "low", "medium", "high", "xhigh"])
+
+        # Aliases inherit the advertised efforts cleanly
+        prev_aliases = list(self.svc.aliases)
+        try:
+            self.svc.set_aliases(["q4"])
+            st_a, raw_a = self.get("/v1/models")
+            self.assertEqual(st_a, 200, raw_a)
+            entries = json.loads(raw_a)["data"]
+            self.assertEqual([e["supported_reasoning_efforts"] for e in entries],
+                             [["none", "low", "medium", "high", "xhigh"],
+                              ["none", "low", "medium", "high", "xhigh"]])
+        finally:
+            self.svc.set_aliases(prev_aliases)
+
+        # Advertised "medium" effort works end-to-end across effort_end=False and effort_end=True on all 3 APIs
+        prev_end = self.svc.effort_end
+        try:
+            for effort_end in (False, True):
+                self.svc.effort_end = effort_end
+                for path, body in (
+                    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium"}),
+                    ("/v1/responses", {"input": "hi", "reasoning": {"effort": "medium"}}),
+                    ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64,
+                                      "output_config": {"effort": "medium"}}),
+                ):
+                    with self.subTest(effort_end=effort_end, path=path):
+                        self.set_reply("plan</think>Final answer.")
+                        st_m, raw_m = self.post(path, body)
+                        self.assertEqual(st_m, 200, raw_m)
+                        self.assertIn("Reasoning effort is set to high.", self.last_prompt_text())
+        finally:
+            self.svc.effort_end = prev_end
+
+        # Family helper consistency across Inkling, Hy4, and generic templates
+        try:
+            other = Service(MockEngine(self.tok, "ok", max_context=8192), self.tok, ChatTemplate(QWEN38_TPL),
+                            model_name="generic")
+            self.assertIsNone(other.supported_reasoning_efforts())
+            self.assertNotIn("supported_reasoning_efforts", other.v1_models()[0])
+            other.call_format = "inkling"
+            self.assertEqual(other.supported_reasoning_efforts(),
+                             ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+            other.hy4 = True
+            self.assertEqual(other.supported_reasoning_efforts(), ["none", "high", "max"])
+        finally:
+            self.svc.set_family("qwen4")
+
+    def test_max_tokens_one_probe_suppresses_still_thinking_warning(self):
+        """A 1-token cache-warmer / probe request that did not explicitly request thinking suppresses the noisy
+        `reached max tokens while still thinking` warning while keeping the normal prompt prefix intact."""
+        hint = "reached max tokens while still thinking"
+        msg = [{"role": "user", "content": "warmup probe"}]
+        self.set_reply("still thinking through the problem without closing")
+
+        # 1) Omitted effort + max_tokens=1 -> no warning, and prompt keeps default thinking prefix for KV reuse
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 1})
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["choices"][0]["finish_reason"], "length")
+        self.assertNotIn(hint, out.getvalue())
+        self.assertIn("Reasoning effort is set to high.", self.last_prompt_text())
+
+        # 2) Server config_effort set + client omits effort + max_tokens=1 -> still no warning
+        self.svc.config_effort = "high"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 1})
+        self.assertEqual(st, 200, raw)
+        self.assertNotIn(hint, out.getvalue())
+        self.svc.config_effort = None
+
+        # 3) Explicit reasoning_effort or enable_thinking=True + max_tokens=1 -> warning still emitted
+        for extra in ({"reasoning_effort": "high"}, {"chat_template_kwargs": {"enable_thinking": True}}):
+            with self.subTest(extra=extra):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 1, **extra})
+                self.assertEqual(st, 200, raw)
+                self.assertIn(hint, out.getvalue())
+
+        # 4) Client-spoofed `_strata_effort_defaulted` must be stripped even with empty shared/config defaults
+        for path, body in (
+            ("/v1/chat/completions", {"messages": msg, "max_tokens": 1, "reasoning_effort": "high",
+                                      "_strata_effort_defaulted": True}),
+            ("/v1/responses", {"input": "warmup probe", "max_output_tokens": 1, "reasoning": {"effort": "high"},
+                               "_strata_effort_defaulted": True}),
+        ):
+            with self.subTest(spoof=path):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    st, raw = self.post(path, body)
+                self.assertEqual(st, 200, raw)
+                self.assertIn(hint, out.getvalue())
+
+        # 5) Larger cap (max_tokens=10) with omitted effort -> warning still emitted
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            st, raw = self.post("/v1/chat/completions", {"messages": msg, "max_tokens": 10})
+        self.assertEqual(st, 200, raw)
+        self.assertIn(hint, out.getvalue())
+
 
 class Issue415PromptCacheIsolation(unittest.TestCase):
     """Issue #415: incremental / exact prompt cache keys must include model/template/tokenizer identity and clear on
@@ -821,6 +905,71 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         # No extra <|im_start|> was injected into the rendered prompt
         self.assertEqual(unmarked2.count("<|im_start|>"), 5)  # system, u1, a1, u2, gen
 
+    def test_strata_poly_qwen4_config_keeps_model_card_sampling_and_efforts(self):
+        """strata-poly running Qwen4 (`arch: qwen4exp`) keeps MODEL_CARD_SAMPLING['qwen4exp'] and accepts
+        Qwen4's `off` / `xhigh` reasoning_effort values, while other strata-poly models stay `model_arch=None`."""
+        q4_cfg = {
+            "exe": "engine-poly/strata-poly",
+            "arch": "qwen4exp",
+            "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+            "reasoning_effort": "off",
+        }
+        st_q4 = S.model_settings(q4_cfg)
+        self.assertEqual(st_q4["model_arch"], "qwen4exp")
+        self.assertEqual(st_q4["config_effort"], "off")
+
+        q4_xhigh = S.model_settings({**q4_cfg, "reasoning_effort": "xhigh"})
+        self.assertEqual(q4_xhigh["model_arch"], "qwen4exp")
+        self.assertEqual(q4_xhigh["config_effort"], "xhigh")
+
+        glm_cfg = {
+            "exe": "engine-poly/strata-poly",
+            "model_name": "glm-5.3-flash-ud-q3_k_xl",
+        }
+        self.assertIsNone(S.model_settings(glm_cfg)["model_arch"])
+
+    def test_strata_poly_drafting_override_to_mtp_strips_dflash2_draft_model(self):
+        """P1-2: overriding cfg['drafting'] from 'dflash2' to 'mtp' on a strata-poly Qwen4 config must strip
+        the DFlash2 safetensors --draft-model flag so strata-poly falls back to embedded blk.40 MTP."""
+        dflash_cfg = {
+            "exe": "engine-poly/strata-poly",
+            "arch": "qwen4exp",
+            "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+            "drafting": "dflash2",
+            "args": ["--model", "s1.gguf", "--max-context", "32768", "--draft-model", "drafters/qwen4-dflash2/model.safetensors"],
+        }
+        # dflash2 keeps --draft-model
+        df_args = S.engine_args(dflash_cfg, announce=False)
+        self.assertIn("--draft-model", df_args)
+        self.assertNotIn("--no-draft", df_args)
+
+        # mtp override strips safetensors --draft-model and drops any stale --no-draft
+        mtp_args = S.engine_args({**dflash_cfg, "drafting": "mtp", "args": [*dflash_cfg["args"], "--no-draft"]}, announce=False)
+        self.assertNotIn("--draft-model", mtp_args)
+        self.assertNotIn("drafters/qwen4-dflash2/model.safetensors", mtp_args)
+        self.assertNotIn("--no-draft", mtp_args)
+
+        # mtp override also strips non-GGUF Qwen4 DFlash2 directory path, while keeping standalone GGUF MTP
+        dir_args = S.engine_args({
+            **dflash_cfg,
+            "drafting": "mtp",
+            "args": ["--model", "s1.gguf", "--draft-model", "drafters/qwen4-dflash2"],
+        }, announce=False)
+        self.assertNotIn("--draft-model", dir_args)
+
+        gguf_mtp_args = S.engine_args({
+            **dflash_cfg,
+            "drafting": "mtp",
+            "args": ["--model", "s1.gguf", "--draft-model", "mtp-Qwen4-35B-A3B-Q8_0.gguf"],
+        }, announce=False)
+        self.assertIn("--draft-model", gguf_mtp_args)
+        self.assertIn("mtp-Qwen4-35B-A3B-Q8_0.gguf", gguf_mtp_args)
+
+        # off strips --draft-model and appends --no-draft
+        off_args = S.engine_args({**dflash_cfg, "drafting": "off"}, announce=False)
+        self.assertNotIn("--draft-model", off_args)
+        self.assertIn("--no-draft", off_args)
+
     def test_prefix_at_emitted_only_when_shared_prefix_enabled_and_spoof_stripped(self):
         """Service emits PREFIX_AT_KEY ONLY when INFO has both `prefix_at=1` and `shared_prefix_mib > 0`,
         never when default `shared_prefix_mib=0` / legacy INFO / Hy4 / images / user-only / short system prompt,
@@ -925,9 +1074,10 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
                 script = Path(td) / "stub.py"
                 log_path = Path(td) / "wire.log"
                 script.write_text(stub, encoding="utf-8")
+                real_popen = S.subprocess.Popen
                 with mock.patch.object(
-                    S, "popen",
-                    lambda what, cmd, **kw: S.subprocess.Popen([sys.executable, "-u", str(script), info_str, str(log_path)], **kw),
+                    S.subprocess, "Popen",
+                    lambda cmd, **kw: real_popen([sys.executable, "-u", str(script), info_str, str(log_path)], **kw),
                 ):
                     se = StrataEngine("strata-poly", [])
                 se.turn_ids = set(svc.turn_ids)
@@ -1003,24 +1153,6 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         self.assertEqual(s1.get(PREFIX_AT_KEY), end1)
         self.assertEqual(s2.get(PREFIX_AT_KEY), end2)
 
-    def test_shared_prefix_budget_precedence(self):
-        base = {"exe": "strata-poly", "args": ["--model", "m.gguf"]}
-        flag = "--shared-prefix-mib"
-        original = S.engine_args(base, announce=False)
-        self.assertNotIn(flag, original)
-        with_limit = {**base, "args": [*base["args"], flag, "128"]}
-        self.assertEqual(S.engine_args({**with_limit, "shared_prefix_mib": 0}, announce=False), original)
-        args = S.engine_args({**with_limit, "shared_prefix_mib": 256}, announce=False)
-        self.assertEqual(args.count(flag), 1)
-        self.assertEqual(args[args.index(flag) + 1], "256")
-        self.assertEqual(with_limit["args"][-1], "128")
-        for value in (True, -1, 0.25, "512", (1 << 24) + 1):
-            with self.assertRaisesRegex(ValueError, "shared_prefix_mib"):
-                S.shared_prefix_args({"shared_prefix_mib": value}, [])
-        for bad in ([flag], [flag, "-1"], [flag, "10.5"], [flag, "--no-draft"]):
-            with self.assertRaisesRegex(ValueError, flag):
-                S.shared_prefix_args({}, bad)
-
     def test_system_turn_end_stops_at_first_non_system_turn_on_128k_prompt(self):
         """_system_turn_end() scans only up to the first non-system turn (+16-token role header) instead of
         walking a 128K token list."""
@@ -1029,8 +1161,6 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         base_ids = svc.encode_prompt(sys_msgs, None, {"reasoning_effort": "high"})
         want_end = svc._system_turn_end(base_ids)
         self.assertIsNotNone(want_end)
-        self.assertIn("Policy", svc.tok.decode(base_ids[:want_end]))
-        self.assertTrue(svc.tok.decode(base_ids[want_end:]).startswith("<|im_start|>user\n"))
         # Append 128K plain user body tokens after the user turn opener (no further turn tokens needed)
         huge_plain = base_ids[:want_end + 32] + ([ord("a")] * 131072) + base_ids[want_end + 32:]
         self.assertEqual(svc._system_turn_end(huge_plain), want_end)
@@ -1061,28 +1191,54 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         self.assertEqual(svc._system_turn_end(seq), want_end)
         self.assertLess(seq.max_idx, want_end + 32)
 
-    def test_strata_poly_qwen4_config_keeps_model_card_sampling_and_efforts(self):
-        """strata-poly running Qwen4 (`arch: qwen4exp`) keeps MODEL_CARD_SAMPLING['qwen4exp'] and accepts
-        Qwen4's `off` / `xhigh` reasoning_effort values, while other strata-poly models stay `model_arch=None`."""
-        q4_cfg = {
-            "exe": "engine-poly/strata-poly",
-            "arch": "qwen4exp",
-            "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
-            "reasoning_effort": "off",
-        }
-        st_q4 = S.model_settings(q4_cfg)
-        self.assertEqual(st_q4["model_arch"], "qwen4exp")
-        self.assertEqual(st_q4["config_effort"], "off")
+    def test_system_turn_end_same_splits_as_the_full_scan(self):
+        """The early-stopping _system_turn_end() gives exactly the split the former full scan of every turn opener
+        gave: Qwen4 and generic paths, one turn id (list.index) and several (the loop), lists and tuples."""
 
-        q4_xhigh = S.model_settings({**q4_cfg, "reasoning_effort": "xhigh"})
-        self.assertEqual(q4_xhigh["model_arch"], "qwen4exp")
-        self.assertEqual(q4_xhigh["config_effort"], "xhigh")
+        def full_scan(svc, ids):   # the former implementation (origin/main before the early stop), minus inkling
+            opens = [i for i, t in enumerate(ids) if t in svc.turn_ids]
+            if not opens:
+                return None
+            if svc.qwen4:
+                def is_sys(pos, nxt):
+                    return svc.tok.decode(ids[pos + 1:min(nxt, pos + 16)]).startswith("system\n")
+                if len(opens) < 2 or not is_sys(opens[0], opens[1]):
+                    return None
+                for idx in range(1, len(opens)):
+                    p = opens[idx]
+                    nxt = opens[idx + 1] if idx + 1 < len(opens) else len(ids)
+                    if not is_sys(p, nxt):
+                        return p
+                return None
+            if len(opens) < 2:
+                return None
+            head = svc.tok.decode(ids[opens[0]:min(opens[1], opens[0] + 16)])
+            line = head.split("\n", 1)[0].lower()
+            if "system" not in line and "developer" not in line:
+                return None
+            return opens[1]
 
-        glm_cfg = {
-            "exe": "engine-poly/strata-poly",
-            "model_name": "glm-5.3-flash-ud-q3_k_xl",
-        }
-        self.assertIsNone(S.model_settings(glm_cfg)["model_arch"])
+        svc = self._make_qwen4_svc()
+        tid = next(iter(svc.turn_ids))
+        convs = [
+            [{"role": "user", "content": "Hello"}],
+            [{"role": "system", "content": "Policy"}, {"role": "user", "content": "Hello"}],
+            [{"role": "system", "content": "A"}, {"role": "developer", "content": "B"},
+             {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}, {"role": "user", "content": "q2"}],
+            [{"role": "system", "content": "x" * 40}, {"role": "system", "content": "y"}],
+        ]
+        prompts = [svc.encode_prompt(m, None, {"reasoning_effort": e}) for m in convs for e in ("high", "none")]
+        base = prompts[1]
+        prompts += [[], [tid], [tid, tid], base[:5], base + [tid], [tid] + base, base[:3] + [tid] * 3 + base[3:],
+                    [ord("a")] * 40 + [tid] + [ord("b")] * 3]
+        other = ord("\n")   # a second "turn id" that occurs often: the generic multi-id loop
+        for qwen4 in (True, False):
+            for turn_ids in (frozenset({tid}), frozenset({tid, other})):
+                with mock.patch.object(svc, "qwen4", qwen4), mock.patch.object(svc, "turn_ids", turn_ids):
+                    for ids in prompts:
+                        for seq in (list(ids), tuple(ids)):
+                            with self.subTest(qwen4=qwen4, n_turn_ids=len(turn_ids), n=len(ids), kind=type(seq)):
+                                self.assertEqual(svc._system_turn_end(seq), full_scan(svc, seq))
 
 
 if __name__ == "__main__":

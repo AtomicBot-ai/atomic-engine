@@ -1239,15 +1239,15 @@ def shipped_vocab(choice: str | None = None) -> Path:
 
 # --------------------------------------------------------------------------------------------------- the vocabulary by the computer's language
 #
-# DFlash2 proposes tokens only from the draft vocabulary. The default one (cjk) holds English, code and every Chinese / Japanese / Korean token and misses 46% of the tokens of a Russian answer
-# and 20-26% of German, Spanish, French and Polish ones. Measured on l620 (RESULTS-DRAFT-VOCAB.md): `cyrillic` gives Russian +26%, `latin` (English + the tokens of de / es / fr / pl text) +8 to +12%
+# DFlash2 proposes tokens only from the draft vocabulary. The default one (cjk) holds English, code and every Chinese / Japanese / Korean token and misses 46% of the tokens of one Cyrillic answer
+# and 20-26% of German, Spanish, French and Polish ones. Measured on l620 (RESULTS-DRAFT-VOCAB.md): `cyrillic` gave +26% on that sample, `latin` (English + the tokens of de / es / fr / pl text) +8 to +12%
 # on those four, both within 0.3% of the default on English and code; either file costs 12-16% on Chinese and Japanese. So with no choice saved, the file follows the computer's languages, and
 # anything that could mean Chinese, Japanese or Korean keeps the default (the costs are lopsided: the wrong file on CJK text costs far more than the right one gains elsewhere).
 
 #: Language codes by the script their text is written in (the ones the vocabulary files cover: Cyrillic, Arabic, and the Latin script beyond English). Anything else (English, Hebrew, Hindi, Thai,
 #: Greek...) says nothing.
 _CJK_LANGS = frozenset("zh ja ko yue cmn wuu hak nan gan lzh".split())
-_CYRILLIC_LANGS = frozenset("ru uk be bg mk sr kk ky tg mn tt ba cv ce os sah ab av kv udm".split())
+_CYRILLIC_LANGS = frozenset("uk be bg mk sr kk ky tg mn tt ba cv ce os sah ab av kv udm".split())
 _ARABIC_LANGS = frozenset("ar fa ur ps sd ckb ug prs".split())
 _LATIN_LANGS = frozenset(("de fr es pt it nl pl cs sk sl hr bs ro hu sv da nb nn no fi et lv lt tr vi id ms ca gl eu af sq is ga cy mt fil tl sw "
                           "lb fo gd br oc rm eo la uz az tk hsb dsb ast an co fy sc se smn nds wa ln zu xh st tn yo ig ha so mg haw mi sm to").split())
@@ -1255,7 +1255,7 @@ _CJK_SCRIPTS = frozenset("hans hant hani jpan kore hang hira kana bopo".split())
 
 
 def script_of_language(tag: Any) -> str:
-    """The script group a language tag (``ru-RU``, ``ar-SA``, ``sr-Latn-RS``, ``de_DE.UTF-8``, ``sr_RS@latin``, ``zh-Hans``) says: ``cjk``, ``cyrillic``, ``arabic``, ``latin`` (a Latin-script language other than English) or ``""`` (English, another
+    """The script group a language tag (``uk-UA``, ``ar-SA``, ``sr-Latn-RS``, ``de_DE.UTF-8``, ``sr_RS@latin``, ``zh-Hans``) says: ``cjk``, ``cyrillic``, ``arabic``, ``latin`` (a Latin-script language other than English) or ``""`` (English, another
     script, ``C`` / ``POSIX``, nothing readable)."""
     text = str(tag or "").strip()
     if not text:

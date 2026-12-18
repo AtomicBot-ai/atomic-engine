@@ -87,7 +87,7 @@ prompt read at 889.8 tok/s against 888.5 without it.
 Measured on one card over 466K tokens in nine prompts: three 32-34K slices of the earlier corpus (English docs, Chinese
 logs, C++), two prompts (118K and 64K tokens) built to push activations - delimiter floods (`<|im_start|>`, 200 newlines,
 500 spaces), one token repeated 4,000 times, 6,000-character runs, 18-digit numbers, 20K characters of base64, emoji and
-Japanese / Russian / Arabic / Hindi text, 2,000 SQL lines - and four batches (40-49K tokens) of real requests recorded
+Japanese / Cyrillic / Arabic / Hindi text, 2,000 SQL lines - and four batches (40-49K tokens) of real requests recorded
 from this machine's API:
 
 | | activation images, max abs | BF16 weights, max abs | FP16 GEMM outputs, max abs | beyond 65504 / not finite |

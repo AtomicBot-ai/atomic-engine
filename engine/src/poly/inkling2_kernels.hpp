@@ -245,6 +245,13 @@ void ink_defer_add_rows(const float* def, float* dst, const float* prev_w, const
 void bell_add_ink_defer(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* fo,
                         const float* hy_def0, const float* hy_def1, float* def_dst, const float* prev_w,
                         float* prev_state, int channels, int taps, int rows, void* stream);
+#if !defined(STRATA_GPU_SYCL)
+/// Multi-sequence step() variant of bell_add_ink_defer: each row t belongs to an independent sequence with its own
+/// ffn_post_conv state prev_states.p[t] (no cross-row causal convolution).
+void bell_add_ink_defer_rows(const ExpertBell* bell, uint32_t* seq, const float* hy_imm, float* fo,
+                             const float* hy_def0, const float* hy_def1, float* def_dst, const float* prev_w,
+                             const InkStateRows& prev_states, int channels, int taps, int rows, void* stream);
+#endif
 #endif
 
 /// One token's ink_conv() of K and V with their states, ink_clip() of Q, K and the relative positions' values,
@@ -374,8 +381,11 @@ bool ink_attend_batch(const InkAttn& a, void* stream);
 /// change no bit (poly_ink_flash_test compares them); anything else, the size ink_flash_tokens() picks.  The other
 /// kernels ink_attend_batch() may take ignore it.  CUDA and HIP only (Metal has its own ink_attend_batch()).
 bool ink_attend_batch_rows(const InkAttn& a, void* stream, int tokens);
-/// Chunked online-softmax attention over materialized FP16 KV rows [a.chunk_start, a.chunk_end) for long prompts.
+#if !defined(STRATA_GPU_METAL)
+/// Chunked online-softmax attention over materialized FP16 KV rows [a.chunk_start, a.chunk_end) for BasinKV long
+/// prefill (any a.rows >= 1; uses ink_fast_kernel on Ampere+ when eligible and a warp-level fallback otherwise).
 void ink_attend_chunk(const InkAttn& a, void* stream);
+#endif
 /// The rows a block ink_flash_kernel takes for this call on the current card, by how its blocks fill the
 /// multiprocessors' last wave: 64, 48 or 32 (STRATA_INK_FLASH_TOKENS=64/48/32 fixes it).  0 where the call goes
 /// elsewhere: attend_batch(), Turing's kernel, LEAN (sm_80), STRATA_FAST_ATTN's kernel, HIP.

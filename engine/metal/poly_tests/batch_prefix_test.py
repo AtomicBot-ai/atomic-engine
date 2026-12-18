@@ -85,8 +85,8 @@ def baseline_tokens(prompt_ids, max_new):
         info_lines = [l for l in ready if l.startswith("INFO ")]
         assert info_lines, ready
         info = parse_info(info_lines[0])
-        assert info.get("shared_prefix_mib", 0) == 0, info
-        assert info.get("prefix_at", 0) == 0, info
+        assert info.get("shared_prefix_mib") == 0, info
+        assert info.get("prefix_at") == 0, info
 
         proc.stdin.write(f"BGEN 0 {max_new} temperature=0 {fmt(prompt_ids)}\n")
         proc.stdin.flush()
@@ -118,8 +118,8 @@ def run_concurrent_batch(shared_prefix_mib, want_resume_b):
         ready = read_until(lines, lambda l: l.startswith("READY "))
         info = parse_info([l for l in ready if l.startswith("INFO ")][0])
         expected_mib = shared_prefix_mib or 0
-        assert info.get("shared_prefix_mib", 0) == expected_mib, info
-        assert info.get("prefix_at", 0) == (1 if expected_mib > 0 else 0), info
+        assert info.get("shared_prefix_mib") == expected_mib, info
+        assert info.get("prefix_at") == (1 if expected_mib > 0 else 0), info
 
         # Queue Request A (stays active in slot 0), unrelated short request on slot 1 (wipes Sequence 0),
         # and Request B on slot 1 sharing SYS (reuses 260 tokens iff shared_prefix_mib > 0).

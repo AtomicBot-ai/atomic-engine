@@ -35,13 +35,13 @@ Archived pages are not fixed: they keep the links they had, and evidence they po
 | bench/results/2026-10-06-community-rtx-5060ti/README.md | 2 |
 | bench/results/2026-10-06-community-rtx-5090-laptop/README.md | 2 |
 | bench/results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md | 2 |
-| bench/results/2026-10-08-community-rtx4090-iq3xxs-200k-ru/README.md | 2 |
+| bench/results/2026-10-08-community-rtx4090-iq3xxs-200k-prose/README.md | 2 |
 | bench/results/2026-10-09-community-rtx-3060-0141/README.md | 2 |
 | bench/results/2026-10-01-community-rtx-5090-5950x/README.md | 1 |
 | bench/results/2026-10-02-community-rtx-5090-iq3s/README.md | 1 |
 | bench/results/2026-10-03-community-2x-mi50/README.md | 1 |
 | bench/results/2026-10-03-community-rtx4090-iq3s-140k-code/README.md | 1 |
-| bench/results/2026-10-03-community-rtx4090-iq3s-140k-ru/README.md | 1 |
+| bench/results/2026-10-03-community-rtx4090-iq3s-140k-prose/README.md | 1 |
 | bench/results/2026-10-04-community-rtx-4080s-iq3s/README.md | 1 |
 | bench/results/2026-10-04-community-rtx-5090-9700x/README.md | 1 |
 | bench/results/2026-10-05-community-2x-rtx-4060ti/README.md | 1 |
