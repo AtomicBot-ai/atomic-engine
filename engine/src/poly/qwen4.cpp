@@ -9147,7 +9147,10 @@ void Qwen4::draft_step(int32_t token, int i) {
         }
     } else
 #else
-    const bool draft_card = mega_graph_ && all_cached() && card_moe(1) && L.card != 0 &&
+    // A fully resident trunk can skip the host router copy even outside the mega graph.
+    // Use the draft layer's own GPU capabilities, which can differ from the trunk's.
+    const bool draft_card = (mega_graph_ || !router_rows_to_host(1)) &&
+                            all_cached() && card_moe(1) && L.card != 0 &&
                             kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                             kernels::native_mmvq_ids_supported((int) L.u_type) &&
                             kernels::native_mmvq_ids_supported((int) L.d_type);
@@ -9157,7 +9160,15 @@ void Qwen4::draft_step(int32_t token, int i) {
         moe_shared(L, n_layer_, 1);
         tok_ = nullptr;
         if (!(draft_card && moe_card(L, n_layer_, 1))) {
-            if (draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+            bool record_router = draft_card;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            // The host fallback must see this token's scores and hidden state.
+            if (!router_rows_to_host(1)) {
+                copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
+                record_router = true;
+            }
+#endif
+            if (record_router) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
             if (moe(L, n_layer_, 1)) moe_add(1);
         }
     }
