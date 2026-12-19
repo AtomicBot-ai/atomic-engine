@@ -1708,12 +1708,13 @@ struct Session {
             else return r.produced < max_new;
             return false;
         };
-        // a greedy pick that nothing else reads the logits for: a token at a time the card picks it.  Not with a
-        // draft block that guesses a token at a time: Qwen3.6 with its MTP block wrote 0.4% slower after a short
-        // prompt (RTX 5090, UD-Q3_K_M).  With grammar active, optimistic try_accept_greedy() keeps GPU argmax on
-        // the fast path and falls back to on-demand logits only on grammar violations.
-        const bool card_picks =
-            greedy && !follow && !reads_logits && (target_only || !engine.drafts() || engine.guesses_at_once());
+        // A sequential drafter normally uses host picks (Qwen3.6 MTP was faster that way).
+        // Qwen4's embedded MTP can avoid copying a full vocabulary per verified row on CUDA.
+        // Leave grammar fallback and all consumers of full logits on their existing paths.
+        const auto* qwen4 = dynamic_cast<const strata::poly::Qwen4*>(&engine);
+        const bool card_picks = greedy && !follow && !reads_logits &&
+            (target_only || !engine.drafts() || engine.guesses_at_once() ||
+             (!grammar && qwen4 && qwen4->prefer_mtp_gpu_pick()));
         wide.start();
         SpecAuto::Curve curve;
         SpecAuto::MtpWindow mtp_widths;

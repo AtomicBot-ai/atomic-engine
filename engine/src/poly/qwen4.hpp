@@ -44,6 +44,13 @@ public:
     bool has_dflash2() const { return df2_ != nullptr && !dmtp_; }
     void pause_dflash2(bool pause);
     bool has_embedded_mtp() const { return draft_ && block_layer_ && !dmtp_; }
+    bool prefer_mtp_gpu_pick() const {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        return !split_ && has_embedded_mtp() && block_ == gg_.get();
+#else
+        return false;
+#endif
+    }
     void select_auto_drafter(bool use_df2);
     bool using_basin() const { return basinkv_on(); }
     bool select_auto_kv(bool basin, int64_t end);
