@@ -1,0 +1,17 @@
+series,engine,cpu_threads,prompt,prompt_tokens,generated_tokens,stream_tokens,finish,prompt_ms,decode_ms,first_to_last_s,tokens_per_s
+auto128,llama.cpp,8,warmup,45,32,32,limit,2515.253,1610.38,1.61048,19.2489
+auto128,llama.cpp,8,stars,62,128,128,limit,1297.379,6237.677,6.23781,20.3597
+auto128,llama.cpp,8,languages,50,128,128,limit,1073.246,6167.111,6.16724,20.5927
+auto128,llama.cpp,8,novel,62,128,128,limit,1145.96,6100.539,6.10078,20.8170
+auto128,strata-poly,11,warmup,45,32,32,length,716.4,1416.8,1.41655,21.8842
+auto128,strata-poly,11,stars,62,128,128,length,370.2,2992.7,2.99249,42.4395
+auto128,strata-poly,11,languages,50,128,128,length,281.8,2829.2,2.82904,44.8915
+auto128,strata-poly,11,novel,62,128,128,length,282.8,2616.2,2.61600,48.5474
+fixed256,strata-poly,8,warmup,45,128,128,length,662.0,3694.8,3.69470,34.3735
+fixed256,strata-poly,8,stars,62,256,256,length,314.6,5075.7,5.07549,50.2414
+fixed256,strata-poly,8,languages,50,256,256,length,295.3,5162.1,5.16183,49.4011
+fixed256,strata-poly,8,novel,62,256,256,length,277.0,5069.9,5.06973,50.2985
+fixed256,llama.cpp,8,warmup,45,128,128,limit,2444.161,6423.252,6.42232,19.7748
+fixed256,llama.cpp,8,stars,62,256,256,limit,1209.62,12585.829,12.58601,20.2606
+fixed256,llama.cpp,8,languages,50,256,256,limit,1071.163,12420.188,12.42044,20.5307
+fixed256,llama.cpp,8,novel,62,256,256,limit,1126.505,12403.396,12.40345,20.5588

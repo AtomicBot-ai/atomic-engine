@@ -28,7 +28,8 @@ has both. Other AMD architectures and mixed AMD/NVIDIA runs are not supported.
 | RX 9060 XT | gfx1200 | Validated by its owner |
 | RX 7800 XT / 7700 XT | gfx1101 | Validated by its owner |
 | RX 7600 XT | gfx1102 | Reported working, not validated |
-| RX 6800 / 6900 series, RX 6700 XT | gfx1030, gfx1031 | Has a package, not tested on a real card ([RDNA2](#rdna2-gfx1030)) |
+| RX 6800 / 6900 series | gfx1030 | Has a package, not tested on a real card ([RDNA2](#rdna2-gfx1030)) |
+| RX 6700 XT | gfx1031 | Community-tested [Qwen4 source build on Windows](models/qwen4.md#windows-rx-6700-xt) |
 | Ryzen AI Max (Strix Halo) | gfx1151 | [STRIX_HALO.md](STRIX_HALO.md) |
 | Radeon 780M / 760M | gfx1103 | Linux, opt-in build: [RADEON_780M.md](RADEON_780M.md) |
 | Instinct MI50 / MI60, Radeon VII | gfx906 | Source build, community-tested ([gfx906](#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source)) |

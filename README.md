@@ -281,7 +281,7 @@ Our focus is sustained throughput, TTFT and memory behavior on real consumer har
 | `AD-IQ3_S` | 31.09 GB | Tested on both CUDA laptops and M4 Max |
 | `AD-Q4_K_M-Compact` | 36.02 GB | Tested on both CUDA laptops; a larger quantized variant |
 
-The catalog also includes IQ4_XS, Q4_K_M, Q5_K_M, Q6_K and Q8_0. Their presence in the catalog is not proof of equivalent runtime validation. Qwen4 support through the `qwen4-poly` family is currently **experimental, text-only, single-device CUDA or Metal, and one request at a time**. The one-shot CLI also supports a separate DFlash2 drafter. HIP and multiple GPUs are outside this Qwen4 port. See the [model guide](docs/models/qwen4.md) and [engine notes](docs/QWEN4_POLY.md).
+The catalog also includes IQ4_XS, Q4_K_M, Q5_K_M, Q6_K and Q8_0. Their presence in the catalog is not proof of equivalent runtime validation. Qwen4 support through the `qwen4-poly` family is currently **experimental, text-only, single-device CUDA or Metal, and one request at a time**. The one-shot CLI also supports a separate DFlash2 drafter. For a community-tested HIP source build on a Windows RX 6700 XT, see the [model guide](docs/models/qwen4.md#windows-rx-6700-xt). See also the [engine notes](docs/QWEN4_POLY.md).
 
 ### Model coverage by backend
 
