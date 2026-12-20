@@ -80,7 +80,8 @@ def check() -> None:
         subprocess.run([BIN / f"{test}.exe"], check=True, timeout=120)
     # The worker returns usage status 2 for --help.
     help_text = subprocess.run([BIN / "strata-poly.exe", "--help"], capture_output=True, timeout=60)
-    if help_text.returncode not in (0, 2) or b"usage: strata-poly" not in help_text.stderr + help_text.stdout:
+    usage = help_text.stderr + help_text.stdout
+    if help_text.returncode not in (0, 2) or b"usage: strata-poly" not in usage or b"--kv iq4_nl" not in usage:
         raise SystemExit(f"strata-poly --help failed ({help_text.returncode}): {help_text.stderr[:500]!r}")
     print("strata-poly, gfx1031 HIP and AVX2 checks passed without a model.")
 

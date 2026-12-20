@@ -4716,8 +4716,8 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     const bool qwen4 = name == "qwen4exp";
     if (o.kv_format == KvFmt::kIq4Nl) {
 #ifdef STRATA_USE_HIP
-        if (!qwen4 || o.batch || o.kv_resident || o.kv_block_cache || o.basinkv || o.hybrid_kv ||
-            o.draft || o.spec_auto || !o.layer_split.empty())
+        if (!qwen4 || o.batch || o.kv_resident || o.kv_block_cache || o.basinkv || o.hybrid_kv || o.auto_kv ||
+            o.draft || !o.draft_model.empty() || o.spec_auto || !o.layer_split.empty())
             throw std::runtime_error("--kv iq4_nl requires Qwen4, --no-draft, one HIP device, one sequence and resident KV");
 #else
         throw std::runtime_error("--kv iq4_nl requires HIP");
