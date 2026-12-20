@@ -86,7 +86,7 @@ struct KvFull : std::runtime_error {
 /// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
 /// 2's: E4M3 codes and a float scale a head and row.  nvfp4 is Qwen4's native unrotated NVFP4-G16 (E2M1 4-bit values
 /// + per-16 UE4M3 scales, 576 B/cell, SM80+ CUDA).
-enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
+enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6, kIq4Nl = 7 };
 
 /// Recurrent rollback snapshot precision (opt-in via --snap-dtype).
 enum class SnapDtype : uint8_t { kF32 = 0, kFP16 = 1, kBF16 = 2 };
@@ -98,6 +98,7 @@ inline const char* kv_fmt_name(KvFmt fmt) noexcept {
         case KvFmt::kFp16: return "fp16";
         case KvFmt::kQ8_0: return "q8_0";
         case KvFmt::kQ4_0: return "q4_0";
+        case KvFmt::kIq4Nl: return "iq4_nl";
         case KvFmt::kFp8: return "fp8";
         case KvFmt::kInt8: return "int8";
         case KvFmt::kInt8K: return "int8k";

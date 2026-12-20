@@ -18,6 +18,7 @@
 #include "hip_prefill_gemm.cuh"
 #include "hip_split_attend.cuh"
 #include "hip_value_split.cuh"
+#include "hip_iq4_nl_kv.cuh"
 #endif
 
 #include <algorithm>

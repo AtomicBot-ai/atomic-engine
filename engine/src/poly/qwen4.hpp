@@ -462,7 +462,8 @@ private:
         const int r = kv_ring();
         return r > 0 ? (r < kKvStageRows ? r : kKvStageRows) : 0;
     }
-    bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0; }
+    bool packed4_kv() const { return opt_.kv_format == KvFmt::kQ4_0 || opt_.kv_format == KvFmt::kIq4Nl; }
+    bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || packed4_kv(); }
     int qsa_top_blocks(int idx_block) const { return idx_block > 0 ? idx_top_k_ / idx_block : 0; }
     int qsa_dense_limit(int idx_block) const { return idx_block > 0 ? (qsa_top_blocks(idx_block) + 1) * idx_block - 1 : 0; }
 

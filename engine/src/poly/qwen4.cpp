@@ -1,6 +1,9 @@
 // src/poly/qwen4.cpp - Qwen4 MoE (llama.cpp architecture "qwen4exp") forward pass, QSA indexer, PLE engram, and 4-stream MTP.
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
+#ifdef STRATA_USE_HIP
+#include "hip_iq4_nl_kv.hpp"
+#endif
 #include "strata/platform/memory.hpp"
 #include "basinkv_paged.hpp"
 
@@ -389,7 +392,7 @@ void Qwen4::load_geometry() {
     n_kv_ = shape_i("attention.head_count_kv");
     head_dim_ = shape_i("attention.key_length");
     if (codes_read() && (n_kv_ * head_dim_) % 32 != 0)
-        throw std::runtime_error("--kv " + std::string(opt_.kv_format == KvFmt::kQ4_0 ? "q4_0" : "q8_0") +
+        throw std::runtime_error("--kv " + std::string(kv_fmt_name(opt_.kv_format)) +
                                  " needs n_kv*head_dim to be a multiple of 32; got " + std::to_string(n_kv_ * head_dim_));
     if (nvfp4_kv()) {
 #if defined(STRATA_GPU_METAL)
@@ -1851,9 +1854,10 @@ void Qwen4::alloc_caches() {
         const size_t row_bytes = (size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t);
         std::fprintf(stderr, "strata-poly: Qwen4 q8_0 KV cache: %zu bytes a row\n", row_bytes);
     }
-    if (opt_.kv_format == KvFmt::kQ4_0 && !axes_) {
+    if (packed4_kv() && !axes_) {
         const size_t q4_row_bytes = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
-        std::fprintf(stderr, "strata-poly: Qwen4 q4_0 KV cache: %zu bytes a row (%zu K + %zu V)\n", 2 * q4_row_bytes,
+        std::fprintf(stderr, "strata-poly: Qwen4 %s KV cache: %zu bytes a row (%zu K + %zu V)\n",
+                     kv_fmt_name(opt_.kv_format), 2 * q4_row_bytes,
                      q4_row_bytes, q4_row_bytes);
     }
     if (nvfp4_kv() && !axes_) {
@@ -1957,7 +1961,7 @@ void Qwen4::alloc_caches() {
                     S.h_k_nvfp4 = (uint8_t*) hmalloc(full * nvfp4_row, "pinned RAM attention k_nvfp4", hk_live);
                     S.h_v_nvfp4 = (uint8_t*) hmalloc(full * nvfp4_row, "pinned RAM attention v_nvfp4", hk_live);
                 }
-            } else if (opt_.kv_format == KvFmt::kQ4_0) {
+            } else if (packed4_kv()) {
                 if (ring == 0 || kv_staged_) {   // (--kv-block-stage-above reads prompts with the cache whole: the plain path's Q4_0 rows)
                     S.k_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
                     S.v_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
@@ -3734,7 +3738,9 @@ void Qwen4::on_loaded() {
 #if !defined(STRATA_USE_HIP)
     q4_qsa_v3_warmup(device_);
 #endif
-    if (!basinkv_on() && kv_ring() == 0 && n_attn_slots_ > 0 && sequences() > 0 && sequences() <= 255) {
+    // The segmented batch kernel has no IQ4_NL encoder. Use the resident single-sequence path.
+    if (opt_.kv_format != KvFmt::kIq4Nl && !basinkv_on() && kv_ring() == 0 &&
+        n_attn_slots_ > 0 && sequences() > 0 && sequences() <= 255) {
         const int n_seq = sequences();
         std::vector<QsaSegSlot> h_slots((size_t) n_attn_slots_ * (size_t) n_seq);
         for (const CacheSlot& S : slots_) {
@@ -4610,6 +4616,13 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
         return;
     }
     const int kv_stride = n_kv_ * head_dim_;
+#ifdef STRATA_USE_HIP
+    if (opt_.kv_format == KvFmt::kIq4Nl) {
+        hip_iq4_nl_kv(k_, S.k_q4, S.k_codes, S.k_scales, kv_stride, n, pos, at, st_);
+        hip_iq4_nl_kv(v_, S.v_q4, S.v_codes, S.v_scales, kv_stride, n, pos, at, st_);
+        return;
+    }
+#endif
     if (nvfp4_kv()) {
 #if !defined(STRATA_GPU_METAL)
         if (at)
@@ -9953,7 +9966,7 @@ size_t Qwen4::card_row_bytes() const {
     size_t kv_b = 0;
     if (nvfp4_kv())
         kv_b = (size_t) n_attn_slots_ * 2 * nvfp4_row_bytes();
-    else if (opt_.kv_format == KvFmt::kQ4_0)
+    else if (packed4_kv())
         kv_b = (size_t) n_attn_slots_ * 2 * (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
     else if (opt_.kv_format == KvFmt::kQ8_0)
         kv_b = (size_t) n_attn_slots_ * 2 * ((size_t) n_kv_ * head_dim_ + (size_t) n_kv_ * (head_dim_ / 32) * sizeof(uint16_t));
@@ -9999,7 +10012,7 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
                 ck(cudaMemcpy(dst, B.v_nvfp4 + at, bytes, cudaMemcpyDeviceToHost), "save rows v_nvfp4"); dst += bytes;
             }
         }
-    } else if (opt_.kv_format == KvFmt::kQ4_0) {
+    } else if (packed4_kv()) {
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
         for (const CacheSlot& B : slots_) {
@@ -10125,12 +10138,22 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                 ck(cudaMemcpy(B.v_nvfp4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_nvfp4"); src += all;
             }
         }
-    } else if (opt_.kv_format == KvFmt::kQ4_0) {
+    } else if (packed4_kv()) {
         const int kv_stride = n_kv_ * head_dim_;
         const int nb = kv_stride / 32;
         const size_t q4_row = (size_t) nb * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
         const size_t sk = (size_t) (first - from) * q4_row, all = (size_t) count * q4_row;
+        const auto unpack = [&](block_q4_0* packed, int8_t* codes, uint16_t* scales) {
+#ifdef STRATA_USE_HIP
+            if (opt_.kv_format == KvFmt::kIq4Nl) {
+                hip_iq4_nl_kv(nullptr, packed, codes, scales, kv_stride, (int) n, first, nullptr, st_);
+                return;
+            }
+#endif
+            dequant_q4_to_q8(packed + (size_t) first * nb, codes + (size_t) first * kv_stride,
+                             scales + (size_t) first * nb, kv_stride, (int) n, st_);
+        };
         for (const CacheSlot& B : slots_) {
             if (!B.k_q4 && !B.h_k_q4) continue;
             if (ring > 0) {
@@ -10138,12 +10161,10 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                 std::memcpy((uint8_t*) B.h_v_q4 + at, src + sk, bytes); src += all;
             } else {
                 ck(cudaMemcpy((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows k_q4");
-                dequant_q4_to_q8(B.k_q4 + (size_t) first * nb, B.k_codes + (size_t) first * kv_stride,
-                                 B.k_scales + (size_t) first * nb, kv_stride, (int) n, st_);
+                unpack(B.k_q4, B.k_codes, B.k_scales);
                 src += all;
                 ck(cudaMemcpy((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_q4");
-                dequant_q4_to_q8(B.v_q4 + (size_t) first * nb, B.v_codes + (size_t) first * kv_stride,
-                                 B.v_scales + (size_t) first * nb, kv_stride, (int) n, st_);
+                unpack(B.v_q4, B.v_codes, B.v_scales);
                 src += all;
             }
         }
