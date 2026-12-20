@@ -2292,6 +2292,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
     snap = query_vram_snapshot(more, /*force=*/true);
     dec = evaluate_vram_budget(cfg, snap);
 
+    size_t released = 0;
     if (allow_reclaim && (exp_ || carry_lent_ || stage_lent_)) {
         size_t held = arena_.mapped + other_rows();
         for (const Kv& k : kv_) held += k.mapped;
@@ -2323,7 +2324,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
             const size_t had_arena = arena_.mapped;
             shrink_cache(cut);
             if (had_arena > arena_.mapped) {
-                dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, had_arena - arena_.mapped);
+                released = had_arena - arena_.mapped;
+                dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, released);
             }
             snap = query_vram_snapshot(more, /*force=*/true);
             dec = evaluate_vram_budget(cfg, snap);
@@ -2355,10 +2357,30 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
         for (const Kv& k : kv_) held_now += k.mapped;
         if (held_now + more > stage_pool_bytes_) return false;
     }
-    if (!kv_growth_fallback_fits(cfg, snap, dec, more, /*vpool_bytes=*/0, /*pool_on=*/false)) {
-        return false;
+    if (kv_growth_fallback_fits(cfg, snap, dec, more, /*vpool_bytes=*/0, /*pool_on=*/false)) return true;
+#if defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const auto rejected = snap;
+    int polls = 0;
+    const bool fits = retry_kv_growth_after_reclaim(cfg, snap, released, [&](int delay_ms, uint64_t need) {
+        ++polls;
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        return query_vram_snapshot(need, /*force=*/true);
+    });
+    if (polls) {
+        std::fprintf(stderr, "strata-poly: KV after reclaim: need=%zu released=%zu margin=%zu bytes, "
+                     "CUDA free=%zu->%zu, DXGI valid=%d->%d usage/budget=%zu/%zu->%zu/%zu, pending=%zu->%zu, polls=%d %s\n",
+                     more, released, size_t(dec.effective_margin_bytes),
+                     size_t(rejected.cuda_free_bytes), size_t(snap.cuda_free_bytes),
+                     int(rejected.dxgi_valid), int(snap.dxgi_valid),
+                     size_t(rejected.dxgi_usage_bytes), size_t(rejected.dxgi_budget_bytes),
+                     size_t(snap.dxgi_usage_bytes), size_t(snap.dxgi_budget_bytes),
+                     size_t(rejected.pending_dxgi_reclaim_bytes), size_t(snap.pending_dxgi_reclaim_bytes),
+                     polls, fits ? "admitted" : "denied");
     }
-    return true;
+    return fits;
+#else
+    return false;
+#endif
 }
 
 // ROCm on Linux maps a piece through amdgpu's GEM_VA call (the handle's dmabuf, imported into the render node and
