@@ -43,4 +43,25 @@ inline bool kv_growth_fallback_fits(const VramBudgetConfig& cfg,
     return true;
 }
 
+// Non-pool CUDA on Windows, after both admission checks rejected a growth.
+// A release can precede the change in reported free memory. Never add the
+// released bytes to CUDA free: they might already be counted or in use again.
+template<class Refresh>
+inline bool retry_kv_growth_after_reclaim(const VramBudgetConfig& cfg, VramBudgetSnapshot& snap,
+                                         uint64_t released, Refresh refresh) {
+    if (!released || !cfg.wddm_active || cfg.ignore_dxgi_budget) return false;
+    const uint64_t more = snap.extra_need_bytes;
+    bool require_dxgi = snap.dxgi_valid;
+    // Three polls, 61 ms of requested sleep plus scheduling and query time.
+    for (int delay_ms : {1, 10, 50}) {
+        snap = refresh(delay_ms, more);
+        // Losing a budget reading must never turn a rejection into a success.
+        require_dxgi = require_dxgi || snap.dxgi_valid;
+        if (require_dxgi && !snap.dxgi_valid) continue;
+        const auto dec = evaluate_vram_budget(cfg, snap);
+        if (kv_growth_fallback_fits(cfg, snap, dec, more, 0, /*pool_on=*/false)) return true;
+    }
+    return false;
+}
+
 }  // namespace strata::poly
