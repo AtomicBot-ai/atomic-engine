@@ -2,6 +2,7 @@
 // deepseek4 graph (src/models/deepseek4.cpp) and its compressed caches (src/llama-kv-cache-dsv4.cpp).  Where a kernel
 // takes several tokens, blockIdx.y is the token unless it says otherwise.
 #include "strata/poly/kernels.hpp"
+#include "dsv41_kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -145,7 +146,8 @@ __global__ void state_kernel(const float* __restrict__ kv, const float* __restri
     const long long p = position(at, pos, 1, blockIdx.y);
     const size_t src = size_t(blockIdx.y) * width + i, dst = size_t(p % ring) * width + i;
     ring_kv[dst] = kv[src];
-    ring_score[dst] = score[src] + ape[size_t(p % ratio) * width + i];
+    // V4.1 has no per-position bias. Its 1:1 sources need no score projection either.
+    ring_score[dst] = (score ? score[src] : 0.f) + (ape ? ape[size_t(p % ratio) * width + i] : 0.f);
 }
 
 // A block a token, a thread a value: nothing unless the token ends a block of ratio positions, else the block's
@@ -796,7 +798,67 @@ __global__ void permute_kernel(const float* __restrict__ x, float* __restrict__ 
     else y[b] = x[a];
 }
 
+__global__ void tap41_kernel(const float* r, float* features, int dim, int layer,
+                             long long pos, const long long* at) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    const int t = blockIdx.y;
+    const size_t p = (size_t) position(at, pos, 1, t);
+    r += size_t(t) * 4 * dim + i;
+    features[(p * 3 + layer) * dim + i] = 0.25f * (r[0] + r[dim] + r[2 * dim] + r[3 * dim]);
+}
+
+// Read the residual after the final FFN using that FFN's pre-mix.
+__global__ void read41_kernel(const float* r, const float* pre, float* y, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float sum = 0;
+    for (int h = 0; h < 4; ++h) {
+        const size_t j = size_t(blockIdx.y) * 4 + h;
+        sum += r[j * dim + i] * pre[j];
+    }
+    y[size_t(blockIdx.y) * dim + i] = sum;
+}
+
+// Each stream gets a separate gate. The value is shared by all four streams.
+__global__ void engram41_kernel(float* r, const float* kv, const float* gate, int dim, float eps) {
+    __shared__ float partial[32];
+    const int h = blockIdx.x;
+    r += (size_t(blockIdx.y) * 4 + h) * dim;
+    const float* k = kv + (size_t(blockIdx.y) * 5 + h) * dim;
+    const float* v = kv + (size_t(blockIdx.y) * 5 + 4) * dim;
+    gate += (size_t) h * dim;
+    float x2 = 0, k2 = 0, dot = 0;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        x2 += r[i] * r[i];
+        k2 += k[i] * k[i];
+        dot += r[i] * k[i] * gate[i];
+    }
+    const float xn = rsqrtf(block_sum(x2, partial) / dim + eps);
+    const float kn = rsqrtf(block_sum(k2, partial) / dim + eps);
+    const float z = block_sum(dot, partial) * xn * kn * rsqrtf(float(dim));
+    const float a = sqrtf(fmaxf(fabsf(z), 1e-6f));
+    const float g = 1.f / (1.f + expf(z < 0.f ? a : -a));
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) r[i] += g * v[i];
+}
+
 }  // namespace
+
+void dsv41_tap(const float* r, float* features, int dim, int layer, long long pos, int n,
+               const long long* at, void* stream) {
+    tap41_kernel<<<dim3(grid(dim, 256), n), 256, 0, cs(stream)>>>(r, features, dim, layer, pos, at);
+    ck("dsv41_tap");
+}
+
+void dsv41_read(const float* r, const float* pre, float* y, int dim, int rows, void* stream) {
+    read41_kernel<<<dim3(grid(dim, 256), rows), 256, 0, cs(stream)>>>(r, pre, y, dim);
+    ck("dsv41_read");
+}
+
+void dsv41_engram(float* r, const float* kv, const float* gate, int dim, int rows, float eps, void* stream) {
+    engram41_kernel<<<dim3(4, rows), 512, 0, cs(stream)>>>(r, kv, gate, dim, eps);
+    ck("dsv41_engram");
+}
 
 void dsv4_rope(const float* x, float* y, int dim, int heads, int off, int n_rot, const Rope& r, int64_t pos,
                int step, int rows, bool norm, float eps, bool back, void* stream, const long long* at) {

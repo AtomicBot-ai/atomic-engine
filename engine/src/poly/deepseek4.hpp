@@ -24,6 +24,8 @@ protected:
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
+    void begin_step(const int32_t* tokens, int n) override;
+    bool reads_by_layer() const override { return !v41_; }
     size_t recurrent_floats() const override { return 0; }
     size_t extra_bytes() const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
@@ -33,6 +35,9 @@ protected:
     int widest() const override;
     int streams() const override;
     void layer_head(Layer& L, int il, int n) override;
+    void dense_head(Layer& L, int il, int n, int stride, int row);
+    bool grouped_verify(int n) const { return v41_ && block_guess_ && windowed_ && n > 1; }
+    void router_scores(const Layer& L, int n) override;
     void layer_tail(Layer& L, int il, int n) override;
     void shift_rows(ptrdiff_t by) override;
     void output_rows(int first, int rows, float* h) override;
@@ -51,7 +56,10 @@ private:
     };
     /// A layer's weights beside the ones every architecture has (Layer), and its caches.
     struct Block {
-        int ratio = 0;   ///< positions to a compressed row: 0 (none), 4 or 128
+        int ratio = 0;   ///< V4: 0 (none), 4 or 128. V4.1: 0, 1 or 2.
+        int source = -1; ///< V4.1: layer whose compressed rows this layer reads
+        int engram = -1;
+        Dev eg_kv, eg_gate;
         Dev hc_attn_fn, hc_attn_scale, hc_attn_base, hc_ffn_fn, hc_ffn_scale, hc_ffn_base;
         Dev q_a, q_a_norm, q_b, wkv, kv_norm, wo_a, wo_b, sinks;
         Squeeze comp, idx;   ///< the attention's compressor; the indexer's (4 to one only)
@@ -66,10 +74,63 @@ private:
         std::vector<int32_t> by_token;   ///< a hash layer's experts, n_used_ a token; empty in the others
     };
 
-    bool batch_heads() const override { return true; }
+    bool batch_heads() const override { return !v41_; }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    struct SparkLayer {
+        Block block;
+        Dev attn_norm, ffn_norm, router, shared_gate, shared_up, shared_down;
+        const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
+    };
+    struct Spark {
+        std::shared_ptr<Shards> file;
+        SparkLayer layers[3];
+        Dev fc, encoder_norm, norm, w1, w2;
+        // Packed CPU matrices own the bytes that their Dev views point into.
+        std::vector<std::unique_ptr<uint8_t[]>> packed;
+        void* fc_q8 = nullptr;
+        size_t stage_bytes = 0, transferred = 0;
+        // A Dev may have a persistent copy of its packed host bytes. The
+        // source pointer stays valid for the lifetime of the owning packed buffer.
+        struct Copy { const void* src; void* gpu; };
+        std::vector<Copy> copies;
+        bool plan_cache = false, profile = false, use_cache = false;
+        size_t saved = 0;
+        int staged = 0, hits = 0;
+        double copy_ms = 0, sync_ms = 0, experts_ms = 0, embed_ms = 0;
+        std::vector<float> confidence;
+        float *features = nullptr, *hidden = nullptr, *router = nullptr, *cpu = nullptr;
+        float *h_router = nullptr, *h_x = nullptr, *h_cpu = nullptr;
+        void* stage = nullptr;
+        int captured = 0, injected = 0;
+        int stride = 0;
+        float eps = 0;
+    } spark_;
+    void load_block_drafter() override;
+    bool own_blocks() const override { return !!spark_.file; }
+    int draft_block_cap() const override { return own_blocks() ? 5 : Engine::draft_block_cap(); }
+    void guess_block(int32_t token) override;
+    void spark_cache();
+    void spark_sync(const char* label);
+    Dev spark_stage(Dev w);
+    void spark_ffn(SparkLayer& b);
+#endif
+    void geometry41();
+    void collapse(Block& B, int il, bool attention, int n);
+    bool v41_ = false;
+    std::vector<int> sources_, eg_index_;
+    // PLE layout in 1214: 3 orders x 8 heads x 256 columns, one table shared by both layers.
+    static constexpr int kOrders = 3, kHeads = 8, kCols = 256, kWidth = kOrders * kHeads * kCols;
+    const uint8_t* eg_table_ = nullptr;
+    size_t eg_stride_ = 0;
+    uint32_t eg_type_ = 0;
+    int32_t eg_pad_ = 0;
+    std::vector<int32_t> eg_map_, eg_history_;
+    std::vector<uint64_t> eg_mul_, eg_offset_, eg_mod_;
+    float *eg_host_ = nullptr, *eg_input_ = nullptr, *eg_kv_ = nullptr;
+    float *attn_pre_ = nullptr, *ffn_pre_ = nullptr;
     void attention(Block& B, int64_t pos, int n);
     void squeeze(Block& B, Squeeze& S, int64_t pos, int n);
-    void out_proj(Block& B, int n);
+    const float* project_groups(const Dev& wa, int n);
     void pair(const Dev& a, const Dev& b, float* ya, float* yb, int n);
     size_t layer_extra(const Block& B) const;
     int keep_rows(const Block& B) const;

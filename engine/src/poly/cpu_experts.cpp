@@ -1,5 +1,6 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#include "dsv41_groups.hpp"
 #include "cpu_iq_avx2_8row.hpp"
 #include "cpu_iq_q81.hpp"
 
@@ -22,7 +23,9 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <utility>
 
 namespace strata::poly {
@@ -111,6 +114,7 @@ struct Rows {
     Q::DotRowsFn dots = nullptr;   // the same products for several activation rows at once, where there is one
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
+    bool iq2_window = false;
     int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
     int blck = 1;          // values a block of the weights
     int act_blck = 1;      // values a block of the activations
@@ -225,6 +229,10 @@ int cpu_iq8_min_m(int type, bool has_dots) noexcept {
 
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
+    if (t.iq2_window) {
+        for (int q = 0; q < nr; ++q) t.dots(n, m, s[q], w + (size_t) q * row_bytes, a);
+        return;
+    }
     if (t.act_type >= 0 && m >= cpu_iq8_min_m(t.weight_type, t.dots != nullptr) && (n % 256) == 0 && cpu_iq8_enabled() &&
         cpu_iq8_supported(t.weight_type)) {
         for (int q = 0; q < nr; ++q) {
@@ -617,11 +625,73 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
     return true;
 }
 
-void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
+// Only DS41 verification may use a wider team. Do not make the prefill
+// batches, the small draft or the engine's I/O workers pay for extra threads.
+static Workers& ds41_workers(Workers& normal, Dsv41Groups* scope) {
+    if (!scope || (scope->cpu_probe >= 0 && !(scope->cpu_probe & 1))) return normal;
+    static const int requested = [] {
+        const char* text = std::getenv("STRATA_POLY_DS41_EXPERT_THREADS");
+        if (!text || !*text) return 0;
+        char* end = nullptr;
+        const long n = std::strtol(text, &end, 10);
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (*end || n < 1 || n > 64 || (hw && (unsigned) n > hw))
+            throw std::runtime_error("DS41 expert thread count exceeds the CPU or is outside 1..64");
+        return (int) n;
+    }();
+    if (!requested || requested == normal.threads()) return normal;
+    static thread_local std::unique_ptr<Workers> team;
+    if (!team) team = std::make_unique<Workers>(requested);
+    return *team;
+}
+
+void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
                  float situ_beta, float situ_lb, bool per_job) {
-    const Rows tg = expert_rows(gu_type), tu = expert_rows(u_type), td = expert_rows(d_type);
+    Rows tg = expert_rows(gu_type), tu = expert_rows(u_type), td = expert_rows(d_type);
+    auto* const scope = Dsv41Groups::current;
+    const bool trace = scope && scope->trace;
+    const bool iq1_gu = gu_type == (int) Q::Type::IQ1_M && u_type == gu_type;
+    const bool iq1_down = d_type == (int) Q::Type::IQ1_M;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    // Only the target verification window installs this thread-local scope.
+    // Prompt batches, the drafter, and the public quant registry stay unchanged.
+    const Rows base_g = tg, base_d = td;
+    if (scope && scope->iq2 && rows <= 6 && cpu_iq8_enabled() && Q::default_arith() == Q::Arith::Avx2 &&
+        Q::isa_ok(Q::Isa::AvxVnni) && cpu_iq8_min_m(16, true) == 5 && cpu_iq8_min_m(17, true) == 2) {
+        auto select_iq2 = [&](Rows& t) {
+            if (t.act_type != (int) Q::Type::Q8_K) return;
+            if (t.weight_type == (int) Q::Type::IQ2_XXS && t.dots) {
+                t.dots = detail::ds41_iq2xxs_rows;
+                ++scope->xxs_fast;
+            } else if (t.weight_type == (int) Q::Type::IQ2_XS) {
+                t.dots = detail::ds41_iq2xs_rows;
+                ++scope->xs_fast;
+            } else return;
+            t.iq2_window = true;
+            t.x4 = nullptr;
+        };
+        select_iq2(tg);
+        select_iq2(tu);
+        select_iq2(td);
+    }
+    if (scope && scope->fast && (iq1_gu || iq1_down) && Q::default_arith() == Q::Arith::Avx2 &&
+        Q::isa_ok(Q::Isa::AvxVnni)) {
+        auto select = [](Rows& t) {
+            t.dot = detail::ds41_iq1m_one;
+            t.dots = detail::ds41_iq1m_rows;
+            t.x4 = nullptr;
+        };
+        if (iq1_gu) { select(tg); select(tu); }
+        if (iq1_down) select(td);
+        scope->iq1_fast += 2 * int(iq1_gu) + int(iq1_down);
+    }
+#endif
+    using Timer = std::chrono::steady_clock;
+    const auto start = trace ? Timer::now() : Timer::time_point{};
+    Workers& workers = ds41_workers(normal, scope);
+    if (trace) scope->worker_count = workers.threads();
     const size_t gu_row = Q::row_bytes(gu_type, n_embd);
     const size_t u_row = Q::row_bytes(u_type, n_embd);
     const size_t d_row = Q::row_bytes(d_type, n_ff);
@@ -722,6 +792,22 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     for (int i = 0; i < n; ++i)
         if (i == 0 || experts[by[(size_t) i]].gate != experts[by[(size_t) i - 1]].gate) run.push_back(i);
     const int n_run = (int) run.size();
+    // Exclude the MXFP4 draft from the main model's working-set accounting.
+    auto* const memory41 = (gu_type != 39 && n_embd == 5120 && n_ff == 2304) ? Dsv41Memory::active : nullptr;
+    const auto faults41 = memory41 ? memory41->visit(experts, by.data(), run.data(), n_run,
+        (gu_row + u_row) * n_ff + d_row * n_embd, scope != nullptr) : 0u;
+    if (scope) {
+        ++scope->calls;
+        scope->routes += n;
+        scope->groups += n_run;
+        scope->iq1_layers += 2 * int(iq1_gu) + int(iq1_down);
+        if (trace) {
+            for (int type : {gu_type, u_type, d_type}) {
+                scope->xxs_matrices += type == (int) Q::Type::IQ2_XXS;
+                scope->xs_matrices += type == (int) Q::Type::IQ2_XS;
+            }
+        }
+    }
     run.push_back(n);
     // the runs in the order their products are taken: the late experts' last, so their reads go on meanwhile
     static thread_local std::vector<int> order;
@@ -883,13 +969,64 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
     });
 
+    const auto split = trace ? Timer::now() : Timer::time_point{};
     static const bool multirow_down = [] {
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
         return !(v && v[0] == '0');
     }();
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
     const int d_tasks = (n_embd + d_per - 1) / d_per;
-    workers.run(d_tasks, [&](int t) {
+    bool tile_down = false;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    tile_down = scope && scope->tiles && n_embd == 5120 && n_ff == 2304 && rows > 0 && rows <= 6 &&
+                n > 0 && n <= 6 * rows && !any_lut_d && td.dots &&
+                (td.iq2_window || td.dots == detail::ds41_iq1m_rows);
+    for (int u = 0; tile_down && u < n_run; ++u)
+        tile_down = runp[u + 1] - runp[u] <= 6;
+#endif
+    if (tile_down) {
+        // Stream 128 consecutive weight rows of one expert per task. The gate/up
+        // barrier above made all hidden rows available. Each (route, row)
+        // has exactly one writer. No worker waits for a different expert.
+        constexpr int tile = 128;
+        const int strips = n_embd / tile;
+        static thread_local std::vector<float> partial;
+        if (!per_job) partial.resize((size_t) n * n_embd);
+        float* const result = per_job ? out : partial.data();
+        ++scope->tile_layers;
+        scope->tile_jobs += n_run * strips;
+        workers.run(n_run * strips, [&](int t) {
+            const int u = t / strips, r0 = (t % strips) * tile;
+            const int i0 = runp[u], m = runp[u + 1] - i0;
+            const uint8_t* weight = experts[byp[i0]].down + (size_t) r0 * d_row;
+            const void* a[6];
+            float* dst[6];
+            for (int k = 0; k < m; ++k) {
+                const int j = byp[i0 + k];
+                a[k] = hqp + (size_t) j * h_bytes;
+                dst[k] = result + (size_t) j * n_embd + r0;
+            }
+            for (int q = 0; q < tile; ++q) {
+                float vals[6];
+                td.dots(n_ff, m, vals, weight + (size_t) q * d_row, a);
+                for (int k = 0; k < m; ++k) dst[k][q] = vals[k];
+            }
+        });
+        // Reduce contiguous spans in the original route order. Moving the sum
+        // into the workers' completion order would change subsequent routing.
+        if (!per_job) workers.run(strips, [&](int t) {
+            const int r0 = t * tile;
+            int j = 0;
+            for (int row = 0; row < rows; ++row) {
+                float* dst = out + (size_t) row * n_embd + r0;
+                std::fill_n(dst, tile, 0.f);
+                for (; j < n && experts[j].row == row; ++j) {
+                    const float* src = result + (size_t) j * n_embd + r0;
+                    for (int q = 0; q < tile; ++q) dst[q] += experts[j].weight * src[q];
+                }
+            }
+        });
+    } else workers.run(d_tasks, [&](int t) {
         const int r0 = t * d_per, r1 = std::min(n_embd, r0 + d_per);
         const int span = r1 - r0;
         if (any_lut_d) {
@@ -979,6 +1116,17 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         for (int u = 0; u < n_run; ++u) {
             const uint8_t* down_base = experts[byp[runp[u]]].down;
             const int i0 = runp[u], i1 = runp[u + 1];
+            if (td.iq2_window && i1 - i0 <= 6) {
+                const void* a[6];
+                for (int k = i0; k < i1; ++k) a[k - i0] = hqp + (size_t) byp[k] * h_bytes;
+                for (int r = r0; r < r1; ++r) {
+                    float tile[6];
+                    td.dots(n_ff, i1 - i0, tile, down_base + (size_t) r * d_row, a);
+                    float* dst = one.data() + (size_t) (r - r0) * n;
+                    for (int k = i0; k < i1; ++k) dst[byp[k]] = tile[k - i0];
+                }
+                continue;
+            }
             for (int r = r0; r < r1;) {
                 const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                 const int q0 = r - r0;
@@ -1044,6 +1192,63 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
         }
     });
+    if (memory41) memory41->finish(faults41);
+    if (trace) {
+        const auto end = Timer::now();
+        scope->cpu_ms += std::chrono::duration<double, std::milli>(end - start).count();
+        scope->gate_up_ms += std::chrono::duration<double, std::milli>(split - start).count();
+        scope->down_ms += std::chrono::duration<double, std::milli>(end - split).count();
+        if (scope->cpu_probe >= 0 || scope->tiles || &workers != &normal) {
+            // Trace only. Fingerprint every output before the following layer.
+            // Keep the diagnostic outside the CPU stage timers in every arm.
+            const size_t count = (size_t) (per_job ? n : rows) * n_embd;
+            std::uint64_t mark = scope->output_mark;
+            for (size_t k = 0; k < count; ++k) {
+                std::uint32_t bits;
+                std::memcpy(&bits, out + k, sizeof(bits));
+                mark = (mark ^ bits) * 1099511628211ull;
+            }
+            scope->output_mark = mark;
+        }
+        auto count = [&](int type, double ms) {
+            if (type == (int) Q::Type::IQ1_M) scope->iq1_ms += ms;
+            if (type == (int) Q::Type::IQ2_XXS) scope->xxs_ms += ms;
+            if (type == (int) Q::Type::IQ2_XS) scope->xs_ms += ms;
+        };
+        if (gu_type == u_type) count(gu_type, std::chrono::duration<double, std::milli>(split - start).count());
+        count(d_type, std::chrono::duration<double, std::milli>(end - split).count());
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+        // Once per shape, compare sampled real weight rows with the original
+        // AVX2 dots at every window width. This is diagnostic work on the caller.
+        if ((scope->fast || scope->iq2) && rows == 6 && n >= 6 && !late && !any_lut_gu && !any_lut_d) {
+            static thread_local bool checked_g[3]{}, checked_d[3]{};
+            auto check = [&](bool* seen, const Rows& impl, const Rows& ref, int cols, int count,
+                             const uint8_t* w, size_t stride, const uint8_t* a, size_t step) {
+                if (!impl.iq2_window && impl.dots != detail::ds41_iq1m_rows) return;
+                bool& checked = seen[impl.iq2_window ? (impl.weight_type == 16 ? 1 : 2) : 0];
+                if (checked) return;
+                const void* inputs[6];
+                for (int j = 0; j < 6; ++j) inputs[j] = a + j * step;
+                for (int sample = 0; sample < 16; ++sample) {
+                    const uint8_t* row = w + ((size_t) sample * (count - 1) / 15) * stride;
+                    float expected[1][kUses], got[1][kUses];
+                    for (int m = 1; m <= 6; ++m) {
+                        products(ref, cols, 1, m, expected, row, stride, inputs);
+                        products(impl, cols, 1, m, got, row, stride, inputs);
+                        if (std::memcmp(expected, got, sizeof(float) * m) != 0)
+                            throw std::runtime_error("DS41 dot mismatch type=" + std::to_string(impl.weight_type) +
+                                                     " m=" + std::to_string(m) + " n=" + std::to_string(cols));
+                        if (impl.iq2_window) scope->iq2_checks += m;
+                        else scope->iq1_checks += m;
+                    }
+                }
+                checked = true;
+            };
+            check(checked_g, tg, base_g, n_embd, n_ff, experts[0].gate, gu_row, actp, a_bytes);
+            check(checked_d, td, base_d, n_ff, n_embd, experts[0].down, d_row, hqp, h_bytes);
+        }
+#endif
+    }
 }
 
 }  // namespace strata::poly

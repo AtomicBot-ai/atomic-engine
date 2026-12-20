@@ -29,6 +29,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "dsv41_kernels.hpp"
+
 namespace strata::poly {
 namespace {
 
@@ -613,10 +615,11 @@ __device__ void comb_norm_rows(float* comb, float eps) {
     }
 }
 
+template <bool Delayed>
 __global__ void hc_read_kernel(const float* __restrict__ r, const float* __restrict__ mix,
                                const float* __restrict__ scale, const float* __restrict__ base,
                                float* __restrict__ hcw, float* __restrict__ cur, int n_embd, float norm_eps,
-                               float hc_eps, int iters) {
+                               float hc_eps, int iters, const float* prev, float* next) {
     __shared__ float pre[HC];
     r += size_t(blockIdx.y) * HC * n_embd;
     mix += size_t(blockIdx.y) * (HC * (2 + HC) + 1);
@@ -624,7 +627,15 @@ __global__ void hc_read_kernel(const float* __restrict__ r, const float* __restr
     cur += size_t(blockIdx.y) * n_embd;
     if (threadIdx.x == 0) {
         const float rs = 1.0f / sqrtf(mix[HC * (2 + HC)] / float(HC * n_embd) + norm_eps);
-        for (int h = 0; h < HC; ++h) pre[h] = sigmoid(mix[h] * rs * scale[0] + base[h]) + hc_eps;
+        for (int h = 0; h < HC; ++h) {
+            const float a = sigmoid(mix[h] * rs * scale[0] + base[h]) + hc_eps;
+            if constexpr (Delayed) {
+                if (blockIdx.x == 0) next[blockIdx.y * HC + h] = a;
+                pre[h] = prev ? prev[blockIdx.y * HC + h] : float(h == 0);
+            } else {
+                pre[h] = a;
+            }
+        }
         if (blockIdx.x == 0) {
             for (int h = 0; h < HC; ++h) hcw[h] = 2.0f * sigmoid(mix[HC + h] * rs * scale[1] + base[HC + h]);
             float comb[HC * HC];
@@ -4201,8 +4212,16 @@ void hc_pre(const float* r, const float* fn, const float* scale, const float* ba
             float* cur, int n_embd, int rows, float norm_eps, float hc_eps, int sinkhorn_iters, void* stream) {
     const int n_mix = HC * (2 + HC);
     hc_mix(r, fn, mix, HC * n_embd, n_mix, rows, cs(stream));
-    hc_read_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, mix, scale, base, hcw, cur, n_embd,
-                                                                         norm_eps, hc_eps, sinkhorn_iters);
+    hc_read_kernel<false><<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, mix, scale, base, hcw, cur, n_embd,
+                                                                         norm_eps, hc_eps, sinkhorn_iters, nullptr, nullptr);
+}
+
+void dsv41_hc(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* hcw,
+              const float* prev, float* next, float* cur, int dim, int rows, float eps, float hc_eps, int iters,
+              void* stream) {
+    hc_mix(r, fn, mix, HC * dim, HC * (2 + HC), rows, cs(stream));
+    hc_read_kernel<true><<<dim3(grid(dim, 256), rows), 256, 0, cs(stream)>>>(
+        r, mix, scale, base, hcw, cur, dim, eps, hc_eps, iters, prev, next);
 }
 
 void hc_post(const float* x, const float* hcw, float* r, int n_embd, int rows, void* stream) {

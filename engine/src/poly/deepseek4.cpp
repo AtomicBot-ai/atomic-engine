@@ -3,12 +3,18 @@
 #include "deepseek4.hpp"
 
 #include "runtime.hpp"
+#include "dsv41_kernels.hpp"
+#include "dsv41_groups.hpp"
+#include "gguf_types.hpp"
+#include "gguf_vocab.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -64,18 +70,30 @@ void DeepSeek4::layer_tail(Layer&, int, int n) { hc_post(fo_, hcw_, r_, n_embd_,
 void DeepSeek4::shift_rows(ptrdiff_t by) {
     Engine::shift_rows(by);
     hcw_ += by * (kHc + kHc * kHc);
+    if (v41_) {
+        attn_pre_ += by * kHc;
+        ffn_pre_ += by * kHc;
+    }
 }
 
 // The model's output for `rows` tokens from row `first` of the call: the streams mixed by their own weights, normed.
 void DeepSeek4::output_rows(int first, int rows, float* h) {
-    hc_head(r_ + (size_t) first * kHc * n_embd_, fp(hc_head_fn_), fp(hc_head_scale_), fp(hc_head_base_), mix_, cur_,
-            n_embd_, rows, rms_eps_, hc_eps_, st_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (v41_) {
+        dsv41_read(r_ + (size_t) first * kHc * n_embd_, ffn_pre_ + first * kHc, cur_, n_embd_, rows, st_);
+    } else
+#endif
+    {
+        hc_head(r_ + (size_t) first * kHc * n_embd_, fp(hc_head_fn_), fp(hc_head_scale_), fp(hc_head_base_),
+                mix_, cur_, n_embd_, rows, rms_eps_, hc_eps_, st_);
+    }
     rms_norm(cur_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
 }
 
 void DeepSeek4::load_geometry() {
     check_tu_abi("deepseek4");
     load_shape();
+    v41_ = gg_->get("general.architecture")->s == "deepseek41";
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
@@ -111,9 +129,11 @@ void DeepSeek4::load_geometry() {
     ratio_.assign((size_t) n_layer_, 0);
     for (int il = 0; il < n_layer_; ++il) {
         const int r = (int) ratios->items[(size_t) il].u;
-        need(r == 0 || r == 4 || r == 128, "a compress ratio other than 0, 4 and 128");
+        need(v41_ ? (r >= 0 && r <= 2) : (r == 0 || r == 4 || r == 128), "unsupported attention compression");
         ratio_[(size_t) il] = r;
     }
+
+    if (v41_) geometry41();
 
     // The window layers turn by rope.freq_base alone.  The compressed ones, their compressed rows and the indexer
     // turn by the compressor's base with the file's YaRN scaling.
@@ -130,6 +150,148 @@ void DeepSeek4::load_geometry() {
 
     clamp_exp_ = clamp_limits(find("swiglu_clamp_exp"), n_layer_);
     clamp_shexp_ = find("swiglu_clamp_shexp") ? clamp_limits(find("swiglu_clamp_shexp"), n_layer_) : clamp_exp_;
+}
+
+// Only the first 64 elements of a large GGUF array are retained in MetaValue.
+// Read the compact I32 map from the first shard without copying the vocabulary.
+static std::vector<int32_t> engram_map(const Shards& model, int vocab) {
+    // Shards::views() omits the metadata-only shard in the Atomic 7-file pack.
+    detail::FileVocabSource src(model.paths().front());
+    uint64_t count;
+    if (!src.skip_bytes(16) || !detail::read_pod(src, count) || count > src.remaining() / 12)
+        throw std::runtime_error("deepseek41: invalid metadata directory");
+    for (uint64_t i = 0; i < count; ++i) {
+        std::string key;
+        uint32_t type;
+        if (!detail::read_string(src, key, 65536) || !detail::read_pod(src, type)) break;
+        if (key == "deepseek41.engram.token_map") {
+            uint32_t elem;
+            uint64_t len;
+            if (type != detail::kGgufArray || !detail::read_pod(src, elem) || elem != detail::kGgufI32 ||
+                !detail::read_pod(src, len) || len != (uint64_t) vocab) break;
+            std::vector<int32_t> map((size_t) vocab);
+            if (!src.read_bytes(map.data(), map.size() * sizeof(int32_t))) break;
+            for (int32_t v : map)
+                if (v < -1 || v >= vocab) throw std::runtime_error("deepseek41: invalid Engram token");
+            return map;
+        }
+        if (!detail::skip_value(src, type)) break;
+    }
+    throw std::runtime_error("deepseek41: missing or invalid Engram token map");
+}
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#include "dsv41_dspark.inc"
+#endif
+
+void DeepSeek4::geometry41() {
+    // At most max_context/ratio compressed rows exist. Up to top_k every visible row is kept,
+    // so the index projections, key cache, scoring and sorting can all be omitted exactly.
+    if (opt_.max_context < 1 || opt_.max_context > idx_top_k_ || idx_top_k_ != 512)
+        throw std::runtime_error("deepseek41: the native text path needs --max-context 1..512");
+    if (split_ || opt_.batch || draft_ || !opt_.draft_model.empty())
+        throw std::runtime_error("deepseek41: use one GPU, one sequence and no draft model");
+    if (n_layer_ != 40 || n_embd_ != 5120 || n_vocab_ != 129280 || head_dim_ != 512 || n_head_ != 64 ||
+        n_expert_ != 384 || n_used_ != 6 || hash_layers_ || shape_i("ple.ngram_size") != kOrders + 1 ||
+        shape_i("ple.heads_per_ngram") != kHeads || shape_i("embedding_length_per_layer_input") != kCols)
+        throw std::runtime_error("deepseek41: expected Flash 1214 text geometry");
+    auto array = [&](const char* name, size_t count) {
+        const MetaValue* a = meta_in(*gg_, name);
+        if (!a || a->type != MetaType::ARRAY || (a->elem != MetaType::U64 && a->elem != MetaType::U32) ||
+            a->count != count || a->items.size() != count)
+            throw std::runtime_error(std::string("deepseek41: invalid ") + name);
+        std::vector<uint64_t> out;
+        for (auto& i : a->items) out.push_back(i.u);
+        return out;
+    };
+    const auto src = array("attention.kv_source_layers", 4);
+    int last = -1;
+    size_t cursor = 0;
+    sources_.assign(n_layer_, -1);
+    for (int i = 0; i < n_layer_; ++i) {
+        if (cursor < src.size() && src[cursor] == (size_t) i) {
+            if (!ratio_[i]) throw std::runtime_error("deepseek41: uncompressed KV source");
+            last = i;
+            ++cursor;
+        }
+        if (!ratio_[i]) continue;
+        if (last < 0 || ratio_[last] != ratio_[i]) throw std::runtime_error("deepseek41: missing KV source");
+        sources_[i] = last;
+    }
+    if (cursor != src.size()) throw std::runtime_error("deepseek41: invalid KV source layers");
+
+    const auto eg = array("ple.layers", 2);
+    eg_index_.assign(n_layer_, -1);
+    for (size_t j = 0; j < eg.size(); ++j) {
+        if (eg[j] >= (size_t) n_layer_ || eg_index_[eg[j]] >= 0)
+            throw std::runtime_error("deepseek41: invalid Engram layers");
+        eg_index_[eg[j]] = (int) j;
+    }
+    eg_mul_ = array("ple.layer_multipliers", eg.size() * (kOrders + 1));
+    eg_offset_ = array("ple.head_offsets", eg.size() * kOrders * kHeads);
+    eg_mod_ = array("ple.head_vocab_sizes", eg_offset_.size());
+    eg_map_ = engram_map(*gg_, n_vocab_);
+    const int pad = shape_i("engram.pad_token_id");
+    if (pad < 0 || pad >= n_vocab_ || eg_map_[pad] < 0) throw std::runtime_error("deepseek41: bad pad id");
+    eg_pad_ = eg_map_[pad];
+    eg_history_.assign(opt_.max_context, -1);
+
+    const TensorInfo* t = gg_->find("per_layer_token_embd.weight");
+    if (!t || t->shape.size() != 2 || t->shape[0] != kCols || !t->shape[1] ||
+        !type_converts(t->type) || type_block_values(t->type) <= 0 || kCols % type_block_values(t->type))
+        throw std::runtime_error("deepseek41: expected a supported per_layer_token_embd.weight matrix");
+    for (size_t j = 0; j < eg_mod_.size(); ++j) {
+        if (!eg_mod_[j] || eg_offset_[j] >= t->shape[1] || eg_mod_[j] > t->shape[1] - eg_offset_[j])
+            throw std::runtime_error("deepseek41: out-of-range Engram table");
+    }
+    eg_stride_ = gg_->payload(*t) / t->shape[1];
+    eg_table_ = gg_->data(*t);
+    eg_type_ = t->type;
+    std::fprintf(stderr, "strata-poly: native deepseek41 text, %zu KV sources, full selection through %d, "
+                         "%zu Engram layers, mapped row %zu bytes\n", src.size(), opt_.max_context, eg.size(), eg_stride_);
+}
+
+void DeepSeek4::begin_step(const int32_t* tokens, int n) {
+    if (!v41_) return;
+    if (rows_of_ || pos_ < 0 || n < 1 || pos_ + n > (int64_t) eg_history_.size())
+        throw std::runtime_error("deepseek41: invalid sequence");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (spark_.file) {
+        // A new step overwrites any rejected suffix. Do not mix in cached turns for
+        // which the three feature rows have not been captured by this process.
+        if (pos_ > spark_.captured) throw std::runtime_error("DSpark needs an uncached text prompt");
+        spark_.captured = int(pos_) + n;
+        spark_.injected = std::min(spark_.injected, int(pos_));
+    }
+#endif
+    for (int t = 0; t < n; ++t) {
+        const int64_t p = pos_ + t;
+        if (tokens[t] < 0 || tokens[t] >= n_vocab_ || image_at(p))
+            throw std::runtime_error("deepseek41: only text tokens are supported");
+        eg_history_[p] = eg_map_[tokens[t]];
+        uint64_t id[kOrders + 1];
+        bool blocked = false;
+        for (int k = 0; k <= kOrders; ++k) {
+            blocked = blocked || p < k || eg_history_[p - k] < 0;
+            id[k] = blocked ? eg_pad_ : eg_history_[p - k];
+        }
+        for (int e = 0; e < 2; ++e) {
+            const uint64_t* mult = eg_mul_.data() + e * (kOrders + 1);
+            uint64_t hash = id[0] * mult[0];
+            float* dst = eg_host_ + (size_t) (e * n + t) * kWidth;
+            for (int order = 0; order < kOrders; ++order) {
+                hash ^= id[order + 1] * mult[order + 1];
+                for (int h = 0; h < kHeads; ++h) {
+                    const int col = (e * kOrders + order) * kHeads + h;
+                    const size_t row = eg_offset_[col] + hash % eg_mod_[col];
+                    type_to_floats(eg_type_, eg_table_ + row * eg_stride_, dst, kCols);
+                    dst += kCols;
+                }
+            }
+        }
+    }
+    ck(cudaMemcpyAsync(eg_input_, eg_host_, (size_t) 2 * n * kWidth * sizeof(float), cudaMemcpyHostToDevice,
+                       cs(st_)), "deepseek41 Engram rows");
 }
 
 void DeepSeek4::load_layer(int il) {
@@ -167,7 +329,21 @@ void DeepSeek4::load_layer(int il) {
         S.ape = f32(ape, S.width, B.ratio);
         S.norm = f32(norm, dim);
     };
-    if (B.ratio)
+    if (v41_) {
+        B.source = sources_[il];
+        if (B.source == il) {
+            B.comp.dim = B.comp.width = head_dim_;
+            B.comp.wkv = mat("attn_compressor_kv.weight", n_embd_, head_dim_);
+            if (B.ratio == 2) B.comp.wgate = mat("attn_compressor_gate.weight", n_embd_, head_dim_);
+            B.comp.norm = f32("attn_compressor_norm.weight", head_dim_);
+        }
+        B.engram = eg_index_[il];
+        if (B.engram >= 0) {
+            const char* kv = tensor(il, "engram_kv.weight") ? "engram_kv.weight" : "engram_wkv.weight";
+            B.eg_kv = mat(kv, kWidth, (kHc + 1) * n_embd_);
+            B.eg_gate = f32("engram_gate.weight", n_embd_, kHc);
+        }
+    } else if (B.ratio)
         squeeze_of(B.comp, "attn_compressor_kv.weight", "attn_compressor_gate.weight", "attn_compressor_ape.weight",
                    "attn_compressor_norm.weight", head_dim_);
     if (B.ratio == 4) {
@@ -201,7 +377,7 @@ void DeepSeek4::load_layer(int il) {
             if (e < 0 || e >= n_expert_) throw std::runtime_error(t->name + " names an expert the layer has not");
     }
 
-    if (il == n_layer_ - 1) {   // the output's read of the streams, on the card that has the output
+    if (!v41_ && il == n_layer_ - 1) {   // the output's read of the streams, on the card that has the output
         auto top = [&](const char* n, int64_t a, int64_t b = 1) { return upload(gg_->find(n), n, a, b, kF32); };
         hc_head_fn_ = top("output_hc_fn.weight", kHc * n_embd_, kHc);
         hc_head_scale_ = top("output_hc_scale.weight", 1);
@@ -217,11 +393,16 @@ int DeepSeek4::widest() const {
 // sequence: a row for each block of ratio positions.
 void DeepSeek4::alloc_caches() {
     raw_ring_ = std::min(opt_.max_context, window_ + rows_);
+    if (v41_) {
+        const size_t bytes = (size_t) 2 * rows_ * kWidth * sizeof(float);
+        eg_host_ = (float*) hmalloc(bytes, "Engram inputs");
+        eg_input_ = (float*) dmalloc(bytes, "Engram inputs");
+    }
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!runs(il)) continue;
         B.raw = (uint16_t*) seq_alloc((size_t) raw_ring_ * head_dim_ * sizeof(uint16_t), "the attention cache");
-        if (!B.ratio) continue;
+        if (!B.ratio || (v41_ && B.source != il)) continue;
         // a call's rows and the ones before it that its first block reads: the block's own, and with the overlap
         // the block before
         B.ring = rows_ + (B.ratio == 4 ? 2 : 1) * B.ratio;
@@ -233,6 +414,7 @@ void DeepSeek4::alloc_caches() {
         B.rows = (uint16_t*) kv_alloc((size_t) head_dim_ * sizeof(uint16_t), B.ratio);
         if (B.ratio == 4) B.keys = (uint16_t*) kv_alloc((size_t) idx_dim_ * sizeof(uint16_t), 4);
     }
+    if (v41_) return;
     score_stride_ = opt_.max_context / 4 + 1;
     score_rows_ = (int) std::clamp<size_t>(kScoreBytes / (score_stride_ * sizeof(float)), 1, (size_t) rows_);
     if (!sel_) sel_ = (int32_t*) dmalloc((size_t) rows_ * idx_top_k_ * sizeof(int32_t), "scratch");
@@ -245,13 +427,19 @@ void DeepSeek4::assign_scratch() {
     hcw_ = fbuf(n * (kHc + kHc * kHc));
     t1_ = fbuf(n * q_rank_);
     qr_ = fbuf(n * q_rank_);
-    q_ = fbuf(heads);   // the queries, and after the attention its output in groups (out_proj())
+    q_ = fbuf(heads);   // the queries, and after the attention its output in groups (project_groups())
     kv_ = fbuf(n * head_dim_);
     att_ = fbuf(heads);
     oa_ = fbuf(n * o_groups_ * o_rank_);
     ob_ = fbuf(n * o_groups_ * o_rank_);
     ckv_ = fbuf(n * 2 * head_dim_);
     cscore_ = fbuf(n * 2 * head_dim_);
+    if (v41_) {
+        attn_pre_ = fbuf(n * kHc);
+        ffn_pre_ = fbuf(n * kHc);
+        eg_kv_ = fbuf(n * (kHc + 1) * n_embd_);
+        return;
+    }
     iq_ = fbuf(n * idx_heads_ * idx_dim_);
     iw_ = fbuf(n * idx_heads_);
     score_ = fbuf((size_t) score_rows_ * score_stride_);
@@ -261,8 +449,10 @@ void DeepSeek4::assign_scratch() {
 // turned by the block's first position and stored as fp16.  xn_ and xq_ hold the layer's input.
 void DeepSeek4::squeeze(Block& B, Squeeze& S, int64_t pos, int n) {
     const long long* at = recording_ ? at_ : nullptr;
-    pair(S.wkv, S.wgate, ckv_, cscore_, n);
-    dsv4_state(ckv_, cscore_, fp(S.ape), S.kv, S.score, B.ring, S.width, B.ratio, pos, n, st_, at);
+    if (B.ratio == 1) lin(S.wkv, xn_, ckv_, n, xq_);
+    else pair(S.wkv, S.wgate, ckv_, cscore_, n);
+    dsv4_state(ckv_, B.ratio == 1 ? nullptr : cscore_, v41_ ? nullptr : fp(S.ape), S.kv, S.score,
+               B.ring, S.width, B.ratio, pos, n, st_, at);
     dsv4_squeeze(S.kv, S.score, B.ring, S.dim, B.ratio, S.width != S.dim, fp(S.norm), rms_eps_, rope_comp_, n_rot_,
                  pos, n, &S == &B.comp ? B.rows : B.keys, st_, at);
 }
@@ -273,21 +463,21 @@ int DeepSeek4::head_key(int il, int n) const { return blocks_[(size_t) il].ratio
 
 // The output projection: the heads in groups, each group through its own low-rank matrix, then all of them through
 // one.  A group of a token is n_head / groups heads that lie together.
-void DeepSeek4::out_proj(Block& B, int n) {
+const float* DeepSeek4::project_groups(const Dev& wa, int n) {
     const int in = n_head_ * head_dim_ / o_groups_;
-    const size_t row = strata::quant::row_bytes((int) B.wo_a.type, in);
-    if (n == 1 && o_groups_ <= 8 && kernels::native_mmvq_supported((int) B.wo_a.type)) {
+    const size_t row = strata::quant::row_bytes((int) wa.type, in);
+    if (n == 1 && o_groups_ <= 8 && kernels::native_mmvq_supported((int) wa.type)) {
         // a token's groups lie one behind the other: quantized as one vector, then every group in one launch
         kernels::native_quantize_q8_1(att_, q8_, n_head_ * head_dim_, 1, st_);
         kernels::MmvqSlots slots{};
         const size_t xrow = kernels::native_q8_1_bytes(in);
         for (int g = 0; g < o_groups_; ++g) {
-            slots.w[g] = (const uint8_t*) B.wo_a.p + (size_t) g * o_rank_ * row;
+            slots.w[g] = (const uint8_t*) wa.p + (size_t) g * o_rank_ * row;
             slots.x[g] = (const uint8_t*) q8_ + (size_t) g * xrow;
             slots.y[g] = oa_ + (size_t) g * o_rank_;
         }
-        if (kernels::native_mmvq_slots((int) B.wo_a.type, slots, o_groups_, in, o_rank_, st_))
-            return lin(B.wo_b, oa_, ao_, 1);
+        if (kernels::native_mmvq_slots((int) wa.type, slots, o_groups_, in, o_rank_, st_))
+            return oa_;
     }
     const float* x = att_;
     if (n > 1) {   // a group's tokens together, for its matrix
@@ -295,8 +485,8 @@ void DeepSeek4::out_proj(Block& B, int n) {
         x = q_;
     }
     for (int g = 0; g < o_groups_; ++g) {
-        Dev w = B.wo_a;
-        w.p = (uint8_t*) B.wo_a.p + (size_t) g * o_rank_ * row;
+        Dev w = wa;
+        w.p = (uint8_t*) wa.p + (size_t) g * o_rank_ * row;
         w.n_out = o_rank_;
         lin(w, x + (size_t) g * n * in, oa_ + (size_t) g * n * o_rank_, n);
     }
@@ -305,7 +495,7 @@ void DeepSeek4::out_proj(Block& B, int n) {
         permute_groups(oa_, ob_, o_rank_, o_groups_, n, true, st_);
         y = ob_;
     }
-    lin(B.wo_b, y, ao_, n);
+    return y;
 }
 
 // Two matrices of the layer's input (xq_): for a token alone in one launch when they are of a shape and a format.
@@ -366,7 +556,8 @@ void DeepSeek4::attention(Block& B, int64_t pos, int n) {
     lin(B.q_a, xn_, t1_, n, xq_);
     rms_norm(t1_, fp(B.q_a_norm), qr_, q_rank_, n, rms_eps_, st_);
     lin(B.q_b, qr_, q_, n);
-    dsv4_rope(q_, q_, dim, n_head_, off, n_rot_, B.rope, pos, 1, n, true, rms_eps_, false, st_, at);
+    // V4.1 normalizes the low-rank query only, not the projected heads.
+    dsv4_rope(q_, q_, dim, n_head_, off, n_rot_, B.rope, pos, 1, n, !v41_, rms_eps_, false, st_, at);
     lin(B.wkv, xn_, kv_, n, xq_);
     rms_norm(kv_, fp(B.kv_norm), kv_, dim, n, rms_eps_, st_);
     dsv4_rope(kv_, kv_, dim, 1, off, n_rot_, B.rope, pos, 1, n, false, 0.f, false, st_, at);
@@ -379,7 +570,7 @@ void DeepSeek4::attention(Block& B, int64_t pos, int n) {
     }
 
     // The compressed rows the tokens finish are there before they attend: a token reads its own block's.
-    if (B.ratio) squeeze(B, B.comp, pos, n);
+    if (B.comp.dim) squeeze(B, B.comp, pos, n);
     const float scale = 1.f / std::sqrt((float) dim);
     if (B.ratio == 4) {
         squeeze(B, B.idx, pos, n);
@@ -402,11 +593,12 @@ void DeepSeek4::attention(Block& B, int64_t pos, int n) {
         dsv4_attend(q_, B.raw, raw_ring_, window_, B.rows, 4, sel_, idx_top_k_, idx_top_k_, fp(B.sinks), att_, dim,
                     n_head_, scale, pos, n, st_, at, sized);
     } else {
-        dsv4_attend(q_, B.raw, raw_ring_, window_, B.ratio ? B.rows : nullptr, std::max(B.ratio, 1), nullptr, 0, 0,
+        const uint16_t* cache = B.source >= 0 ? blocks_[(size_t) B.source].rows : B.rows;
+        dsv4_attend(q_, B.raw, raw_ring_, window_, cache, std::max(B.ratio, 1), nullptr, 0, 0,
                     fp(B.sinks), att_, dim, n_head_, scale, pos, n, st_, at, sized);
     }
     dsv4_rope(att_, att_, dim, n_head_, off, n_rot_, B.rope, pos, 1, n, false, 0.f, true, st_, at);
-    out_proj(B, n);
+    lin(B.wo_b, project_groups(B.wo_a, n), ao_, n);
 }
 
 // What ggml's MoE graph does for this model: sqrt(softplus) of the router's scores; the n_used largest of those
@@ -453,16 +645,88 @@ bool DeepSeek4::route_card(int il, int n, int32_t* ids, float* w) {
 
 // The shared expert.  It runs on the GPU while the host routes.
 void DeepSeek4::moe_shared(const Layer& L, int il, int n) {
-    lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+    if (grouped_verify(n) && !Dsv41Groups::batch(n)) {
+        const size_t stride = kernels::native_q8_1_bytes(n_embd_);
+        for (int i = 0; i < n; ++i) {
+            lin_pair(L.sh_gate, L.sh_up, xn_ + i * n_embd_, g_, u_, 1, (const uint8_t*) xq_ + i * stride);
+            swiglu_clamp(g_, u_, h_, n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+            lin(L.sh_down, h_, fo_ + i * n_embd_, 1);
+        }
+        return;
+    }
+    if (Dsv41Groups::batch(n)) {
+        // Keep the gate and up reductions on the exact multi-column path.
+        lin(L.sh_gate, xn_, g_, n, xq_);
+        lin(L.sh_up, xn_, u_, n, xq_);
+    } else {
+        lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+    }
     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
     lin(L.sh_down, h_, fo_, n);
 }
 
+// In V4.1 the input uses the preceding sublayer's mixture. Each call writes the next
+// mixture to a different buffer so all blocks can still read the previous one.
+void DeepSeek4::collapse(Block& B, int il, bool attention, int n) {
+    const float* fn = fp(attention ? B.hc_attn_fn : B.hc_ffn_fn);
+    const float* scale = fp(attention ? B.hc_attn_scale : B.hc_ffn_scale);
+    const float* base = fp(attention ? B.hc_attn_base : B.hc_ffn_base);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (v41_) {
+        const float* prev = attention ? (il == 0 ? nullptr : ffn_pre_) : attn_pre_;
+        dsv41_hc(r_, fn, scale, base, mix_, hcw_, prev, attention ? attn_pre_ : ffn_pre_,
+                 cur_, n_embd_, n, rms_eps_, hc_eps_, sinkhorn_, st_);
+        return;
+    }
+#endif
+    hc_pre(r_, fn, scale, base, mix_, hcw_, cur_, n_embd_, n, rms_eps_, hc_eps_, sinkhorn_, st_);
+}
+
 // A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.
+void DeepSeek4::router_scores(const Layer& L, int n) {
+    if (!grouped_verify(n) || Dsv41Groups::batch(n)) return Engine::router_scores(L, n);
+    const size_t stride = kernels::native_q8_1_bytes(n_embd_);
+    for (int i = 0; i < n; ++i)
+        lin(L.gate_inp, xn_ + i * n_embd_, rl_ + i * n_expert_, 1, (const uint8_t*) xq_ + i * stride);
+}
+
 void DeepSeek4::layer_head(Layer& L, int il, int n) {
+    // Match scalar decode's projection kernels. A change of quantized reduction
+    // order can flip a token even when every accepted proposal is correct.
+    // The MoE dispatch still sees all rows, with one run per distinct expert.
+    if (grouped_verify(n) && !Dsv41Groups::batch(n)) {
+        int at = 0;
+        try {
+            for (int i = 0; i < n; ++i) {
+                if (i) { shift_rows(1); ++at; }
+                dense_head(L, il, 1, n, i);
+            }
+        } catch (...) {
+            shift_rows(-at);
+            throw;
+        }
+        shift_rows(-at);
+    } else {
+        if (grouped_verify(n) && Dsv41Groups::batch(n)) {
+            ++Dsv41Groups::current->gpu_layers;
+            Dsv41Groups::current->gpu_rows += n;
+        }
+        dense_head(L, il, n, n, 0);
+    }
+    if (!batched(L, n)) moe_router(L, n);
+}
+
+void DeepSeek4::dense_head(Layer& L, int il, int n, int stride, int row) {
     Block& B = blocks_[(size_t) il];
-    hc_pre(r_, fp(B.hc_attn_fn), fp(B.hc_attn_scale), fp(B.hc_attn_base), mix_, hcw_, cur_, n_embd_, n, rms_eps_,
-           hc_eps_, sinkhorn_, st_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (B.engram >= 0) {
+        lin(B.eg_kv, eg_input_ + ((size_t) B.engram * stride + row) * kWidth, eg_kv_, n);
+        dsv41_engram(r_, eg_kv_, fp(B.eg_gate), n_embd_, n, rms_eps_, st_);
+    }
+    if (spark_.file && il >= 37 && il <= 39)
+        dsv41_tap(r_, spark_.features, n_embd_, il - 37, pos_, n, recording_ ? at_ : nullptr, st_);
+#endif
+    collapse(B, il, true, n);
     rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     dbg("attn_in", il, xn_, n_embd_);
@@ -470,12 +734,10 @@ void DeepSeek4::layer_head(Layer& L, int il, int n) {
     dbg("attn", il, ao_, n_embd_);
     hc_post(ao_, hcw_, r_, n_embd_, n, st_);
 
-    hc_pre(r_, fp(B.hc_ffn_fn), fp(B.hc_ffn_scale), fp(B.hc_ffn_base), mix_, hcw_, cur_, n_embd_, n, rms_eps_,
-           hc_eps_, sinkhorn_, st_);
+    collapse(B, il, false, n);
     rms_norm(cur_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     dbg("ffn_in", il, xn_, n_embd_);
-    if (!batched(L, n)) moe_router(L, n);
 }
 
 // The positions before the next one whose compressor rows a block still needs: its own, and with the overlap the
@@ -492,7 +754,7 @@ size_t DeepSeek4::layer_extra(const Block& B) const {
 }
 
 size_t DeepSeek4::extra_bytes() const {
-    size_t b = 0;
+    size_t b = v41_ ? kOrders * sizeof(int32_t) : 0;
     for (const Block& B : blocks_) b += layer_extra(B);
     return b;
 }
@@ -501,6 +763,14 @@ size_t DeepSeek4::extra_bytes() const {
 // position before the sequence's start leaves zeros.
 void DeepSeek4::save_layer(int il, int64_t pos, uint8_t* dst) {
     dst += state_n_ * sizeof(float);
+    if (v41_) {
+        if (il == 0) {
+            const size_t m = (size_t) std::min<int64_t>(kOrders, pos);
+            std::memset(dst, 0, kOrders * sizeof(int32_t));
+            std::memcpy(dst, eg_history_.data() + pos - m, m * sizeof(int32_t));
+        }
+        dst += kOrders * sizeof(int32_t);
+    }
     for (int j = 0; j < il; ++j) dst += layer_extra(blocks_[(size_t) j]);
     const Block& B = blocks_[(size_t) il];
     if (!B.raw) return;
@@ -527,6 +797,14 @@ void DeepSeek4::save_layer(int il, int64_t pos, uint8_t* dst) {
 }
 
 void DeepSeek4::load_extra(const uint8_t* src, int64_t pos) {
+    if (v41_) {
+        // A stored checkpoint contains trunk KV and Engram history only. Failing
+        // closed avoids silently injecting features from a different conversation.
+        if (block_guess_ && pos > 0) throw std::runtime_error("DSpark needs prompt caches disabled");
+        const size_t m = (size_t) std::min<int64_t>(kOrders, pos);
+        std::memcpy(eg_history_.data() + pos - m, src, m * sizeof(int32_t));
+        src += kOrders * sizeof(int32_t);
+    }
     const size_t raw_row = (size_t) head_dim_ * sizeof(uint16_t);
     for (const Block& B : blocks_) {
         if (!B.raw) continue;
@@ -554,7 +832,7 @@ void DeepSeek4::load_extra(const uint8_t* src, int64_t pos) {
 size_t DeepSeek4::card_row_bytes() const {
     size_t b = 0;
     for (const Block& B : blocks_) {
-        if (!B.raw || !B.ratio) continue;
+        if (!B.raw || !B.rows) continue;
         b += (size_t) head_dim_ * sizeof(uint16_t);
         if (B.ratio == 4) b += (size_t) idx_dim_ * sizeof(uint16_t);
     }
@@ -588,7 +866,7 @@ void DeepSeek4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     for (const Block& B : blocks_) {
-        if (!B.raw || !B.ratio) continue;
+        if (!B.raw || !B.rows) continue;
         const int64_t r = B.ratio, b0 = (first + r) / r - 1, b1 = (first + n) / r;
         for (const auto& [cache, width] : {std::pair{B.rows, head_dim_}, std::pair{B.keys, idx_dim_}}) {
             if (!cache) continue;

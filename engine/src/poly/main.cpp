@@ -12,6 +12,7 @@
 #include "basinkv.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
+#include "dsv41_groups.hpp"
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
@@ -1403,6 +1404,11 @@ struct Session {
                     const std::vector<int64_t>* extra_marks = nullptr,
                     PolyGrammarState* grammar = nullptr) {
         Result r;
+        auto* const memory41 = strata::poly::Dsv41Memory::active;
+        if (memory41) {
+            memory41->change(0);
+            if (memory41->select_history) memory41->predict(ids);
+        }
         const int64_t n = (int64_t) ids.size();
         const auto ple_start = calibration && calibration->auto_kv ? auto_target->auto_ple_us() : 0;
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -1584,6 +1590,7 @@ struct Session {
         const auto ple_read = calibration && calibration->auto_kv ? auto_target->auto_ple_us() : 0;
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
+        if (memory41) memory41->change(1);
         if (std::strcmp(r.finish, "cancel") == 0) return r;
         // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above)
         if (on_prefill_done && *on_prefill_done) (*on_prefill_done)();
@@ -1871,6 +1878,43 @@ struct Session {
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
+            const bool dspark41 = engine.has_own_blocks() && engine.meta_u("deepseek41.block_count", 0) == 40;
+            if (dspark41 && (!card_picks || grammar || engine.max_window() != 6 || target_only))
+                throw std::runtime_error("DSpark 1214 requires plain greedy text and a six-row window");
+            // Zero reproduces the full-block experiment. The confidence head
+            // only shortens the proposal, acceptance always uses target tokens.
+            float dspark_min = 0.5f;
+            if (dspark41) {
+                using Group = strata::poly::Dsv41Groups;
+                Group::probe = -1;
+                Group::cpu_probe = -1;
+                if (const char* seq = std::getenv("STRATA_POLY_DS41_CPU_SEQUENCE"); seq && *seq) {
+                    static thread_local size_t next_cpu = 0;
+                    if (!Group::enabled("STRATA_POLY_DS41_EXPERT_TRACE") ||
+                        !std::getenv("STRATA_POLY_DS41_EXPERT_THREADS") ||
+                        std::getenv("STRATA_POLY_DS41_PROBE_SEQUENCE") ||
+                        next_cpu >= std::strlen(seq) || seq[next_cpu] < '0' || seq[next_cpu] > '3')
+                        throw std::runtime_error("invalid DS41 CPU sequence, trace or thread configuration");
+                    Group::cpu_probe = seq[next_cpu++] - '0';
+                    std::fprintf(stderr, "strata-poly: DS41_CPU_PROBE request=%zu mode=%d\n", next_cpu, Group::cpu_probe);
+                }
+                if (const char* seq = std::getenv("STRATA_POLY_DS41_PROBE_SEQUENCE"); seq && *seq) {
+                    static thread_local size_t next_probe = 0;
+                    if (!Group::enabled("STRATA_POLY_DS41_DRAFT_PROFILE") ||
+                        !Group::enabled("STRATA_POLY_DS41_DRAFT_CACHE") ||
+                        !Group::enabled("STRATA_POLY_DS41_GPU_BATCH") ||
+                        next_probe >= std::strlen(seq) || seq[next_probe] < '0' || seq[next_probe] > '3')
+                        throw std::runtime_error("invalid DS41 probe sequence or missing cache, profile or GPU batch");
+                    Group::probe = seq[next_probe++] - '0';
+                    std::fprintf(stderr, "strata-poly: DS41_PROBE request=%zu mode=%d\n", next_probe, Group::probe);
+                }
+                if (const char* value = std::getenv("STRATA_POLY_DS41_P_MIN")) {
+                    char* end = nullptr;
+                    dspark_min = std::strtof(value, &end);
+                    if (end == value || *end || !(dspark_min >= 0.f && dspark_min <= 1.f))
+                        throw std::runtime_error("STRATA_POLY_DS41_P_MIN must be in [0,1]");
+                }
+            }
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             int64_t next_ram_check = 32;
             while (show(t)) {
@@ -1886,6 +1930,61 @@ struct Session {
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
                     t = card_picks ? pick_picked_eval() : pick(engine.logits());
+                    continue;
+                }
+                if (dspark41) {
+                    // One anchor and at most five proposals, verified together. Each
+                    // committed input produces one output, including the first mismatch.
+                    int width = int(std::min<int64_t>({6, max_new - r.produced, engine.max_context() - engine.pos()}));
+                    const int offered = std::max(width - 1, 0);
+                    if (width <= 0) break;
+                    const auto started = Clock::now();
+                    w[0] = t;
+                    if (width > 1) {
+                        float prob;
+                        engine.draft(t, 0, &prob);
+                        if (engine.block_drafts() != 5) throw std::logic_error("incomplete DSpark block");
+                        for (int j = 1; j < width; ++j) {
+                            if (!(engine.block_prob(j - 1) >= dspark_min)) {
+                                width = j;
+                                break;
+                            }
+                            w[j] = engine.block_token(j - 1);
+                        }
+                    }
+                    const double draft_ms = ms_since(started);
+                    engine.eval_picks();
+                    strata::poly::Dsv41Groups groups;
+                    engine.window(w, width);
+                    int right = 0;
+                    bool more = true;
+                    t = engine.picked(0);
+                    while (right + 1 < width && t == w[right + 1] && (more = show(t, false)))
+                        t = engine.picked(++right);
+                    engine.keep(right + 1);
+                    kept.read(w, right + 1);
+                    flush_tokens();
+                    r.guessed += width - 1;
+                    r.guessed_right += right + int(!more);
+                    std::fprintf(stderr,
+                        "strata-poly: DS41_ROUND width=%d accepted=%d calls=%d routes=%d groups=%d offered=%d draft_ms=%.3f verify_ms=%.3f\n",
+                        width, right + int(!more), groups.calls, groups.routes, groups.groups, offered, draft_ms,
+                        ms_since(started) - draft_ms);
+                    if (groups.trace)
+                        std::fprintf(stderr,
+                            "strata-poly: DS41_EXPERT cpu_ms=%.3f iq1_ms=%.3f matrices=%d fast=%d checks=%d "
+                            "xxs_ms=%.3f xs_ms=%.3f xxs=%d xs=%d xxs_fast=%d xs_fast=%d iq2_checks=%d "
+                            "gpu_layers=%d gpu_rows=%d gpu_mm=%d\n",
+                            groups.cpu_ms, groups.iq1_ms, groups.iq1_layers, groups.iq1_fast, groups.iq1_checks,
+                            groups.xxs_ms, groups.xs_ms, groups.xxs_matrices, groups.xs_matrices,
+                            groups.xxs_fast, groups.xs_fast, groups.iq2_checks,
+                            groups.gpu_layers, groups.gpu_rows, groups.gpu_mm);
+                    if (groups.trace && (groups.cpu_probe >= 0 || groups.tiles || std::getenv("STRATA_POLY_DS41_EXPERT_THREADS")))
+                        std::fprintf(stderr,
+                            "strata-poly: DS41_CPU threads=%d tiles=%d jobs=%d gate_up_ms=%.3f down_ms=%.3f mark=%llu\n",
+                            groups.worker_count, groups.tile_layers, groups.tile_jobs, groups.gate_up_ms,
+                            groups.down_ms, (unsigned long long) groups.output_mark);
+                    if (!more) break;
                     continue;
                 }
                 if (external_probe) {
@@ -2818,6 +2917,10 @@ struct Session {
         }
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
+        if (memory41) {
+            memory41->change(2);
+            if (memory41->select_history && std::strcmp(r.finish, "cancel") != 0) memory41->record();
+        }
         for (const auto& row : draft_trace) {
             std::fprintf(stderr, "DF2TAIL %lld %d", (long long) row.anchor, row.selected);
             for (int i = 0; i < row.count; ++i)
@@ -4003,6 +4106,8 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
 
 int serve(Session& ss) {
     Engine& engine = ss.engine;
+    strata::poly::Dsv41Memory mapped(&engine, engine.has_own_blocks() &&
+        engine.meta_u("deepseek41.block_count", 0) == 40 && engine.sequences() == 1);
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
@@ -5986,6 +6091,8 @@ int serve(Session& ss) {
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
         std::fflush(stdout);
         engine.trim();
+        // Keep the post-answer phase active across the idle pressure checks.
+        // The next generate() finalizes it before it starts a new prompt.
         maybe_emit_cache();
         ss.kept.release();
         if (admit >= 0) {
@@ -6103,6 +6210,7 @@ int serve(Session& ss) {
             saved = Clock::now();
         }
     }
+    if (strata::poly::Dsv41Memory::active) mapped.change(-1);
     std::fprintf(stderr, "strata-poly: %lld of %lld prompt tokens were not read again (%.1f%%); %zu conversations "
                          "parked in %zu MiB, %zu pushed out; %lld MiB of VRAM free at the end\n",
                  ss.reused, ss.asked, ss.asked > 0 ? 100.0 * (double) ss.reused / (double) ss.asked : 0.0,
