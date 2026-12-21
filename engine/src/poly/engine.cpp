@@ -3748,7 +3748,7 @@ void Engine::cover_rows(int64_t end) {
     // In a joint growth neither set of pages is published until both have mapped.
     static const bool joint_growth = [] {
         const char* v = std::getenv("STRATA_POLY_KV_TRANSACTION");
-        return v && v[0] == '1';
+        return !v || v[0] == '1';
     }();
     const bool joint = joint_growth && !kv_lazy_.empty() && !split_;
     bool tight = false;
