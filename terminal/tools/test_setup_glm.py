@@ -371,6 +371,7 @@ class Main(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual((pack / "expert-profile.txt").read_text(), "4 1 9\n")
 
+    @mock.patch.object(setup.sys, "platform", "linux")
     def test_the_questions(self):
         code, out, cfg = self.main(answers={"Context": "3", "Keep several": "n"})
         self.assertEqual(code, 0, out)
@@ -378,17 +379,18 @@ class Main(unittest.TestCase):
                          ["Size", "Context", "Keep several conversations in RAM"])
         self.assertEqual(cfg["model_name"], "glm-5.3-flash-3.0bit")      # Enter: the whole model, with 128 GB
         self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "65536")
-        self.assertNotIn("--conversation-cache-mib", cfg["args"])
+        self.assertEqual(cfg["args"][cfg["args"].index("--conversation-cache-mib") + 1], "0")
         # a second run does not ask for the cache again and keeps it off
         code, out, cfg = self.main(answers={})
         self.assertEqual(code, 0, out)
         self.assertEqual([q.split("?")[0] for q in self.asked], ["Size", "Context"])
-        self.assertNotIn("--conversation-cache-mib", cfg["args"])
+        self.assertEqual(cfg["args"][cfg["args"].index("--conversation-cache-mib") + 1], "0")
 
-    def test_the_cache_is_not_recommended_without_room(self):
+    @mock.patch.object(setup.sys, "platform", "linux")
+    def test_small_ram_setup_leaves_sizing_to_the_loaded_engine(self):
         code, out, cfg = self.main(ram=100.0)                          # 96 GB wanted: no 8 GB beside it
         self.assertEqual(code, 0, out)
-        self.assertNotIn("--conversation-cache-mib", cfg["args"])
+        self.assertEqual(cfg["args"][cfg["args"].index("--conversation-cache-mib") + 1], "auto")
 
     def test_less_ram_gets_the_half_expert_size(self):
         code, out, cfg = self.main(ram=63.7)
