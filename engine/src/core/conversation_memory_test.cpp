@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -172,9 +173,28 @@ void host_ram_pressure_policy_cases() {
           "HostRamPressurePolicy recover_bytes saturates near UINT64_MAX");
 }
 
+void prefix_pressure_cases() {
+    constexpr uint64_t MiB = uint64_t(1) << 20;
+    HostRamPressurePolicy pol(2560 * MiB);
+    auto now = HostRamPressurePolicy::Clock::now();
+    check(HostRamPressurePolicy(0).admit_prefix({}, 64 * MiB), "zero floor disables guard");
+    check(!pol.admit_prefix({}, 1) && pol.admit_prefix({}, 0), "unknown room only allows reuse");
+    check(pol.admit_prefix(3200 * MiB, 128 * MiB), "equality preserves soft floor");
+    check(!pol.admit_prefix(3200 * MiB, 128 * MiB + 1), "projected pressure rejected");
+    check(!pol.admit_prefix(3200 * MiB, UINT64_MAX), "oversized request rejected");
+    pol.evaluate(now, 3000 * MiB);
+    check(!pol.admit_prefix(3264 * MiB, 16 * MiB), "active hysteresis blocks refill");
+    now += std::chrono::milliseconds(250);
+    check(pol.should_poll(now), "admission cannot postpone the next pressure poll");
+    pol.evaluate(now, 3328 * MiB);
+    check(pol.admit_prefix(3328 * MiB, 256 * MiB), "normal recovery restores admission");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    prefix_pressure_cases();
+    if (argc == 2 && std::strcmp(argv[1], "--prefix-pressure") == 0) return 0;
     host_ram_pressure_policy_cases();
     evict_for_ram_cases();
     for (const char* text : {"", "MemFree: 100 kB\n", "MemAvailable: -1 kB\n",

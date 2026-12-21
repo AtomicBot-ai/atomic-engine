@@ -1156,10 +1156,15 @@ struct Session {
             }
             return strata::core::conversation_memory_admit(avail, bytes, floor);
         };
-        o.auto_prefix_admit = [&e, floor_b = min_free_mib_to_bytes(f.min_free_mib)](size_t need) {
+        const bool guard = env_flag_truthy("STRATA_POLY_PREFIX_PRESSURE");
+        o.auto_prefix_admit = [&e, floor_b = min_free_mib_to_bytes(f.min_free_mib), policy, guard](size_t need) {
             if (auto b = e.host_budget(); b && need > b->view().room().bytes) return false;
             if (floor_b == 0) return true;
             const auto avail = e.effective_host_avail_bytes();
+            if (guard && policy) {
+                std::lock_guard<std::mutex> lk(policy->mu);
+                return policy->admit_prefix(avail, need);
+            }
             return !avail || (*avail > floor_b && (*avail - floor_b) >= need);
         };
         o.recoverable_load_error = [](const std::exception& ex) {
