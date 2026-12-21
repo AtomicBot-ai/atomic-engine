@@ -3835,7 +3835,7 @@ void load_shared_prefix_dir(Session& ss) {
         size_t approx_bytes = 0;
         std::vector<int64_t> marks;
     };
-    const bool index_marks = env_flag_truthy("STRATA_POLY_DISK_PREFIX_MARKS");
+    const bool index_marks = env_flag_truthy("STRATA_POLY_DISK_PREFIX_MARKS", true);
     std::vector<Candidate> keep;
     keep.reserve((size_t) ss.flags.o.auto_prefix_slots);
     for (const FileItem& item : bins) {
