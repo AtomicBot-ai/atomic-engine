@@ -200,9 +200,10 @@ int64_t unix_ms_now() {
         .count();
 }
 
-bool env_flag_truthy(const char* name) {
+bool env_flag_truthy(const char* name, bool fallback = false) {
     const char* raw = std::getenv(name);
-    if (!raw || !*raw) return false;
+    if (!raw) return fallback;
+    if (!*raw) return false;
     std::string v(raw);
     for (char& c : v) c = (char) std::tolower((unsigned char) c);
     return v == "1" || v == "true" || v == "yes" || v == "on";
@@ -1157,7 +1158,7 @@ struct Session {
             }
             return strata::core::conversation_memory_admit(avail, bytes, floor);
         };
-        const bool guard = env_flag_truthy("STRATA_POLY_PREFIX_PRESSURE");
+        const bool guard = env_flag_truthy("STRATA_POLY_PREFIX_PRESSURE", true);
         o.auto_prefix_admit = [&e, floor_b = min_free_mib_to_bytes(f.min_free_mib), policy, guard](size_t need) {
             if (auto b = e.host_budget(); b && need > b->view().room().bytes) return false;
             if (floor_b == 0) return true;
@@ -3834,7 +3835,7 @@ void load_shared_prefix_dir(Session& ss) {
         size_t approx_bytes = 0;
         std::vector<int64_t> marks;
     };
-    const bool index_marks = env_flag_truthy("STRATA_POLY_DISK_PREFIX_MARKS");
+    const bool index_marks = env_flag_truthy("STRATA_POLY_DISK_PREFIX_MARKS", true);
     std::vector<Candidate> keep;
     keep.reserve((size_t) ss.flags.o.auto_prefix_slots);
     for (const FileItem& item : bins) {
@@ -4574,8 +4575,8 @@ int serve(Session& ss) {
             bdec_st0 = engine.stats();
         }
         // Native batched DFlash2 multi-slot verify + fixed-graph {2,4,6,8} prefix bucketing.
-        if (which.size() >= 2 && engine.batch_df2_active() && !guessing &&
-            (int) which.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
+        if (engine.batch_df2_active() && !guessing &&
+            strata::poly::poly_batch_df2_use_slots(strata::poly::poly_batch_df2_mode(), which.size())) {
             static const strata::poly::PolyDf2BucketConfig kDf2BucketCfg =
                 strata::poly::parse_poly_df2_buckets(std::getenv("STRATA_POLY_BATCH_DF2_BUCKETS"), /*default_on=*/true);
             const bool use_fixed_graph = strata::poly::poly_batch_fixed_graph_enabled();
@@ -4968,6 +4969,10 @@ int serve(Session& ss) {
                 maybe_emit_cache();
                 return true;
             }
+        }
+        // A regular step advances the anchor. Never reuse proposals made before a change in batch width.
+        if (engine.batch_df2_active()) {
+            for (size_t b : which) slots[b].df2_draft_n = 0;
         }
         // --basinkv-pool-mib: a step the shared cold pool cannot take first gives it the blocks that finished slots
         // still hold for a later request (once), then ends the step's answers as below
@@ -6664,8 +6669,8 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
                 feed.push_back(next[(size_t) j]);
             }
         if (live.empty()) break;
-        if (use_batch_df2 && (int) live.size() >= 2 &&
-            (int) live.size() <= strata::poly::DFlash2Drafter::kMaxBatchSlots) {
+        if (use_batch_df2 &&
+            strata::poly::poly_batch_df2_use_slots(strata::poly::poly_batch_df2_mode(), live.size())) {
             const int n_live = (int) live.size();
             const int total_slots = std::max(k, engine.sequences() - 1);
             std::vector<int> pad_seqs;
@@ -8347,10 +8352,10 @@ int main(int argc, char** argv) {
     }
 
     if (want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0 && cache.o.park_mib > 0 &&
-        env_flag_truthy("STRATA_POLY_PLE_PARK_RESERVE")) {
+        env_flag_truthy("STRATA_POLY_PLE_PARK_RESERVE", true)) {
         o.ple_park_bytes = (size_t) std::min<uint64_t>(cache.o.park_mib, SIZE_MAX >> 20) << 20;
     }
-    if (want_serve) cache.o.protect_recent_turns = env_flag_truthy("STRATA_POLY_PROTECT_RECENT_TURNS");
+    if (want_serve) cache.o.protect_recent_turns = env_flag_truthy("STRATA_POLY_PROTECT_RECENT_TURNS", true);
 
     if (o.host_budget_bytes) {
         cache.min_free_mib = std::max(cache.min_free_mib, 4096LL);

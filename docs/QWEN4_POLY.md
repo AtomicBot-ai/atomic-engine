@@ -49,6 +49,22 @@ With `--serve`, `--radix-prefix` and `--radix-fork-min` enable reuse across prom
 Disk-backed conversation and shared prefix directories use a fixed control-vector identity.
 Switching a control vector per request requires an in-memory cache and idle batch slots.
 
+### Memory and cache safeguards
+
+The following settings are on by default. To turn off one safeguard, set its
+environment variable to `0` before starting the worker. They do not enable a
+disk cache, allocate a conversation cache or raise an existing memory limit.
+
+| Variable | When it applies |
+| --- | --- |
+| `STRATA_POLY_VMM_PREPARE` | Before mapping memory outside the pool, reserve space for the list of mapped pages. |
+| `STRATA_POLY_KV_TRANSACTION` | On a single device, grow the staged QSA index and attention cache together. A failed allocation rolls both back. |
+| `STRATA_POLY_KV_TIGHT` | If a CUDA allocation is denied, retry once without spare rows. Only the single-sequence linear cache without pooling, staging or automatic KV sizing qualifies. |
+| `STRATA_POLY_PLE_PARK_RESERVE` | When warming the Qwen4 PLE table, leave room for an explicitly sized conversation cache. |
+| `STRATA_POLY_PREFIX_PRESSURE` | Skip optional prefix copies while host memory is under pressure. |
+| `STRATA_POLY_DISK_PREFIX_MARKS` | When opening an existing shared prefix directory, index checkpoint positions and recheck them on restore. |
+| `STRATA_POLY_PROTECT_RECENT_TURNS` | When cache space runs out, keep a longer recent completed turn over a shorter request without turn markers. |
+
 ## Earlier Atomic measurements
 
 The following settings and results describe the earlier implementations. Use the current binary's
@@ -442,7 +458,8 @@ CUDA dot products on controlled inputs without loading a model.
 Set `STRATA_POLY_QWEN4_FUSED=1` before starting the worker to use the combined
 Gated DeltaNet (GDN) and hyper-connection matrices already stored in the GGUF.
 Use `gdn` or `hc` to enable just one group. With the variable unset, Auto 3
-enables both groups when available and manual mode keeps split views.
+and eligible external batch DFlash2 configurations use both groups when
+available. Other manual configurations keep split views.
 Use `0` to force split views. The model file stays unchanged. Tensors
 stored separately continue to use separate projections.
 
@@ -474,35 +491,41 @@ changed the second token of a continuation after 2,063 saved tokens.
 The automatic limit of 2 matched single-token decoding for all 16
 tokens both before and after restoring that session.
 
-### Experimental DFlash2 for concurrent CUDA requests
+### Automatic DFlash2 for concurrent CUDA requests
 
-Use this option when two independent requests often run together on a single NVIDIA GPU.
-It requires a Qwen4 target with fused GDN weights and a matching DFlash2 directory
-containing `config.json` and `model.safetensors`. The external drafter shares its weights
-and keeps a separate history for each slot. This option is off by default.
+For two concurrent Qwen4 requests on one NVIDIA GPU, supply a matching
+DFlash2 directory containing `config.json` and `model.safetensors`. The
+worker shares the weights and keeps a separate history for each slot.
+It does not download the drafter or turn on batching for the server.
 
-For example, in a fresh PowerShell session with an existing target and RadixArk drafter:
+For example, with a local target and RadixArk drafter in PowerShell
 
 ```powershell
-$env:STRATA_POLY_QWEN4_FUSED = "1"
-$env:STRATA_POLY_BATCH_DF2 = "1"
-.\strata-poly.exe --serve --model $model --dflash2 $draftDir --batch 4 --batch-mtp off --window 8 --lookup 0 --no-basinkv
+.\strata-poly.exe --serve --model $model --dflash2 $draftDir --batch 4 --window 8 --lookup 0 --no-basinkv
 ```
 
-Look for `native batch DFlash2 active` at startup. The worker accepts two to four
-configured batch slots and needs a prompt batch of at least 12. Send concurrent
-`BGEN` requests through the worker protocol. With two active slots the drafter
-can propose three tokens per slot. With three or four it proposes up to two.
-A single active request can use the existing single-slot DFlash2 path.
-The worker checks up to 12 rows in total, including the input token of each slot.
+Look for `native batch DFlash2 active (mode=auto` at startup. The worker
+needs two to four configured slots, a prompt batch of at least 12, fused
+GDN weights, linear KV and batch MTP off. Layer splits, BasinKV, ring KV
+and looped layers are excluded. Explicit hybrid mode takes precedence.
 
-Leave `STRATA_POLY_HYBRID_DF2` unset. Hybrid mode takes precedence and uses
-batch MTP for multiple requests. The experimental path excludes layer splits,
-BasinKV, ring KV and looped layers. It does not fetch models or enable batching
-in the server for you. To return to the previous mode, start a new process
-with the original arguments and environment. Batched and separate greedy
-requests can differ on the same input. Use separate generation if exact
-single-request token IDs are required.
+Send concurrent `BGEN` requests through the worker protocol. The worker
+selects a path on each step, using the number of requests ready to decode.
+
+| Active requests | Automatic mode |
+| --- | --- |
+| 1 | Single-request DFlash2 when the worker can run it |
+| 2 | Batch DFlash2 with up to three proposals per request |
+| 3 or 4 | Regular batch decoding |
+
+Set `STRATA_POLY_BATCH_DF2` before starting the worker. Leaving it unset
+or setting it to `auto` selects the table above. Use `0` to disable native
+batch DFlash2, or `1` to allow it at three and four requests too, with
+up to two proposals per request. The verifier checks up to 12 rows in
+total. Loading the drafter and its buffers costs GPU memory even when
+the current step uses regular batching. Batched and separate greedy
+requests can produce different tokens. Use separate generation when
+exact single-request token IDs are required.
 
 Adapted from [PolyStrata's CUDA implementation](https://github.com/simplexai-labs/PolyStrata/commit/0a846fd3062f06c87296ce87e6569c591383a9dd)
 under the repository's MIT license.

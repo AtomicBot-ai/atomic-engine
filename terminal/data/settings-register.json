@@ -39668,13 +39668,13 @@
    "reads": [
     {
      "file": "engine/src/poly/batch_df2_buckets.hpp",
-     "line": 100,
+     "line": 103,
      "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "string",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -39682,11 +39682,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN4_POLY.md:488"
+    "docs/QWEN4_POLY.md:521"
    ],
-   "status": "opt-in",
+   "status": "default",
    "owner": "poly",
-   "note": "Set to 1 to verify concurrent Qwen4 requests with an external DFlash2 drafter on one CUDA GPU. Requires 2–4 slots, fused GDN and batch MTP off.",
+   "note": "Auto uses the external DFlash2 drafter for two active Qwen4 requests on one compatible CUDA GPU. Set to 0 to disable or 1 to allow two to four active slots. Requires fused GDN and batch MTP off.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "73acac41be",
@@ -41505,23 +41505,25 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 3837,
+     "line": 3838,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:65"
+   ],
+   "status": "rollback",
    "owner": "poly",
-   "note": "Index disk checkpoint positions at startup and validate the selected position on restore.",
+   "note": "Index disk checkpoint positions at startup and validate the selected position on restore. Set to 0 to disable.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "d7ccdb8443",
@@ -42687,17 +42689,19 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:62"
+   ],
+   "status": "rollback",
    "owner": "poly",
-   "note": "Retry denied CUDA KV growth with required blocks only, without speculative rows.",
+   "note": "Retry denied CUDA KV growth with required blocks only, without speculative rows. Set to 0 to disable.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "579f266d57",
@@ -42720,17 +42724,19 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:61"
+   ],
+   "status": "rollback",
    "owner": "poly",
-   "note": "Stage QSA index and KV growth together on a single device and roll both back on failure.",
+   "note": "Stage QSA index and KV growth together on a single device and roll both back on failure. Set to 0 to disable.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "f5dfe90dda",
@@ -43570,23 +43576,25 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 8350,
+     "line": 8355,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:63"
+   ],
+   "status": "rollback",
    "owner": "poly",
-   "note": "Account for explicitly reserved conversation capacity before warming the Qwen4 PLE table.",
+   "note": "Account for explicitly reserved conversation capacity before warming the Qwen4 PLE table. Set to 0 to disable.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "b33a82d0b0",
@@ -43833,23 +43841,25 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 1160,
+     "line": 1161,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:64"
+   ],
+   "status": "rollback",
    "owner": "poly",
-   "note": "Apply the host memory pressure policy to optional prefix copies.",
+   "note": "Apply the host memory pressure policy to optional prefix copies. Set to 0 to disable.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "a257c1d101",
@@ -43907,23 +43917,25 @@
    "reads": [
     {
      "file": "engine/src/poly/main.cpp",
-     "line": 8353,
+     "line": 8358,
      "backend": "cuda-hip",
      "fn": "env_flag_truthy"
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:66"
+   ],
+   "status": "rollback",
    "owner": "poly",
-   "note": "Keep a recent longer completed turn when parking a shorter unmarked request would evict it.",
+   "note": "Keep a recent longer completed turn when parking a shorter unmarked request would evict it. Set to 0 to disable.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "c8425ef2fb",
@@ -46064,17 +46076,19 @@
     }
    ],
    "parse": "flag",
-   "default_state": "off",
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:60"
+   ],
+   "status": "rollback",
    "owner": "poly",
-   "note": "Reserve handle records before mapping non-pooled virtual memory.",
+   "note": "Reserve handle records before mapping non-pooled virtual memory. Set to 0 to disable.",
    "retire_after": "",
    "retired_in": "",
    "first_commit": "756dc08f85",

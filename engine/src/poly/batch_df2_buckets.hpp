@@ -91,16 +91,26 @@ inline bool poly_batch_df2_shape_supported(int slots, int prompt_batch, int stat
     return slots >= 2 && slots <= 4 && prompt_batch >= kPolyBatchDf2Rows && state_dim == 128 && gdn_slots > 0;
 }
 
-inline bool poly_batch_df2_requested(const char* v) noexcept {
-    return v && v[0] == '1' && v[1] == 0;
+enum class PolyBatchDf2Mode { Off, Auto, On };
+
+inline PolyBatchDf2Mode parse_poly_batch_df2_mode(const char* v) noexcept {
+    if (!v || std::strcmp(v, "auto") == 0) return PolyBatchDf2Mode::Auto;
+    return std::strcmp(v, "1") == 0 ? PolyBatchDf2Mode::On : PolyBatchDf2Mode::Off;
 }
 
-inline bool poly_batch_df2_enabled() noexcept {
+inline PolyBatchDf2Mode poly_batch_df2_mode() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    return poly_batch_df2_requested(std::getenv("STRATA_POLY_BATCH_DF2"));
+    static const auto mode = parse_poly_batch_df2_mode(std::getenv("STRATA_POLY_BATCH_DF2"));
+    return mode;
 #else
-    return false;
+    return PolyBatchDf2Mode::Off;
 #endif
+}
+
+// A worker can have more configured slots than requests ready for this step.
+inline bool poly_batch_df2_use_slots(PolyBatchDf2Mode mode, size_t active) noexcept {
+    if (mode == PolyBatchDf2Mode::Auto) return active == 2;
+    return mode == PolyBatchDf2Mode::On && active >= 2 && active <= 4;
 }
 
 // No graph padding in the first experiment.

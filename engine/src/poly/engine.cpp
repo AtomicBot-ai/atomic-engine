@@ -2447,7 +2447,7 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
     // growth: rollback can only see handles already in the piece ledger.
     static const bool prepare_pieces = [] {
         const char* v = std::getenv("STRATA_POLY_VMM_PREPARE");
-        return v && v[0] == '1';
+        return !v || v[0] == '1';
     }();
     if (prepare_pieces && !pool_on_ && bytes > m.mapped) {
         const size_t extra = 1 + (bytes - m.mapped - 1) / piece;
@@ -3748,14 +3748,14 @@ void Engine::cover_rows(int64_t end) {
     // In a joint growth neither set of pages is published until both have mapped.
     static const bool joint_growth = [] {
         const char* v = std::getenv("STRATA_POLY_KV_TRANSACTION");
-        return v && v[0] == '1';
+        return !v || v[0] == '1';
     }();
     const bool joint = joint_growth && !kv_lazy_.empty() && !split_;
     bool tight = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     static const bool tight_growth = [] {
         const char* v = std::getenv("STRATA_POLY_KV_TIGHT");
-        return v && v[0] == '1';
+        return !v || v[0] == '1';
     }();
     tight = tight_growth && !split_ && !pool_on_ && !opt_.batch && !opt_.kv_resident && !opt_.auto_kv &&
             !kv_staged_ && kv_lazy_.empty() && !opt_.basinkv && end <= opt_.max_context;
@@ -8833,7 +8833,11 @@ void Engine::load(const Options& o) {
         if (std::strcmp(v, "gdn") == 0) fused = Qwen4Fused::gdn;
         else if (std::strcmp(v, "hc") == 0) fused = Qwen4Fused::hc;
         else if (std::strcmp(v, "1") == 0) fused = Qwen4Fused::all;
-    } else if (opt_.auto_window) {
+    } else if (opt_.auto_window ||
+               (want_draft && !draft_gguf && !opt_.draft_model.empty() && !split_ && !opt_.basinkv &&
+                !opt_.kv_resident && !batch_mtp_enabled() && !hybrid_df2_enabled() &&
+                opt_.batch >= 2 && opt_.batch <= 4 && opt_.prompt_batch >= kPolyBatchDf2Rows &&
+                poly_batch_df2_mode() != PolyBatchDf2Mode::Off)) {
         fused = Qwen4Fused::all;  // the GGUF reader validates each available fused tensor
     }
 #endif

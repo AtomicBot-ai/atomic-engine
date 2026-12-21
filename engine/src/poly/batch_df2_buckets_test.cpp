@@ -16,9 +16,16 @@ void check(bool cond, const char* msg) {
 
 int main() {
     using namespace strata::poly;
-    check(!poly_batch_df2_requested(nullptr) && !poly_batch_df2_requested("") &&
-              !poly_batch_df2_requested("0") && !poly_batch_df2_requested("10") &&
-              poly_batch_df2_requested("1"), "only an explicit 1 enables batch DFlash2");
+    using Mode = PolyBatchDf2Mode;
+    check(parse_poly_batch_df2_mode(nullptr) == Mode::Auto && parse_poly_batch_df2_mode("auto") == Mode::Auto &&
+              parse_poly_batch_df2_mode("1") == Mode::On && parse_poly_batch_df2_mode("") == Mode::Off &&
+              parse_poly_batch_df2_mode("0") == Mode::Off && parse_poly_batch_df2_mode("10") == Mode::Off,
+          "auto by default, explicit override, unknown values off");
+    for (size_t n : {0, 1, 2, 3, 4, 5, 2, 1}) {
+        check(!poly_batch_df2_use_slots(Mode::Off, n), "rollback disables every width");
+        check(poly_batch_df2_use_slots(Mode::Auto, n) == (n == 2), "auto follows active pairs");
+        check(poly_batch_df2_use_slots(Mode::On, n) == (n >= 2 && n <= 4), "explicit mode preserves 2-4");
+    }
     check(poly_batch_df2_shape_supported(2, 256, 128, 30) &&
               poly_batch_df2_shape_supported(4, 12, 128, 30) &&
               !poly_batch_df2_shape_supported(1, 256, 128, 30) &&
