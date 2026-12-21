@@ -3726,26 +3726,49 @@ void Engine::cover_rows(int64_t end) {
         return;
     }
 #endif
-    kv_reach_ = std::max(kv_reach_, end);
-    cover_lazy(end);
-    if (kv_.empty() || end <= kv_rows_) return;
-    if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return;
-    const int64_t rows = kv_rows_for(end);
-    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
+    // The staged QSA index spans the whole context even after KV switches to a ring.
+    // In a joint growth neither set of pages is published until both have mapped.
+    static const bool joint_growth = [] {
+        const char* v = std::getenv("STRATA_POLY_KV_TRANSACTION");
+        return v && v[0] == '1';
+    }();
+    const bool joint = joint_growth && !kv_lazy_.empty() && !split_;
+    if (!joint) {
+        kv_reach_ = std::max(kv_reach_, end);
+        cover_lazy(end);
+    }
+    const bool grow = !kv_.empty() && end > kv_rows_ && !(opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident);
+    if (!grow && !joint) return;
+    const int64_t rows = grow ? kv_rows_for(end) : kv_rows_;
+    const int64_t lazy_rows = joint ? std::min<int64_t>(opt_.max_context,
+        (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow()) : 0;
+    const size_t lazy = joint ? kv_lazy_.size() : 0;
+    const size_t count = lazy + (grow ? kv_.size() : 0);
+    const auto range = [&](size_t i) -> Kv& { return i < lazy ? kv_lazy_[i] : kv_[i - lazy]; };
+    const auto bytes_for = [&](size_t i) {
+        const Kv& k = range(i);
+        return (size_t) (((i < lazy ? lazy_rows : rows) + k.per - 1) / k.per) * k.bytes;
+    };
     size_t more = 0;
-    for (const Kv& k : kv_) {
+    for (size_t i = 0; i < count; ++i) {
+        const Kv& k = range(i);
+        const size_t bytes = bytes_for(i);
 #ifdef STRATA_VMM_EQUAL_PIECES
         // what vmm_map() below maps: with equal pieces, whole pieces
         const size_t piece = pool_on_ ? pg_
                              : !vmm_equal_pieces()
                                  ? grain_
-                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
+                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, bytes,
                                              (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
-        const size_t want = std::min(up_to(size(k), piece), k.reserved);
+        const size_t want = std::min(up_to(bytes, piece), k.reserved);
 #else
-        const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
+        const size_t want = std::min(up_to(bytes, pool_on_ ? pg_ : grain_), k.reserved);
 #endif
         if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
+    }
+    if (!grow && !more) {
+        kv_reach_ = std::max(kv_reach_, end);
+        return;
     }
     if (more > 0 && !ensure_vram_for_kv(more, /*allow_reclaim=*/true)) {
         char why[256];
@@ -3757,14 +3780,15 @@ void Engine::cover_rows(int64_t end) {
     }
     // Map atomically across all KV tensors in pieces of kv_grow() rows; roll back on failure and throw KvFull.
     std::vector<size_t> prev_mapped;
-    prev_mapped.reserve(kv_.size());
-    for (const Kv& k : kv_) prev_mapped.push_back(k.mapped);
+    prev_mapped.reserve(count);
+    for (size_t i = 0; i < count; ++i) prev_mapped.push_back(range(i).mapped);
     try {
         map_ranges_with_rollback(
-            kv_.size(), prev_mapped,
+            count, prev_mapped,
             [&](size_t i) {
-                vmm_map(kv_[i], size(kv_[i]), (size_t) ((kv_grow() + kv_[i].per - 1) / kv_[i].per) * kv_[i].bytes,
-                        "the attention cache");
+                Kv& k = range(i);
+                vmm_map(k, bytes_for(i), (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes,
+                        i < lazy ? "the indexer pool" : "the attention cache");
             },
             [&]() {
                 if (st_) {
@@ -3773,19 +3797,20 @@ void Engine::cover_rows(int64_t end) {
                 }
             },
             [&](size_t i, size_t prev) {
-                if (kv_[i].mapped > prev) vmm_unmap(kv_[i], prev);
+                if (range(i).mapped > prev) vmm_unmap(range(i), prev);
             });
     } catch (const std::exception& e) {
         throw KvFull(e.what());
     }
     if (!pool_on_ || !pool_claimed_) {
         size_t added = 0;
-        for (size_t i = 0; i < kv_.size(); ++i) {
-            if (kv_[i].mapped > prev_mapped[i]) added += kv_[i].mapped - prev_mapped[i];
+        for (size_t i = 0; i < count; ++i) {
+            if (range(i).mapped > prev_mapped[i]) added += range(i).mapped - prev_mapped[i];
         }
         dxgi_reclaim_.note_alloc(added);
     }
     kv_rows_ = rows;
+    if (joint) kv_reach_ = std::max(kv_reach_, end);
 }
 
 int64_t Engine::kv_rows_for(int64_t end) const {
