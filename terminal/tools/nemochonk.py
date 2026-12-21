@@ -34,6 +34,8 @@ def main():
                         help="run cold IQ2_S and IQ3_S projections on AVX2 workers during decode")
     parser.add_argument("--cpu-fused", action="store_true",
                         help="keep the activation and intermediate Q8_1 on the CPU for cold experts")
+    parser.add_argument("--cpu-vnni", action="store_true", help="use AVX-VNNI for cold IQ2_S dots")
+    parser.add_argument("--cpu-skip-zero", action="store_true", help="skip zero IQ2_S groups in the down projection")
     parser.add_argument("--cpu-limit", type=int, choices=range(1, 11),
                         help="maximum CPU jobs per projection during single-token decode")
     parser.add_argument("--expert-cache", action="store_true", help="cache frequently selected expert weights")
@@ -59,6 +61,12 @@ def main():
         if not 1 <= args.cpu_experts <= 64:
             parser.error("--cpu-experts must be between 1 and 64")
         cmd.extend(["--cpu-experts", str(args.cpu_experts)])
+    if (args.cpu_vnni or args.cpu_skip_zero) and not args.cpu_fused:
+        parser.error("--cpu-vnni and --cpu-skip-zero require --cpu-fused")
+    if args.cpu_vnni:
+        cmd.append("--cpu-vnni")
+    if args.cpu_skip_zero:
+        cmd.append("--cpu-skip-zero")
     if args.cpu_fused:
         if args.cpu_experts is None:
             parser.error("--cpu-fused requires --cpu-experts")

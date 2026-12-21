@@ -819,7 +819,7 @@ class Nano final : public strata::poly::NemoChonk {
     }
 
 public:
-    Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, int threads, int limit, bool fused)
+    Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, CpuOptions opts)
         : file(path), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
         require(depth >= 0 && depth <= max_depth && depth < batch, "bad Nano lookahead");
         require(batch >= 1 && batch <= Batch, "bad Nano batch capacity");
@@ -853,13 +853,22 @@ public:
             std::fprintf(stderr, "TensorFold Nano DFlash2 Q4_0: %zu MiB device, %d proposals, BF16 host selector\n",
                          (before-gpu.available) >> 20, depth);
         }
+        const int threads = opts.threads;
         if (threads) {
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
             require(threads > 0 && threads <= 64 && strata::quant::isa_ok(strata::quant::Isa::Avx2),
                     "CPU experts need AVX2, FMA, F16C and 1..64 threads");
-            require(limit >= 0 && limit <= Top, "invalid CPU expert limit");
-            cpu = std::make_unique<ColdPool>(threads, limit, stream, fused);
-            std::fprintf(stderr, "Nano CPU experts: %d threads, AVX2 Q8_1\n", threads);
+            require(opts.limit >= 0 && opts.limit <= Top, "invalid CPU expert limit");
+            if (opts.vnni) {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+                require(strata::quant::isa_ok(strata::quant::Isa::AvxVnni), "AVX-VNNI unavailable on this CPU");
+#else
+                throw std::runtime_error("Nano was built without AVX-VNNI");
+#endif
+            }
+            cpu = std::make_unique<ColdPool>(opts, stream);
+            std::fprintf(stderr, "Nano CPU experts: %d threads, IQ2_S %s Q8_1, skip_zero=%d\n",
+                         threads, opts.vnni ? "AVX-VNNI" : "AVX2", int(opts.skip_zero));
 #else
             throw std::runtime_error("Nano CPU experts require the AVX2 IQ build");
 #endif
@@ -874,6 +883,9 @@ public:
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu) std::fprintf(stderr, "Nano split: cpu=%lld cached=%lld mixed=%lld uploaded=%lld fused_layers=%lld\n",
                               cpu->misses, cpu->hits, cpu->mixed, cpu->uploaded, cpu->joined);
+        if (cpu && (cpu->vnni || cpu->skip_zero))
+            std::fprintf(stderr, "Nano IQ2_S: vnni_rows=%lld skipped8=%lld total8=%lld\n",
+                         cpu->vnni_rows, cpu->skipped8, cpu->total8);
 #endif
     }
 
@@ -881,6 +893,7 @@ public:
         decoding = false;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu) cpu->misses = cpu->hits = cpu->mixed = cpu->uploaded = cpu->joined = 0;
+        if (cpu) cpu->vnni_rows = cpu->skipped8 = cpu->total8 = 0;
 #endif
         // MQA only reads rows 0..pos, which the new request overwrites before use.
         for (const auto& l : layers) {
@@ -956,6 +969,6 @@ public:
 }  // namespace
 
 std::unique_ptr<strata::poly::NemoChonk> strata::poly::NemoChonk::open(
-        const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache, int threads, int limit, bool fused) {
-    return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache, threads, limit, fused);
+        const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache, CpuOptions opts) {
+    return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache, opts);
 }

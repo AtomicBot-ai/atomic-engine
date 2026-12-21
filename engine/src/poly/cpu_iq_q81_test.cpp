@@ -88,9 +88,71 @@ bool compare(int dim, int rows, cudaStream_t stream) {
     std::printf("type %d dim %d rows %d: %d / %d different\n", Type, dim, rows, diff, rows * outputs);
     return diff == 0;
 }
+
+// Exercise all sixteen possible patterns within a 32-code group. Shared
+// rows contribute disjoint octets so a mask from just one row cannot pass.
+int nano_iq2s() {
+#ifndef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    return 77;
+#else
+    if (!strata::quant::isa_ok(strata::quant::Isa::AvxVnni)) return 77;
+    std::mt19937 rng(95);
+    int checked = 0;
+    for (int n : {768, 4096}) {
+        int blocks = n/256;
+        constexpr int tile = cpu::NanoIq2sTile;
+        std::vector<uint8_t> weights(tile * blocks * 82);
+        std::vector<cpu::IqQ81Block> x(5*blocks);
+        std::vector<uint8_t> mask(n/32);
+        for (int rows = 1; rows <= 5; ++rows) {
+            const void* a[5];
+            for (int t = 0; t < rows; ++t) a[t] = x.data() + t*blocks;
+            for (int pattern = 0; pattern < 16; ++pattern) {
+                for (auto& b : weights) b = static_cast<uint8_t>(rng());
+                for (int i = 0; i < tile * blocks; ++i) {
+                    const uint16_t scale = static_cast<uint16_t>(0x1400 + (rng() & 1023));
+                    std::memcpy(&weights[i*82], &scale, sizeof(scale));
+                }
+                int skipped = 0;
+                for (int g = 0; g < n/32; ++g) {
+                    const int bits = (pattern + g) & 15;
+                    for (int j = 0; j < 4; ++j) {
+                        bool live = (bits & (1 << j)) != 0;
+                        if (!live) ++skipped;
+                        for (int t = 0; t < rows; ++t) {
+                            auto& b = x[t*blocks+g/8];
+                            b.scale[g%8] = (t+1) * 0.03125f;
+                            for (int k = 0; k < 8; ++k)
+                                b.qs[(g%8)*32 + j*8 + k] = live && t == (j+g)%rows ?
+                                    static_cast<int8_t>(k ? int(rng()%255)-127 : 127) : 0;
+                        }
+                    }
+                }
+                if (cpu::nano_iq2s_mask(n, rows, a, mask.data()) != skipped) return 1;
+                for (int g = 0; g < n/32; ++g)
+                    if (mask[g] != ((pattern+g)&15)) return 1;
+                float gold[5*tile], dense[5*tile], sparse[5*tile], avx2[5*tile];
+                for (int t = 0; t < rows; ++t)
+                    for (int k = 0; k < tile; ++k)
+                        cpu::iq_q81_one<22>(n, gold+t*tile+k, weights.data()+k*blocks*82, a[t]);
+                cpu::nano_iq2s_vnni(n, rows, dense, tile, weights.data(), a, nullptr);
+                cpu::nano_iq2s_vnni(n, rows, sparse, tile, weights.data(), a, mask.data());
+                cpu::nano_iq2s_avx2(n, rows, avx2, tile, weights.data(), a, mask.data());
+                for (const float* actual : {dense, sparse, avx2}) {
+                    if (std::memcmp(gold, actual, rows*tile*sizeof(float))) return 1;
+                    checked += rows*tile;
+                }
+            }
+        }
+    }
+    std::printf("Nano IQ2_S: %d bitwise matches, all 16 masks, 1..5 rows\n", checked);
+    return 0;
+#endif
+}
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::strcmp(argv[1], "--nano-iq2s") == 0) return nano_iq2s();
     int devices = 0;
     if (!strata::quant::isa_ok(strata::quant::Isa::Avx2) || cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
     cudaStream_t stream;

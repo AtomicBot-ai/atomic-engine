@@ -25,14 +25,16 @@ struct ColdPool {
     float* results = nullptr;
     cudaStream_t stream;
     const int limit;
-    const bool fused;
+    const bool fused, vnni, skip_zero;
+    long long vnni_rows = 0, skipped8 = 0, total8 = 0;
     std::vector<CpuBlock> intermediate;
     long long joined = 0;
     std::unique_ptr<strata::poly::Aside> aside;
     long long hits = 0, misses = 0, mixed = 0, uploaded = 0;
 
-    ColdPool(int threads, int cap, cudaStream_t s, bool fuse)
-        : workers(threads), stream(s), limit(cap), fused(fuse), intermediate(fuse ? MaxJobs*(Wide/256) : 0) {
+    ColdPool(strata::poly::NemoChonk::CpuOptions opts, cudaStream_t s)
+        : workers(opts.threads), stream(s), limit(opts.limit), fused(opts.fused),
+          vnni(opts.vnni), skip_zero(opts.skip_zero), intermediate(fused ? MaxJobs*(Wide/256) : 0) {
         if (limit) aside = std::make_unique<strata::poly::Aside>();
         check(cudaMallocHost(&inputs, MaxJobs * (Wide/256) * sizeof(CpuBlock)));
         auto status = cudaMallocHost(&results, MaxJobs * Wide * sizeof(float));
@@ -57,7 +59,34 @@ struct ColdPool {
         int groups = 0;
         for (int i = 1; i <= jobs; ++i)
             if (i == jobs || cold[i].id != cold[i-1].id) offsets[++groups] = i;
-        constexpr int tile = 32;
+        // One mask per distinct cold expert, reused by every output tile.
+        // Skip a codebook entry only when all tokens sharing it have zero codes.
+        NanoIq2sDot* dot = nullptr;
+        uint8_t masks[MaxJobs][Wide/32];
+        bool sparse[MaxJobs]{};
+        if constexpr (Type == 22 && Fuse) {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+            if (vnni) {
+                dot = nano_iq2s_vnni;
+                vnni_rows += static_cast<long long>(jobs)*out;
+            }
+#endif
+            if (down && skip_zero) {
+                if (!dot) dot = nano_iq2s_avx2;
+                for (int g = 0; g < groups; ++g) {
+                    const void* rows[MaxJobs/Top];
+                    int first = offsets[g], count = offsets[g+1] - first;
+                    for (int j = 0; j < count; ++j)
+                        rows[j] = intermediate.data() + cold[first+j].row * (Wide/256);
+                    int skipped = nano_iq2s_mask(in, count, rows, masks[g]);
+                    sparse[g] = skipped != 0;
+                    skipped8 += skipped;
+                    total8 += in/8;
+                }
+            }
+        }
+        constexpr int tile = NanoIq2sTile;
+        static_assert(MaxJobs/Top <= 5);
         const size_t stride = bank.stride / out;
         workers.run(groups * (out/tile), [&](int task) {
             int g = task % groups, first = offsets[g], count = offsets[g+1] - first;
@@ -70,7 +99,9 @@ struct ColdPool {
                 a[j] = source + (down ? row : row/Top) * (in/256);
             }
             float* dst = results + first*out + base;
-            if (count == 1) {
+            if (dot) {
+                dot(in, count, dst, out, w, a, sparse[g] ? masks[g] : nullptr);
+            } else if (count == 1) {
                 for (int k = 0; k < tile; ++k)
                     iq_q81_one<Type>(in, dst+k, w+k*stride, a[0]);
             } else {

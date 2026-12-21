@@ -6858,15 +6858,18 @@ static int nemochonk_main(int argc, char** argv) {
         bool serve = false;
         std::string path, tokens;
         long long limit = 128;
-        int batch = 1, lookup = 0, depth = 0, cpu_threads = 0, cpu_limit = 0;
-        bool staged = false, cache = false, fused = false;
+        int batch = 1, lookup = 0, depth = 0;
+        Model::CpuOptions cpu;
+        bool staged = false, cache = false;
         std::string draft_path;
         for (int i = 1; i < argc; ++i) {
             std::string flag = argv[i];
             if (flag == "--nemochonk") continue;
             if (flag == "--serve") { serve = true; continue; }
             if (flag == "--expert-cache") { cache = true; continue; }
-            if (flag == "--cpu-fused") { fused = true; continue; }
+            if (flag == "--cpu-fused") { cpu.fused = true; continue; }
+            if (flag == "--cpu-vnni") { cpu.vnni = true; continue; }
+            if (flag == "--cpu-skip-zero") { cpu.skip_zero = true; continue; }
             if (flag == "--stage-decode") { staged = true; continue; }
             if (++i == argc) throw std::invalid_argument("missing value for " + flag);
             if (flag == "--model") path = argv[i];
@@ -6874,14 +6877,14 @@ static int nemochonk_main(int argc, char** argv) {
             else if (flag == "--dflash2") draft_path = argv[i];
             else if (flag == "--cpu-limit") {
                 size_t used = 0;
-                cpu_limit = std::stoi(argv[i], &used);
-                if (argv[i][used] || cpu_limit < 1 || cpu_limit > 10)
+                cpu.limit = std::stoi(argv[i], &used);
+                if (argv[i][used] || cpu.limit < 1 || cpu.limit > 10)
                     throw std::invalid_argument("expected --cpu-limit 1..10");
             }
             else if (flag == "--cpu-experts") {
                 size_t used = 0;
-                cpu_threads = std::stoi(argv[i], &used);
-                if (argv[i][used] || cpu_threads < 1 || cpu_threads > 64)
+                cpu.threads = std::stoi(argv[i], &used);
+                if (argv[i][used] || cpu.threads < 1 || cpu.threads > 64)
                     throw std::invalid_argument("expected --cpu-experts 1..64");
             }
             else if (flag == "--lookup" || flag == "--draft-tokens") {
@@ -6918,10 +6921,11 @@ static int nemochonk_main(int argc, char** argv) {
         if (lookup || !draft_path.empty()) {
             if (!depth) depth = 3;
         } else if (depth) throw std::invalid_argument("--draft-tokens requires --lookup or --dflash2");
-        if (fused && !cpu_threads) throw std::invalid_argument("--cpu-fused requires --cpu-experts");
-        if (cpu_limit && !cpu_threads) throw std::invalid_argument("--cpu-limit requires --cpu-experts");
-        auto model = Model::open(path, std::max(batch, depth+1), depth, draft_path, staged, cache,
-                                 cpu_threads, cpu_limit, fused);
+        if ((cpu.vnni || cpu.skip_zero) && !cpu.fused)
+            throw std::invalid_argument("--cpu-vnni and --cpu-skip-zero require --cpu-fused");
+        if (cpu.fused && !cpu.threads) throw std::invalid_argument("--cpu-fused requires --cpu-experts");
+        if (cpu.limit && !cpu.threads) throw std::invalid_argument("--cpu-limit requires --cpu-experts");
+        auto model = Model::open(path, std::max(batch, depth+1), depth, draft_path, staged, cache, cpu);
         if (serve) {
             std::printf("READY %d\n", Model::context);
             std::fflush(stdout);
@@ -6993,7 +6997,7 @@ static int nemochonk_main(int argc, char** argv) {
             }
             using Ms = std::chrono::duration<double, std::milli>;
             double ttft = Ms(first-start).count(), decode = Ms(Clock::now()-first).count();
-            if (cpu_threads) model->report();
+            if (cpu.threads) model->report();
             if (depth) std::fprintf(stderr,
                 "Nano speculation: mode=%s rounds=%d proposed=%d accepted=%d\n",
                 !speculate ? "fallback" : lookup ? "lookup" : "dflash2", rounds, proposed, accepted);

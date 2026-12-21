@@ -15,6 +15,19 @@ struct IqQ81Block {
 // Activate one 32-value Nano tile and write one private Q8_1 group.
 void nano_activate_q81(float* tile, IqQ81Block& block, int group);
 
+// The mask has one byte per group of 32. A set bit means the corresponding
+// 8 codes are live in at least one of the activation rows. Returns skipped octets.
+int nano_iq2s_mask(int n, int rows, const void* const* a, uint8_t* live);
+// Process a full worker tile per dispatch. Each activation gets 32 consecutive
+// outputs, with pitch in floats between activations.
+constexpr int NanoIq2sTile = 32;
+using NanoIq2sDot = void(int n, int rows, float* out, int pitch, const void* w,
+                         const void* const* a, const uint8_t* live);
+NanoIq2sDot nano_iq2s_avx2;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+NanoIq2sDot nano_iq2s_vnni;
+#endif
+
 void quantize_iq_q81(const float* x, void* dst, int64_t n);
 
 template <int Type>

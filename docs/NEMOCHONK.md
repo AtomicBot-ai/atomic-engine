@@ -122,6 +122,28 @@ Other formats keep the previous path. Prompt processing stays on CUDA.
 speculative verification. CPU and CUDA math can round differently near a
 quantization boundary, so compare generated tokens as well as speed.
 
+### Optional IQ2_S CPU kernels
+
+With `--cpu-experts N --cpu-fused`, try either or both of these flags.
+
+* `--cpu-vnni` uses AVX-VNNI byte dot products for CPU IQ2_S up and down
+  projections. It requires a build and processor with AVX-VNNI. The engine
+  checks this before running the kernel. Omit the flag for AVX2.
+* `--cpu-skip-zero` checks the quantized input to each CPU IQ2_S down
+  projection. It skips a codebook lookup only when all eight codes are
+  zero across every token sharing that expert in this step. It uses no
+  magnitude threshold. Checking the mask can cost more than it saves.
+
+Both preserve the existing integer scaling and floating-point reduction order.
+The `Nano IQ2_S` line reports output rows processed with VNNI (`vnni_rows`)
+and the number of skipped and inspected eight-code groups (`skipped8` and
+`total8`). The mask is reused across output rows, so the fraction skipped
+does not estimate the fraction of total generation time saved.
+
+For the focused arithmetic check, run `poly_cpu_iq_q81_test --nano-iq2s`
+on an AVX-VNNI host. It checks both Nano widths, one to five activation
+rows and all 16 masks against the single-row AVX2 result.
+
 The [llama.cpp model graph](https://github.com/ggml-org/llama.cpp/blob/80ca635e13fe0baadbb82861e5937b0400ce7ba2/src/models/nemochonk.cpp)
 is the math reference. This implementation uses Strata's GGUF reader and CUDA matrix kernels.
 The shared matrices stay on the GPU. The engine budgets 1,536 MiB of free VRAM and places

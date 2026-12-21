@@ -1,4 +1,4 @@
-// Included by cpu_iq_avx2_8row.cpp. Mirrors the IQ dot products and 32-lane
+// Included by the AVX2 and AVX-VNNI translation units. Mirrors the IQ dot products and 32-lane
 // reduction in kernels/cuda/iq_kernels.cu for x86 CPU misses.
 #include "cpu_iq_q81.hpp"
 
@@ -9,6 +9,7 @@
 namespace strata::poly::detail {
 namespace {
 
+#if !STRATA_POLY_IQ8_VNNI
 // CUDA roundf rounds half away from zero. Adding 0.5 before truncation would
 // also round the representable float immediately below 0.5 up to one.
 inline __m256i quant_codes(__m256 x, __m256 d) {
@@ -40,6 +41,8 @@ inline void quant_group(const float* x, float& scale, int8_t* dst) {
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_permutevar8x32_epi32(_mm256_packs_epi16(ab, cd), order));
 }
 
+#endif
+
 // CUDA divides signed integer partial sums before applying the floating point scale.
 template <int Bits>
 inline __m256i div_trunc(__m256i v) {
@@ -60,12 +63,24 @@ inline void iq_group(const uint8_t* w, int g, __m256i& grid, __m256i& signs) {
     }
 }
 
-template <int Type, int M>
-void iq_tile(int n, float* out, const uint8_t* w, const void* const* a) {
+// Do not look up an IQ2_S codebook entry for eight zero activation codes.
+// A missing octet contributes zero before integer scaling and truncation.
+inline __m256i sparse_iq2s_grid(const uint8_t* w, int g, unsigned bits) {
+    const uint8_t* q = w + 2 + g*4;
+    unsigned h = w[66+g];
+    return _mm256_set_epi64x(
+        bits & 8 ? static_cast<long long>(iq2s_grid[q[3] | ((h << 2) & 768)]) : 0,
+        bits & 4 ? static_cast<long long>(iq2s_grid[q[2] | ((h << 4) & 768)]) : 0,
+        bits & 2 ? static_cast<long long>(iq2s_grid[q[1] | ((h << 6) & 768)]) : 0,
+        bits & 1 ? static_cast<long long>(iq2s_grid[q[0] | ((h << 8) & 768)]) : 0);
+}
+
+template <int Type, int M, bool Sparse = false, int Blocks = 0>
+void iq_tile(int n, float* out, const uint8_t* w, const void* const* a, const uint8_t* live = nullptr) {
     constexpr int bytes = Type == 17 ? sizeof(block_iq2_xs) : Type == 22 ? sizeof(block_iq2_s) :
                            Type == 21 ? sizeof(block_iq3_s) : sizeof(block_iq3_xxs);
     __m256 acc[M][4] = {};
-    for (int i = 0; i < n / 256; ++i, w += bytes) {
+    for (int i = 0; i < (Blocks ? Blocks : n / 256); ++i, w += bytes) {
         __m256i lo, hi;
         if constexpr (Type == 21) {
             // IQ3_S packs two odd multipliers per byte, one per 32 values.
@@ -88,12 +103,31 @@ void iq_tile(int n, float* out, const uint8_t* w, const void* const* a) {
             for (int k = 0; k < 4; ++k) {
                 __m256i grid, signs;
                 const int g = 4 * j + k;
-                iq_group<Type>(w, g, grid, signs);
+                if constexpr (Sparse) {
+                    static_assert(Type == 22);
+                    unsigned bits = live[i*8+g];
+                    if (!bits) {
+                        for (int t = 0; t < M; ++t) parts[t][k] = _mm256_setzero_si256();
+                        continue;
+                    }
+                    if (bits == 15) iq_group<22>(w, g, grid, signs);
+                    else {
+                        grid = sparse_iq2s_grid(w, g, bits);
+                        signs = sgn_vec(u32_le(w + 34 + g*4));
+                    }
+                } else iq_group<Type>(w, g, grid, signs);
                 for (int t = 0; t < M; ++t) {
                     const auto& x = static_cast<const IqQ81Block*>(a[t])[i];
                     const __m256i q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x.qs + g * 32));
-                    const __m256i v = _mm256_maddubs_epi16(grid, _mm256_sign_epi8(q, signs));
+                    const __m256i signed_q = _mm256_sign_epi8(q, signs);
+#if STRATA_POLY_IQ8_VNNI
+                    // Unsigned magnitudes and signed Q8_1 codes. Each dword
+                    // still contains exactly four products as in the AVX2 path.
+                    parts[t][k] = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), grid, signed_q);
+#else
+                    const __m256i v = _mm256_maddubs_epi16(grid, signed_q);
                     parts[t][k] = _mm256_madd_epi16(v, _mm256_set1_epi16(1));
+#endif
                 }
             }
             for (int t = 0; t < M; ++t) {
@@ -126,7 +160,75 @@ void iq_tile(int n, float* out, const uint8_t* w, const void* const* a) {
         out[t] = hsum_iq2xs(_mm256_add_ps(_mm256_add_ps(s[0], s[2]), _mm256_add_ps(s[1], s[3])));
     }
 }
+
+template<bool Sparse>
+void nano_iq2s_dot(int n, int rows, float* out, const void* w, const void* const* a, const uint8_t* live) {
+    const auto* row = static_cast<const uint8_t*>(w);
+    if (rows == 1) return iq_tile<22, 1, Sparse>(n, out, row, a, live);
+    for (; rows >= 4; rows -= 4, out += 4, a += 4) iq_tile<22, 4, Sparse>(n, out, row, a, live);
+    if (rows >= 2) {
+        iq_tile<22, 2, Sparse>(n, out, row, a, live);
+        rows -= 2;
+        out += 2;
+        a += 2;
+    }
+    if (rows) iq_tile<22, 1, Sparse>(n, out, row, a, live);
+}
+
+template<bool Sparse>
+void nano_iq2s_tile(int n, int rows, float* out, int pitch, const void* w, const void* const* a, const uint8_t* live) {
+    const auto* row = static_cast<const uint8_t*>(w);
+    const int stride = n/256 * Fmt32<22>::bytes;
+    // One dispatch per CPU task instead of per dot. The common single-token
+    // projections have fixed widths and need no temporary output transpose.
+    if (rows == 1) {
+        if (n == 768) {
+            for (int k = 0; k < NanoIq2sTile; ++k)
+                iq_tile<22, 1, Sparse, 3>(n, out+k, row+k*stride, a, live);
+        } else {
+            assert(n == 4096);
+            for (int k = 0; k < NanoIq2sTile; ++k)
+                iq_tile<22, 1, Sparse, 16>(n, out+k, row+k*stride, a, live);
+        }
+        return;
+    }
+    assert(rows <= 5);
+    for (int k = 0; k < NanoIq2sTile; ++k) {
+        float values[5];
+        nano_iq2s_dot<Sparse>(n, rows, values, row+k*stride, a, live);
+        for (int t = 0; t < rows; ++t) out[t*pitch+k] = values[t];
+    }
+}
 }  // namespace
+
+#if STRATA_POLY_IQ8_VNNI
+void nano_iq2s_vnni(int n, int rows, float* out, int pitch, const void* w, const void* const* a, const uint8_t* live) {
+    if (live) nano_iq2s_tile<true>(n, rows, out, pitch, w, a, live);
+    else nano_iq2s_tile<false>(n, rows, out, pitch, w, a, nullptr);
+}
+#else
+void nano_iq2s_avx2(int n, int rows, float* out, int pitch, const void* w, const void* const* a, const uint8_t* live) {
+    if (live) nano_iq2s_tile<true>(n, rows, out, pitch, w, a, live);
+    else nano_iq2s_tile<false>(n, rows, out, pitch, w, a, nullptr);
+}
+
+int nano_iq2s_mask(int n, int rows, const void* const* a, uint8_t* live) {
+    int skipped = 0;
+    for (int i = 0; i < n/256; ++i) {
+        for (int g = 0; g < 8; ++g) {
+            __m256i all = _mm256_setzero_si256();
+            for (int t = 0; t < rows; ++t) {
+                const auto* q = static_cast<const IqQ81Block*>(a[t])[i].qs + g*32;
+                all = _mm256_or_si256(all, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q)));
+            }
+            const auto eq = _mm256_cmpeq_epi64(all, _mm256_setzero_si256());
+            int mask = _mm256_movemask_pd(_mm256_castsi256_pd(eq));
+            live[i*8+g] = static_cast<uint8_t>(mask ^ 15);
+            skipped += (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1) + (mask >> 3);
+        }
+    }
+    return skipped;
+}
 
 void nano_activate_q81(float* tile, IqQ81Block& block, int group) {
     // Match the small-argument polynomial and FMA order emitted for the
@@ -189,4 +291,5 @@ STRATA_INSTANTIATE_IQ_Q81(18);
 STRATA_INSTANTIATE_IQ_Q81(21);
 STRATA_INSTANTIATE_IQ_Q81(22);
 #undef STRATA_INSTANTIATE_IQ_Q81
+#endif
 }  // namespace strata::poly::detail
