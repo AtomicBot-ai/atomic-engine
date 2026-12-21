@@ -28,6 +28,20 @@ class NanoText(unittest.TestCase):
                          '[/MODEL_SETTINGS][INST]Я [/INST] 0123456[/INST]')
 
     @unittest.skipUnless(ENGINE and MODEL, "requires Nano weights and CUDA")
+    def test_batched_text(self):
+        # The one-shot loader should cap scratch at the shorter prompt and
+        # hand the recurrent state to decode at the first free position.
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("nemochonk.py")),
+             "--engine", ENGINE, "--model", MODEL, "--prefill-batch", "256",
+             "What is 2 + 2? Answer with just the number."],
+            capture_output=True, text=True, timeout=300)
+        print(result.stderr, end="", file=sys.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "4")
+        self.assertIn("finish=stop", result.stderr)
+
+    @unittest.skipUnless(ENGINE and MODEL, "requires Nano weights and CUDA")
     def test_resident_reset(self):
         tok = Tokenizer.from_gguf(MODEL)
         ids = prompt_ids(tok, "What is 2 + 2? Answer with just the number.")

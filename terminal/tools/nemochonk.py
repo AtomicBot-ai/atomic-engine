@@ -25,14 +25,18 @@ def main():
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--effort", choices=["low", "high", "max"], default="low")
     parser.add_argument("--max-new", type=int, default=256)
+    parser.add_argument("--prefill-batch", type=int, default=1, help="tokens per prompt batch (1-256)")
     parser.add_argument("prompt")
     args = parser.parse_args()
+    if not 1 <= args.prefill_batch <= 256:
+        parser.error("--prefill-batch must be between 1 and 256")
     tokenizer = Tokenizer.from_gguf(args.model)
     ids = prompt_ids(tokenizer, args.prompt, args.effort)
     if args.max_new < 1 or len(ids) + args.max_new > 2048:
         parser.error("keep the prompt and requested output within 2048 tokens")
     cmd = [str(args.engine.resolve()), "--nemochonk", "--model", str(args.model),
-           "--tokens", ",".join(map(str, ids)), "--max-new", str(args.max_new)]
+           "--prefill-batch", str(args.prefill_batch), "--tokens", ",".join(map(str, ids)),
+           "--max-new", str(args.max_new)]
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     thinking = False
     answered = False

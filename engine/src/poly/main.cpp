@@ -6842,6 +6842,7 @@ static int nemochonk_main(int argc, char** argv) {
         bool serve = false;
         std::string path, tokens;
         long long limit = 128;
+        int batch = 1;
         for (int i = 1; i < argc; ++i) {
             std::string flag = argv[i];
             if (flag == "--nemochonk") continue;
@@ -6849,7 +6850,12 @@ static int nemochonk_main(int argc, char** argv) {
             if (++i == argc) throw std::invalid_argument("missing value for " + flag);
             if (flag == "--model") path = argv[i];
             else if (flag == "--tokens") tokens = argv[i];
-            else if (flag == "--max-new") {
+            else if (flag == "--prefill-batch") {
+                size_t used = 0;
+                batch = std::stoi(argv[i], &used);
+                if (argv[i][used] || batch < 1 || batch > Model::max_batch)
+                    throw std::invalid_argument("expected --prefill-batch 1..256");
+            } else if (flag == "--max-new") {
                 size_t used = 0;
                 limit = std::stoll(argv[i], &used);
                 if (argv[i][used] || limit < 1) throw std::invalid_argument("invalid --max-new");
@@ -6862,9 +6868,12 @@ static int nemochonk_main(int argc, char** argv) {
                    std::all_of(ids.begin(), ids.end(), [](int id) { return id >= 0 && id < Model::vocab; });
         };
         if (path.empty() || (serve ? !tokens.empty() : !parse_ids(tokens.c_str(), ids) || !valid()))
-            throw std::invalid_argument("usage: --nemochonk --model M.gguf (--tokens 1,2,... [--max-new N] | --serve), "
+            throw std::invalid_argument("usage: --nemochonk --model M.gguf [--prefill-batch N] (--tokens 1,2,... [--max-new N] | --serve), "
                                         "prompt plus generation at most 2048 tokens");
-        auto model = Model::open(path);
+        // A one-shot prompt already has a known size. Leave any unused
+        // scratch budget for resident experts on small cards.
+        if (!serve) batch = std::min(batch, int(ids.size()));
+        auto model = Model::open(path, batch);
         if (serve) {
             std::printf("READY %d\n", Model::context);
             std::fflush(stdout);
@@ -6895,13 +6904,13 @@ static int nemochonk_main(int argc, char** argv) {
             auto pick = [&] { return sampler.pick(model->logits(), Model::vocab, sampling, ids, rng); };
             auto start = Clock::now();
             model->reset();
-            int pos = 0;
+            int pos = int(ids.size());
             const size_t prompt = ids.size();
             if (serve) {
                 std::puts("RESUME 0");
                 std::fflush(stdout);
             }
-            for (int id : ids) model->step(id, pos++);
+            model->prefill(ids.data(), pos, batch);
             int id = pick();
             auto first = Clock::now();
             int count = 0;

@@ -15,7 +15,7 @@ with the one for your GPU. The example uses an RTX 4070 Laptop. Use `120-real` f
 ```sh
 cmake -S engine -B build-nano -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89-real -DSTRATA_GEOMETRY=q4_lite -DSTRATA_BUILD_POLY=ON -DSTRATA_POLY_NEMOCHONK=ON -DSTRATA_BUILD_TESTS=OFF
 cmake --build build-nano --target strata-poly
-python terminal/tools/nemochonk.py --engine build-nano/strata-poly.exe --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf "What is 2 + 2? Answer with just the number."
+python terminal/tools/nemochonk.py --prefill-batch 256 --engine build-nano/strata-poly.exe --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf "What is 2 + 2? Answer with just the number."
 ```
 
 On Linux omit `.exe`. Python needs `regex`. The helper uses the model's Tekken vocabulary,
@@ -24,9 +24,27 @@ including reasoning. Increase `--max-new` if the answer is cut short. The combin
 2,048 tokens. Within that window all positions are visible to the attention layers.
 Longer sequences need the model's sparse indexer, which this path does not implement.
 
+## Faster prompt processing
+
+Both the Python helper and the engine accept `--prefill-batch N` from 1 to 256.
+The default is 1. Try 256 for longer prompts. If memory is tight, try 64.
+This sets how many tokens from one prompt the GPU processes together. The
+2,048-token context limit and the number of generated tokens stay the same.
+
+At each layer the engine batches matrix products, keeps the recurrent updates
+in token order and groups the routed tokens by expert. Tokens in a group can
+share one upload of that expert's weights. Two buffers let the next copy run
+while the GPU works on the previous group. The result rows go back into the
+original routing order before the weighted sum.
+
+Bigger batches need more scratch space and can displace an expert matrix from
+VRAM. One-shot mode caps the allocation at the actual prompt length. With
+`--serve`, the engine reserves space for the configured batch at startup.
+The first prompt may spend much of its time reading weights from disk.
+
 ## Keeping the weights in memory
 
-Use `strata-poly --serve --nemochonk --model PATH` for the text line protocol. Wait for
+Use `strata-poly --serve --nemochonk --model PATH --prefill-batch 256` for the text line protocol. Wait for
 `READY 2048`, send `GEN 256 temperature=0 ID,ID,...` with the full prompt, and read
 `T` token IDs up to `DONE`. The raw IDs include reasoning. Send `QUIT` to exit.
 Only one request runs at a time. Each new prompt resets the recurrent state and overwrites

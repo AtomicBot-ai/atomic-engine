@@ -1,7 +1,7 @@
 // Experimental single-sequence CUDA path for AtomicChat NemoChonk Nano.
 // Math reference: ggml-org/llama.cpp, src/models/nemochonk.cpp (80ca635e13fe).
 // The indexer retains every position up through 2048. Never extend this limit
-// without implementing its sparse mask. Prefill uses exactly the decode step.
+// without implementing its sparse mask. Prefill batches independent work within a layer.
 #include "nemochonk.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -25,6 +25,7 @@ namespace {
 using namespace strata::kernels;
 using Byte = unsigned char;
 constexpr int D = 3072, Vocab = strata::poly::NemoChonk::vocab, Layers = 40;
+constexpr int Batch = strata::poly::NemoChonk::max_batch;
 constexpr int Context = strata::poly::NemoChonk::context;
 constexpr int Groups = 24, Key = 128, Value = 64, Steps = 3;
 constexpr int Inner = Groups * Value, Channels = D + Steps * (D + Inner);
@@ -58,10 +59,14 @@ __device__ float block_sum(float v) {
 
 __global__ void start_streams(float* streams, const float* row) {
     int i = threadIdx.x + blockIdx.x * blockDim.x;
+    streams += blockIdx.y * (3*D);
+    row += blockIdx.y * D;
     streams[i] = streams[D + i] = streams[2 * D + i] = row[i];
 }
 
 __global__ void read_norm(const float* streams, const float* read, const float* norm, float* x) {
+    streams += blockIdx.x * (3*D);
+    x += blockIdx.x * D;
     float sum = 0;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float a = streams[i] * read[0] + streams[D+i] * read[1] + streams[2*D+i] * read[2];
@@ -75,6 +80,9 @@ __global__ void read_norm(const float* streams, const float* read, const float* 
 __global__ void write_streams(float* streams, const half* mix, const float* write,
                               const float* update, const float* extra) {
     int i = threadIdx.x + blockIdx.x * blockDim.x;
+    streams += blockIdx.y * (3*D);
+    update += blockIdx.y * D;
+    if (extra) extra += blockIdx.y * D;
     float a = streams[i], b = streams[D+i], c = streams[2*D+i];
     float u = update[i] + (extra ? extra[i] : 0.f);
     for (int j = 0; j < 3; ++j) {
@@ -86,20 +94,31 @@ __global__ void write_streams(float* streams, const half* mix, const float* writ
 
 __device__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
 
+__global__ void interleave(const float* src, float* dst) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = blockIdx.y, n = gridDim.y;
+    int start = i < D ? 0 : (i < (1+Steps)*D ? D : (1+Steps)*D);
+    int width = i < D ? D : (i < (1+Steps)*D ? Steps*D : Steps*Inner);
+    dst[t*Channels+i] = src[start*n + t*width + i-start];
+}
+
 // A causal four-tap convolution over the concatenated Q, three K and three V projections.
-__global__ void convolve(float* qkv, float* history, const float* taps) {
+__global__ void convolve(float* qkv, float* history, const float* taps, int count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     float* h = history + i * 3;
     const float* w = taps + i * 4;
-    float a = h[0]*w[0] + h[1]*w[1] + h[2]*w[2] + qkv[i]*w[3];
-    h[0] = h[1];
-    h[1] = h[2];
-    h[2] = qkv[i];
-    qkv[i] = a * sigmoid(a);
+    float a = h[0], b = h[1], c = h[2];
+    for (int t = 0; t < count; ++t, i += Channels) {
+        float v = qkv[i];
+        float f = a*w[0] + b*w[1] + c*w[2] + v*w[3];
+        a = b; b = c; c = v;
+        qkv[i] = f * sigmoid(f);
+    }
+    h[0] = a; h[1] = b; h[2] = c;
 }
 
 __global__ void normalize_keys(float* qkv) {
-    float* p = qkv + blockIdx.x * Key + threadIdx.x;
+    float* p = qkv + blockIdx.y * Channels + blockIdx.x * Key + threadIdx.x;
     float x = *p;
     *p = x * rsqrtf(block_sum(x*x) + 1e-6f);
 }
@@ -108,34 +127,45 @@ __global__ void normalize_keys(float* qkv) {
 // Decay once per token, apply the three rank-one corrections in order,
 // and only then read the updated state with the token's query.
 __global__ void delta(float* state, const float* qkv, const float* alpha, const float* beta,
-                      const float* a, const float* dt, float* gated) {
+                      const float* a, const float* dt, float* gated, int count) {
     int h = blockIdx.x / Value, k = threadIdx.x;
     int col = h * Key + k, idx = blockIdx.x * Key + k;
-    float z = alpha[h] + dt[h];
-    float softplus = fmaxf(z, 0.f) + log1pf(expf(-fabsf(z)));
-    float s = state[idx] * expf(a[h] * softplus);
-    for (int step = 0; step < Steps; ++step) {
-        float key = qkv[D + step * D + col];
-        float v = qkv[(1 + Steps) * D + step * Inner + blockIdx.x];
-        float error = v - block_sum(s * key);
-        s += key * (error * sigmoid(beta[step * Groups + h]));
+    float s = state[idx];
+    for (int t = 0; t < count; ++t) {
+        float z = alpha[h] + dt[h];
+        float softplus = fmaxf(z, 0.f) + log1pf(expf(-fabsf(z)));
+        s *= expf(a[h] * softplus);
+        for (int step = 0; step < Steps; ++step) {
+            float key = qkv[D + step * D + col];
+            float v = qkv[(1 + Steps) * D + step * Inner + blockIdx.x];
+            float error = v - block_sum(s * key);
+            s += key * (error * sigmoid(beta[step * Groups + h]));
+        }
+        float out = block_sum(s * qkv[col]) * rsqrtf(float(Key));
+        if (!k) {
+            float g = gated[blockIdx.x];
+            gated[blockIdx.x] = out * (g * sigmoid(g));
+        }
+        qkv += Channels;
+        alpha += Groups;
+        beta += Groups*Steps;
+        gated += Inner;
     }
     state[idx] = s;
-    float out = block_sum(s * qkv[col]) * rsqrtf(float(Key));
-    if (!k) {
-        float g = gated[blockIdx.x];
-        gated[blockIdx.x] = out * (g * sigmoid(g));
-    }
 }
 
 __global__ void norm_groups(float* gated, const float* norm) {
     int i = blockIdx.x * Value + threadIdx.x;
+    gated += blockIdx.y * Inner;
     float a = gated[i];
     gated[i] = a * rsqrtf(block_sum(a*a) / Value + Eps) * norm[i];
 }
 
 // 16 queries share one unrotated K/V head. One warp scores one position.
 __global__ void attention(const float* q, const float* keys, const float* values, int n, float* result) {
+    q += blockIdx.y * 4096;
+    result += blockIdx.y * 4096;
+    n += blockIdx.y;
     __shared__ float scores[Context];
     int t = threadIdx.x, head = blockIdx.x, lane = t % 32;
     for (int p = t / 32; p < n; p += 8) {
@@ -170,18 +200,22 @@ __global__ void activate(float* x) {
 }
 
 __global__ void route(const float* x, const float* router, float* scores) {
+    x += blockIdx.y * D;
+    scores += blockIdx.y * Experts;
     float a = 0;
     for (int i = threadIdx.x; i < D; i += blockDim.x) a += x[i] * router[blockIdx.x*D+i];
     float p = sigmoid(block_sum(a));
     if (!threadIdx.x) scores[blockIdx.x] = p;
 }
 
-struct Weights { float p[Top]; };
+template<int N> struct Weights { float p[N][Top]; };
 
-__global__ void combine(const float* rows, Weights weights, const float* norm, float* latent) {
+template<int N>
+__global__ void combine(const float* rows, Weights<N> weights, const float* norm, float* latent) {
     int i = threadIdx.x;
     float a = 0;
-    for (int j = 0; j < Top; ++j) a += weights.p[j] * rows[j*Latent+i];
+    for (int j = 0; j < Top; ++j) a += weights.p[blockIdx.x][j] * rows[(blockIdx.x*Top+j)*Latent+i];
+    latent += blockIdx.x * Latent;
     latent[i] = a * rsqrtf(block_sum(a*a) / Latent + Eps) * norm[i];
 }
 
@@ -249,6 +283,7 @@ struct Layer {
 
 class Nano final : public strata::poly::NemoChonk {
     strata::GgufFile file;
+    const int capacity;
     Device gpu;
     cudaStream_t stream = gpu.stream;
     std::array<Layer, Layers> layers{};
@@ -258,7 +293,36 @@ class Nano final : public strata::poly::NemoChonk {
     float *streams, *x, *skip, *qkv, *gated, *alpha, *beta, *update, *shared;
     float *scores, *latent, *hidden, *expert_out, *device_logits;
     std::vector<float> host_logits;
-    Byte *quant, *stage;
+    Byte *quant;
+    size_t stage_bytes = 0;
+    float *output_streams;
+    std::vector<float> probabilities;
+    // A copy may start after the previous product has consumed that device
+    // slot. The CPU can refill its host buffer as soon as the DMA finishes.
+    struct CopyStream {
+        cudaStream_t handle = nullptr;
+        ~CopyStream() {
+            if (handle) {
+                cudaStreamSynchronize(handle);
+                cudaStreamDestroy(handle);
+            }
+        }
+    };
+    struct Upload {
+        Byte *ptr = nullptr, *device = nullptr;
+        cudaEvent_t done = nullptr, consumed = nullptr;
+        ~Upload() {
+            if (done) {
+                cudaEventSynchronize(done);
+                cudaEventDestroy(done);
+            }
+            if (consumed) cudaEventDestroy(consumed);
+            if (ptr) cudaFreeHost(ptr);
+        }
+    };
+    Upload uploads[2];
+    CopyStream copies;
+    int next_upload = 0;
     float expert_scale = 0;
 
     const strata::MetaValue& meta(const std::string& key) const {
@@ -393,7 +457,9 @@ class Nano final : public strata::poly::NemoChonk {
         for (const auto& l : layers)
             max_stride = std::max({max_stride, l.up_experts.stride, l.down_experts.stride});
         require(max_stride > 0, "no routed layers");
-        stage = gpu.alloc<Byte>(Top*max_stride);
+        stage_bytes = (capacity == 1 ? Top : kMmvqSlotsMax)*max_stride;
+        uploads[0].device = gpu.alloc<Byte>(stage_bytes);
+        if (capacity > 1) uploads[1].device = gpu.alloc<Byte>(stage_bytes);
         // On Windows a large upload out of the mapped view can keep most of
         // the GPU weights in the process working set as well. If the file
         // exceeds available RAM, read resident banks into a reusable buffer.
@@ -439,102 +505,210 @@ class Nano final : public strata::poly::NemoChonk {
                      cached >> 20, mapped >> 20);
     }
 
-    void project(const Matrix& w, const float* src, float* dst) {
-        native_quantize_q8_1(src, quant, w.in, 1, stream);
-        native_q8_0_mmvq(w.data, quant, dst, w.in, w.out, 1, stream);
+    // The exact multi-column Q8 kernel supports at most eight columns.
+    void multiply(const Matrix& w, float* dst, int n) {
+        for (int t = 0; t < n; t += 8)
+            native_q8_0_mmvq(w.data, quant + t*native_q8_1_bytes(w.in), dst + t*w.out,
+                              w.in, w.out, std::min(n-t, 8), stream);
     }
 
-    void attend(const Layer& l, int pos) {
-        project(l.q, x, qkv);
+    void project(const Matrix& w, const float* src, float* dst, int n = 1) {
+        native_quantize_q8_1(src, quant, n*w.in, 1, stream);
+        multiply(w, dst, n);
+    }
+
+    void attend(const Layer& l, int pos, int n) {
+        native_quantize_q8_1(x, quant, n*D, 1, stream);
         if (l.keys) {
-            project(l.k, x, l.keys + 256*pos);
-            project(l.v, x, l.values + 256*pos);
-            attention<<<16,256,0,stream>>>(qkv, l.keys, l.values, pos+1, gated);
+            multiply(l.q, qkv, n);
+            multiply(l.k, l.keys + 256*pos, n);
+            multiply(l.v, l.values + 256*pos, n);
+            attention<<<dim3(16,n),256,0,stream>>>(qkv, l.keys, l.values, pos+1, gated);
         } else {
-            project(l.k, x, qkv + D);
-            project(l.v, x, qkv + D*(Steps+1));
-            project(l.gate, x, gated);
-            project(l.alpha, x, alpha);
-            project(l.beta, x, beta);
-            convolve<<<Channels/256,256,0,stream>>>(qkv, l.history, l.conv);
-            normalize_keys<<<Groups*(1+Steps),Key,0,stream>>>(qkv);
-            delta<<<Inner,Key,0,stream>>>(l.state, qkv, alpha, beta, l.decay, l.dt, gated);
-            norm_groups<<<Groups,Value,0,stream>>>(gated, l.scale);
-        }
-        project(l.out, gated, update);
-    }
-
-    // Only the selected rows cross PCIe. Both projections reuse the staging
-    // area in stream order, with a separate activation column on the way down.
-    void experts(const ExpertBank& bank, const int* ids, bool down) {
-        const int in = down ? Wide : Latent, out = down ? Latent : Wide;
-        quantize_q8_1_rows(down ? hidden : latent, down ? Top : 1, in, quant, stream);
-        MmvqSlots slots{};
-        for (int j = 0; j < Top; ++j) {
-            size_t offset = ids[j] * bank.stride;
-            if (bank.resident) slots.w[j] = bank.resident + offset;
-            else {
-                Byte* dst = stage + j*bank.stride;
-                check(cudaMemcpyAsync(dst, bank.host + offset, bank.stride, cudaMemcpyHostToDevice, stream));
-                slots.w[j] = dst;
+            // Projections have contiguous columns. Interleave Q/K/V by token
+            // for the temporal convolution, which owns one channel per thread.
+            if (n == 1) {
+                multiply(l.q, qkv, n);
+                multiply(l.k, qkv + D, n);
+                multiply(l.v, qkv + D*(Steps+1), n);
+            } else {
+                multiply(l.q, hidden, n);
+                multiply(l.k, hidden + n*D, n);
+                multiply(l.v, hidden + n*D*(Steps+1), n);
+                interleave<<<dim3(Channels/256,n),256,0,stream>>>(hidden, qkv);
             }
-            slots.x[j] = quant + (down ? j * native_q8_1_bytes(in) : 0);
-            slots.y[j] = (down ? expert_out : hidden) + j*out;
+            multiply(l.gate, gated, n);
+            multiply(l.alpha, alpha, n);
+            multiply(l.beta, beta, n);
+            convolve<<<Channels/256,256,0,stream>>>(qkv, l.history, l.conv, n);
+            normalize_keys<<<dim3(Groups*(1+Steps),n),Key,0,stream>>>(qkv);
+            delta<<<Inner,Key,0,stream>>>(l.state, qkv, alpha, beta, l.decay, l.dt, gated, n);
+            norm_groups<<<dim3(Groups,n),Value,0,stream>>>(gated, l.scale);
         }
-        require(native_mmvq_slots(bank.type, slots, Top, in, out, stream), "unsupported expert product");
+        project(l.out, gated, update, n);
     }
 
-    void moe(const Layer& l) {
-        // Use the pre-attention shortcut for routing and the latent branch.
-        // Bias affects selection only, the mixture uses the original sigmoid.
-        route<<<Experts,256,0,stream>>>(skip, l.router, scores);
-        std::array<float, Experts> p;
-        check(cudaMemcpyAsync(p.data(), scores, sizeof(p), cudaMemcpyDeviceToHost, stream));
+    struct Selection { int id, row; };
+
+    // Sorted selections for the same expert share a weight pointer. Keep
+    // activation and result row indices in the original token/top-k order.
+    void experts(const ExpertBank& bank, const Selection* selected, int n, bool down) {
+        const int in = down ? Wide : Latent, out = down ? Latent : Wide;
+        quantize_q8_1_rows(down ? hidden : latent, down ? n*Top : n, in, quant, stream);
+        for (int start = 0; start < n*Top; ) {
+            int count = std::min(n*Top - start, kMmvqSlotsMax);
+            // Do not split runs of a repeated expert unless a single run
+            // exceeds the kernel's slot count.
+            if (!bank.resident && start + count < n*Top) {
+                int end = count;
+                while (end && selected[start+end-1].id == selected[start+count].id) --end;
+                if (end) count = end;
+            }
+            Upload* upload = nullptr;
+            if (!bank.resident && n > 1) {
+                if (!copies.handle) check(cudaStreamCreateWithFlags(&copies.handle, cudaStreamNonBlocking));
+                upload = &uploads[next_upload];
+                next_upload ^= 1;
+                if (!upload->ptr) {
+                    check(cudaEventCreateWithFlags(&upload->done, cudaEventDisableTiming));
+                    check(cudaEventCreateWithFlags(&upload->consumed, cudaEventDisableTiming));
+                    check(cudaMallocHost(&upload->ptr, stage_bytes));
+                }
+                check(cudaEventSynchronize(upload->done));
+            }
+            Byte* stage = upload ? upload->device : uploads[0].device;
+            MmvqSlots slots{};
+            size_t bytes = 0;
+            for (int j = 0; j < count; ++j) {
+                const auto& item = selected[start+j];
+                size_t offset = item.id * bank.stride;
+                if (bank.resident) slots.w[j] = bank.resident + offset;
+                else if (j && item.id == selected[start+j-1].id) slots.w[j] = slots.w[j-1];
+                else {
+                    slots.w[j] = stage + bytes;
+                    if (upload) std::memcpy(upload->ptr + bytes, bank.host + offset, bank.stride);
+                    else check(cudaMemcpyAsync(stage + bytes, bank.host + offset, bank.stride,
+                                               cudaMemcpyHostToDevice, stream));
+                    bytes += bank.stride;
+                }
+                slots.x[j] = quant + (down ? item.row : item.row/Top)*native_q8_1_bytes(in);
+                slots.y[j] = (down ? expert_out : hidden) + item.row*out;
+            }
+            if (upload) {
+                check(cudaStreamWaitEvent(copies.handle, upload->consumed, 0));
+                check(cudaMemcpyAsync(stage, upload->ptr, bytes, cudaMemcpyHostToDevice, copies.handle));
+                check(cudaEventRecord(upload->done, copies.handle));
+                check(cudaStreamWaitEvent(stream, upload->done, 0));
+            }
+            require(native_mmvq_slots(bank.type, slots, count, in, out, stream), "unsupported expert product");
+            if (upload) check(cudaEventRecord(upload->consumed, stream));
+            start += count;
+        }
+    }
+
+    void select_experts(const Layer& l, int n) {
+        // Bias affects selection only. The mixture uses the original sigmoid.
+        route<<<dim3(Experts,n),256,0,stream>>>(skip, l.router, scores);
+        check(cudaMemcpyAsync(probabilities.data(), scores, n*Experts*sizeof(float), cudaMemcpyDeviceToHost, stream));
         check(cudaStreamSynchronize(stream));
-        project(l.compress, skip, latent);
-        std::array<int, Experts> ids;
-        std::iota(ids.begin(), ids.end(), 0);
-        for (int i = 0; i < Experts; ++i)
-            require(std::isfinite(p[i] + l.bias[i]), "non-finite expert score");
-        std::partial_sort(ids.begin(), ids.begin()+Top, ids.end(), [&](int a, int b) {
-            float x = p[a] + l.bias[a], y = p[b] + l.bias[b];
-            return x == y ? a < b : x > y;
-        });
-        Weights weights;
-        float sum = 0;
-        for (int j = 0; j < Top; ++j) sum += p[ids[j]];
-        for (int j = 0; j < Top; ++j)
-            weights.p[j] = expert_scale * p[ids[j]] / std::max(sum, 6.103515625e-5f);
-        experts(l.up_experts, ids.data(), false);
-        activate<<<Top*Wide/256,256,0,stream>>>(hidden);
-        experts(l.down_experts, ids.data(), true);
-        combine<<<1,Latent,0,stream>>>(expert_out, weights, l.routed_norm, latent);
-        project(l.expand, latent, update);
+    }
+
+    template<int N> void moe(const Layer& l, int n) {
+        project(l.compress, skip, latent, n);
+        std::array<Selection, N*Top> selected;
+        // Keep the by-value CUDA arguments below 4 KiB even for long prompts.
+        constexpr int Chunk = N < 64 ? N : 64;
+        Weights<Chunk> weights[(N+Chunk-1)/Chunk]{};
+        for (int t = 0; t < n; ++t) {
+            const float* p = probabilities.data() + t*Experts;
+            std::array<int, Experts> ids;
+            std::iota(ids.begin(), ids.end(), 0);
+            for (int i = 0; i < Experts; ++i)
+                if (!std::isfinite(p[i] + l.bias[i])) throw std::runtime_error("non-finite expert score");
+            std::partial_sort(ids.begin(), ids.begin()+Top, ids.end(), [&](int a, int b) {
+                float x = p[a] + l.bias[a], y = p[b] + l.bias[b];
+                return x == y ? a < b : x > y;
+            });
+            float sum = 0;
+            for (int j = 0; j < Top; ++j) sum += p[ids[j]];
+            for (int j = 0; j < Top; ++j) {
+                weights[t/Chunk].p[t%Chunk][j] = expert_scale * p[ids[j]] / std::max(sum, 6.103515625e-5f);
+                selected[t*Top+j] = {ids[j], t*Top+j};
+            }
+        }
+        if (n > 1 && (!l.up_experts.resident || !l.down_experts.resident))
+            std::sort(selected.begin(), selected.begin()+n*Top,
+                      [](Selection a, Selection b) { return a.id < b.id; });
+        experts(l.up_experts, selected.data(), n, false);
+        activate<<<n*Top*Wide/256,256,0,stream>>>(hidden);
+        experts(l.down_experts, selected.data(), n, true);
+        for (int t = 0; t < n; t += Chunk)
+            combine<Chunk><<<std::min(n-t, Chunk),Latent,0,stream>>>(
+                expert_out + t*Top*Latent, weights[t/Chunk], l.routed_norm, latent + t*Latent);
+        project(l.expand, latent, update, n);
+    }
+
+    void forward(const int* ids, int pos, int n) {
+        constexpr size_t row = D / 32 * 34;
+        for (int t = 0; t < n; ++t) {
+            require(ids[t] >= 0 && ids[t] < Vocab, "token out of range");
+            check(cudaMemcpyAsync(quant + t*row, embedding + ids[t]*row, row, cudaMemcpyHostToDevice, stream));
+        }
+        iq_dequant_f32(8, quant, n*D, x, stream);
+        start_streams<<<dim3(D/256,n),256,0,stream>>>(streams, x);
+        for (const auto& l : layers) {
+            const auto& a = l.attn;
+            read_norm<<<n,256,0,stream>>>(streams, a.read, a.norm, x);
+            if (l.shortcut) read_norm<<<n,256,0,stream>>>(streams, l.shortcut, l.pre_norm, skip);
+            // The shortcut depends only on the input streams. Get the routes
+            // early so host sorting and the first DMA can overlap attention.
+            if (l.shortcut && n > 1) select_experts(l, n);
+            attend(l, pos, n);
+            write_streams<<<dim3(D/256,n),256,0,stream>>>(streams, a.mix, a.write, update, nullptr);
+            const auto& f = l.ffn;
+            if (!f.read) continue;
+            read_norm<<<n,256,0,stream>>>(streams, f.read, f.norm, x);
+            project(l.up, x, hidden, n);
+            activate<<<n*l.up.out/256,256,0,stream>>>(hidden);
+            project(l.down, hidden, shared, n);
+            if (l.shortcut) {
+                if (n == 1) {
+                    select_experts(l, n);
+                    moe<1>(l, n);
+                } else if (n <= 64) moe<64>(l, n);
+                else moe<Batch>(l, n);
+            }
+            write_streams<<<dim3(D/256,n),256,0,stream>>>(streams, f.mix, f.write, shared, l.shortcut ? update : nullptr);
+        }
+        output_streams = streams + (n-1)*3*D;
+        check(cudaGetLastError());
     }
 
 public:
-    explicit Nano(const std::string& path) : file(path), host_logits(Vocab) {
+    Nano(const std::string& path, int batch) : file(path), capacity(batch), host_logits(Vocab) {
+        require(batch >= 1 && batch <= Batch, "bad Nano batch capacity");
         validate();
         embedding = file.tensor_data(tensor("token_embd.weight", D, Vocab, 1, 8));
         head = matrix("output.weight", D, Vocab);
         norm_head = vector_f32("output_norm.weight", D);
         read_head = vector_f32("hc_head_read.weight", 3);
         for (int i = 0; i < Layers; ++i) load(i);
-        streams = gpu.alloc<float>(3*D);
-        x = gpu.alloc<float>(D);
-        skip = gpu.alloc<float>(D);
-        qkv = gpu.alloc<float>(Channels);
-        gated = gpu.alloc<float>(4096);
-        alpha = gpu.alloc<float>(Groups);
-        beta = gpu.alloc<float>(Groups*Steps);
-        update = gpu.alloc<float>(D);
-        shared = gpu.alloc<float>(D);
-        scores = gpu.alloc<float>(Experts);
-        latent = gpu.alloc<float>(Latent);
-        hidden = gpu.alloc<float>(Top*Wide);
-        expert_out = gpu.alloc<float>(Top*Latent);
+        streams = gpu.alloc<float>(capacity*3*D);
+        x = gpu.alloc<float>(capacity*D);
+        skip = gpu.alloc<float>(capacity*D);
+        qkv = gpu.alloc<float>(capacity*Channels);
+        gated = gpu.alloc<float>(capacity*4096);
+        alpha = gpu.alloc<float>(capacity*Groups);
+        beta = gpu.alloc<float>(capacity*Groups*Steps);
+        update = gpu.alloc<float>(capacity*D);
+        shared = gpu.alloc<float>(capacity*D);
+        scores = gpu.alloc<float>(capacity*Experts);
+        latent = gpu.alloc<float>(capacity*Latent);
+        hidden = gpu.alloc<float>(capacity*Top*Wide);
+        expert_out = gpu.alloc<float>(capacity*Top*Latent);
+        probabilities.resize(capacity*Experts);
         device_logits = gpu.alloc<float>(Vocab);
-        quant = gpu.alloc<Byte>(Top*native_q8_1_bytes(Wide));
+        quant = gpu.alloc<Byte>(capacity*Top*native_q8_1_bytes(Wide));
         place_experts();
     }
 
@@ -547,32 +721,19 @@ public:
         }
     }
 
+    void prefill(const int* ids, int count, int batch) override {
+        require(ids && count > 0 && count <= Context && batch >= 1 && batch <= capacity, "bad Nano prompt");
+        for (int pos = 0; pos < count; pos += batch)
+            forward(ids + pos, pos, std::min(batch, count - pos));
+    }
+
     void step(int id, int pos) override {
-        require(id >= 0 && id < Vocab && pos >= 0 && pos < Context, "token or position out of range");
-        constexpr size_t row = D / 32 * 34;
-        check(cudaMemcpyAsync(quant, embedding + id*row, row, cudaMemcpyHostToDevice, stream));
-        iq_dequant_f32(8, quant, D, x, stream);
-        start_streams<<<D/256,256,0,stream>>>(streams, x);
-        for (const auto& l : layers) {
-            const auto& a = l.attn;
-            read_norm<<<1,256,0,stream>>>(streams, a.read, a.norm, x);
-            if (l.shortcut) read_norm<<<1,256,0,stream>>>(streams, l.shortcut, l.pre_norm, skip);
-            attend(l, pos);
-            write_streams<<<D/256,256,0,stream>>>(streams, a.mix, a.write, update, nullptr);
-            const auto& f = l.ffn;
-            if (!f.read) continue;
-            read_norm<<<1,256,0,stream>>>(streams, f.read, f.norm, x);
-            project(l.up, x, hidden);
-            activate<<<l.up.out/256,256,0,stream>>>(hidden);
-            project(l.down, hidden, shared);
-            if (l.shortcut) moe(l);
-            write_streams<<<D/256,256,0,stream>>>(streams, f.mix, f.write, shared, l.shortcut ? update : nullptr);
-        }
-        check(cudaGetLastError());
+        require(pos >= 0 && pos < Context, "position out of range");
+        forward(&id, pos, 1);
     }
 
     const float* logits() override {
-        read_norm<<<1,256,0,stream>>>(streams, read_head, norm_head, x);
+        read_norm<<<1,256,0,stream>>>(output_streams, read_head, norm_head, x);
         project(head, x, device_logits);
         check(cudaMemcpyAsync(host_logits.data(), device_logits, Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));
         check(cudaStreamSynchronize(stream));
@@ -583,6 +744,6 @@ public:
 
 }  // namespace
 
-std::unique_ptr<strata::poly::NemoChonk> strata::poly::NemoChonk::open(const std::string& path) {
-    return std::make_unique<Nano>(path);
+std::unique_ptr<strata::poly::NemoChonk> strata::poly::NemoChonk::open(const std::string& path, int capacity) {
+    return std::make_unique<Nano>(path, capacity);
 }
