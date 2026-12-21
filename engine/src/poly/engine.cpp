@@ -2290,6 +2290,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
     }
 
     snap = query_vram_snapshot(more, /*force=*/true);
+    // A reduced request must not pass because a Windows budget reading disappeared.
+    if (!allow_reclaim && cfg.wddm_active && !cfg.ignore_dxgi_budget && !snap.dxgi_valid) return false;
     dec = evaluate_vram_budget(cfg, snap);
 
     size_t released = 0;
@@ -3733,13 +3735,23 @@ void Engine::cover_rows(int64_t end) {
         return v && v[0] == '1';
     }();
     const bool joint = joint_growth && !kv_lazy_.empty() && !split_;
-    if (!joint) {
-        kv_reach_ = std::max(kv_reach_, end);
-        cover_lazy(end);
-    }
+    bool tight = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    static const bool tight_growth = [] {
+        const char* v = std::getenv("STRATA_POLY_KV_TIGHT");
+        return v && v[0] == '1';
+    }();
+    tight = tight_growth && !split_ && !pool_on_ && !opt_.batch && !opt_.kv_resident && !opt_.auto_kv &&
+            !kv_staged_ && kv_lazy_.empty() && !opt_.basinkv && end <= opt_.max_context;
+#endif
+    if (!joint && !tight) kv_reach_ = std::max(kv_reach_, end);
+    if (!joint) cover_lazy(end);
     const bool grow = !kv_.empty() && end > kv_rows_ && !(opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident);
-    if (!grow && !joint) return;
-    const int64_t rows = grow ? kv_rows_for(end) : kv_rows_;
+    if (!grow && !joint) {
+        kv_reach_ = std::max(kv_reach_, end);
+        return;
+    }
+    int64_t rows = grow ? kv_rows_for(end) : kv_rows_;
     const int64_t lazy_rows = joint ? std::min<int64_t>(opt_.max_context,
         (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow()) : 0;
     const size_t lazy = joint ? kv_lazy_.size() : 0;
@@ -3749,34 +3761,55 @@ void Engine::cover_rows(int64_t end) {
         const Kv& k = range(i);
         return (size_t) (((i < lazy ? lazy_rows : rows) + k.per - 1) / k.per) * k.bytes;
     };
-    size_t more = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const Kv& k = range(i);
-        const size_t bytes = bytes_for(i);
+    const auto growth_bytes = [&] {
+        size_t more = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const Kv& k = range(i);
+            const size_t bytes = bytes_for(i);
 #ifdef STRATA_VMM_EQUAL_PIECES
-        // what vmm_map() below maps: with equal pieces, whole pieces
-        const size_t piece = pool_on_ ? pg_
-                             : !vmm_equal_pieces()
-                                 ? grain_
-                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, bytes,
-                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
-        const size_t want = std::min(up_to(bytes, piece), k.reserved);
+            // what vmm_map() below maps: with equal pieces, whole pieces
+            const size_t piece = pool_on_ ? pg_
+                                 : !vmm_equal_pieces()
+                                     ? grain_
+                                     : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, bytes,
+                                                 (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+            const size_t want = std::min(up_to(bytes, piece), k.reserved);
 #else
-        const size_t want = std::min(up_to(bytes, pool_on_ ? pg_ : grain_), k.reserved);
+            const size_t want = std::min(up_to(bytes, pool_on_ ? pg_ : grain_), k.reserved);
 #endif
-        if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
-    }
+            if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
+        }
+        return more;
+    };
+    size_t more = growth_bytes();
     if (!grow && !more) {
         kv_reach_ = std::max(kv_reach_, end);
         return;
     }
     if (more > 0 && !ensure_vram_for_kv(more, /*allow_reclaim=*/true)) {
-        char why[256];
-        std::snprintf(why, sizeof why,
-                      "not enough VRAM to grow the attention cache to %lld rows (%zu MiB more; the pool holds %zu MiB, the expert "
-                      "cache %zu MiB, the attention rows %zu MiB); existing rows are preserved",
-                      (long long) rows, more >> 20, vpool_bytes() >> 20, arena_.mapped >> 20, total_kv_mapped_bytes() >> 20);
-        throw KvFull(why);
+        // A prompt ending just below a block boundary may be denied only because
+        // of speculative headroom. Retry the blocks covering every requested row
+        // once, with the same floors and without a second expert eviction.
+        bool admitted = false;
+        if (tight) {
+            const int64_t required = ((end + kv_grow() - 1) / kv_grow()) * kv_grow();
+            if (required < rows) {
+                rows = required;
+                const size_t minimum = growth_bytes();
+                if (minimum < more) {
+                    more = minimum;
+                    admitted = !more || ensure_vram_for_kv(more, /*allow_reclaim=*/false);
+                }
+            }
+        }
+        if (!admitted) {
+            char why[256];
+            std::snprintf(why, sizeof why,
+                          "not enough VRAM to grow the attention cache to %lld rows (%zu MiB more; the pool holds %zu MiB, the expert "
+                          "cache %zu MiB, the attention rows %zu MiB); existing rows are preserved",
+                          (long long) rows, more >> 20, vpool_bytes() >> 20, arena_.mapped >> 20, total_kv_mapped_bytes() >> 20);
+            throw KvFull(why);
+        }
     }
     // Map atomically across all KV tensors in pieces of kv_grow() rows; roll back on failure and throw KvFull.
     std::vector<size_t> prev_mapped;
@@ -3810,7 +3843,7 @@ void Engine::cover_rows(int64_t end) {
         dxgi_reclaim_.note_alloc(added);
     }
     kv_rows_ = rows;
-    if (joint) kv_reach_ = std::max(kv_reach_, end);
+    kv_reach_ = std::max(kv_reach_, end);
 }
 
 int64_t Engine::kv_rows_for(int64_t end) const {
