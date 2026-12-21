@@ -230,6 +230,59 @@ int nano_iq2s_mask(int n, int rows, const void* const* a, uint8_t* live) {
     return skipped;
 }
 
+// Two CUDA lanes handle one MXFP4 block. Lane 0 takes codes 0..7
+// and 16..23, lane 1 takes the other halves. Keep the two integer
+// sums separate until the final warp reduction.
+static inline __m128i mx_partials(const uint8_t* w, const int8_t* x) {
+    const auto table = _mm_setr_epi8(0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12);
+    const auto codes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w+1));
+    const auto split = _mm256_set_m128i(_mm_srli_epi16(codes, 4), codes);
+    const auto v = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(table),
+                                       _mm256_and_si256(split, _mm256_set1_epi8(15)));
+    const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x));
+    const auto pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(v, q));
+    const auto sums = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+    return _mm_add_epi32(_mm256_castsi256_si128(sums), _mm256_extracti128_si256(sums, 1));
+}
+
+// Four blocks yield eight adjacent lanes of native_mmvq_slots_kernel.
+// The down projection takes two iterations per warp, the up takes one.
+static inline __m256 mx_accumulate(__m256 acc, const uint8_t* w, const IqQ81Block* x, int block) {
+    const auto& a = x[block/8];
+    const int g = block%8;
+    const auto* q = a.qs + 32*g;
+    const auto lo = _mm_hadd_epi32(mx_partials(w, q), mx_partials(w+17, q+32));
+    const auto hi = _mm_hadd_epi32(mx_partials(w+34, q+64), mx_partials(w+51, q+96));
+    const auto dots = _mm256_cvtepi32_ps(_mm256_set_m128i(hi, lo));
+    const auto e = _mm_setr_epi32(w[0], w[17], w[34], w[51]);
+    const auto bits = _mm_max_epi32(_mm_slli_epi32(e, 23), _mm_set1_epi32(0x00400000));
+    const auto dw = _mm_mul_ps(_mm_castsi128_ps(bits), _mm_set1_ps(0.5f));
+    const auto scale = _mm_mul_ps(dw, _mm_loadu_ps(a.scale+g));
+    return _mm256_fmadd_ps(_mm256_set_m128(_mm_unpackhi_ps(scale, scale), _mm_unpacklo_ps(scale, scale)),
+                           dots, acc);
+}
+
+void nano_mxfp4_avx2(int n, int rows, float* out, int pitch, const void* weights, const void* const* a) {
+    assert(n == 768 || n == 4096);
+    const int blocks = n/32;
+    auto* w = static_cast<const uint8_t*>(weights);
+    for (int k = 0; k < NanoIq2sTile; ++k, w += blocks*17) {
+        for (int t = 0; t < rows; ++t) {
+            auto* x = static_cast<const IqQ81Block*>(a[t]);
+            __m256 warp[4]{};
+            for (int b = 0; b < std::min(blocks, 64); b += 4) {
+                auto v = mx_accumulate(_mm256_setzero_ps(), w+b*17, x, b);
+                if (blocks > 64) v = mx_accumulate(v, w+(b+64)*17, x, b+64);
+                const int lane = (b/4)%4;
+                warp[lane] = _mm256_add_ps(warp[lane], v);
+            }
+            const auto even = _mm256_add_ps(warp[0], warp[2]);
+            const auto odd = _mm256_add_ps(warp[1], warp[3]);
+            out[t*pitch+k] = hsum_iq2xs(_mm256_add_ps(even, odd));
+        }
+    }
+}
+
 void nano_activate_q81(float* tile, IqQ81Block& block, int group) {
     // Match the small-argument polynomial and FMA order emitted for the
     // CUDA 13.0 activation kernel. A one-ulp change can move a Q8_1 code.

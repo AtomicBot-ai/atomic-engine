@@ -7,6 +7,12 @@ of Mistral 5 Nano Preview (95B-A7B). Read the model's
 before use. The single file is 34,709,497,440 bytes. Its SHA-256 is
 `c2dd934ffc6a39a110ba631eacce42eba028d86d7238b731d33153f4380ebd02`.
 
+The [AtomicChat MXFP4_MOE GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/tree/bba6846a4e3ac82f21905d03d70607fab2810fda/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE)
+also works. Keep both parts (53.38 GB total) together and pass the file ending
+in `-00001-of-00002.gguf` to `--model`. Its routed experts use MXFP4.
+The engine reads each matrix directly from its part. The IQ2_S Tensor Core
+prefill and IQ2_S CPU options do not accelerate MXFP4.
+
 ## One question
 
 In a CUDA development shell, build from the repository root. Replace the CUDA architecture
@@ -135,7 +141,7 @@ expert computation.
 
 The option enables the expert cache. Prompt processing fills it on the GPU.
 By default the cache keeps that set of weights until the next prompt.
-For IQ2_S and IQ3_S matrices outside fully resident banks, the GPU computes
+For IQ2_S, IQ3_S and MXFP4 matrices outside fully resident banks, the GPU computes
 cache hits while CPU workers read misses directly from the GGUF. The GPU
 still quantizes the input to each projection, applies the activation and
 combines the rows in their original routing order. Other formats keep the
@@ -166,6 +172,7 @@ final output rows return to the GPU for the weighted sum. This also applies
 when just one matrix is missing. The optional CPU limit still applies.
 
 This mode supports IQ2_S up weights with IQ2_S or IQ3_S down weights.
+It also supports MXFP4 up and down weights together.
 Other formats keep the previous path. Prompt processing stays on CUDA.
 `fused_layers` counts calls to the new path during generation, including
 speculative verification. CPU and CUDA math can round differently near a

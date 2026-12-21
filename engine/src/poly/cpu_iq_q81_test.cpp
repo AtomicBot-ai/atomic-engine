@@ -32,13 +32,16 @@ struct Device {
 template<int Type>
 bool compare(int dim, int rows, cudaStream_t stream) {
     constexpr int outputs = 32;
-    constexpr int bytes = Type == 17 ? 74 : Type == 22 ? 82 : 98;
+    constexpr int bytes = Type == 39 ? 8 * 17 : Type == 17 ? 74 : Type == 22 ? 82 : 98;
     const int blocks = dim / 256;
     const size_t stride = gpu::native_q8_1_bytes(dim);
     std::mt19937 rng(Type * 1024 + dim);
     std::vector<uint8_t> weights(outputs * blocks * bytes);
     for (auto& b : weights) b = static_cast<uint8_t>(rng());
-    for (size_t b = 0; b < weights.size(); b += bytes) {
+    if constexpr (Type == 39) {
+        for (size_t b = 0; b < weights.size(); b += 17)
+            weights[b] = static_cast<uint8_t>(111 + rng() % 28);
+    } else for (size_t b = 0; b < weights.size(); b += bytes) {
         const uint16_t scale = static_cast<uint16_t>(0x1400 + (rng() & 1023));
         std::memcpy(&weights[b], &scale, sizeof(scale));
     }
@@ -74,7 +77,12 @@ bool compare(int dim, int rows, cudaStream_t stream) {
         ptr[i] = packed.data() + i * blocks;
     }
     int diff = 0;
-    for (int k = 0; k < outputs; ++k) {
+    if constexpr (Type == 39) {
+        std::vector<float> actual(expected.size());
+        cpu::nano_mxfp4_avx2(dim, rows, actual.data(), outputs, weights.data(), ptr.data());
+        for (size_t i = 0; i < expected.size(); ++i)
+            if (std::memcmp(&actual[i], &expected[i], sizeof(float))) ++diff;
+    } else for (int k = 0; k < outputs; ++k) {
         const auto* row = weights.data() + k * blocks * bytes;
         float actual[6];
         if (rows == 1) cpu::iq_q81_one<Type>(dim, actual, row, ptr[0]);
@@ -158,6 +166,14 @@ int main(int argc, char** argv) try {
     cudaStream_t stream;
     check(cudaStreamCreate(&stream));
     bool ok = true;
+    if (argc == 2 && std::strcmp(argv[1], "--nano-mxfp4") == 0) {
+        for (int rows : {1, 5}) {
+            ok &= compare<39>(768, rows, stream);
+            ok &= compare<39>(4096, rows, stream);
+        }
+        check(cudaStreamDestroy(stream));
+        return ok ? 0 : 1;
+    }
     for (int rows : {1, 6}) {
         ok &= compare<17>(2048, rows, stream);
         ok &= compare<22>(2048, rows, stream);

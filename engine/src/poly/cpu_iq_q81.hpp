@@ -24,6 +24,8 @@ constexpr int NanoIq2sTile = 32;
 using NanoIq2sDot = void(int n, int rows, float* out, int pitch, const void* w,
                          const void* const* a, const uint8_t* live);
 NanoIq2sDot nano_iq2s_avx2;
+// GGUF MXFP4 (17 bytes per group of 32) against Nano's private Q8_1 rows.
+void nano_mxfp4_avx2(int n, int rows, float* out, int pitch, const void* weights, const void* const* a);
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
 NanoIq2sDot nano_iq2s_vnni;
 #endif

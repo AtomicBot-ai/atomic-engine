@@ -477,6 +477,7 @@ struct ExpertBank {
     int type = 0;
     size_t stride = 0;
     const Byte* host = nullptr;
+    size_t shard = 0;
     const Byte* resident = nullptr;
     std::unique_ptr<ExpertCache> cache;
 };
@@ -502,7 +503,8 @@ struct Layer {
 };
 
 class Nano final : public strata::poly::NemoChonk {
-    strata::GgufFile file;
+    strata::GgufModel model;
+    const strata::GgufFile& file;
     const int capacity;
     const int depth;
     const bool staged;
@@ -613,30 +615,35 @@ class Nano final : public strata::poly::NemoChonk {
         }
     }
 
-    const strata::TensorInfo& tensor(const std::string& name, int a, int b, int c, int type) const {
-        auto t = file.find(name);
+    struct TensorView {
+        int type;
+        size_t bytes;
+        const Byte* data;
+        size_t shard;
+    };
+    TensorView tensor(const std::string& name, int a, int b, int c, int type) const {
+        size_t shard = 0;
+        auto t = model.find(name, &shard);
         require(t != nullptr, "missing " + name);
         auto dim = [&](size_t i) { return i < t->shape.size() ? t->shape[i] : uint64_t(1); };
-        size_t bytes = strata::tensor_payload_bytes(*t);
-        size_t span = file.file_size() - file.data_start();
         require(dim(0) == a && dim(1) == b && dim(2) == c && dim(3) == 1 &&
-                (type < 0 || t->type == type) && bytes && t->offset <= span && bytes <= span - t->offset,
+                (type < 0 || t->type == type) && model.in_bounds(*t, shard),
                 "bad shape, type or payload for " + name);
-        return *t;
+        return {int(t->type), strata::tensor_payload_bytes(*t), model.shard(shard).tensor_data(*t), shard};
     }
     const float* vector_f32(const std::string& name, int a, int b = 1) {
-        auto& t = tensor(name, a, b, 1, 0);
-        return gpu.alloc<float>(size_t(a)*b, file.tensor_data(t));
+        auto t = tensor(name, a, b, 1, 0);
+        return gpu.alloc<float>(size_t(a)*b, t.data);
     }
     Matrix matrix(const std::string& name, int in, int out) {
-        auto& t = tensor(name, in, out, 1, 8);
-        return {in, out, gpu.alloc<Byte>(strata::tensor_payload_bytes(t), file.tensor_data(t))};
+        auto t = tensor(name, in, out, 1, 8);
+        return {in, out, gpu.alloc<Byte>(t.bytes, t.data)};
     }
     ExpertBank bank(const std::string& name, int in, int out) {
-        auto& t = tensor(name, in, out, Experts, -1);
-        require(t.type == 16 || t.type == 17 || t.type == 21 || t.type == 22,
-                "expected IQ2_XXS, IQ2_XS, IQ2_S or IQ3_S experts in " + name);
-        return {int(t.type), strata::tensor_payload_bytes(t) / Experts, file.tensor_data(t)};
+        auto t = tensor(name, in, out, Experts, -1);
+        require(t.type == 16 || t.type == 17 || t.type == 21 || t.type == 22 || t.type == 39,
+                "expected IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S or MXFP4 experts in " + name);
+        return {t.type, t.bytes / Experts, t.data, t.shard};
     }
 
     void load(int i) {
@@ -644,9 +651,9 @@ class Nano final : public strata::poly::NemoChonk {
         std::string prefix = "blk." + std::to_string(i) + ".";
         auto connection = [&](std::string kind) {
             std::string hc = prefix + "hc_" + kind;
-            auto& mix = tensor(hc + "_mix.weight", 3, 3, 1, 1);
+            auto mix = tensor(hc + "_mix.weight", 3, 3, 1, 1);
             return Connection{vector_f32(hc + "_read.weight", 3), vector_f32(hc + "_write.weight", 3),
-                              vector_f32(prefix + kind + "_norm.weight", D), gpu.alloc<half>(9, file.tensor_data(mix))};
+                              vector_f32(prefix + kind + "_norm.weight", D), gpu.alloc<half>(9, mix.data)};
         };
         l.attn = connection("attn");
         auto kv = meta("attention.head_count_kv").items[i].u;
@@ -686,8 +693,8 @@ class Nano final : public strata::poly::NemoChonk {
         l.shortcut = vector_f32(prefix + "hc_moe_read.weight", 3);
         l.pre_norm = vector_f32(prefix + "ffn_pre_exp_norm.weight", D);
         l.router = vector_f32(prefix + "ffn_gate_inp.weight", D, Experts);
-        auto& bias = tensor(prefix + "exp_probs_b.bias", Experts, 1, 1, 0);
-        std::memcpy(l.bias.data(), file.tensor_data(bias), sizeof(float)*Experts);
+        auto bias = tensor(prefix + "exp_probs_b.bias", Experts, 1, 1, 0);
+        std::memcpy(l.bias.data(), bias.data, sizeof(float)*Experts);
         l.compress = matrix(prefix + "ffn_latent_down.weight", D, Latent);
         l.expand = matrix(prefix + "ffn_latent_up.weight", Latent, D);
         l.routed_norm = vector_f32(prefix + "ffn_routed_norm.weight", Latent);
@@ -725,9 +732,11 @@ class Nano final : public strata::poly::NemoChonk {
         constexpr size_t ReadBytes = 4 << 20;
         std::array<ReadSlot, 8> ring;
 #ifdef _WIN32
+        uint64_t model_bytes = 0;
+        for (size_t s = 0; s < model.size(); ++s) model_bytes += model.shard(s).file_size();
         MEMORYSTATUSEX memory{};
         memory.dwLength = sizeof(memory);
-        if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < file.file_size()) {
+        if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < model_bytes) {
             reader.open(file.path(), std::ios::binary);
             require(reader.is_open(), "cannot open Nano expert stream");
             if (async_load) {
@@ -747,6 +756,7 @@ class Nano final : public strata::poly::NemoChonk {
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu && cpu->adaptive) cpu->demand_paged = reader.is_open();
 #endif
+        size_t reader_shard = 0;
         size_t cached = 0, mapped = 0;
         // Limit extra mapped data on low-RAM machines. Use whole banks for
         // the rest, preserving the existing buffered upload and VRAM floor.
@@ -756,11 +766,24 @@ class Nano final : public strata::poly::NemoChonk {
                 size_t bytes = bank->stride * Experts;
                 if (!bytes) continue;
                 if (bytes <= gpu.available - pool) {
+                    const auto& src = model.shard(bank->shard);
+                    // Each bank drains its outstanding reads before the next
+                    // one can switch the buffered readers to another shard.
+                    if (reader.is_open() && reader_shard != bank->shard) {
+                        auto reopen = [&](std::ifstream& handle) {
+                            handle.close();
+                            handle.open(src.path(), std::ios::binary);
+                            require(handle.is_open(), "cannot open Nano expert shard");
+                        };
+                        reopen(reader);
+                        if (async_load) for (auto& slot : ring) reopen(slot.source);
+                        reader_shard = bank->shard;
+                    }
                     if (!reader.is_open()) {
                         bank->resident = gpu.alloc<Byte>(bytes, bank->host);
                     } else if (async_load) {
                         Byte* dst = gpu.alloc<Byte>(bytes);
-                        const auto base = bank->host - file.mapped_base();
+                        const auto base = bank->host - src.mapped_base();
                         auto issue = [&](ReadSlot& slot, size_t offset) {
                             if (offset >= bytes) return;
                             check(cudaEventSynchronize(slot.buffer.done));
@@ -787,7 +810,7 @@ class Nano final : public strata::poly::NemoChonk {
                         bank->resident = dst;
                     } else {
                         Byte* dst = gpu.alloc<Byte>(bytes);
-                        reader.seekg(bank->host - file.mapped_base());
+                        reader.seekg(bank->host - src.mapped_base());
                         for (size_t offset = 0; offset < bytes; offset += ChunkBytes) {
                             size_t n = std::min(ChunkBytes, bytes - offset);
                             if (!reader.read(buffer.data(), n))
@@ -907,7 +930,7 @@ class Nano final : public strata::poly::NemoChonk {
     void experts(const ExpertBank& bank, const Selection* selected, int n, bool down) {
         const int in = down ? Wide : Latent, out = down ? Latent : Wide;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
-        if (cpu && decoding && !bank.resident && (bank.type == 22 || bank.type == 21)) {
+        if (cpu && decoding && !bank.resident && (bank.type == 22 || bank.type == 21 || bank.type == 39)) {
             cpu->split(bank, selected, n, down, down ? hidden : latent, quant,
                        down ? expert_out : hidden, uploads[0].device);
             return;
@@ -992,8 +1015,9 @@ class Nano final : public strata::poly::NemoChonk {
 
     bool fuse_layer(const Layer& l) const {
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
-        return cpu && cpu->fused && decoding && l.up_experts.type == 22 &&
-               (l.down_experts.type == 22 || l.down_experts.type == 21) &&
+        const int up = l.up_experts.type, down = l.down_experts.type;
+        return cpu && cpu->fused && decoding &&
+               ((up == 22 && (down == 22 || down == 21)) || (up == 39 && down == 39)) &&
                (!l.up_experts.resident || !l.down_experts.resident);
 #else
         return false;
@@ -1131,11 +1155,11 @@ class Nano final : public strata::poly::NemoChonk {
 
 public:
     Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, CpuOptions opts, PrefillOptions options)
-        : file(path), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
+        : model(strata::gguf_split_paths(path)), file(model.meta()), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
         require(depth >= 0 && depth <= max_depth && depth < batch, "bad Nano lookahead");
         require(batch >= 1 && batch <= Batch, "bad Nano batch capacity");
         validate();
-        embedding = file.tensor_data(tensor("token_embd.weight", D, Vocab, 1, 8));
+        embedding = tensor("token_embd.weight", D, Vocab, 1, 8).data;
         head = matrix("output.weight", D, Vocab);
         norm_head = vector_f32("output_norm.weight", D);
         read_head = vector_f32("hc_head_read.weight", 3);
@@ -1180,8 +1204,12 @@ public:
 #endif
             }
             cpu = std::make_unique<ColdPool>(opts, stream);
-            std::fprintf(stderr, "Nano CPU experts: %d threads, IQ2_S %s Q8_1, skip_zero=%d\n",
-                         threads, opts.vnni ? "AVX-VNNI" : "AVX2", int(opts.skip_zero));
+            const bool mx = std::any_of(layers.begin(), layers.end(), [](const Layer& l) {
+                return l.up_experts.type == 39 || l.down_experts.type == 39;
+            });
+            if (mx) std::fprintf(stderr, "Nano CPU experts: %d threads, MXFP4 AVX2 Q8_1\n", threads);
+            else std::fprintf(stderr, "Nano CPU experts: %d threads, IQ2_S %s Q8_1, skip_zero=%d\n",
+                              threads, opts.vnni ? "AVX-VNNI" : "AVX2", int(opts.skip_zero));
 #else
             throw std::runtime_error("Nano CPU experts require the AVX2 IQ build");
 #endif
