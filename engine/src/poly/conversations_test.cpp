@@ -2647,7 +2647,7 @@ void pin_current_idempotent_and_resident_transitions() {
           "disk invalidation: unrelated entry's disk fingerprint untouched");
 }
 
-void persistent_shared_prefix() {
+void persistent_shared_prefix(bool marks_only = false) {
     namespace fs = std::filesystem;
     constexpr char kMagic[8] = {'P', 'O', 'L', 'Y', 'S', 'E', 'S', '1'};
     constexpr uint64_t kFrame = sizeof(kMagic) + 8 + 8;
@@ -2746,6 +2746,51 @@ void persistent_shared_prefix() {
     const std::vector<int32_t> sys1 = text(701, 512);
     const std::vector<int32_t> sys2 = text(702, 400);
     const std::vector<int32_t> sys3 = text(703, 350);
+
+    {
+        CacheOptions o = options(0, 0);
+        o.radix_prefix = true;
+        o.checkpoints = 8;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 2;
+        o.auto_prefix_min = 256;
+        const auto path = tmp_dir / "indexed.bin";
+        Chat producer(o);
+        auto p = sys1 + text(710, 32);
+        producer.ask(p, 1, -1, 512, false, {160, 384});
+        const auto bytes = write_prefix_file(producer, 512, kBindsA, path);
+        std::ifstream in(path, std::ios::binary);
+        Conversations<Fake>::Saved h{};
+        in.seekg(sizeof kMagic + 8);
+        in.read(reinterpret_cast<char*>(&h), sizeof h);
+        in.seekg(512 * 4, std::ios::cur);
+        const auto marks = Conversations<Fake>::prefix_disk_marks(in, h);
+        check(marks == std::vector<int64_t>({160, 384, 512}), "index reads only explicit marks and endpoint");
+        in.close();
+        int reads = 0;
+        o.load_disk_prefix = make_loader(kBindsA, &reads);
+        auto branch = sys1;
+        branch[400] ^= 1;
+        Chat control(o), indexed(o), stale(o);
+        check(control.kept.register_disk_auto_prefix(sys1, path.string(), bytes), "endpoint-only index");
+        check(indexed.kept.register_disk_auto_prefix(sys1, path.string(), bytes, marks), "indexed prefix");
+        check(stale.kept.register_disk_auto_prefix(sys1, path.string(), bytes, {160, 399, 512}), "old index");
+        auto exact = std::vector<int32_t>(sys1.begin(), sys1.begin() + 384);
+        check(indexed.kept.max_reach(exact) == 160 && indexed.kept.max_reach(exact, true) == 384,
+              "only prefill-only requests can skip the final prompt token");
+        check(indexed.kept.auto_prefix_bytes() == 0 && reads == 0, "index holds no row or checkpoint payloads");
+        auto a = branch, b = branch, c = branch;
+        check(control.ask(a, 1) == 0 && reads == 0, "endpoint-only index misses divergent request");
+        check(indexed.ask(b, 1) == 384 && reads == 1, "divergent request resumes at preceding disk checkpoint");
+        check(stale.ask(c, 1) == 384 && reads == 2, "verified marks supersede stale index before mounting");
+        check(a == b && b == c && control.e.read == 513 && indexed.e.read == 129 && stale.e.read == 129,
+              "identical output with only suffix and reply evaluated");
+        if (marks_only) {
+            std::printf("snapshot=%zu control=%lld indexed=%lld stale=%lld reads=%d\n", bytes,
+                         (long long) control.e.read, (long long) indexed.e.read, (long long) stale.e.read, reads);
+            return;
+        }
+    }
 
     // 1. save_prefix + pin_auto_prefix captured_new idempotency + lazy register + on-demand hydration + zero-copy reuse
     const fs::path f1 = tmp_dir / "prefix-sys1.bin";
@@ -10295,7 +10340,11 @@ void radix_explicit_prefix_marks() {
     check(c.kept.max_reach(probe) == 768, "explicit periodic checkpoint added to a prior pin");
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--disk-prefix-marks") == 0) {
+        persistent_shared_prefix(true);
+        return 0;
+    }
     spill();
     spill_read_pin_releases_heap();
     lazy_spill_read_pin_offload_test();

@@ -3485,13 +3485,14 @@ struct PrefixFileHeader {
     uint64_t binds = 0;
     Conversations<Engine>::Saved saved{};
     std::vector<int32_t> tokens;
+    std::vector<int64_t> marks;
     uint64_t file_size = 0;
     bool foreign_binds = false;
     bool header_valid = false;
 };
 
 bool inspect_prefix_file(const std::filesystem::path& path, uint64_t want_binds, const Engine& engine, bool read_tokens,
-                         PrefixFileHeader& out) {
+                         PrefixFileHeader& out, bool index_marks = false) {
     namespace fs = std::filesystem;
     out = PrefixFileHeader{};
     std::error_code ec;
@@ -3532,6 +3533,7 @@ bool inspect_prefix_file(const std::filesystem::path& path, uint64_t want_binds,
         for (int32_t t : out.tokens)
             if (t < 0 || t >= n_vocab) return false;
     }
+    if (read_tokens && index_marks) out.marks = Conversations<Engine>::prefix_disk_marks(in, h);
     out.header_valid = true;
     return true;
 }
@@ -3821,13 +3823,15 @@ void load_shared_prefix_dir(Session& ss) {
         std::vector<int32_t> tokens;
         std::string path;
         size_t approx_bytes = 0;
+        std::vector<int64_t> marks;
     };
+    const bool index_marks = env_flag_truthy("STRATA_POLY_DISK_PREFIX_MARKS");
     std::vector<Candidate> keep;
     keep.reserve((size_t) ss.flags.o.auto_prefix_slots);
     for (const FileItem& item : bins) {
         if (keep.size() >= (size_t) ss.flags.o.auto_prefix_slots) break;
         PrefixFileHeader hdr;
-        if (!inspect_prefix_file(item.path, binds, ss.engine, true, hdr)) {
+        if (!inspect_prefix_file(item.path, binds, ss.engine, true, hdr, index_marks)) {
             if (hdr.foreign_binds) continue;   // another model/version: leave untouched
             std::fprintf(stderr, "strata-poly: shared prefix cache: ignoring corrupt file %s\n",
                          path_utf8(item.path).c_str());
@@ -3837,13 +3841,13 @@ void load_shared_prefix_dir(Session& ss) {
         const size_t approx = (size_t) hdr.saved.marks * ss.engine.state_bytes() +
                               (size_t) hdr.saved.tokens * ss.engine.row_bytes();
         if (approx > budget) continue;
-        keep.push_back({std::move(hdr.tokens), path_utf8(item.path), approx});
+        keep.push_back({std::move(hdr.tokens), path_utf8(item.path), approx, std::move(hdr.marks)});
     }
     // Register oldest-of-top-N first -> newest last so newest gets the highest LRU stamp.
     int indexed = 0;
     for (auto it = keep.rbegin(); it != keep.rend(); ++it) {
         const uint64_t key = prefix_file_key(binds, it->tokens.data(), (int64_t) it->tokens.size());
-        if (ss.kept.register_disk_auto_prefix(std::move(it->tokens), std::move(it->path), it->approx_bytes)) {
+        if (ss.kept.register_disk_auto_prefix(std::move(it->tokens), std::move(it->path), it->approx_bytes, it->marks)) {
             ss.shared_prefix_writer.mark_existing(binds, key);
             ++indexed;
         }

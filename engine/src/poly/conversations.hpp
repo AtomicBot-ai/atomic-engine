@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <istream>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -386,6 +387,13 @@ public:
                         continue;
                     }
                     best_auto = idx;
+                    // A replacement file can have the same tokens but other
+                    // checkpoints. Select again using only verified positions.
+                    const Slot& loaded = auto_prefixes_[idx].slot;
+                    if (marked(loaded, common(loaded.seq, ids), n, allow_exact) != best_auto_far) {
+                        skip_auto.assign(auto_prefixes_.size(), false);
+                        continue;
+                    }
                 }
                 auto_prefixes_[best_auto].stamp = clock_;
                 const uint64_t cid = auto_prefixes_[best_auto].cow_id;
@@ -858,6 +866,21 @@ public:
     struct Saved {
         uint64_t row_bytes, state_bytes, tokens, prompt, marks, piece_rows;
     };
+    // Called after the token list. Read positions only, leaving the full
+    // state, checksum and identity checks to the normal hydration path.
+    static std::vector<int64_t> prefix_disk_marks(std::istream& in, const Saved& h) {
+        if (!h.tokens || h.tokens > INT64_MAX || h.marks < 2 || h.marks > 64 || h.state_bytes > INT64_MAX) return {};
+        std::vector<int64_t> marks;
+        for (uint64_t i = 0; i < h.marks; ++i) {
+            int64_t pos = 0;
+            if (!in.read(reinterpret_cast<char*>(&pos), sizeof pos) || pos <= 0 ||
+                (!marks.empty() && pos <= marks.back()) || uint64_t(pos) > h.tokens) return {};
+            marks.push_back(pos);
+            if (i + 1 < h.marks && !in.seekg(std::streamoff(h.state_bytes), std::ios::cur)) return {};
+        }
+        if (uint64_t(marks.back()) != h.tokens) return {};
+        return marks;
+    }
     /// What save() writes for the conversation as it stands; 0: the engine holds none.
     uint64_t save_bytes() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -1490,7 +1513,8 @@ public:
         return Restored::ok;
     }
     /// Register an on-disk persisted shared prefix for lazy on-demand hydration (0 RAM/Spill bytes while lazy).
-    bool register_disk_auto_prefix(std::vector<int32_t> tokens, std::string disk_path, size_t approx_bytes) {
+    bool register_disk_auto_prefix(std::vector<int32_t> tokens, std::string disk_path, size_t approx_bytes,
+                                   const std::vector<int64_t>& marks = {}) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.auto_prefix_mib < 1 || o_.auto_prefix_slots < 1 || disk_path.empty()) return false;
         const int64_t at = (int64_t) tokens.size();
@@ -1514,7 +1538,18 @@ public:
         Slot lazy_slot;
         lazy_slot.seq = std::move(tokens);
         lazy_slot.prompt = at;
-        lazy_slot.marks.push_back({at, nullptr});
+        // A lazy slot only advertises positions. No state is mounted from this index.
+        if (!marks.empty()) {
+            if (marks.size() > 64 || marks.back() != at) return false;
+            int64_t last = 0;
+            for (int64_t pos : marks) {
+                if (pos <= last) return false;
+                lazy_slot.marks.push_back({pos, nullptr});
+                last = pos;
+            }
+        } else {
+            lazy_slot.marks.push_back({at, nullptr});
+        }
         lazy_slot.stamp = st;
         PinnedEntry entry;
         entry.resident = false;
