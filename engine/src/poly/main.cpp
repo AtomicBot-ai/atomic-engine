@@ -8062,6 +8062,11 @@ int main(int argc, char** argv) {
         ss.pinned = pinned;
         ss.pin_dir = pin_dir;
         ss.trace_events = want_trace_events;
+        if (env_flag_truthy("STRATA_POLY_MODE_AUDIT"))
+            std::fprintf(stderr, "strata-poly: mode window=%d lookup=%d drafts=%d auto_window=%d spec_auto=%d "
+                                 "tree=%d partial=%d aimd=%d leviathan=%d\n",
+                         ss.most, ss.look ? lookup : 0, int(engine.drafts()), int(o.auto_window), int(o.spec_auto),
+                         int(o.tree_window), int(engine.partial_window_on()), int(want_lookup_aimd), int(want_leviathan));
         if (engine.drafts() && !engine.guesses_at_once() && ss.mtp_window != kBlockWindow)
             std::fprintf(stderr, "strata-poly: MTP window %d (cumulative confidence threshold %.2f)\n",
                          ss.mtp_window, ss.shared_guesses.mtp_threshold());
