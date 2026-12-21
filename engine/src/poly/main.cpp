@@ -200,9 +200,10 @@ int64_t unix_ms_now() {
         .count();
 }
 
-bool env_flag_truthy(const char* name) {
+bool env_flag_truthy(const char* name, bool fallback = false) {
     const char* raw = std::getenv(name);
-    if (!raw || !*raw) return false;
+    if (!raw) return fallback;
+    if (!*raw) return false;
     std::string v(raw);
     for (char& c : v) c = (char) std::tolower((unsigned char) c);
     return v == "1" || v == "true" || v == "yes" || v == "on";
@@ -1157,7 +1158,7 @@ struct Session {
             }
             return strata::core::conversation_memory_admit(avail, bytes, floor);
         };
-        const bool guard = env_flag_truthy("STRATA_POLY_PREFIX_PRESSURE");
+        const bool guard = env_flag_truthy("STRATA_POLY_PREFIX_PRESSURE", true);
         o.auto_prefix_admit = [&e, floor_b = min_free_mib_to_bytes(f.min_free_mib), policy, guard](size_t need) {
             if (auto b = e.host_budget(); b && need > b->view().room().bytes) return false;
             if (floor_b == 0) return true;
