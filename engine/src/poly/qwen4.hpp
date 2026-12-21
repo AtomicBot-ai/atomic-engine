@@ -9,6 +9,7 @@
 #pragma once
 
 #include "basinkv.hpp"
+#include "batch_df2_buckets.hpp"
 #include "dflash2_poly.hpp"
 #include "dmtp_poly.hpp"
 #include "engine.hpp"
@@ -108,6 +109,17 @@ protected:
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
     void commit_ro_verify(int n) override;
+    bool supports_batch_df2() const override;
+    int batch_df2_max_rows() const override;
+    int batch_df2_block_size() const override;
+    bool batch_df2_slot_ready(int seq) const override;
+    bool draft_batch_df2(const int* seqs, const int32_t* anchors, const int64_t* pos0, const int* n_new, int n,
+                         int max_drafts, int32_t* out_drafts, float* out_probs, bool use_step_taps = false,
+                         const int* step_first = nullptr) override;
+    bool step_ro_verify_supported() const override;
+    void alloc_step_ro_verify() override;
+    void commit_step_ro_verify(const int* seqs, const int* first, const int* kept, const int32_t* tokens,
+                               const int64_t* pos0, int n) override;
     bool tree_verify_supported() const override;
     const PolyTreeSpec* block_tree() const override;
     bool tree_verify_active(int t) const override;
@@ -994,6 +1006,21 @@ private:
     // Opt-in load-time dense weight requantization (--dense-requant)
     uint32_t dense_type_ = 0;
     bool dense_requant_head_ = false;
+
+    // Per-slot DFlash2 state, for compatible CUDA workers with an external drafter.
+    static constexpr int kBatchRoMaxRows = kPolyBatchDf2Rows;
+    static_assert(kBatchRoMaxRows <= 16, "batch verification exceeds GR lo scratch");
+    bool batch_df2_on_ = false;
+    float* batch_gdn_ro_buf_ = nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    std::vector<Q4BatchGdnRoLayer> h_batch_gdn_ro_;
+    Q4BatchGdnRoLayer* d_batch_gdn_ro_ = nullptr;
+#endif
+    int batch_gdn_ro_count_ = 0;
+    float* batch_ple_ro_in_ = nullptr;
+    float* d_batch_df2_step_taps_ = nullptr;
+    std::vector<int64_t> df2_slot_synced_pos_;
+    std::vector<int64_t> df2_slot_warm_tokens_;
 };
 
 }  // namespace strata::poly

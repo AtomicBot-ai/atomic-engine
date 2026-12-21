@@ -247,6 +247,8 @@ def _analyze(lines, i, name, fn, col):
     first = lines[i][col:]
     # arguments of a helper that takes a default: env_int("X", 5)
     argm = re.match(r'[^"]*"' + re.escape(name) + r'"\s*,\s*([^),;]+(?:\([^)]*\))?[^),;]*)\)', first)
+    if short == "env_flag_truthy" and argm and argm.group(1).strip() == "true":
+        return "flag", "on", "true"
     if short in FLAG_FNS or short in INT_FNS or short in FLOAT_FNS or short == "pipe_dbg_env":
         arg = argm.group(1).strip() if argm else None
         if short == "il_env_on":
@@ -288,7 +290,8 @@ def _analyze(lines, i, name, fn, col):
     if kind == "flag":
         # Only the exact shapes are read; anything else stays None ("not readable from the call").
         t = re.sub(r"\s+", " ", text)
-        on = (re.search(r"(?:==\s*(?:nullptr|NULL)|!\s*\w+)\s*\|\|\s*\(?\w+(?:\[0\]|\s*\[\s*0\s*\])\s*!=\s*'0'", t)       # unset or not "0"
+        on = (re.search(r"return\s+!(\w+)\s*\|\|\s*\1\[0\]\s*==\s*'1'", t)
+              or re.search(r"(?:==\s*(?:nullptr|NULL)|!\s*\w+)\s*\|\|\s*\(?\w+(?:\[0\]|\s*\[\s*0\s*\])\s*!=\s*'0'", t)       # unset or not "0"
               or re.search(r"!\(\s*\w+\s*&&\s*\w+\[0\]\s*==\s*'0'\s*\)", t)                                               # !(e && e[0]=='0')
               or re.search(r"(?:==\s*(?:nullptr|NULL)|!\s*\w+)\s*\|\|\s*std::strcmp\(\s*\w+\s*,\s*\"0\"\s*\)\s*!=\s*0", t)
               or re.search(r"\b\w+\s*&&\s*\w+\[0\]\s*==\s*'0'\s*\)?\s*(?:return|\{)", t))                                # if (e && e[0]=='0') off

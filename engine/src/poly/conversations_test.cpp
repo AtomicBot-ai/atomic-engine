@@ -115,6 +115,7 @@ struct ChatT {
     E e;
     Conversations<E> kept;
     std::mt19937 rng{7};
+    bool release_between_requests = true;
     std::vector<std::pair<int64_t, uint8_t*>> due;
     explicit ChatT(const CacheOptions& o) : kept(e, o) {}
 
@@ -180,7 +181,7 @@ struct ChatT {
             const int64_t bp = kept.reused_branch_pos();
             if (bp > 0 && bp < n && bp > pinned_deep) (void) kept.pin_auto_prefix(bp);
         }
-        kept.release();   // between requests, as the server does: what comes back is read from the file cache
+        if (release_between_requests) kept.release();   // as the server does between requests
         return from;
     }
 };
@@ -600,6 +601,9 @@ void evict_to_ram_budget_cases() {
     dyn = std::make_unique<Chat>(o3);
     check(pinned(*dyn, pin_bin) == Restored::ok, "pinned entry loaded");
     std::vector<int32_t> q1 = text(11, 2200), q2 = text(12, 2200), q3 = text(13, 2200), qcur = text(14, 2200);
+    // Compare LRU within one residency class. Async release could file q1 and q2
+    // first, making q3 the only heap-backed slot and thus the first RAM victim.
+    dyn->release_between_requests = false;
     dyn->ask(q1);
     dyn->ask(q2);
     dyn->ask(q3);
@@ -611,6 +615,9 @@ void evict_to_ram_budget_cases() {
     check(ev == 2 && dyn->kept.parked() == 1 && dyn->kept.evictions() == 2,
           "evict_to_ram_budget stops once avail recovers past floor");
     check(dyn->kept.pinned_tokens() == 1500 && dyn->kept.seq() == qcur, "pinned and cur_ preserved");
+
+    check(dyn->kept.max_reach(q1) == 0 && dyn->kept.max_reach(q2) == 0 && dyn->kept.max_reach(q3) > 2000,
+          "only q3 remains reachable before another request changes the LRU order");
 
     // Verify q1 (LRU) was evicted while q3 (MRU) stayed parked!
     std::vector<int32_t> q1_next = q1 + text(15, 5);
@@ -2647,7 +2654,7 @@ void pin_current_idempotent_and_resident_transitions() {
           "disk invalidation: unrelated entry's disk fingerprint untouched");
 }
 
-void persistent_shared_prefix() {
+void persistent_shared_prefix(bool marks_only = false) {
     namespace fs = std::filesystem;
     constexpr char kMagic[8] = {'P', 'O', 'L', 'Y', 'S', 'E', 'S', '1'};
     constexpr uint64_t kFrame = sizeof(kMagic) + 8 + 8;
@@ -2746,6 +2753,51 @@ void persistent_shared_prefix() {
     const std::vector<int32_t> sys1 = text(701, 512);
     const std::vector<int32_t> sys2 = text(702, 400);
     const std::vector<int32_t> sys3 = text(703, 350);
+
+    {
+        CacheOptions o = options(0, 0);
+        o.radix_prefix = true;
+        o.checkpoints = 8;
+        o.auto_prefix_mib = 16;
+        o.auto_prefix_slots = 2;
+        o.auto_prefix_min = 256;
+        const auto path = tmp_dir / "indexed.bin";
+        Chat producer(o);
+        auto p = sys1 + text(710, 32);
+        producer.ask(p, 1, -1, 512, false, {160, 384});
+        const auto bytes = write_prefix_file(producer, 512, kBindsA, path);
+        std::ifstream in(path, std::ios::binary);
+        Conversations<Fake>::Saved h{};
+        in.seekg(sizeof kMagic + 8);
+        in.read(reinterpret_cast<char*>(&h), sizeof h);
+        in.seekg(512 * 4, std::ios::cur);
+        const auto marks = Conversations<Fake>::prefix_disk_marks(in, h);
+        check(marks == std::vector<int64_t>({160, 384, 512}), "index reads only explicit marks and endpoint");
+        in.close();
+        int reads = 0;
+        o.load_disk_prefix = make_loader(kBindsA, &reads);
+        auto branch = sys1;
+        branch[400] ^= 1;
+        Chat control(o), indexed(o), stale(o);
+        check(control.kept.register_disk_auto_prefix(sys1, path.string(), bytes), "endpoint-only index");
+        check(indexed.kept.register_disk_auto_prefix(sys1, path.string(), bytes, marks), "indexed prefix");
+        check(stale.kept.register_disk_auto_prefix(sys1, path.string(), bytes, {160, 399, 512}), "old index");
+        auto exact = std::vector<int32_t>(sys1.begin(), sys1.begin() + 384);
+        check(indexed.kept.max_reach(exact) == 160 && indexed.kept.max_reach(exact, true) == 384,
+              "only prefill-only requests can skip the final prompt token");
+        check(indexed.kept.auto_prefix_bytes() == 0 && reads == 0, "index holds no row or checkpoint payloads");
+        auto a = branch, b = branch, c = branch;
+        check(control.ask(a, 1) == 0 && reads == 0, "endpoint-only index misses divergent request");
+        check(indexed.ask(b, 1) == 384 && reads == 1, "divergent request resumes at preceding disk checkpoint");
+        check(stale.ask(c, 1) == 384 && reads == 2, "verified marks supersede stale index before mounting");
+        check(a == b && b == c && control.e.read == 513 && indexed.e.read == 129 && stale.e.read == 129,
+              "identical output with only suffix and reply evaluated");
+        if (marks_only) {
+            std::printf("snapshot=%zu control=%lld indexed=%lld stale=%lld reads=%d\n", bytes,
+                         (long long) control.e.read, (long long) indexed.e.read, (long long) stale.e.read, reads);
+            return;
+        }
+    }
 
     // 1. save_prefix + pin_auto_prefix captured_new idempotency + lazy register + on-demand hydration + zero-copy reuse
     const fs::path f1 = tmp_dir / "prefix-sys1.bin";
@@ -10295,7 +10347,73 @@ void radix_explicit_prefix_marks() {
     check(c.kept.max_reach(probe) == 768, "explicit periodic checkpoint added to a prior pin");
 }
 
-int main() {
+void protect_recent_turns() {
+    for (int sessions : {1, 2, 4, 8}) {
+        for (bool enabled : {false, true}) {
+            CacheOptions o = options(16, sessions);
+            o.park_min = 128;
+            o.protect_recent_turns = enabled;
+            Chat c(o);
+            std::vector<std::vector<int32_t>> agents;
+            for (int i = 0; i < sessions; ++i) {
+                auto p = text(5000 + i, 2048);
+                c.ask(p, 1, 1024);
+                agents.push_back(p);
+            }
+            auto one = text(5040, 512), two = text(5041, 512);
+            c.ask(one, 1);
+            const int64_t saves = c.e.save_rows_calls;
+            c.ask(two, 1);
+            check(c.kept.parked() == size_t(sessions), "bounded slot count");
+            check((c.e.save_rows_calls == saves) == enabled, "reject the short scan before copying its rows");
+            const auto peak = c.kept.parked_bytes();
+            const auto evicted = c.kept.evictions();
+            auto next = agents[0] + text(5042, 128);
+            const auto at = c.ask(next, 1, 2048);
+            check(enabled ? at == 2047 : at == 0, "return to displaced tool conversation");
+            std::printf("sessions=%d flag=%d reused=%lld parked_bytes=%zu evictions=%zu\n",
+                        sessions, int(enabled), (long long) at, peak, evicted);
+            // Branch and then compact to an unrelated prompt. Check the
+            // complete recurrent state and all rows via Chat::ask each time.
+            next[1500] ^= 1;
+            c.ask(next, 1);
+            auto summary = text(5050, 256);
+            c.ask(summary, 1);
+            c.kept.drop();
+            c.e.reset();
+            auto reconnect = agents.back() + text(5051, 32);
+            c.ask(reconnect, 1);
+            c.kept.rewind();
+            check(c.e.holds(c.kept.seq()), "cancelled continuation owns only committed rows");
+        }
+    }
+    CacheOptions o = options(16, 1);
+    o.park_min = 128;
+    o.protect_recent_turns = true;
+    Chat c(o);
+    auto old = text(5052, 2048);
+    c.ask(old, 1, 1024);
+    for (int i = 0; i < 3; ++i) {
+        auto q = text(5060 + i, 512);
+        c.ask(q, 1);
+    }
+    check(c.kept.max_reach(old) == 0, "an idle conversation loses protection after one rotation");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--ram-eviction") == 0) {
+        evict_to_ram_budget_cases();
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--disk-prefix-marks") == 0) {
+        persistent_shared_prefix(true);
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--protect-recent-turns") == 0) {
+        protect_recent_turns();
+        return 0;
+    }
+    protect_recent_turns();
     spill();
     spill_read_pin_releases_heap();
     lazy_spill_read_pin_offload_test();
