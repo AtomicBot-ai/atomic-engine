@@ -735,6 +735,37 @@ public:
     bool has_own_blocks() const { return next_ ? next_->has_own_blocks() : own_blocks(); }
     /// Opt-in Hybrid DFlash2 (active=1 DFlash2 / active>=2 --batch-mtp) via STRATA_POLY_HYBRID_DF2=1.
     bool hybrid_df2_active() const { return !next_ && !split_ && hybrid_df2_enabled() && own_blocks(); }
+    /// Native multi-concurrency batched DFlash2 speculative decoding (CUDA; 0 env vars required).
+    bool batch_df2_active() const { return !next_ && !split_ && supports_batch_df2(); }
+    virtual bool supports_batch_df2() const { return false; }
+    virtual int batch_df2_max_rows() const { return 0; }
+    virtual int batch_df2_block_size() const { return 0; }
+    virtual bool batch_df2_slot_ready(int seq) const {
+        (void) seq;
+        return false;
+    }
+    virtual bool draft_batch_df2(const int* seqs, const int32_t* anchors, const int64_t* pos0, const int* n_new, int n,
+                                 int max_drafts, int32_t* out_drafts, float* out_probs, bool use_step_taps = false,
+                                 const int* step_first = nullptr) {
+        (void) seqs;
+        (void) anchors;
+        (void) pos0;
+        (void) n_new;
+        (void) n;
+        (void) max_drafts;
+        (void) out_drafts;
+        (void) out_probs;
+        (void) use_step_taps;
+        (void) step_first;
+        return false;
+    }
+    /// Multi-row concurrent batch verify step (for native Batched DFlash2).
+    /// Feeds `row_counts[i]` tokens for `seqs[i]` contiguously in `tokens`; optional `pad_mask[i] != 0` marks
+    /// a fixed-graph dummy pad slot (settled with kept[i] = 0). Must be followed by keep_step_batch().
+    void step_batch(const int* seqs, const int32_t* tokens, const int* row_counts, int n,
+                    const uint8_t* pad_mask = nullptr);
+    /// Commit `kept[i] in [0..row_counts[i]]` tokens per sequence from the pending step_batch() call.
+    void keep_step_batch(const int* kept);
     /// True when the bound sequence's external block drafter needs a 1-token eval() seed before block drafting.
     virtual bool df2_needs_seed() const { return false; }
     /// Ask the next greedy window() (with eval_picks()) to fuse GPU accept + draft block before its single sync.
@@ -1389,6 +1420,17 @@ protected:
     virtual bool tail_by_rows() const { return false; }
     /// The architecture's step() rows leave the recurrent state after a row at Row::snap (step() with guesses).
     virtual bool rows_snaps() const { return false; }
+    virtual bool step_ro_verify_supported() const { return false; }
+    virtual void alloc_step_ro_verify() {}
+    virtual void commit_step_ro_verify(const int* seqs, const int* first, const int* kept, const int32_t* tokens,
+                                       const int64_t* pos0, int n) {
+        (void) seqs;
+        (void) first;
+        (void) kept;
+        (void) tokens;
+        (void) pos0;
+        (void) n;
+    }
     /// While step() runs a head in one call: each row's sequence and position, row after row; else null.  snap: for
     /// the first of a sequence's two rows, where every recurrent layer leaves the state after it (at its place in
     /// state_, as a window's snapshots), for keep_step() to go back to; else null.
@@ -2328,6 +2370,12 @@ protected:
     uint64_t snap_ovf_fallbacks_ = 0; ///< count of FP16 -> BF16 snapshot overflow fallbacks
     bool ro_verify_ = false;     ///< the call under way is a read-only verify window (no recurrent state mutation)
     bool win_ro_verify_ = false; ///< pending window() used ro_verify_ and awaits commit_ro_verify() in keep()
+    bool step_ro_verify_ = false;    ///< the call under way is a multi-slot RO verify step_batch()
+    bool in_step_batch_df2_ = false; ///< active during step_batch() so Qwen4 records DFlash2 taps into step buffer
+    std::vector<int> step_batch_seqs_, step_batch_rows_, step_batch_first_;
+    std::vector<int32_t> step_batch_tok_;
+    std::vector<int64_t> step_batch_pos0_;
+    std::vector<uint8_t> step_batch_pad_;
     bool tree_verify_ = false;   ///< the call under way is a B<=8 tree verify window (implies ro_verify_)
     bool win_tree_verify_ = false; ///< pending window() used tree_verify_ and awaits commit_ro_verify_tree() in keep()
     PolyTreeSpec cur_tree_{};    ///< host copy of active tree topology during window()

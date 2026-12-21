@@ -474,6 +474,39 @@ changed the second token of a continuation after 2,063 saved tokens.
 The automatic limit of 2 matched single-token decoding for all 16
 tokens both before and after restoring that session.
 
+### Experimental DFlash2 for concurrent CUDA requests
+
+Use this option when two independent requests often run together on a single NVIDIA GPU.
+It requires a Qwen4 target with fused GDN weights and a matching DFlash2 directory
+containing `config.json` and `model.safetensors`. The external drafter shares its weights
+and keeps a separate history for each slot. This option is off by default.
+
+For example, in a fresh PowerShell session with an existing target and RadixArk drafter:
+
+```powershell
+$env:STRATA_POLY_QWEN4_FUSED = "1"
+$env:STRATA_POLY_BATCH_DF2 = "1"
+.\strata-poly.exe --serve --model $model --dflash2 $draftDir --batch 4 --batch-mtp off --window 8 --lookup 0 --no-basinkv
+```
+
+Look for `native batch DFlash2 active` at startup. The worker accepts two to four
+configured batch slots and needs a prompt batch of at least 12. Send concurrent
+`BGEN` requests through the worker protocol. With two active slots the drafter
+can propose three tokens per slot. With three or four it proposes up to two.
+A single active request can use the existing single-slot DFlash2 path.
+The worker checks up to 12 rows in total, including the input token of each slot.
+
+Leave `STRATA_POLY_HYBRID_DF2` unset. Hybrid mode takes precedence and uses
+batch MTP for multiple requests. The experimental path excludes layer splits,
+BasinKV, ring KV and looped layers. It does not fetch models or enable batching
+in the server for you. To return to the previous mode, start a new process
+with the original arguments and environment. Batched and separate greedy
+requests can differ on the same input. Use separate generation if exact
+single-request token IDs are required.
+
+Adapted from [PolyStrata's CUDA implementation](https://github.com/simplexai-labs/PolyStrata/commit/0a846fd3062f06c87296ce87e6569c591383a9dd)
+under the repository's MIT license.
+
 ### Optional MTP proposal weights on CUDA
 
 For a single request with embedded Qwen4 MTP, you can choose the tokens
