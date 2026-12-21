@@ -2447,7 +2447,7 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
     // growth: rollback can only see handles already in the piece ledger.
     static const bool prepare_pieces = [] {
         const char* v = std::getenv("STRATA_POLY_VMM_PREPARE");
-        return v && v[0] == '1';
+        return !v || v[0] == '1';
     }();
     if (prepare_pieces && !pool_on_ && bytes > m.mapped) {
         const size_t extra = 1 + (bytes - m.mapped - 1) / piece;
