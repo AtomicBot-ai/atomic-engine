@@ -8348,7 +8348,7 @@ int main(int argc, char** argv) {
     }
 
     if (want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0 && cache.o.park_mib > 0 &&
-        env_flag_truthy("STRATA_POLY_PLE_PARK_RESERVE")) {
+        env_flag_truthy("STRATA_POLY_PLE_PARK_RESERVE", true)) {
         o.ple_park_bytes = (size_t) std::min<uint64_t>(cache.o.park_mib, SIZE_MAX >> 20) << 20;
     }
     if (want_serve) cache.o.protect_recent_turns = env_flag_truthy("STRATA_POLY_PROTECT_RECENT_TURNS");
