@@ -16,6 +16,9 @@
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
 #include "sampler.hpp"
+#ifdef STRATA_POLY_NEMOCHONK
+#include "nemochonk.hpp"
+#endif
 #include "guesses.hpp"
 #include "suffix_tree.hpp"
 #include "conv_disk_writer.hpp"
@@ -6830,7 +6833,113 @@ static bool poly_load_control_vectors(const Options& o, std::string& err) {
 }
 
 
+#ifdef STRATA_POLY_NEMOCHONK
+// GEN only. Each prompt starts at zero and the weights survive between turns.
+// READY deliberately advertises neither STOP nor batch slots.
+static int nemochonk_main(int argc, char** argv) {
+    using Model = strata::poly::NemoChonk;
+    try {
+        bool serve = false;
+        std::string path, tokens;
+        long long limit = 128;
+        for (int i = 1; i < argc; ++i) {
+            std::string flag = argv[i];
+            if (flag == "--nemochonk") continue;
+            if (flag == "--serve") { serve = true; continue; }
+            if (++i == argc) throw std::invalid_argument("missing value for " + flag);
+            if (flag == "--model") path = argv[i];
+            else if (flag == "--tokens") tokens = argv[i];
+            else if (flag == "--max-new") {
+                size_t used = 0;
+                limit = std::stoll(argv[i], &used);
+                if (argv[i][used] || limit < 1) throw std::invalid_argument("invalid --max-new");
+            } else throw std::invalid_argument("unsupported Nano option: " + flag);
+        }
+        std::vector<int32_t> ids;
+        auto valid = [&] {
+            return limit > 0 && limit < Model::context && !ids.empty() &&
+                   ids.size() <= size_t(Model::context - limit) &&
+                   std::all_of(ids.begin(), ids.end(), [](int id) { return id >= 0 && id < Model::vocab; });
+        };
+        if (path.empty() || (serve ? !tokens.empty() : !parse_ids(tokens.c_str(), ids) || !valid()))
+            throw std::invalid_argument("usage: --nemochonk --model M.gguf (--tokens 1,2,... [--max-new N] | --serve), "
+                                        "prompt plus generation at most 2048 tokens");
+        auto model = Model::open(path);
+        if (serve) {
+            std::printf("READY %d\n", Model::context);
+            std::fflush(stdout);
+        }
+        Sampler sampler;
+        do {
+            Sampling sampling;
+            if (serve) {
+                std::string line, pictures;
+                if (!std::getline(std::cin, line) || line == "QUIT") break;
+                int32_t pad;
+                int64_t turn, prefix;
+                int cvec;
+                bool prefill;
+                std::vector<uint64_t> images;
+                std::vector<int64_t> marks;
+                GenGrammarReq grammar;
+                if (line.rfind("GEN ", 0) != 0 ||
+                    !parse_gen(line, limit, sampling, pad, turn, prefix, pictures, ids, prefill,
+                               images, cvec, marks, grammar) ||
+                    prefill || grammar.enabled() || !valid()) {
+                    std::puts("ERR expected text GEN with prompt plus generation at most 2048 tokens");
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
+            std::mt19937_64 rng(sampling.seed);
+            auto pick = [&] { return sampler.pick(model->logits(), Model::vocab, sampling, ids, rng); };
+            auto start = Clock::now();
+            model->reset();
+            int pos = 0;
+            const size_t prompt = ids.size();
+            if (serve) {
+                std::puts("RESUME 0");
+                std::fflush(stdout);
+            }
+            for (int id : ids) model->step(id, pos++);
+            int id = pick();
+            auto first = Clock::now();
+            int count = 0;
+            while (true) {
+                std::printf("T %d\n", id);
+                std::fflush(stdout);
+                ++count;
+                if (id == Model::eos || count == limit) break;
+                ids.push_back(id);
+                model->step(id, pos++);
+                id = pick();
+            }
+            using Ms = std::chrono::duration<double, std::milli>;
+            double ttft = Ms(first-start).count(), decode = Ms(Clock::now()-first).count();
+            const char* finish = id == Model::eos ? "stop" : "length";
+            if (serve) {
+                std::printf("DONE %d %zu %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %zu 0\n",
+                            count, prompt, ttft, decode, finish, prompt);
+                std::fflush(stdout);
+            } else {
+                std::fprintf(stderr, "NemoChonk: prompt=%zu first_ms=%.1f generated=%d decode_ms=%.1f finish=%s\n",
+                             prompt, ttft, count, decode, finish);
+            }
+        } while (serve);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "NemoChonk: %s\n", e.what());
+        return 1;
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
+#ifdef STRATA_POLY_NEMOCHONK
+    if ((argc > 1 && std::strcmp(argv[1], "--nemochonk") == 0) ||
+        (argc > 2 && std::strcmp(argv[1], "--serve") == 0 && std::strcmp(argv[2], "--nemochonk") == 0))
+        return nemochonk_main(argc, argv);
+#endif
     std::set_terminate(on_terminate);
     no_power_throttling();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)

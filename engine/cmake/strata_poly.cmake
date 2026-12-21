@@ -430,6 +430,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_poly_driver}
                                            Threads::Threads)
   _strata_poly_attach_stack(strata-poly)
+  option(STRATA_POLY_NEMOCHONK "Enable experimental NemoChonk Nano text inference (CUDA)" OFF)
+  if(STRATA_POLY_NEMOCHONK)
+    if(NOT STRATA_ENABLE_CUDA)
+      message(FATAL_ERROR "STRATA_POLY_NEMOCHONK requires CUDA")
+    endif()
+    target_sources(strata-poly PRIVATE src/poly/nemochonk.cu)
+    target_compile_definitions(strata-poly PRIVATE STRATA_POLY_NEMOCHONK=1)
+    set_property(TARGET strata-poly PROPERTY CUDA_STANDARD 17)
+  endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
