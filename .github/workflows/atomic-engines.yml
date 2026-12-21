@@ -124,6 +124,7 @@ jobs:
       BUILD_JOBS: '2'
       VERSION: ${{ needs.source.outputs.version }}
       VARIANT: cuda13
+      STRATA_CMAKE_EXTRA: '-DSTRATA_GEOMETRY=flash_next -DSTRATA_GEOMETRY_FILE= -DSTRATA_POLY_NEMOCHONK=ON'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -156,6 +157,7 @@ jobs:
       BUILD_JOBS: '2'
       VERSION: ${{ needs.source.outputs.version }}
       VARIANT: cuda13
+      STRATA_CMAKE_EXTRA: '-DSTRATA_GEOMETRY=flash_next -DSTRATA_GEOMETRY_FILE= -DSTRATA_POLY_NEMOCHONK=ON'
     steps:
       - name: Build tools for the glibc 2.35 baseline
         run: |

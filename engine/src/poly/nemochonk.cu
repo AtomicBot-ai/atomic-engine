@@ -1,8 +1,13 @@
 // Experimental single-sequence CUDA path for AtomicChat NemoChonk Nano.
 // Math reference: ggml-org/llama.cpp, src/models/nemochonk.cpp (80ca635e13fe).
-// The indexer retains every position up through 2048. Never extend this limit
-// without implementing its sparse mask. Prefill batches independent work within a layer.
+// Up to 2048 tokens each query sees the entire prefix. Longer sequences
+// keep all keys and select up to 2048 positions per query and MQA layer.
 #include "nemochonk.hpp"
+#include "nemochonk_auto.hpp"
+#include "prefill_q8_gemm.hpp"
+#include "win_direct_io.hpp"
+#include "strata/poly/kernels.hpp"
+#include <cublas_v2.h>
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
 #include "cpu_experts.hpp"
 #include "cpu_iq_q81.hpp"
@@ -45,6 +50,8 @@ using Byte = unsigned char;
 constexpr int D = 3072, Vocab = strata::poly::NemoChonk::vocab, Layers = 40;
 constexpr int Batch = strata::poly::NemoChonk::max_batch;
 constexpr int Context = strata::poly::NemoChonk::context;
+constexpr int IndexDim = 128, IndexHeads = 4;
+constexpr float IndexEps = 1e-6f;
 constexpr int Groups = 24, Key = 128, Value = 64, Steps = 3;
 constexpr int Inner = Groups * Value, Channels = D + Steps * (D + Inner);
 constexpr int Experts = 512, Top = 10, Latent = 768, Wide = 4096;
@@ -153,6 +160,30 @@ __global__ void convolve(float* qkv, float* history, const float* taps, int coun
     h[0] = a; h[1] = b; h[2] = c;
 }
 
+// Read the unmodified per-projection rows in parallel, then commit
+// just the last three inputs after all reads of the old history.
+__global__ void mx_convolve(const float* src, float* dst, const float* history, const float* taps, int n) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x, t = blockIdx.y;
+    const int start = i < D ? 0 : (i < (1+Steps)*D ? D : (1+Steps)*D);
+    const int width = i < D ? D : (i < (1+Steps)*D ? Steps*D : Steps*Inner);
+    const float* p = src + start*n + t*width + i-start;
+    const float* h = history + i*3;
+    float a = t < 3 ? h[t] : p[-3*width];
+    float b = t < 2 ? h[t+1] : p[-2*width];
+    float c = t < 1 ? h[t+2] : p[-width];
+    const float* w = taps + i*4;
+    float f = a*w[0] + b*w[1] + c*w[2] + p[0]*w[3];
+    dst[t*Channels+i] = f * sigmoid(f);
+}
+
+__global__ void mx_history(const float* src, float* history, int n) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    const int start = i < D ? 0 : (i < (1+Steps)*D ? D : (1+Steps)*D);
+    const int width = i < D ? D : (i < (1+Steps)*D ? Steps*D : Steps*Inner);
+    for (int j = 0; j < 3; ++j)
+        history[3*i+j] = src[start*n + (n-3+j)*width + i-start];
+}
+
 __global__ void normalize_keys(float* qkv) {
     float* p = qkv + blockIdx.y * Channels + blockIdx.x * Key + threadIdx.x;
     float x = *p;
@@ -195,6 +226,66 @@ __global__ void delta(float* state, const float* qkv, const float* alpha, const 
     state[idx] = s;
 }
 
+// Accumulate the four local products before exchanging warp partials.
+// This keeps the recurrent steps causal but changes the FP32 sum order.
+__device__ __forceinline__ float mx_dot(const float (&s)[4], const float (&k)[4]) {
+    return warp_sum((s[0]*k[0]+s[2]*k[2]) + (s[1]*k[1]+s[3]*k[3]));
+}
+
+// Every one of a head's 64 recurrent rows shares these coefficients.
+__global__ void mx_coefficients(float* alpha, float* beta, const float* a, const float* dt, int n) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n*Groups) return;
+    int h = i%Groups;
+    float z = alpha[i] + dt[h];
+    alpha[i] = expf(a[h]*(fmaxf(z, 0.f) + log1pf(expf(-fabsf(z)))));
+#pragma unroll
+    for (int j = 0; j < Steps; ++j) {
+        int idx = (i/Groups*Steps+j)*Groups + h;
+        beta[idx] = sigmoid(beta[idx]);
+    }
+}
+
+__global__ void mx_delta(float* __restrict__ state, const float* __restrict__ qkv,
+                         const float* __restrict__ alpha, const float* __restrict__ beta,
+                         float* __restrict__ gated, int n) {
+    constexpr int Quarters = Key/32;
+    static_assert(Quarters == 4);
+    int row = blockIdx.x*blockDim.y + threadIdx.y, lane = threadIdx.x;
+    int h = row/Value, col = h*Key + lane;
+    float s[Quarters];
+#pragma unroll
+    for (int i = 0; i < Quarters; ++i) s[i] = state[row*Key + lane + 32*i];
+#pragma unroll 2
+    for (int t = 0; t < n; ++t) {
+        float decay = alpha[t*Groups+h];
+        const auto* q = qkv + t*Channels;
+        float keys[Steps+1][Quarters];
+#pragma unroll
+        for (int step = 0; step <= Steps; ++step) {
+#pragma unroll
+            for (int i = 0; i < Quarters; ++i) keys[step][i] = q[step*D + col + 32*i];
+        }
+#pragma unroll
+        for (int i = 0; i < Quarters; ++i) s[i] *= decay;
+#pragma unroll
+        for (int step = 0; step < Steps; ++step) {
+            float v = q[(1+Steps)*D + step*Inner + row];
+            float gain = beta[(t*Steps+step)*Groups+h];
+            float error = v - mx_dot(s, keys[step+1]);
+#pragma unroll
+            for (int i = 0; i < Quarters; ++i) s[i] += keys[step+1][i]*(error*gain);
+        }
+        float out = mx_dot(s, keys[0])*rsqrtf(float(Key));
+        if (!lane) {
+            float g = gated[t*Inner+row];
+            gated[t*Inner+row] = out * (g * sigmoid(g));
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < Quarters; ++i) state[row*Key + lane + 32*i] = s[i];
+}
+
 __global__ void norm_groups(float* gated, const float* norm) {
     int i = blockIdx.x * Value + threadIdx.x;
     gated += blockIdx.y * Inner;
@@ -202,15 +293,43 @@ __global__ void norm_groups(float* gated, const float* norm) {
     gated[i] = a * rsqrtf(block_sum(a*a) / Value + Eps) * norm[i];
 }
 
+// The indexer uses affine LayerNorm (including the mean and bias).
+template<int Width>
+__global__ void index_norm(const float* src, const float* scale, const float* bias, float* dst) {
+    src += blockIdx.x * Width;
+    dst += blockIdx.x * Width;
+    float sum = 0;
+    for (int j = threadIdx.x; j < Width; j += blockDim.x) sum += src[j];
+    float mean = block_sum(sum) / Width;
+    float var = 0;
+    for (int j = threadIdx.x; j < Width; j += blockDim.x) {
+        float a = src[j] - mean;
+        var += a*a;
+    }
+    float inv = rsqrtf(block_sum(var) / Width + IndexEps);
+    for (int j = threadIdx.x; j < Width; j += blockDim.x)
+        dst[j] = (src[j]-mean) * inv * scale[j] + bias[j];
+}
+
+// A proposal sees only its own ancestors. The path is increasing, so each
+// row's scores can be packed in place before ranking the logical positions.
+__global__ void index_paths(float* scores, int stride, int pos, VerifyPaths paths) {
+    int t = threadIdx.x;
+    float* row = scores + t*stride + pos;
+    for (int j = 0; j < paths.length[t]; ++j) row[j] = row[paths.path[t][j]];
+}
+
 // 16 queries share one unrotated K/V head. One warp scores one position.
-template<bool Tree>
+template<bool Tree, bool Sparse = false>
 __global__ void attention(const float* q, const float* keys, const float* values, int pos, float* result,
-                          VerifyPaths paths) {
+                          VerifyPaths paths, const int32_t* selected) {
     q += blockIdx.y * 4096;
     result += blockIdx.y * 4096;
-    const int n = pos + (Tree ? paths.length[blockIdx.y] : int(blockIdx.y)+1);
+    const int visible = pos + (Tree ? paths.length[blockIdx.y] : int(blockIdx.y)+1);
+    const int n = Sparse ? min(Context, visible) : visible;
     // Keep reduction indices identical to single-sequence attention.
     auto physical = [&](int p) {
+        if constexpr (Sparse) p = selected[blockIdx.y*Context+p];
         if constexpr (Tree) if (p >= pos) return pos + paths.path[blockIdx.y][p-pos];
         return p;
     };
@@ -239,6 +358,28 @@ __global__ void attention(const float* q, const float* keys, const float* values
     float a = 0;
     for (int p = 0; p < n; ++p) a += scores[p] * values[physical(p)*256+t];
     result[head*256+t] = a / denom;
+}
+
+// Each of the 16 heads sees all earlier keys, including previous
+// prompt chunks. Explicitly zero future positions before multiplying V.
+__global__ void mx_softmax(float* scores, int keys, int pos) {
+    int t = threadIdx.x, n = pos + blockIdx.x/16 + 1;
+    float* row = scores + blockIdx.x*keys;
+    float peak = -CUDART_INF_F;
+    for (int p = t; p < n; p += 256) peak = fmaxf(peak, row[p]);
+    __shared__ float maxima[8];
+    for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+    if (!(t%32)) maxima[t/32] = peak;
+    __syncthreads();
+    peak = maxima[t%8];
+    for (int d = 4; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+    float sum = 0;
+    for (int p = t; p < n; p += 256) {
+        row[p] = expf(row[p] - peak);
+        sum += row[p];
+    }
+    const float inv = 1.f / block_sum(sum);
+    for (int p = t; p < keys; p += 256) row[p] = p < n ? row[p]*inv : 0.f;
 }
 
 __global__ void activate(float* x) {
@@ -373,6 +514,22 @@ struct Device {
     }
 };
 
+namespace q8gemm = strata::poly::prefill_q8;
+
+// Preserve the Q8_1 codes and the half-precision activation scales. Only
+// the block accumulation order changes in the Tensor Core multiplication.
+__global__ void nano_unpack(const block_q8_1* input, int* codes, float* scale,
+                            int rows, int blocks, int ld) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = idx / (8*blocks), b = idx/8 % blocks;
+    if (row >= ld) return;
+    if (row < rows) {
+        const auto& q = input[idx/8];
+        codes[idx] = reinterpret_cast<const int*>(q.qs)[idx%8];
+        if (idx%8 == 0) scale[b*ld+row] = __low2float(q.ds);
+    } else if (idx%8 == 0) scale[b*ld+row] = 0;
+}
+
 struct Matrix {
     int in = 0, out = 0;
     const Byte* data = nullptr;
@@ -421,6 +578,45 @@ __global__ void shortlist_tiles(const float* logits, const Pick* input, Pick* ou
     if (threadIdx.x < 32) output[blockIdx.x * 32 + threadIdx.x] = {scores[0], ids[0]};
 }
 
+// One warp per token picks the ten experts. Bias is only for ranking.
+// Resolve ties by expert index and return the original, unbiased score.
+struct MxBias { float value[Experts]; };
+__global__ void mx_select(const float* scores, MxBias bias, Pick* out) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    scores += row*Experts;
+    float rank[Experts/32];
+#pragma unroll
+    for (int i = 0; i < Experts/32; ++i) {
+        int id = 32*i+lane;
+        float v = sigmoid(scores[id]) + bias.value[id];
+        rank[i] = isfinite(v) ? v : CUDART_INF_F;
+    }
+    for (int j = 0; j < Top; ++j) {
+        int id = lane;
+        float best = rank[0];
+#pragma unroll
+        for (int i = 1; i < Experts/32; ++i) {
+            if (rank[i] > best) {
+                best = rank[i];
+                id = 32*i+lane;
+            }
+        }
+#pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            float other = __shfl_xor_sync(0xffffffffu, best, d);
+            int k = __shfl_xor_sync(0xffffffffu, id, d);
+            if (other > best || (other == best && k < id)) {
+                best = other;
+                id = k;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < Experts/32; ++i)
+            if (32*i+lane == id) rank[i] = -CUDART_INF_F;
+        if (!lane) out[row*Top+j] = {isfinite(best) ? sigmoid(scores[id]) : CUDART_INF_F, id};
+    }
+}
+
 struct GpuPicks {
     Pick *tiles, *merged, *result;
     Pick host[32 * (strata::poly::NemoChonk::max_depth + 1)];
@@ -445,6 +641,7 @@ struct GpuPicks {
 
 #include "nemochonk_dflash.cuh"
 #include "nemochonk_iq2s.cuh"
+#include "nemochonk_mx.cuh"
 
 struct Selection { int id, row; };
 
@@ -488,6 +685,58 @@ struct ExpertCache {
     }
 };
 
+// Read-only GGUF mappings cannot be registered on every CUDA host.
+// Keep a pinned copy of each nonresident matrix bank for both streams.
+struct MxPin {
+    std::vector<Byte*> ranges;
+    ~MxPin() {
+        for (auto* p : ranges) cudaFreeHost(p);
+    }
+    // On Linux the file cache can be charged to the same container as
+    // page-locked allocations. Keep a reserve before each additional bank.
+    static bool room(size_t size) {
+#ifdef __linux__
+        constexpr size_t reserve = size_t(8) << 30;
+        std::string key;
+        size_t value;
+        std::ifstream mem("/proc/meminfo");
+        while (mem >> key >> value) {
+            if (key == "MemAvailable:") {
+                if (value*1024 < size + reserve) return false;
+                break;
+            }
+            std::getline(mem, key);
+        }
+        for (bool v1 : {true,false}) {
+            const std::string path = v1 ? "/sys/fs/cgroup/memory/" : "/sys/fs/cgroup/";
+            size_t limit, used;
+            if (!(std::ifstream(path+(v1 ? "memory.limit_in_bytes" : "memory.max")) >> limit) ||
+                !(std::ifstream(path+(v1 ? "memory.usage_in_bytes" : "memory.current")) >> used)) continue;
+            std::ifstream stats(path+"memory.stat");
+            while (stats >> key >> value) {
+                if (key == (v1 ? "total_inactive_file" : "inactive_file")) {
+                    used -= std::min(value, used);
+                    break;
+                }
+            }
+            if (used >= limit || limit-used < size + reserve) return false;
+        }
+#elif defined(_WIN32)
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof(status);
+        if (!GlobalMemoryStatusEx(&status) || status.ullAvailPhys < size + (size_t(8)<<30)) return false;
+#endif
+        return true;
+    }
+
+    Byte* allocate(size_t size, size_t offset, size_t alignment) {
+        Byte* ptr = nullptr;
+        check(cudaMallocHost(&ptr, size+alignment));
+        ranges.push_back(ptr);
+        return ptr + (offset - reinterpret_cast<uintptr_t>(ptr)) % alignment;
+    }
+};
+
 struct ExpertBank {
     int type = 0;
     size_t stride = 0;
@@ -510,6 +759,9 @@ struct Layer {
     const float *conv = nullptr, *decay = nullptr, *dt = nullptr, *scale = nullptr;
     float *state = nullptr, *history = nullptr, *keys = nullptr, *values = nullptr;
     float *states = nullptr, *histories = nullptr;
+    Matrix idx_k, idx_q, idx_proj;
+    const float *idx_kn = nullptr, *idx_kb = nullptr, *idx_qn = nullptr, *idx_qb = nullptr;
+    float* idx_keys = nullptr;
     Matrix up, down, compress, expand;
     ExpertBank up_experts, down_experts;
     const float *router = nullptr, *shortcut = nullptr;
@@ -520,10 +772,22 @@ struct Layer {
 class Nano final : public strata::poly::NemoChonk {
     strata::GgufModel model;
     const strata::GgufFile& file;
+    const int context_limit;
+    float *index_query = nullptr, *index_weights = nullptr;
+    int32_t* selected = nullptr;
     const int capacity;
     const int depth;
     const bool staged;
+    MxPin pinned;
     Device gpu;
+    struct MxBlas {
+        void* handle = nullptr;
+        ~MxBlas() { strata::poly::blas_destroy(handle); }
+    } mx_blas;
+    bool mx_prefill = false;
+    Pick* mx_route = nullptr;
+    std::vector<Pick> mx_picks;
+    size_t mx_bytes = 0, mx_rows = 0, mx_unique = 0;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
     std::unique_ptr<ColdPool> cpu;
     int* route_invalid = nullptr;
@@ -551,7 +815,7 @@ class Nano final : public strata::poly::NemoChonk {
     float *scores, *latent, *hidden, *expert_out, *device_logits;
     std::vector<float> host_logits;
     std::unique_ptr<GpuPicks> picks;
-    Byte *quant;
+    Byte *quant, *mx_act = nullptr;
     size_t stage_bytes = 0;
     float *output_streams;
     std::vector<float> probabilities;
@@ -579,6 +843,10 @@ class Nano final : public strata::poly::NemoChonk {
         }
     };
     Upload uploads[2];
+    Upload early;
+    int early_slots = 0;
+    const ExpertBank* early_bank = nullptr;
+    std::array<Byte*, Experts> early_weights{};
     CopyStream copies;
     int next_upload = 0;
     float expert_scale = 0;
@@ -619,10 +887,16 @@ class Nano final : public strata::poly::NemoChonk {
         expert_scale = float(meta("expert_weights_scale").num());
         require(std::isfinite(expert_scale) && expert_scale > 0 && meta("router_bias_space").s == "score",
                 "unsupported routing");
-        require(meta("attention.indexer.top_k").num() >= Context && meta("context_length").num() >= Context &&
+        require(meta("attention.indexer.top_k").num() >= Context && meta("context_length").num() >= context_limit &&
                 float(meta("attention.layer_norm_rms_epsilon").num()) == Eps &&
                 !file.get("nemochonk.ssm.decay_min") && !file.get("nemochonk.nextn_predict_layers"),
                 "unsupported attention, decay or draft configuration");
+        if (context_limit > Context) {
+            expect("attention.indexer.top_k", Context);
+            expect("attention.indexer.head_count", IndexHeads);
+            expect("attention.indexer.key_length", IndexDim);
+            require(float(meta("attention.layer_norm_epsilon").num()) == IndexEps, "unsupported indexer epsilon");
+        }
         for (auto key : {"attention.head_count_kv", "feed_forward_length", "expert_feed_forward_length"}) {
             auto& field = meta(key);
             require((field.elem == strata::MetaType::I32 || field.elem == strata::MetaType::U32) && field.items.size() == Layers,
@@ -679,8 +953,19 @@ class Nano final : public strata::poly::NemoChonk {
         l.v = matrix(prefix + "attn_v.weight", D, kv ? 256 : Steps*Inner);
         l.out = matrix(prefix + "attn_output.weight", kv ? 4096 : Inner, D);
         if (kv) {
-            l.keys = gpu.alloc<float>(Context*256);
-            l.values = gpu.alloc<float>(Context*256);
+            l.keys = gpu.alloc<float>(context_limit*256);
+            l.values = gpu.alloc<float>(context_limit*256);
+            if (context_limit > Context) {
+                const auto idx = prefix + "indexer.";
+                l.idx_k = matrix(idx + "attn_k.weight", D, IndexDim);
+                l.idx_q = matrix(idx + "attn_q_b.weight", D, IndexHeads*IndexDim);
+                l.idx_proj = matrix(idx + "proj.weight", D, IndexHeads);
+                l.idx_kn = vector_f32(idx + "k_norm.weight", IndexDim);
+                l.idx_kb = vector_f32(idx + "k_norm.bias", IndexDim);
+                l.idx_qn = vector_f32(idx + "q_norm.weight", D);
+                l.idx_qb = vector_f32(idx + "q_norm.bias", D);
+                l.idx_keys = gpu.alloc<float>(context_limit*IndexDim);
+            }
         } else {
             l.gate = matrix(prefix + "attn_gate.weight", D, Inner);
             l.alpha = matrix(prefix + "ssm_alpha.weight", D, Groups);
@@ -777,6 +1062,21 @@ class Nano final : public strata::poly::NemoChonk {
         // Limit extra mapped data on low-RAM machines. Use whole banks for
         // the rest, preserving the existing buffered upload and VRAM floor.
         size_t pool = cache ? std::min(gpu.available, size_t(2048) << 20) : 0;
+        // With longer KV caches, leave enough room for whole resident
+        // MXFP4 banks to keep the host allocation within pin_mx's budget.
+        if (mx_prefill && pool && context_limit > Context) {
+            size_t total = 0, bank_size = 0;
+            for (const auto& layer : layers)
+                for (auto bank : {&layer.up_experts, &layer.down_experts}) {
+                    total += bank->stride * Experts;
+                    bank_size = std::max(bank_size, bank->stride * Experts);
+                }
+            if (bank_size) {
+                size_t host = (size_t(24) << 30) / bank_size * bank_size;
+                size_t need = total > host ? total-host : 0;
+                pool = std::min(pool, gpu.available > need ? gpu.available-need : 0);
+            }
+        }
         for (auto& l : layers) {
             for (auto bank : {&l.up_experts, &l.down_experts}) {
                 size_t bytes = bank->stride * Experts;
@@ -848,6 +1148,15 @@ class Nano final : public strata::poly::NemoChonk {
             route_invalid = gpu.alloc<int>(1);
         }
 #endif
+        // Trade a small share of the optional cache for weights that
+        // can travel concurrently with attention and shared projections.
+        if (mx_prefill && pool && mapped && capacity >= 32) {
+            early_slots = std::min({160, 12 + capacity/12, int(pool / 4 / max_stride)});
+            if (early_slots) {
+                early.device = gpu.alloc<Byte>(early_slots * max_stride);
+                check(cudaEventCreateWithFlags(&early.done, cudaEventDisableTiming));
+            }
+        }
         if (pool && mapped) {
             size_t reserve = size_t(32) << 20;
             int slots = gpu.available > reserve ?
@@ -895,26 +1204,141 @@ class Nano final : public strata::poly::NemoChonk {
 #endif
     }
 
-    // The multi-column kernel supports at most eight columns.
+    void pin_mx() {
+        cudaFuncAttributes attr{};
+        check(cudaFuncGetAttributes(&attr, nano_mx_tc<Latent>));
+        require(attr.binaryVersion >= 80 && attr.ptxVersion >= 80, "--mx-prefill requires an SM80+ CUDA build");
+        size_t bytes = 0;
+        std::vector<ExpertBank*> banks;
+        for (auto& layer : layers) {
+            for (auto* bank : {&layer.up_experts, &layer.down_experts}) {
+                if (!bank->stride) continue;
+                require(bank->type == 39, "--mx-prefill requires MXFP4 experts");
+                if (bank->resident) continue;
+                bytes += bank->stride * Experts;
+                banks.push_back(bank);
+            }
+        }
+        require(bytes <= (size_t(24) << 30), "--mx-prefill exceeds 24 GiB pinned memory budget");
+        pinned.ranges.reserve(banks.size());
+        // Read into the pinned destination instead of faulting another
+        // full copy of the cold banks into the mapped working set.
+        size_t pinned_bytes = 0;
+        strata::poly::DirectIoReader reader;
+        size_t shard = model.size();
+        for (auto* bank : banks) {
+            const auto& file = model.shard(bank->shard);
+            size_t len = bank->stride * Experts;
+            if (!MxPin::room(len + (1 << 20))) break;
+            std::string err;
+            if (shard != bank->shard) {
+                reader.close();
+                if (!reader.open(file.path(), err, 8, true)) throw std::runtime_error(err);
+                shard = bank->shard;
+            }
+            size_t off = bank->host - file.mapped_base();
+            Byte* dst = pinned.allocate(len, off, reader.alignment());
+            if (!reader.read_at(off, dst, len, err)) throw std::runtime_error(err);
+            bank->host = dst;
+            pinned_bytes += len;
+        }
+        if (pinned_bytes < bytes) std::fprintf(stderr, "Nano MX: %zu MiB remain mapped for RAM reserve\n",
+                                               (bytes-pinned_bytes) >> 20);
+        check(cudaStreamCreateWithFlags(&copies.handle, cudaStreamNonBlocking));
+        for (auto& u : uploads) {
+            check(cudaEventCreateWithFlags(&u.done, cudaEventDisableTiming));
+            check(cudaEventCreateWithFlags(&u.consumed, cudaEventDisableTiming));
+        }
+        std::fprintf(stderr, "Nano MX: %zu MiB pinned, batch=%d\n", pinned_bytes >> 20, capacity);
+    }
+
+    void dense_input(const float* src, int cols, int n) {
+        native_quantize_q8_1(src, quant, n*cols, 1, stream);
+        if (!decoding && mx_act && n >= 32) {
+            const int ld = q8gemm::act_scale_ld(n);
+            nano_unpack<<<(ld*cols/4+255)/256,256,0,stream>>>(
+                reinterpret_cast<const block_q8_1*>(quant), reinterpret_cast<int*>(mx_act),
+                q8gemm::act_scales(mx_act,n,cols), n, cols/32, ld);
+        }
+    }
+
     void multiply(const Matrix& w, float* dst, int n) {
+        if (!decoding && mx_act && n >= 32 && w.type == 8 &&
+            q8gemm::gemm_q8_0(w.data, w.out, w.in, mx_act, n, dst, w.out, q8gemm::Epilogue::Store, stream)) return;
         for (int t = 0; t < n; t += 8)
             project_quantized(w, quant + t*native_q8_1_bytes(w.in), dst + t*w.out, std::min(n-t, 8), stream);
     }
 
     void project(const Matrix& w, const float* src, float* dst, int n = 1) {
-        native_quantize_q8_1(src, quant, n*w.in, 1, stream);
+        dense_input(src, w.in, n);
         multiply(w, dst, n);
+    }
+
+    // Q, K, V and the indexer's K and head weights use the same quantized x.
+    // Reuse the routed FFN scratch for scores and temporary GEMM products.
+    template<bool Tree>
+    void index(const Layer& l, int pos, int n, VerifyPaths paths) {
+        float* keys = l.idx_keys + pos*IndexDim;
+        multiply(l.idx_k, keys, n);
+        index_norm<IndexDim><<<n,128,0,stream>>>(keys, l.idx_kn, l.idx_kb, keys);
+        const int stride = pos+n;
+        if (stride <= Context) return;
+        multiply(l.idx_proj, index_weights, n);
+        index_norm<D><<<n,256,0,stream>>>(x, l.idx_qn, l.idx_qb, shared);
+        project(l.idx_q, shared, index_query, n);
+        static_assert(Top*Wide >= max_context);
+        if (mx_blas.handle && n >= 32) {
+            strata::poly::idx_score_batch(mx_blas.handle, index_query, index_weights, l.idx_keys, hidden,
+                stride, IndexDim, IndexHeads, 1, pos, n, reinterpret_cast<float*>(quant),
+                capacity*Top*native_q8_1_bytes(Wide)/sizeof(float), stream);
+        } else {
+            strata::poly::idx_score(index_query, index_weights, l.idx_keys, hidden, stride,
+                                    IndexDim, IndexHeads, 1, pos, n, stream);
+        }
+        if constexpr (Tree) {
+            index_paths<<<1,n,0,stream>>>(hidden, stride, pos, paths);
+            for (int t = 0; t < n; ++t)
+                strata::poly::dsv4_select(hidden+t*stride, stride, selected+t*Context, Context, Context,
+                                          1, pos+paths.length[t]-1, 1, stream);
+        } else {
+            strata::poly::dsv4_select(hidden, stride, selected, Context, Context, 1, pos, n, stream);
+        }
     }
 
     template<bool Tree>
     void attend(const Layer& l, int pos, int n, bool save, VerifyPaths paths) {
-        native_quantize_q8_1(x, quant, n*D, 1, stream);
+        dense_input(x, D, n);
         if (l.keys) {
             multiply(l.q, qkv, n);
             multiply(l.k, l.keys + 256*pos, n);
             multiply(l.v, l.values + 256*pos, n);
-            attention<Tree><<<dim3(16,n),256,0,stream>>>(qkv, l.keys, l.values, pos, gated, paths);
+            if (l.idx_keys) index<Tree>(l, pos, n, paths);
+            if (pos+n > Context) {
+                attention<Tree,true><<<dim3(16,n),256,0,stream>>>(qkv, l.keys, l.values, pos, gated, paths, selected);
+            } else if (mx_blas.handle && !decoding && !Tree && n >= 128) {
+                // All heads share K/V. The routed FFN scratch can hold
+                // [n,16,pos+n] attention scores during this projection.
+                static_assert(Top*Wide >= 16*Context);
+                auto blas = static_cast<cublasHandle_t>(mx_blas.handle);
+                const float scale = 1.f/16, zero = 0, one = 1;
+                // Limit the score matrix to each query tile's visible
+                // prefix. The kernel masks the remaining triangle.
+                for (int first = 0; first < n; first += 256) {
+                    const int count = std::min(n-first, 256);
+                    const int keys = pos+first+count;
+                    require(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, keys, count*16, 256, &scale,
+                                        l.keys, 256, qkv + first*4096, 256, &zero, hidden, keys)
+                                == CUBLAS_STATUS_SUCCESS, "Nano attention scores failed");
+                    mx_softmax<<<count*16,256,0,stream>>>(hidden, keys, pos+first);
+                    require(cublasSgemm(blas, CUBLAS_OP_N, CUBLAS_OP_N, 256, count*16, keys, &one,
+                                        l.values, 256, hidden, keys, &zero, gated + first*4096, 256)
+                                == CUBLAS_STATUS_SUCCESS, "Nano attention values failed");
+                }
+            } else {
+                attention<Tree><<<dim3(16,n),256,0,stream>>>(qkv, l.keys, l.values, pos, gated, paths, nullptr);
+            }
         } else {
+            const bool parallel = mx_prefill && !decoding && !Tree && !save && n >= 32;
             // Projections have contiguous columns. Interleave Q/K/V by token
             // for the temporal convolution, which owns one channel per thread.
             if (n == 1) {
@@ -925,19 +1349,118 @@ class Nano final : public strata::poly::NemoChonk {
                 multiply(l.q, hidden, n);
                 multiply(l.k, hidden + n*D, n);
                 multiply(l.v, hidden + n*D*(Steps+1), n);
-                interleave<<<dim3(Channels/256,n),256,0,stream>>>(hidden, qkv);
+                if (!parallel) interleave<<<dim3(Channels/256,n),256,0,stream>>>(hidden, qkv);
             }
             multiply(l.gate, gated, n);
             multiply(l.alpha, alpha, n);
             multiply(l.beta, beta, n);
-            convolve<Tree><<<Channels/256,256,0,stream>>>(qkv, l.history, l.conv, n,
-                                                       save ? l.histories : nullptr, paths);
+            if (parallel) {
+                mx_convolve<<<dim3(Channels/256,n),256,0,stream>>>(hidden, qkv, l.history, l.conv, n);
+                mx_history<<<Channels/256,256,0,stream>>>(hidden, l.history, n);
+            } else {
+                convolve<Tree><<<Channels/256,256,0,stream>>>(qkv, l.history, l.conv, n,
+                                                           save ? l.histories : nullptr, paths);
+            }
             normalize_keys<<<dim3(Groups*(1+Steps),n),Key,0,stream>>>(qkv);
-            delta<Tree><<<Inner,Key,0,stream>>>(l.state, qkv, alpha, beta, l.decay, l.dt, gated, n,
-                                                   save ? l.states : nullptr, paths);
+            if (parallel) {
+                mx_coefficients<<<(n*Groups+255)/256,256,0,stream>>>(alpha, beta, l.decay, l.dt, n);
+                mx_delta<<<Inner/4,dim3(32,4),0,stream>>>(l.state, qkv, alpha, beta, gated, n);
+            } else
+                delta<Tree><<<Inner,Key,0,stream>>>(l.state, qkv, alpha, beta, l.decay, l.dt, gated, n,
+                                                       save ? l.states : nullptr, paths);
             norm_groups<<<dim3(Groups,n),Value,0,stream>>>(gated, l.scale);
         }
         project(l.out, gated, update, n);
+    }
+
+    // select_experts has synchronized the previous layer. The next
+    // layer needs its first cold projection only after the dense work.
+    void start_mx_uploads(const Layer& layer, int n) {
+        early_bank = nullptr;
+        if (!early_slots || n < 32) return;
+        const auto& bank = layer.up_experts.resident ? layer.down_experts : layer.up_experts;
+        if (bank.resident) return;
+        std::array<bool, Experts> active{};
+        for (int j = 0; j < n*Top; ++j) active[mx_picks[j].id] = true;
+        early_weights.fill(nullptr);
+        const int limit = std::min(early_slots, 12 + n/12);
+        int slots = 0;
+        for (int id = 0; id < Experts && slots < limit; ++id) {
+            if (!active[id] || (bank.cache && bank.cache->ready[id])) continue;
+            auto* dst = early.device + slots++ * bank.stride;
+            check(cudaMemcpyAsync(dst, bank.host + id*bank.stride, bank.stride,
+                                  cudaMemcpyHostToDevice, copies.handle));
+            early_weights[id] = dst;
+            mx_bytes += bank.stride;
+        }
+        if (slots) {
+            check(cudaEventRecord(early.done, copies.handle));
+            early_bank = &bank;
+        }
+    }
+
+    // Bound a transfer by distinct matrices, not tokens. Two device
+    // buffers alternate so the copy engine can run ahead of computation.
+    void mx_experts(const ExpertBank& bank, const Selection* selected, int n, bool down) {
+        const int in = down ? Wide : Latent, out = down ? Latent : Wide;
+        auto* cache = bank.cache.get();
+        if (cache) cache->plan(selected, n);
+        quantize_q8_1_rows(down ? hidden : latent, down ? n*Top : n, in, quant, stream);
+        if (early_bank == &bank) check(cudaStreamWaitEvent(stream, early.done, 0));
+        const Byte* matrix[Experts];
+        mx_rows += n*Top;
+        for (int first = 0; first < n*Top; ) {
+            int stop = first, cold = 0;
+            auto& u = uploads[next_upload];
+            while (stop < n*Top && cold < 12) {
+                const int id = selected[stop].id;
+                ++mx_unique;
+                const size_t offset = id * bank.stride;
+                if (bank.resident) matrix[id] = bank.resident + offset;
+                else if (cache && cache->ready[id]) matrix[id] = cache->ready[id];
+                else if (early_bank == &bank && early_weights[id]) matrix[id] = early_weights[id];
+                else {
+                    if (!cold) check(cudaStreamWaitEvent(copies.handle, u.consumed, 0));
+                    Byte* dst = u.device + cold++ * bank.stride;
+                    check(cudaMemcpyAsync(dst, bank.host+offset, bank.stride, cudaMemcpyHostToDevice, copies.handle));
+                    matrix[id] = dst;
+                    mx_bytes += bank.stride;
+                }
+                do { ++stop; } while (stop < n*Top && selected[stop].id == id);
+            }
+            if (cold) {
+                check(cudaEventRecord(u.done, copies.handle));
+                check(cudaStreamWaitEvent(stream, u.done, 0));
+            }
+            for (int at = first; at < stop; ) {
+                MxTiles tiles{};
+                int count = 0;
+                while (at < stop && count < MxTiles::Count) {
+                    const int id = selected[at].id;
+                    auto& tile = tiles.tiles[count++];
+                    tile.w = reinterpret_cast<const block_mxfp4*>(matrix[id]);
+                    do {
+                        tile.row[tile.cols++] = uint16_t(selected[at++].row);
+                    } while (at < stop && selected[at].id == id && tile.cols < 16);
+                    if (cache && cache->fill[id]) {
+                        Byte* dst = cache->fill[id];
+                        check(cudaMemcpyAsync(dst, matrix[id], bank.stride, cudaMemcpyDeviceToDevice, stream));
+                        cache->ready[id] = dst;
+                        cache->fill[id] = nullptr;
+                    }
+                }
+                const auto* xq = reinterpret_cast<const block_q8_1*>(quant);
+                dim3 grid(out/16, count), block(32,4);
+                if (down) nano_mx_tc<Wide><<<grid,block,0,stream>>>(tiles, xq, expert_out);
+                else nano_mx_tc<Latent><<<grid,block,0,stream>>>(tiles, xq, hidden);
+                check(cudaGetLastError());
+            }
+            if (cold) {
+                check(cudaEventRecord(u.consumed, stream));
+                next_upload ^= 1;
+            }
+            first = stop;
+        }
     }
 
     // Sorted selections for the same expert share a weight pointer. Keep
@@ -952,6 +1475,10 @@ class Nano final : public strata::poly::NemoChonk {
             return;
         }
 #endif
+        if (mx_prefill && !decoding && n > 1) {
+            mx_experts(bank, selected, n, down);
+            return;
+        }
         const bool group = tensor_cores && !decoding && n >= 32 && bank.type == 22;
         auto* cache = bank.cache.get();
         if (cache) cache->plan(selected, n);
@@ -971,8 +1498,10 @@ class Nano final : public strata::poly::NemoChonk {
                 upload = &uploads[next_upload];
                 next_upload ^= 1;
                 if (!upload->ptr) {
-                    check(cudaEventCreateWithFlags(&upload->done, cudaEventDisableTiming));
-                    check(cudaEventCreateWithFlags(&upload->consumed, cudaEventDisableTiming));
+                    if (!upload->done) {
+                        check(cudaEventCreateWithFlags(&upload->done, cudaEventDisableTiming));
+                        check(cudaEventCreateWithFlags(&upload->consumed, cudaEventDisableTiming));
+                    }
                     check(cudaMallocHost(&upload->ptr, stage_bytes));
                 }
                 check(cudaEventSynchronize(upload->done));
@@ -1024,9 +1553,21 @@ class Nano final : public strata::poly::NemoChonk {
 
     void select_experts(const Layer& l, int n) {
         // Bias affects selection only. The mixture uses the original sigmoid.
-        route<<<dim3(Experts,n),256,0,stream>>>(skip, l.router, scores);
-        check(cudaMemcpyAsync(probabilities.data(), scores, n*Experts*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        if (mx_prefill && !decoding && n > 1) {
+            const float one = 1.f, zero = 0.f;
+            require(cublasSgemm(static_cast<cublasHandle_t>(mx_blas.handle), CUBLAS_OP_T, CUBLAS_OP_N,
+                                Experts, n, D, &one, l.router, D, skip, D, &zero, scores, Experts)
+                        == CUBLAS_STATUS_SUCCESS, "Nano expert router failed");
+            MxBias bias;
+            std::memcpy(bias.value, l.bias.data(), sizeof(bias.value));
+            mx_select<<<n,32,0,stream>>>(scores, bias, mx_route);
+            check(cudaMemcpyAsync(mx_picks.data(), mx_route, n*Top*sizeof(Pick), cudaMemcpyDeviceToHost, stream));
+        } else {
+            route<<<dim3(Experts,n),256,0,stream>>>(skip, l.router, scores);
+            check(cudaMemcpyAsync(probabilities.data(), scores, n*Experts*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
         check(cudaStreamSynchronize(stream));
+        if (mx_prefill && !decoding && n > 1) start_mx_uploads(l, n);
     }
 
     bool fuse_layer(const Layer& l) const {
@@ -1051,27 +1592,49 @@ class Nano final : public strata::poly::NemoChonk {
         // Keep the by-value CUDA arguments below 4 KiB even for long prompts.
         constexpr int Chunk = N < 64 ? N : 64;
         Weights<Chunk> weights[(N+Chunk-1)/Chunk]{};
-        for (int t = 0; t < n; ++t) {
-            const float* p = probabilities.data() + t*Experts;
-            std::array<int, Experts> ids;
-            std::iota(ids.begin(), ids.end(), 0);
-            for (int i = 0; i < Experts; ++i)
-                if (!std::isfinite(p[i] + l.bias[i])) throw std::runtime_error("non-finite expert score");
-            std::partial_sort(ids.begin(), ids.begin()+Top, ids.end(), [&](int a, int b) {
-                float x = p[a] + l.bias[a], y = p[b] + l.bias[b];
-                return x == y ? a < b : x > y;
-            });
-            float sum = 0;
-            for (int j = 0; j < Top; ++j) sum += p[ids[j]];
-            for (int j = 0; j < Top; ++j) {
-                weights[t/Chunk].p[t%Chunk][j] = expert_scale * p[ids[j]] / std::max(sum, 6.103515625e-5f);
-                selected[t*Top+j] = {ids[j], t*Top+j};
+        if (mx_prefill && !decoding && n > 1) {
+            // Counting sort by expert in linear time. Keep the token and
+            // original rank together so the mixture order is unchanged.
+            std::array<int, Experts+1> offsets{};
+            for (int t = 0; t < n; ++t) {
+                const auto* picks = mx_picks.data() + t*Top;
+                float sum = 0;
+                for (int j = 0; j < Top; ++j) {
+                    if (!std::isfinite(picks[j].score)) throw std::runtime_error("non-finite expert score");
+                    ++offsets[picks[j].id+1];
+                    sum += picks[j].score;
+                }
+                for (int j = 0; j < Top; ++j)
+                    weights[t/Chunk].p[t%Chunk][j] = expert_scale*picks[j].score / std::max(sum, 6.103515625e-5f);
             }
+            std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+            for (int i = 0; i < n*Top; ++i) {
+                int id = mx_picks[i].id;
+                selected[offsets[id]++] = {id, i};
+            }
+        } else {
+            for (int t = 0; t < n; ++t) {
+                const float* p = probabilities.data() + t*Experts;
+                std::array<int, Experts> ids;
+                std::iota(ids.begin(), ids.end(), 0);
+                for (int i = 0; i < Experts; ++i)
+                    if (!std::isfinite(p[i] + l.bias[i])) throw std::runtime_error("non-finite expert score");
+                std::partial_sort(ids.begin(), ids.begin()+Top, ids.end(), [&](int a, int b) {
+                    float x = p[a] + l.bias[a], y = p[b] + l.bias[b];
+                    return x == y ? a < b : x > y;
+                });
+                float sum = 0;
+                for (int j = 0; j < Top; ++j) sum += p[ids[j]];
+                for (int j = 0; j < Top; ++j) {
+                    weights[t/Chunk].p[t%Chunk][j] = expert_scale * p[ids[j]] / std::max(sum, 6.103515625e-5f);
+                    selected[t*Top+j] = {ids[j], t*Top+j};
+                }
+            }
+            if (n > 1 && (!l.up_experts.resident || !l.down_experts.resident ||
+                          (tensor_cores && !decoding && n >= 32)))
+                std::sort(selected.begin(), selected.begin()+n*Top,
+                          [](Selection a, Selection b) { return a.id < b.id; });
         }
-        if (n > 1 && (!l.up_experts.resident || !l.down_experts.resident ||
-                      (tensor_cores && !decoding && n >= 32)))
-            std::sort(selected.begin(), selected.begin()+n*Top,
-                      [](Selection a, Selection b) { return a.id < b.id; });
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (fuse_layer(l)) {
             cpu->evaluate(l.up_experts, l.down_experts, selected.data(), n, quant,
@@ -1151,6 +1714,7 @@ class Nano final : public strata::poly::NemoChonk {
                         if (!staged && !fuse_layer(l)) select_experts(l, n);
                         moe<1>(l, n);
                     } else if (n <= 64) moe<64>(l, n);
+                    else if (n <= 256) moe<256>(l, n);
                     else moe<Batch>(l, n);
                 }
                 write_streams<<<dim3(D/256,n),256,0,stream>>>(streams, f.mix, f.write, shared, l.shortcut ? update : nullptr);
@@ -1172,9 +1736,12 @@ class Nano final : public strata::poly::NemoChonk {
 
 public:
     Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, CpuOptions opts, PrefillOptions options)
-        : model(strata::gguf_split_paths(path)), file(model.meta()), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
+        : model(strata::gguf_split_paths(path)), file(model.meta()), context_limit(options.context_length), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
         require(depth >= 0 && depth <= max_depth && depth < batch, "bad Nano lookahead");
         require(batch >= 1 && batch <= Batch, "bad Nano batch capacity");
+        require(context_limit >= 2 && context_limit <= max_context, "bad Nano context length");
+        mx_prefill = options.mx_prefill;
+        require(batch <= 256 || mx_prefill, "batches over 256 require --mx-prefill");
         validate();
         const auto emb = tensor("token_embd.weight", D, Vocab, 1, -1);
         require(emb.type == 8 || emb.type == 12, "expected Q8_0 or Q4_K embedding");
@@ -1192,7 +1759,16 @@ public:
         beta = gpu.alloc<float>(capacity*Groups*Steps);
         update = gpu.alloc<float>(capacity*D);
         shared = gpu.alloc<float>(capacity*D);
+        if (context_limit > Context) {
+            index_query = gpu.alloc<float>(capacity*IndexHeads*IndexDim);
+            index_weights = gpu.alloc<float>(capacity*IndexHeads);
+            selected = gpu.alloc<int32_t>(capacity*Context);
+        }
         scores = gpu.alloc<float>(capacity*Experts);
+        if (mx_prefill) {
+            mx_picks.resize(capacity*Top);
+            mx_route = gpu.alloc<Pick>(capacity*Top);
+        }
         latent = gpu.alloc<float>(capacity*Latent);
         hidden = gpu.alloc<float>(capacity*Top*Wide);
         expert_out = gpu.alloc<float>(capacity*Top*Latent);
@@ -1201,10 +1777,11 @@ public:
         device_logits = gpu.alloc<float>((depth+1)*Vocab);
         if (options.gpu_pick) picks = std::make_unique<GpuPicks>(gpu, depth+1);
         quant = gpu.alloc<Byte>(capacity*Top*native_q8_1_bytes(Wide));
+        if (mx_prefill && q8gemm::q8_tc_enabled()) mx_act = gpu.alloc<Byte>(q8gemm::act_bytes(capacity, 12288));
         if (!draft_path.empty()) {
             require(depth > 0, "missing draft depth");
             size_t before = gpu.available;
-            drafter = std::make_unique<draft::TensorFold>(gpu, draft_path, capacity, depth);
+            drafter = std::make_unique<draft::TensorFold>(gpu, draft_path, capacity, depth, context_limit);
             std::fprintf(stderr, "TensorFold Nano DFlash2 Q4_0: %zu MiB device, %d proposals, BF16 host selector\n",
                          (before-gpu.available) >> 20, depth);
         }
@@ -1243,13 +1820,29 @@ public:
             require(attr.binaryVersion >= 80 && attr.ptxVersion >= 80, "IQ2_S Tensor Cores require an SM80+ CUDA build");
             tensor_cores = true;
         }
-        place_experts(cache || threads, options.async_load);
+        place_experts(cache || threads, options.async_load && !mx_prefill);
+        if (mx_prefill) {
+            pin_mx();
+            if (capacity > 1) {
+                mx_blas.handle = strata::poly::blas_create(stream);
+                // Initialize the single-precision BLAS path before READY.
+                // Reuse temporary tensors. They are overwritten by prefill.
+                const float one = 1.f, zero = 0.f;
+                check(cudaMemsetAsync(x, 0, D*sizeof(float), stream));
+                require(cublasSgemm(static_cast<cublasHandle_t>(mx_blas.handle), CUBLAS_OP_T, CUBLAS_OP_N,
+                                    32, 32, 32, &one, x, 32, x, 32, &zero, hidden, 32)
+                            == CUBLAS_STATUS_SUCCESS, "Nano BLAS initialization failed");
+                check(cudaStreamSynchronize(stream));
+            }
+        }
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu) require(stage_bytes >= MaxJobs*Wide*sizeof(float), "insufficient CPU staging space");
 #endif
     }
 
     void report() override {
+        if (mx_prefill) std::fprintf(stderr, "Nano MX: h2d_MiB=%zu unique=%zu rows=%zu\n",
+                                    mx_bytes >> 20, mx_unique, mx_rows);
         if (tensor_cores) std::fprintf(stderr, "Nano TC: grouped=%lld eligible=%lld\n", grouped, eligible);
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu && cpu->profile)
@@ -1267,6 +1860,7 @@ public:
     void reset() override {
         decoding = false;
         grouped = eligible = 0;
+        mx_bytes = mx_unique = mx_rows = 0;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu) cpu->wait_ms = cpu->cold_ms = 0;
         if (cpu) cpu->misses = cpu->hits = cpu->mixed = cpu->uploaded = cpu->joined = 0;
@@ -1283,30 +1877,35 @@ public:
         }
     }
 
-    void prefill(const int* ids, int count, int batch) override {
-        require(ids && count > 0 && count <= Context && batch >= 1 && batch <= capacity, "bad Nano prompt");
+    int prefill(const int* ids, int count, int batch,
+                const std::atomic<uint64_t>* stops, uint64_t epoch) override {
+        require(ids && count > 0 && count <= context_limit && batch >= 1 && batch <= capacity, "bad Nano prompt");
+        // Finish a batch before abandoning its state. The next GEN resets
+        // recurrent state on this stream and rewrites every visible KV row.
         for (int pos = 0; pos < count; pos += batch) {
+            if (stops && stops->load() != epoch) return pos;
             int n = std::min(batch, count-pos);
             forward(ids + pos, pos, n);
             if (drafter) drafter->commit(pos, n);
         }
         decoding = true;
+        return count;
     }
 
     void step(int id, int pos) override {
-        require(pos >= 0 && pos < Context, "position out of range");
+        require(pos >= 0 && pos < context_limit, "position out of range");
         forward(&id, pos, 1);
         if (drafter) drafter->commit(pos, 1);
     }
 
     void propose(int anchor, int pos, int count, int* ids, DraftTree* tree) override {
-        require(drafter && anchor >= 0 && anchor < Vocab && pos >= 0 && pos < Context &&
+        require(drafter && anchor >= 0 && anchor < Vocab && pos >= 0 && pos < context_limit &&
                 count > 0 && count <= depth, "bad TensorFold request");
         drafter->propose(anchor, pos, embedding, head, count, ids, tree, picks.get());
     }
 
     int advance(const int* tokens, int n, int pos, int* emitted, DraftTree* tree) override {
-        require(n > 0 && n <= depth+1 && pos >= 0 && pos <= Context-n, "bad verification window");
+        require(n > 0 && n <= depth+1 && pos >= 0 && pos <= context_limit-n, "bad verification window");
         VerifyPaths paths{};
         paths.length[0] = 1;
         if (tree) {
@@ -1366,6 +1965,7 @@ public:
                 for (const auto& l : layers) if (l.keys) {
                     compact(l.keys + 256*pos, 256);
                     compact(l.values + 256*pos, 256);
+                    if (l.idx_keys) compact(l.idx_keys + IndexDim*pos, IndexDim);
                 }
                 compact(drafter->features, draft::Taps*D);
             }
@@ -1419,4 +2019,47 @@ public:
 std::unique_ptr<strata::poly::NemoChonk> strata::poly::NemoChonk::open(
         const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache, CpuOptions opts, PrefillOptions options) {
     return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache, opts, options);
+}
+
+// Inspect only GGUF headers. No tensor payloads or expert banks are copied.
+strata::poly::nano_auto::Inputs strata::poly::NemoChonk::inspect(const std::string& path) {
+    auto model = strata::GgufModel::open(path);
+    auto arch = model.meta().get("general.architecture");
+    require(arch && arch->s == "nemochonk", "--auto requires a NemoChonk GGUF");
+    auto ctx = model.meta().get("nemochonk.context_length");
+    require(ctx && ctx->num() >= 2, "missing Nano context length");
+    nano_auto::Inputs hw;
+    hw.max_context = int(std::min<double>(max_context, ctx->num()));
+    for (size_t i = 0; i < model.size(); ++i) {
+        for (const auto& t : model.shard(i).tensors()) {
+            require(model.in_bounds(t,i), "invalid Nano tensor: " + t.name);
+            const size_t bytes = strata::tensor_payload_bytes(t);
+            if (t.name.find("ffn_up_exps.weight") != std::string::npos ||
+                t.name.find("ffn_down_exps.weight") != std::string::npos) {
+                hw.mx &= t.type == 39;
+                hw.iq2s |= t.type == 22;
+                hw.cpu_supported |= t.type == 12 || t.type == 14 || t.type == 21 || t.type == 22 || t.type == 39;
+                hw.experts += bytes;
+                hw.largest = std::max(hw.largest,bytes);
+            } else if (t.name != "token_embd.weight") {
+                hw.fixed += bytes;
+            }
+        }
+    }
+    size_t free, total;
+    check(cudaMemGetInfo(&free,&total));
+    require(free > Device::Reserve, "Nano Auto: insufficient free VRAM");
+    hw.available = free - Device::Reserve;
+    cudaFuncAttributes attr{};
+    if (hw.mx) check(cudaFuncGetAttributes(&attr,nano_mx_tc<Latent>));
+    else if (hw.iq2s) check(cudaFuncGetAttributes(&attr,nano_iq2s_tc<Latent>));
+    hw.tc = attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
+    hw.pin_room = MxPin::room(std::min(hw.experts,24*nano_auto::GiB));
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    hw.avx2 = strata::quant::isa_ok(strata::quant::Isa::Avx2);
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    hw.vnni = strata::quant::isa_ok(strata::quant::Isa::AvxVnni);
+#endif
+#endif
+    return hw;
 }

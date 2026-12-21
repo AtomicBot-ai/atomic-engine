@@ -58,7 +58,7 @@ class NanoText(unittest.TestCase):
         print(run.stdout, end="")
         self.assertEqual(run.returncode, 0, run.stderr)
         output = run.stdout.splitlines()
-        self.assertEqual(output[0], "READY 2048")
+        self.assertEqual(output[0], "READY 2048 stop")
         self.assertTrue(output[1].startswith("ERR "))
         turns = []
         for line in output[2:]:
@@ -72,6 +72,30 @@ class NanoText(unittest.TestCase):
         answer = tok.decode(turns[0][:-1]).rsplit("[/THINK]", 1)[-1].strip()
         self.assertEqual(answer, "4")
         self.assertEqual(sum(line.startswith("DONE ") for line in output), 2)
+
+    @unittest.skipUnless(ENGINE and MODEL, "requires Nano weights and CUDA")
+    def test_stop_then_queued_gen(self):
+        tok = Tokenizer.from_gguf(MODEL)
+        prompt = ",".join(map(str, prompt_ids(tok, "List the first 30 integers.")))
+        # Writing the next GEN immediately must not clear the first request's STOP.
+        long_prompt = ",".join(["1"] * 3072)
+        turn = f"GEN 8 temperature=0 {prompt}\n"
+        run = subprocess.run(
+            [ENGINE, "--serve", "--nemochonk", "--model", MODEL,
+             "--max-context", "4096", "--prefill-batch", "64"],
+            input=f"GEN 64 temperature=0 {long_prompt}\nSTOP\n" + turn + "QUIT\n",
+            capture_output=True, text=True, timeout=300)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        frames = run.stdout.splitlines()
+        self.assertEqual(frames[0], "READY 4096 stop")
+        done = [line.split() for line in frames if line.startswith("DONE ")]
+        self.assertEqual(len(done), 2, run.stdout)
+        self.assertEqual(done[0][1:3], ["0", "3072"])
+        self.assertEqual(done[0][5], "cancel")
+        self.assertLess(int(done[0][-2]), 3072)
+        self.assertEqual(done[1][5], "length")
+        self.assertEqual(sum(line.startswith("T ") for line in frames), 8)
+        self.assertFalse(any(line.startswith("ERR ") for line in frames))
 
     def _parity(self, baseline, *variants):
         tok = Tokenizer.from_gguf(MODEL)

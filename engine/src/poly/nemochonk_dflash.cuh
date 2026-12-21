@@ -5,6 +5,9 @@
 namespace draft {
 constexpr int Block = 16, KV = 1024, FF = 12288, Dyn = 1536, Taps = 5, Rank = 256;
 constexpr int Mask = 999, Span = Context + Block;
+// Keep a full draft block beyond the local window. Rejected proposals
+// must never overwrite a key needed by the next draft.
+constexpr int Window = 4096, Ring = Window + Block;
 constexpr int LayersTapped[Taps] = {0, 10, 19, 29, 39};
 
 __global__ void capture(const float* streams, const float* read, float* features, int slot) {
@@ -54,9 +57,19 @@ __global__ void prepare(float* rows, const float* weight, int pos, bool rope) {
 }
 
 // All 16 draft positions see each other and the committed target context.
-// The target context cap is smaller than the four local layers' 4096 window.
-__global__ void attend_block(const float* q, const float* k, const float* v, int end, float* out) {
-    __shared__ float a[Span];
+// Four local layers use the most recent 4096 committed tokens. The final
+// layer can see the full history. Use global scratch beyond the short path.
+__global__ void attend_block(const float* q, const float* k, const float* v, int end, float* out,
+                             float* scratch, bool local) {
+    __shared__ float short_scores[Span];
+    const int first = local ? max(0, end-Ring) : 0;
+    end -= first;
+    const int start = first % Ring;
+    auto slot = [&](int j) {
+        int p = start + j;
+        return local && p >= Ring ? p-Ring : p;
+    };
+    float* a = end <= Span ? short_scores : scratch + (blockIdx.y*24 + blockIdx.x)*end;
     int i = threadIdx.x, head = blockIdx.x, row = blockIdx.y;
     int offset = row*D + head*128;
     k += (head/3)*128;
@@ -64,7 +77,7 @@ __global__ void attend_block(const float* q, const float* k, const float* v, int
     float peak = -INFINITY;
     for (int j = i/32; j < end; j += 4) {
         float dot = 0;
-        for (int d = i%32; d < 128; d += 32) dot += q[offset+d]*k[j*KV+d];
+        for (int d = i%32; d < 128; d += 32) dot += q[offset+d]*k[slot(j)*KV+d];
         float score = warp_sum(dot)*rsqrtf(128.f);
         if (!(i%32)) a[j] = score;
         peak = fmaxf(peak, score);
@@ -80,7 +93,7 @@ __global__ void attend_block(const float* q, const float* k, const float* v, int
     }
     float denom = block_sum(sum);
     float acc = 0;
-    for (int j = 0; j < end; ++j) acc += a[j]*v[j*KV+i];
+    for (int j = 0; j < end; ++j) acc += a[j]*v[slot(j)*KV+i];
     out[offset+i] = acc/denom;
 }
 
@@ -173,6 +186,7 @@ class TensorFold {
     std::vector<float> host_logits, host_rank;
     float *hidden_norm, *final_norm, *res, *x, *tmp, *q, *y, *dynamic, *gate, *up, *logits, *rank;
     Byte* quant;
+    float* scratch = nullptr;
 
     void project4(const Matrix& w, const float* src, float* dst, int n) {
         native_quantize_q8_1(src, quant, n*w.in, 1, stream);
@@ -181,17 +195,28 @@ class TensorFold {
                               w.in, w.out, std::min(n-t, 8), stream);
     }
 
-    void kv(BlockWeights& l, const float* src, int n, int pos, bool rope) {
-        auto k = l.keys + pos*KV;
-        project4(l.k, src, k, n);
-        project4(l.v, src, l.values + pos*KV, n);
-        prepare<<<dim3(8,n),128,0,stream>>>(k, l.knorm, pos, rope);
+    void kv(BlockWeights& l, const float* src, int n, int pos, bool local) {
+        // Only the four local layers use RoPE. Rotate with absolute
+        // positions even if the storage wraps inside this batch.
+        while (n > 0) {
+            int slot = local ? pos % Ring : pos;
+            int rows = local ? std::min(n, Ring-slot) : n;
+            auto k = l.keys + slot*KV;
+            project4(l.k, src, k, rows);
+            project4(l.v, src, l.values + slot*KV, rows);
+            prepare<<<dim3(8,rows),128,0,stream>>>(k, l.knorm, pos, local);
+            n -= rows;
+            src += rows*D;
+            pos += rows;
+        }
     }
 
 public:
     float* features;
-    TensorFold(Device& gpu, const std::string& path, int capacity, int depth)
+    TensorFold(Device& gpu, const std::string& path, int capacity, int depth, int context_limit)
         : stream(gpu.stream), host_logits(depth*Vocab), host_rank(depth*Rank) {
+        const int span = context_limit + Block;
+        if (span > Span) scratch = gpu.alloc<float>(Block*24*span);
         Loader load(gpu, path);
         fc = load.matrix("fc.weight", Taps*D, D);
         selector = load.matrix("candidate_selector.hidden_projection.weight", D, Rank);
@@ -220,8 +245,9 @@ public:
                 l.base[side] = load.vector(name+"base_kernel", {2,4,D});
                 l.dyn[side] = load.matrix(name+"kernel_projection.weight", D, Dyn);
             }
-            l.keys = gpu.alloc<float>(Span*KV);
-            l.values = gpu.alloc<float>(Span*KV);
+            const int slots = i == 4 ? span : std::min(span, Ring);
+            l.keys = gpu.alloc<float>(slots*KV);
+            l.values = gpu.alloc<float>(slots*KV);
         }
         int rows = std::max(capacity, Block);
         features = gpu.alloc<float>(capacity*Taps*D);
@@ -261,7 +287,7 @@ public:
             project4(l.q, tmp, q, Block);
             prepare<<<dim3(24,Block),128,0,stream>>>(q, l.qnorm, pos, i != 4);
             kv(l, tmp, Block, pos, i != 4);
-            attend_block<<<dim3(24,Block),128,0,stream>>>(q, l.keys, l.values, pos+Block, x);
+            attend_block<<<dim3(24,Block),128,0,stream>>>(q, l.keys, l.values, pos+Block, x, scratch, i != 4);
             project4(l.out, x, y, Block);
             conv<<<grid,256,0,stream>>>(y, dynamic, l.base[0], res, 1);
             norm<<<Block,256,0,stream>>>(res, l.post, x);

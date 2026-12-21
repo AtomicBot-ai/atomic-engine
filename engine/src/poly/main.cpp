@@ -19,6 +19,9 @@
 #include "sampler.hpp"
 #ifdef STRATA_POLY_NEMOCHONK
 #include "nemochonk.hpp"
+#include "nemochonk_auto.hpp"
+#include "cpu_experts.hpp"
+#include "strata/kernels/cpu/cgroup_cpu.hpp"
 #endif
 #include "guesses.hpp"
 #include "suffix_tree.hpp"
@@ -542,14 +545,16 @@ public:
         std::string line;
         std::vector<int32_t> ids;
         GrammarFrame grammar;
+        uint64_t stop_epoch = 0;
     };
 
     Lines() : th_([this] { read(); }) { th_.detach(); }
 
-    std::string pop() {
+    std::string pop(uint64_t& stop_epoch) {
         std::unique_lock<std::mutex> l(m_);
         cv_.wait(l, [this] { return !q_.empty(); });
         Item it = std::move(q_.front());
+        stop_epoch = it.stop_epoch;
         q_.pop_front();
         last_ids_ = std::move(it.ids);
         last_grammar_ = std::move(it.grammar);
@@ -738,6 +743,7 @@ private:
             // BGEN / BGENI are not cleared here: in --batch they can be queued while another slot is stopping.
             if (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0) {
                 stop.store(false);
+                it.stop_epoch = stop_seq.load();
             }
             q_.push_back(std::move(it));
         }
@@ -6929,6 +6935,13 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
 
 void usage() {
     std::fprintf(stderr, "Atomic options:\n"
+#ifdef STRATA_POLY_NEMOCHONK
+        "  --serve --model PATH --auto    select Nano settings from GGUF, RAM, VRAM and CPU topology\n"
+        "                         --no-draft disables automatic speculation\n"
+        "  --serve --nemochonk --model PATH   Nano text worker (use these flags first)\n"
+        "                         --max-context 2..32768, --prefill-batch 1..256 (2048 with --mx-prefill)\n"
+        "                         optional --dflash2 PATH to TensorFold Nano model.safetensors\n"
+#endif
         "  --host-budget-mib N    Windows CUDA host memory budget (experts, scratch and conversations)\n"
         "  --adaptive-vram / --no-adaptive-vram   allow or stop expert cache growth between requests\n"
         "  --ple-io MODE          auto, mmap, ram (require lock) or direct\n"
@@ -7445,10 +7458,47 @@ static int nano_lookup(const std::vector<int32_t>& history, int minimum, int lim
     return 0;
 }
 
+static int nano_cores() {
+    int cores = int(std::thread::hardware_concurrency());
+#ifdef __linux__
+    std::set<int> physical;
+    for (auto slot : strata::poly::cpu_slots()) physical.insert(slot.core);
+    if (!physical.empty()) cores = int(physical.size());
+    std::ifstream groups("/proc/self/cgroup");
+    std::ostringstream data;
+    data << groups.rdbuf();
+    double quota = strata::kernels::cpu::cgroup_cpu_quota_at("/sys/fs/cgroup", data.str());
+    if (quota > 0) cores = std::min(cores, std::max(1,int(quota)));
+#elif defined(_WIN32)
+    auto topo = strata::poly::detect_win32_cpu_topology();
+    if (topo.physical_cores) cores = topo.physical_cores;
+#endif
+    // Workers counts the calling thread. Leave a core for the CUDA driver
+    // on machines where the process can also use the other SMT threads.
+    return std::max(1,cores - (cores >= 16));
+}
+
+static std::string nano_local_draft(const std::string& path) {
+    namespace fs = std::filesystem;
+    const auto model = session_path(path);
+    const auto dir = model.parent_path();
+    // Hugging Face keeps split weights one level below the model root.
+    for (auto root : {dir,dir.parent_path()}) {
+        if (root != dir && model.filename().string().find("-of-") == std::string::npos) break;
+        auto candidate = root / "dflash2" / "model.safetensors";
+        std::error_code ec;
+        if (fs::is_regular_file(candidate,ec) && fs::file_size(candidate,ec) == 1843449008ULL)
+            return path_utf8(candidate);
+    }
+    return {};
+}
+
 // GEN only. Each prompt starts at zero and the weights survive between turns.
-// READY deliberately advertises neither STOP nor batch slots.
+// STOP interrupts between prompt batches or decode rounds.
 static int nemochonk_main(int argc, char** argv) {
     using Model = strata::poly::NemoChonk;
+    namespace automatic = strata::poly::nano_auto;
+    using Mode = automatic::Mode;
     try {
         bool serve = false;
         std::string path, tokens;
@@ -7457,17 +7507,22 @@ static int nemochonk_main(int argc, char** argv) {
         Model::CpuOptions cpu;
         Model::PrefillOptions prefill_opts;
         bool draft_tree = false, draft_adaptive = false;
+        bool auto_mode = false, no_draft = false, auto_decode = false;
+        bool batch_set = false, context_set = false;
         bool staged = false, cache = false;
         std::string draft_path;
         for (int i = 1; i < argc; ++i) {
             std::string flag = argv[i];
             if (flag == "--nemochonk") continue;
+            if (flag == "--auto") { auto_mode = true; continue; }
+            if (flag == "--no-draft") { no_draft = true; continue; }
             if (flag == "--serve") { serve = true; continue; }
             if (flag == "--expert-cache") { cache = true; continue; }
             if (flag == "--cpu-fused") { cpu.fused = true; continue; }
             if (flag == "--gpu-pick") { prefill_opts.gpu_pick = true; continue; }
             if (flag == "--draft-tree") { draft_tree = true; continue; }
             if (flag == "--draft-adaptive") { draft_adaptive = true; continue; }
+            if (flag == "--mx-prefill") { prefill_opts.mx_prefill = true; continue; }
             if (flag == "--iq2s-tc") { prefill_opts.iq2s_tc = true; continue; }
             if (flag == "--async-load") { prefill_opts.async_load = true; continue; }
             if (flag == "--profile-nano") { cpu.profile = true; continue; }
@@ -7498,33 +7553,81 @@ static int nemochonk_main(int argc, char** argv) {
                     throw std::invalid_argument("invalid " + flag);
                 if (flag == "--lookup") lookup = value;
                 else depth = value;
+            } else if (flag == "--max-context") {
+                size_t used = 0;
+                context_set = true;
+                prefill_opts.context_length = std::stoi(argv[i], &used);
+                if (argv[i][used] || prefill_opts.context_length < 2 || prefill_opts.context_length > Model::max_context)
+                    throw std::invalid_argument("expected --max-context 2..32768");
             } else if (flag == "--prefill-batch") {
                 size_t used = 0;
+                batch_set = true;
                 batch = std::stoi(argv[i], &used);
                 if (argv[i][used] || batch < 1 || batch > Model::max_batch)
-                    throw std::invalid_argument("expected --prefill-batch 1..256");
+                    throw std::invalid_argument("expected --prefill-batch 1..2048");
             } else if (flag == "--max-new") {
                 size_t used = 0;
                 limit = std::stoll(argv[i], &used);
                 if (argv[i][used] || limit < 1) throw std::invalid_argument("invalid --max-new");
             } else throw std::invalid_argument("unsupported Nano option: " + flag);
         }
+        if (no_draft && (depth || lookup || !draft_path.empty() || draft_tree || draft_adaptive))
+            throw std::invalid_argument("--no-draft conflicts with explicit draft options");
+        if (auto_mode && !path.empty()) {
+            auto hw = Model::inspect(path);
+            hw.cores = nano_cores();
+            automatic::Request request;
+            request.context = context_set ? prefill_opts.context_length : 0;
+            request.batch = batch_set ? batch : 0;
+            request.force_mx = prefill_opts.mx_prefill;
+            request.depth = depth;
+            request.no_draft = no_draft;
+            request.dflash = !draft_path.empty();
+            request.explicit_draft = lookup || request.dflash || depth || draft_tree || draft_adaptive;
+            std::string local;
+            if (!lookup && !no_draft && !request.dflash) local = nano_local_draft(path);
+            request.local_dflash = !local.empty();
+            const auto plan = automatic::choose(hw,request);
+            batch = plan.batch;
+            prefill_opts.context_length = plan.context;
+            prefill_opts.mx_prefill = plan.mx;
+            prefill_opts.iq2s_tc |= hw.iq2s && hw.tc;
+            prefill_opts.gpu_pick = true;
+            cache |= plan.cache;
+            if (!cpu.threads) cpu.threads = plan.threads;
+            if (cpu.threads) {
+                cpu.fused = true;
+                cpu.vnni |= hw.iq2s && hw.vnni;
+                cpu.skip_zero |= hw.iq2s;
+            }
+            if (plan.dflash && !request.dflash) draft_path = local;
+            depth = plan.depth;
+            auto_decode = depth && !lookup;
+            if (auto_decode && !draft_path.empty()) draft_adaptive = true;
+            std::fprintf(stderr, "Nano Auto: experts=%s sm80_tc=%d budget_mib=%zu pin_room=%d "
+                "context=%d batch=%d cpu=%d fused=%d cache=%d mx=%d iq2s_tc=%d vnni=%d depth=%d "
+                "draft=%s\n", hw.mx ? "MXFP4" : hw.iq2s ? "IQ2_S/mixed" : "other",
+                hw.tc, hw.available >> 20, hw.pin_room, plan.context, batch, cpu.threads, cpu.fused,
+                cache, plan.mx, prefill_opts.iq2s_tc, cpu.vnni, depth,
+                plan.dflash ? "dflash2" : lookup ? "lookup" : !depth ? "off" :
+                local.empty() ? "lookup/no-local-drafter" : "lookup/preserve-residency");
+        }
         std::vector<int32_t> ids;
         auto valid = [&] {
-            return limit > 0 && limit < Model::context && !ids.empty() &&
-                   ids.size() <= size_t(Model::context - limit) &&
+            return limit > 0 && limit < prefill_opts.context_length && !ids.empty() &&
+                   ids.size() <= size_t(prefill_opts.context_length - limit) &&
                    std::all_of(ids.begin(), ids.end(), [](int id) { return id >= 0 && id < Model::vocab; });
         };
         if (path.empty() || (serve ? !tokens.empty() : !parse_ids(tokens.c_str(), ids) || !valid()))
-            throw std::invalid_argument("usage: --nemochonk --model M.gguf [--prefill-batch N] (--tokens 1,2,... [--max-new N] | --serve), "
-                                        "prompt plus generation at most 2048 tokens");
+            throw std::invalid_argument("usage: --nemochonk --model M.gguf [--max-context N] [--prefill-batch N] (--tokens 1,2,... [--max-new N] | --serve), "
+                                        "prompt plus generation within --max-context (default 2048)");
         // A one-shot prompt already has a known size. Leave any unused
         // scratch budget for resident experts on small cards.
         if (!serve) batch = std::min(batch, int(ids.size()));
         if ((draft_tree || draft_adaptive) && draft_path.empty())
             throw std::invalid_argument("--draft-tree and --draft-adaptive require --dflash2");
         if (lookup && !draft_path.empty()) throw std::invalid_argument("choose --lookup or --dflash2");
-        if (lookup || !draft_path.empty()) {
+        if (auto_decode || lookup || !draft_path.empty()) {
             if (!depth) depth = 3;
         } else if (depth) throw std::invalid_argument("--draft-tokens requires --lookup or --dflash2");
         if ((cpu.vnni || cpu.skip_zero) && !cpu.fused)
@@ -7534,16 +7637,23 @@ static int nemochonk_main(int argc, char** argv) {
         if (cpu.fused && !cpu.threads) throw std::invalid_argument("--cpu-fused requires --cpu-experts");
         if (cpu.limit && !cpu.threads) throw std::invalid_argument("--cpu-limit requires --cpu-experts");
         auto model = Model::open(path, std::max(batch, depth+1), depth, draft_path, staged, cache, cpu, prefill_opts);
+        Lines* input = nullptr;
         if (serve) {
-            std::printf("READY %d\n", Model::context);
+#ifdef _WIN32
+            _setmode(_fileno(stdin), _O_BINARY);
+#endif
+            static Lines lines;
+            input = &lines;
+            std::printf("READY %d stop\n", prefill_opts.context_length);
             std::fflush(stdout);
         }
         Sampler sampler;
         do {
             Sampling sampling;
+            uint64_t epoch = 0;
             if (serve) {
-                std::string line, pictures;
-                if (!std::getline(std::cin, line) || line == "QUIT") break;
+                std::string line = input->pop(epoch), pictures;
+                if (line == "QUIT") break;
                 int32_t pad;
                 int64_t turn, prefix;
                 int cvec;
@@ -7555,7 +7665,7 @@ static int nemochonk_main(int argc, char** argv) {
                     !parse_gen(line, limit, sampling, pad, turn, prefix, pictures, ids, prefill,
                                images, cvec, marks, grammar) ||
                     prefill || grammar.enabled() || !valid()) {
-                    std::puts("ERR expected text GEN with prompt plus generation at most 2048 tokens");
+                    std::puts("ERR expected text GEN with prompt plus generation within --max-context (default 2048)");
                     std::fflush(stdout);
                     continue;
                 }
@@ -7573,8 +7683,10 @@ static int nemochonk_main(int argc, char** argv) {
                 std::puts("RESUME 0");
                 std::fflush(stdout);
             }
-            model->prefill(ids.data(), pos, batch);
-            int id = pick();
+            auto stopped = [&] { return input && input->stop_seq.load() != epoch; };
+            int processed = model->prefill(ids.data(), pos, batch, input ? &input->stop_seq : nullptr, epoch);
+            bool cancelled = stopped();
+            int id = cancelled ? -1 : pick();
             auto first = Clock::now();
             int count = 0, proposed = 0, accepted = 0, rounds = 0;
             int budget = depth, misses = 0, cooldown = 0;
@@ -7585,30 +7697,49 @@ static int nemochonk_main(int argc, char** argv) {
                 ids.push_back(token);
                 ++count;
             };
-            emit(id);
+            cancelled = cancelled || stopped();
+            if (!cancelled) emit(id);
             const bool speculate = depth && Sampler::greedy(sampling);
-            while (id != Model::eos && count < limit) {
+            automatic::Rates rates;
+            const bool tune = auto_decode && speculate;
+            while (!cancelled && id != Model::eos && count < limit) {
+                if (stopped()) { cancelled = true; break; }
                 int window[Model::max_depth+1] = {id};
                 int out[Model::max_depth+1];
                 Model::DraftTree tree{};
-                auto* plan = draft_tree ? &tree : nullptr;
-                int n = speculate ? std::min<int>(budget, int(limit-count-1)) : 0;
+                const auto tick = tune ? Clock::now() : Clock::time_point{};
+                int n = speculate ? std::min<int>(depth, int(limit-count-1)) : 0;
+                const int match = n && (lookup || tune) ? nano_lookup(ids, lookup ? lookup : 3, n, window+1) : 0;
+                Mode mode = tune ? rates.next(match > 0, n && !draft_path.empty() && !cooldown) :
+                            lookup ? Mode::lookup : Mode::dflash;
+                auto* plan = draft_tree && mode == Mode::dflash ? &tree : nullptr;
                 if (n && cooldown) {
                     --cooldown;
                     ++skipped;
-                    n = 0;
+                    if (mode == Mode::dflash) n = 0;
                 }
-                if (n && lookup) n = nano_lookup(ids, lookup, n, window+1);
-                else if (n) model->propose(id, pos, n, window+1, plan);
+                if (mode == Mode::lookup) n = match;
+                else if (mode == Mode::plain) n = 0;
+                else if (n) {
+                    n = std::min(n,budget);
+                    model->propose(id, pos, n, window+1, plan);
+                }
+                auto record = [&](Mode sampled, int produced) {
+                    if (tune) rates.add(sampled,std::chrono::duration<double,std::milli>(Clock::now()-tick).count(),produced);
+                };
                 ++rounds;
                 if (!n) {
                     model->step(id, pos++);
                     id = pick();
+                    record(Mode::plain,1);
+                    if (stopped()) { cancelled = true; break; }
                     emit(id);
                     continue;
                 }
+                if (stopped()) { cancelled = true; break; }
                 proposed += n;
                 int produced = model->advance(window, n+1, pos, out, plan);
+                record(mode,produced);
                 pos += produced;
                 id = out[produced-1];
                 const bool matched_eos = plan ? tree.matched_eos :
@@ -7620,7 +7751,7 @@ static int nemochonk_main(int argc, char** argv) {
                 side_hits += tree.side_hits;
                 // Recover a slot after a successful probe. Two consecutive
                 // empty rounds temporarily avoid the entire draft pass.
-                if (draft_adaptive) {
+                if (draft_adaptive && mode == Mode::dflash) {
                     if (hits) {
                         misses = 0;
                         budget = std::min(depth, budget+1);
@@ -7633,7 +7764,10 @@ static int nemochonk_main(int argc, char** argv) {
                         }
                     }
                 }
-                for (int j = 0; j < produced; ++j) emit(out[j]);
+                for (int j = 0; j < produced; ++j) {
+                    if (stopped()) { cancelled = true; break; }
+                    emit(out[j]);
+                }
             }
             using Ms = std::chrono::duration<double, std::milli>;
             double ttft = Ms(first-start).count(), decode = Ms(Clock::now()-first).count();
@@ -7641,13 +7775,18 @@ static int nemochonk_main(int argc, char** argv) {
             if (draft_tree || draft_adaptive)
                 std::fprintf(stderr, "Nano draft: verified=%d skipped=%d branches=%d side_hits=%d\n",
                              verified, skipped, branches, side_hits);
+            if (tune) {
+                const auto* r = rates.samples;
+                std::fprintf(stderr, "Nano Auto decode: tokens/ms_per_token plain=%d/%.3f lookup=%d/%.3f dflash2=%d/%.3f\n",
+                             r[0].tokens,r[0].cost(),r[1].tokens,r[1].cost(),r[2].tokens,r[2].cost());
+            }
             if (depth) std::fprintf(stderr,
                 "Nano speculation: mode=%s rounds=%d proposed=%d accepted=%d\n",
-                !speculate ? "fallback" : lookup ? "lookup" : "dflash2", rounds, proposed, accepted);
-            const char* finish = id == Model::eos ? "stop" : "length";
+                !speculate ? "fallback" : tune ? "auto" : lookup ? "lookup" : "dflash2", rounds, proposed, accepted);
+            const char* finish = cancelled ? "cancel" : id == Model::eos ? "stop" : "length";
             if (serve) {
-                std::printf("DONE %d %zu %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %zu 0\n",
-                            count, prompt, ttft, decode, finish, prompt);
+                std::printf("DONE %d %zu %.1f %.1f %s %d %d 0 0 0 0 0 0.0 %d 0\n",
+                            count, prompt, ttft, decode, finish, accepted, proposed, processed);
                 std::fflush(stdout);
             } else {
                 std::fprintf(stderr, "NemoChonk: prompt=%zu first_ms=%.1f generated=%d decode_ms=%.1f finish=%s\n",
@@ -7664,7 +7803,8 @@ static int nemochonk_main(int argc, char** argv) {
 
 int main(int argc, char** argv) {
 #ifdef STRATA_POLY_NEMOCHONK
-    if ((argc > 1 && std::strcmp(argv[1], "--nemochonk") == 0) ||
+    if (std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; }) ||
+        (argc > 1 && std::strcmp(argv[1], "--nemochonk") == 0) ||
         (argc > 2 && std::strcmp(argv[1], "--serve") == 0 && std::strcmp(argv[2], "--nemochonk") == 0))
         return nemochonk_main(argc, argv);
 #endif

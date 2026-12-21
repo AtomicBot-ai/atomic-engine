@@ -1,6 +1,8 @@
 # NemoChonk Nano on CUDA
 
-This experimental text path in `strata-poly` is off by default. It targets the
+Select this experimental text path with `--auto` for Nano or pass
+`--nemochonk` first or immediately after `--serve` for manual settings. The Atomic CUDA 13 workflow builds it for Linux
+and Windows. Other builds must enable it explicitly. It targets the
 [AtomicChat IQ2_M GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/tree/bba6846a4e3ac82f21905d03d70607fab2810fda/NemoChonk-Nano-95B-A7B-Preview-IQ2_M)
 of Mistral 5 Nano Preview (95B-A7B). Read the model's
 [license](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/blob/bba6846a4e3ac82f21905d03d70607fab2810fda/LICENSE.md)
@@ -34,16 +36,67 @@ python terminal/tools/nemochonk.py --prefill-batch 256 --engine build-nano/strat
 
 On Linux omit `.exe`. Python needs `regex`. The helper uses the model's Tekken vocabulary,
 sets reasoning effort to `low` and prints the final answer. It allows 256 generated tokens,
-including reasoning. Increase `--max-new` if the answer is cut short. The combined limit is
-2,048 tokens. Within that window all positions are visible to the attention layers.
-Longer sequences need the model's sparse indexer, which this path does not implement.
+including reasoning. Increase `--max-new` if the answer is cut short. The default combined limit
+is 2,048 tokens. Set `--max-context 32768` on the helper or engine to allow up to
+32,768 tokens including the answer. Longer contexts require more GPU memory.
+After the first 2,048 tokens, each attention layer selects 2,048 positions for
+each query from its full history. The indexer keeps keys across prompt batches.
+The helper sends long lists of token IDs over standard input.
+
+## Automatic settings
+
+For an Atomic CUDA build with Nano enabled, run
+
+```bash
+strata-poly --serve --model /path/to/first-shard.gguf --auto
+```
+
+This starts a text worker using the line protocol below. For a single question,
+add `--auto` to the Python helper command above and omit `--prefill-batch`.
+Auto expects a local NemoChonk GGUF. It reads the architecture and expert types
+from the GGUF shards. Keep the two shards of split weights together.
+
+The worker estimates memory for weights, recurrent state, attention caches,
+prompt batches and optional draft state. It keeps the 1,536 MiB device reserve.
+Auto first tries the largest context up to 32,768 tokens. It reduces batch size
+or drops optional speculation before trying a shorter context. Check
+`READY <context> stop` for the combined input and output limit. Explicit
+`--max-context` and `--prefill-batch` override those choices. A request that
+cannot fit the chosen settings fails. The estimates cannot predict concurrent
+allocations by other processes.
+
+On SM80+ with enough host and device memory, Auto uses the MXFP4 prefill
+path for MXFP4 experts, with up to 2,048 tokens per batch. Otherwise it uses
+up to 256. It enables the IQ2_S kernels when the corresponding expert type
+and instructions are present. For supported partial offload, Auto selects
+the expert cache and fused AVX2 workers from the available cores, capped at
+16. Use `--cpu-experts N` to override the count. Linux considers process
+affinity and CPU quotas. `--cpu-adaptive` remains a separate experiment.
+
+For greedy decoding, Auto times ordinary decoding and tries prompt lookup
+when at least three tokens match. It looks for the original 1,843,449,008-byte
+TensorFold file at `dflash2/model.safetensors` beside the GGUF or one level
+above split weights. It only loads that optional file automatically when
+the estimated budget also fits all experts. Discovery uses location and size.
+Use trusted files and check the digest below. No weights are downloaded.
+Pass `--dflash2 PATH` to include a drafter in the trials even with partial
+offload. Use `--lookup N` for a fixed lookup policy or `--no-draft` for
+ordinary decoding.
+
+After six standard decode tokens, each available method gets up to four
+trial rounds before selection by milliseconds per emitted token. A method
+must beat the standard average by at least 3% to continue. Only tokens
+verified by the target are emitted. Rates reset per request. A loaded
+drafter still updates its cache when proposals pause. Sampling uses ordinary
+decoding. Inspect `Nano Auto` and `Nano Auto decode` on standard error for
+the launch plan and measured costs.
 
 ## Faster prompt processing
 
-Both the Python helper and the engine accept `--prefill-batch N` from 1 to 256.
+Both the Python helper and the engine normally accept `--prefill-batch N` from 1 to 256.
 The default is 1. Try 256 for longer prompts. If memory is tight, try 64.
 This sets how many tokens from one prompt the GPU processes together. The
-2,048-token context limit and the number of generated tokens stay the same.
+configured context limit and the number of generated tokens stay the same.
 
 At each layer the engine batches matrix products, keeps the recurrent updates
 in token order and groups the routed tokens by expert. Tokens in a group can
@@ -55,6 +108,32 @@ Bigger batches need more scratch space and can displace an expert matrix from
 VRAM. One-shot mode caps the allocation at the actual prompt length. With
 `--serve`, the engine reserves space for the configured batch at startup.
 The first prompt may spend much of its time reading weights from disk.
+
+### Experimental MXFP4_MOE prefill
+
+On a CUDA build for SM80 or newer, `--mx-prefill` enables batches up to 2,048
+for MXFP4_MOE. Set `--prefill-batch 2048` to process up to 2,048 tokens per batch.
+Longer prompts use multiple batches.
+
+Use this only on a host with spare RAM. At startup the engine reads cold
+expert weights directly into page-locked RAM. The operating system cannot
+reclaim that memory until the model is unloaded. The engine rejects this
+mode if the cold banks exceed 24 GiB. Before each allocation it checks
+for an 8 GiB reserve on Windows and Linux, including common Linux container
+limits when visible. If the check reports too little space, the remaining
+weights stay file-backed. This is a startup check, not a memory guarantee.
+Watch the `Nano MX` log for pinned and mapped sizes.
+
+During prompt processing, CUDA selects ten experts per token. The engine
+groups rows by expert, starts cold transfers during attention and computes
+up to 16 rows per INT8 Tensor Core tile. With `--expert-cache`, some GPU
+cache space goes to these early transfers. This can affect decode speed.
+For batches of 32 or more, dense Q8_0 products also use Tensor Cores when
+available. `STRATA_POLY_Q8_TC=0` disables the dense optimization only.
+
+The prompt kernels change floating-point addition order. Even greedy
+answers can change. Omit `--mx-prefill` and use a batch of at most 256
+to return to the original path. This option is off by default.
 
 ### Optional IQ2_S Tensor Cores
 
@@ -88,11 +167,14 @@ first token. Starting a new process leaves the OS file cache intact.
 ## Keeping the weights in memory
 
 Use `strata-poly --serve --nemochonk --model PATH --prefill-batch 256` for the text line protocol. Wait for
-`READY 2048`, send `GEN 256 temperature=0 ID,ID,...` with the full prompt, and read
+`READY 2048 stop` (or the configured context length), send `GEN 256 temperature=0 ID,ID,...` with the full prompt, and read
 `T` token IDs up to `DONE`. The raw IDs include reasoning. Send `QUIT` to exit.
 Only one request runs at a time. Each new prompt resets the recurrent state and overwrites
-the attention cache. There is no prefix reuse, mid-request cancellation, grammar,
-vision or automatic setup registration.
+the attention cache. To cancel, send `STOP` on a line of its own. The worker
+checks between prompt batches and decode rounds. Wait for `DONE` with finish
+reason `cancel` before starting the next turn. Cancellation during prefill can
+produce zero tokens. There is no prefix reuse, grammar, vision or automatic
+setup registration.
 
 ## Optional decoding modes
 
@@ -103,7 +185,9 @@ The helper and the engine accept either of the following options for greedy gene
   Try this when editing text that should stay mostly unchanged.
 * `--dflash2 PATH` takes the
   [TensorFold model.safetensors](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2/tree/58774b4a72a121a0ed1dfdb33de1504649b11a3f)
-  file with SHA-256 `7c0a4ac72bc969c3dcef2f78ad68e23997580f71423c361c5f7cb50af8c071e1`.
+  file, also available in the
+  [AtomicChat dflash2 folder](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/tree/2c976a2ae843a4847bb681f62ece2e378c495f6e/dflash2),
+  with SHA-256 `7c0a4ac72bc969c3dcef2f78ad68e23997580f71423c361c5f7cb50af8c071e1`.
   The loader converts the draft matrices to Q4_0. The selector keeps its BF16
   tables in system RAM. The draft model shares the target embedding and output
   weights. Extra GPU memory for the draft model and rollback can displace experts.
@@ -112,7 +196,8 @@ Both use a single chain of up to three suggestions by default. Set
 `--draft-tokens N` to choose 1 to 4. The main model checks the suggestions
 together and restores recurrent state at the first mismatch. Sampling falls
 back to the usual single-token path. The engine reports proposed and accepted
-token counts on standard error. Compare decode time as well as acceptance.
+token counts on standard error and in the two fields after the finish reason
+in `DONE` (accepted first, then proposed). Compare decode time as well as acceptance.
 
 With DFlash2, two experimental options can be combined.
 

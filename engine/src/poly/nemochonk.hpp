@@ -1,22 +1,30 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 
 namespace strata::poly {
 
+namespace nano_auto { struct Inputs; }
+
 // Nano's three-stream recurrence and latent experts currently support one
 // sequence. The caller supplies the complete prompt for each new request.
 struct NemoChonk {
-    static constexpr int context = 2048;
+    static constexpr int context = 2048, max_context = 32768;
     static constexpr int vocab = 262144;
     static constexpr int eos = 2;
 
+    static nano_auto::Inputs inspect(const std::string& path);
     virtual ~NemoChonk() = default;
     virtual void reset() = 0;
     virtual void report() = 0;
-    static constexpr int max_batch = 256;
-    virtual void prefill(const int* ids, int count, int batch) = 0;
+    static constexpr int max_batch = context;
+    // A STOP belongs to requests read before it, even when another GEN is already queued.
+    // Return the number of prompt tokens processed before cancellation.
+    virtual int prefill(const int* ids, int count, int batch,
+                        const std::atomic<uint64_t>* stops, uint64_t epoch) = 0;
     virtual void step(int id, int pos) = 0;
     virtual const float* logits() = 0;
     virtual int greedy_pick() = 0;
@@ -32,7 +40,8 @@ struct NemoChonk {
     // Evaluates anchor + proposals. Commit only the anchor and accepted prefix.
     virtual int advance(const int* tokens, int n, int pos, int* emitted, DraftTree* tree) = 0;
     struct PrefillOptions {
-        bool iq2s_tc = false, async_load = false, gpu_pick = false;
+        int context_length = context;
+        bool iq2s_tc = false, async_load = false, gpu_pick = false, mx_prefill = false;
     };
     struct CpuOptions {
         int threads = 0, limit = 0;
