@@ -2290,6 +2290,8 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim) {
     }
 
     snap = query_vram_snapshot(more, /*force=*/true);
+    // A reduced request must not pass because a Windows budget reading disappeared.
+    if (!allow_reclaim && cfg.wddm_active && !cfg.ignore_dxgi_budget && !snap.dxgi_valid) return false;
     dec = evaluate_vram_budget(cfg, snap);
 
     size_t released = 0;
@@ -2441,6 +2443,16 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
     access.location = prop.location;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     piece = std::max(grain_, piece / grain_ * grain_);
+    // A successful driver map must never be followed by a throwing vector
+    // growth: rollback can only see handles already in the piece ledger.
+    static const bool prepare_pieces = [] {
+        const char* v = std::getenv("STRATA_POLY_VMM_PREPARE");
+        return v && v[0] == '1';
+    }();
+    if (prepare_pieces && !pool_on_ && bytes > m.mapped) {
+        const size_t extra = 1 + (bytes - m.mapped - 1) / piece;
+        m.pieces.reserve(m.pieces.size() + extra);
+    }
     while (m.mapped < bytes) {
         const size_t n = std::min(bytes - m.mapped, piece);
         CUmemGenericAllocationHandle h = 0;
@@ -3597,6 +3609,12 @@ void Engine::abandon_pending() {
     step_seqs_.clear();
     step_rows_.clear();
     step_snap_idx_.clear();
+    step_batch_seqs_.clear();
+    step_batch_rows_.clear();
+    step_batch_first_.clear();
+    step_batch_tok_.clear();
+    step_batch_pos0_.clear();
+    step_batch_pad_.clear();
     win_ = 0;
     if (next_) next_->abandon_pending();
 }
@@ -3726,45 +3744,100 @@ void Engine::cover_rows(int64_t end) {
         return;
     }
 #endif
-    kv_reach_ = std::max(kv_reach_, end);
-    cover_lazy(end);
-    if (kv_.empty() || end <= kv_rows_) return;
-    if (opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident) return;
-    const int64_t rows = kv_rows_for(end);
-    const auto size = [rows](const Kv& k) { return (size_t) ((rows + k.per - 1) / k.per) * k.bytes; };
-    size_t more = 0;
-    for (const Kv& k : kv_) {
-#ifdef STRATA_VMM_EQUAL_PIECES
-        // what vmm_map() below maps: with equal pieces, whole pieces
-        const size_t piece = pool_on_ ? pg_
-                             : !vmm_equal_pieces()
-                                 ? grain_
-                                 : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, size(k),
-                                             (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
-        const size_t want = std::min(up_to(size(k), piece), k.reserved);
-#else
-        const size_t want = std::min(up_to(size(k), pool_on_ ? pg_ : grain_), k.reserved);
+    // The staged QSA index spans the whole context even after KV switches to a ring.
+    // In a joint growth neither set of pages is published until both have mapped.
+    static const bool joint_growth = [] {
+        const char* v = std::getenv("STRATA_POLY_KV_TRANSACTION");
+        return v && v[0] == '1';
+    }();
+    const bool joint = joint_growth && !kv_lazy_.empty() && !split_;
+    bool tight = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    static const bool tight_growth = [] {
+        const char* v = std::getenv("STRATA_POLY_KV_TIGHT");
+        return v && v[0] == '1';
+    }();
+    tight = tight_growth && !split_ && !pool_on_ && !opt_.batch && !opt_.kv_resident && !opt_.auto_kv &&
+            !kv_staged_ && kv_lazy_.empty() && !opt_.basinkv && end <= opt_.max_context;
 #endif
-        if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
+    if (!joint && !tight) kv_reach_ = std::max(kv_reach_, end);
+    if (!joint) cover_lazy(end);
+    const bool grow = !kv_.empty() && end > kv_rows_ && !(opt_.kv_resident > 0 && kv_rows_ >= opt_.kv_resident);
+    if (!grow && !joint) {
+        kv_reach_ = std::max(kv_reach_, end);
+        return;
+    }
+    int64_t rows = grow ? kv_rows_for(end) : kv_rows_;
+    const int64_t lazy_rows = joint ? std::min<int64_t>(opt_.max_context,
+        (end + kv_ahead() + kv_grow() - 1) / kv_grow() * kv_grow()) : 0;
+    const size_t lazy = joint ? kv_lazy_.size() : 0;
+    const size_t count = lazy + (grow ? kv_.size() : 0);
+    const auto range = [&](size_t i) -> Kv& { return i < lazy ? kv_lazy_[i] : kv_[i - lazy]; };
+    const auto bytes_for = [&](size_t i) {
+        const Kv& k = range(i);
+        return (size_t) (((i < lazy ? lazy_rows : rows) + k.per - 1) / k.per) * k.bytes;
+    };
+    const auto growth_bytes = [&] {
+        size_t more = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const Kv& k = range(i);
+            const size_t bytes = bytes_for(i);
+#ifdef STRATA_VMM_EQUAL_PIECES
+            // what vmm_map() below maps: with equal pieces, whole pieces
+            const size_t piece = pool_on_ ? pg_
+                                 : !vmm_equal_pieces()
+                                     ? grain_
+                                     : vmm_piece(k.reserved, k.pieces.empty() ? 0 : k.pieces.front().second, bytes,
+                                                 (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes, vmm_unit(grain_));
+            const size_t want = std::min(up_to(bytes, piece), k.reserved);
+#else
+            const size_t want = std::min(up_to(bytes, pool_on_ ? pg_ : grain_), k.reserved);
+#endif
+            if (want > k.mapped) more += want - k.mapped;   // trim_card_kv() leaves a piece it cuts through
+        }
+        return more;
+    };
+    size_t more = growth_bytes();
+    if (!grow && !more) {
+        kv_reach_ = std::max(kv_reach_, end);
+        return;
     }
     if (more > 0 && !ensure_vram_for_kv(more, /*allow_reclaim=*/true)) {
-        char why[256];
-        std::snprintf(why, sizeof why,
-                      "not enough VRAM to grow the attention cache to %lld rows (%zu MiB more; the pool holds %zu MiB, the expert "
-                      "cache %zu MiB, the attention rows %zu MiB); existing rows are preserved",
-                      (long long) rows, more >> 20, vpool_bytes() >> 20, arena_.mapped >> 20, total_kv_mapped_bytes() >> 20);
-        throw KvFull(why);
+        // A prompt ending just below a block boundary may be denied only because
+        // of speculative headroom. Retry the blocks covering every requested row
+        // once, with the same floors and without a second expert eviction.
+        bool admitted = false;
+        if (tight) {
+            const int64_t required = ((end + kv_grow() - 1) / kv_grow()) * kv_grow();
+            if (required < rows) {
+                rows = required;
+                const size_t minimum = growth_bytes();
+                if (minimum < more) {
+                    more = minimum;
+                    admitted = !more || ensure_vram_for_kv(more, /*allow_reclaim=*/false);
+                }
+            }
+        }
+        if (!admitted) {
+            char why[256];
+            std::snprintf(why, sizeof why,
+                          "not enough VRAM to grow the attention cache to %lld rows (%zu MiB more; the pool holds %zu MiB, the expert "
+                          "cache %zu MiB, the attention rows %zu MiB); existing rows are preserved",
+                          (long long) rows, more >> 20, vpool_bytes() >> 20, arena_.mapped >> 20, total_kv_mapped_bytes() >> 20);
+            throw KvFull(why);
+        }
     }
     // Map atomically across all KV tensors in pieces of kv_grow() rows; roll back on failure and throw KvFull.
     std::vector<size_t> prev_mapped;
-    prev_mapped.reserve(kv_.size());
-    for (const Kv& k : kv_) prev_mapped.push_back(k.mapped);
+    prev_mapped.reserve(count);
+    for (size_t i = 0; i < count; ++i) prev_mapped.push_back(range(i).mapped);
     try {
         map_ranges_with_rollback(
-            kv_.size(), prev_mapped,
+            count, prev_mapped,
             [&](size_t i) {
-                vmm_map(kv_[i], size(kv_[i]), (size_t) ((kv_grow() + kv_[i].per - 1) / kv_[i].per) * kv_[i].bytes,
-                        "the attention cache");
+                Kv& k = range(i);
+                vmm_map(k, bytes_for(i), (size_t) ((kv_grow() + k.per - 1) / k.per) * k.bytes,
+                        i < lazy ? "the indexer pool" : "the attention cache");
             },
             [&]() {
                 if (st_) {
@@ -3773,19 +3846,20 @@ void Engine::cover_rows(int64_t end) {
                 }
             },
             [&](size_t i, size_t prev) {
-                if (kv_[i].mapped > prev) vmm_unmap(kv_[i], prev);
+                if (range(i).mapped > prev) vmm_unmap(range(i), prev);
             });
     } catch (const std::exception& e) {
         throw KvFull(e.what());
     }
     if (!pool_on_ || !pool_claimed_) {
         size_t added = 0;
-        for (size_t i = 0; i < kv_.size(); ++i) {
-            if (kv_[i].mapped > prev_mapped[i]) added += kv_[i].mapped - prev_mapped[i];
+        for (size_t i = 0; i < count; ++i) {
+            if (range(i).mapped > prev_mapped[i]) added += range(i).mapped - prev_mapped[i];
         }
         dxgi_reclaim_.note_alloc(added);
     }
     kv_rows_ = rows;
+    kv_reach_ = std::max(kv_reach_, end);
 }
 
 int64_t Engine::kv_rows_for(int64_t end) const {
@@ -10128,10 +10202,11 @@ void Engine::alloc() {
         step_h_ = (float*) dmalloc(2 * size_t(opt_.batch + 1) * dh * sizeof(float), "scratch");
         h_guesses_ = (Likeliest*) hmalloc(size_t(opt_.batch + 1) * sizeof(Likeliest), "pinned memory");
     }
-    // window()'s, step()'s (two rows a sequence with guesses), and sliced all-logits evaluation
+    // window()'s, step()'s (two rows a sequence with guesses), step_batch()'s, and sliced all-logits evaluation
     const int min_logit_rows = opt_.all_logits ? std::min(rows_, 32) : 0;
+    const int bdf2_rows = step_ro_verify_supported() ? batch_df2_max_rows() : 0;
     const size_t logit_rows =
-        (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), min_logit_rows});
+        (size_t) std::max({opt_.window, (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), min_logit_rows, bdf2_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
     h_wlogits_ = (float*) hmalloc(logit_rows * n_vocab_ * sizeof(float), "pinned memory");
@@ -10165,6 +10240,7 @@ void Engine::alloc() {
         take_bound(0);
     }
     alloc_ro_verify();
+    alloc_step_ro_verify();
 
     // A prompt batch runs a layer's routed experts through MMQ when the card has a tile for each of their types
     // (batched()).  The model's layers: the draft block's experts never run a batch at a time.
@@ -10229,7 +10305,7 @@ void Engine::alloc() {
 
     h_r_ = (float*) hmalloc(n * streams() * n_embd_ * sizeof(float), "pinned memory");
     const size_t at_rows = (size_t) std::max({opt_.window, most_step, (bell_multi_ && bells()) ? kBellMaxRows : 1,
-                                              ro_verify_supported() ? 16 : 1});
+                                              ro_verify_supported() ? 16 : 1, bdf2_rows});
     at_ = (long long*) dmalloc(at_rows * 2 * sizeof(long long), "scratch");
     h_at_stride_ = at_rows * 2;
     h_at_ = (long long*) hmalloc(2 * h_at_stride_ * sizeof(long long), "pinned memory");
@@ -11922,10 +11998,13 @@ int Engine::far_rows() const {
 }
 
 int Engine::card_rows() const {
-    const int base = far_rows();
+    int base = far_rows();
 #if !defined(STRATA_GPU_SYCL)
     if (ro_verify_supported() && block_guess_) {
-        return std::max(base, std::max(opt_.window, 15) * n_used_);
+        base = std::max(base, std::max(opt_.window, 15) * n_used_);
+    }
+    if (supports_batch_df2() && batch_df2_max_rows() > 0) {
+        base = std::max(base, batch_df2_max_rows() * n_used_);
     }
 #endif
     return base;
@@ -20960,7 +21039,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
     step_launch_n_ = n;
     if (n < 1 || n > std::min(rows_, sequences())) throw std::logic_error("step takes 1 to sequences() tokens");
     if (guesses && !steps_guesses()) throw std::logic_error("step: guesses need --batch-mtp, a draft block and one card");
-    if (!step_seqs_.empty()) throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
+    if (!step_seqs_.empty() || !step_batch_seqs_.empty())
+        throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     if (win_ > 0) throw std::logic_error("step: a window's tokens are not kept yet (keep())");
     OnCard here(device_, split_);
     // Keep prompt_map_/work_map_ mapped when step() runs inside a BYIELD between() callback during a multi-piece
@@ -22051,6 +22131,381 @@ void Engine::keep_step(const int* kept) {
         record_gate_accept(gate_offered, gate_accepted);
     }
     check_snap_overflow_and_fallback();
+    hold(home);
+}
+
+void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_counts, int n,
+                        const uint8_t* pad_mask) {
+    full_graph_synced_ = false;
+    const bool picks = std::exchange(step_picks_, false) && d_picks_;
+    const bool keep_logits = std::exchange(step_picks_keep_logits_, false) && picks;
+    ++step_no_;
+    if (n < 1 || n > sequences()) throw std::logic_error("step_batch: n must be in 1..sequences()");
+    if (!step_ro_verify_supported() || !supports_batch_df2())
+        throw std::logic_error("step_batch: requires batch DFlash2 RO verify support");
+    if (!step_seqs_.empty() || !step_batch_seqs_.empty())
+        throw std::logic_error("step_batch: previous step rows not settled yet");
+    if (win_ > 0) throw std::logic_error("step_batch: pending window() not settled yet");
+
+    struct InStepBatch {
+        bool& in_step;
+        bool& in_guesses;
+        bool& ro;
+        bool& df2;
+        ~InStepBatch() {
+            in_step = false;
+            in_guesses = false;
+            ro = false;
+            df2 = false;
+        }
+    } guard{in_step_ = true, in_step_guesses_ = true, step_ro_verify_ = true, in_step_batch_df2_ = true};
+    struct StepLaunchGuard {
+        const int*& s;
+        int& n;
+        const int* prev_s;
+        int prev_n;
+        ~StepLaunchGuard() {
+            s = prev_s;
+            n = prev_n;
+        }
+    } step_launch_guard{step_launch_seqs_, step_launch_n_, step_launch_seqs_, step_launch_n_};
+    step_launch_seqs_ = seqs;
+    step_launch_n_ = n;
+
+    OnCard here(device_, split_);
+    for (Engine* e = this; e; e = e->next_.get()) {
+        OnCard ec(e->device_, e->split_);
+        if (e->stage_lent_ || e->stage_cut_ > 0) e->narrow_stage();
+        if (e->carry_lent_ || e->carry_cut_ > 0) e->carry_give();
+        if (e->two_scratch_ && e->prompt_scratch_) e->use_scratch(false);
+    }
+    mind_card_vram(/*allow_grow=*/false);
+
+    int R = 0;
+    for (int i = 0; i < n; ++i) {
+        if (seqs[i] < 0 || seqs[i] >= sequences() || std::count(seqs, seqs + i, seqs[i]))
+            throw std::logic_error("step_batch: invalid or duplicate sequence");
+        const int m = row_counts[i];
+        if (m < 1 || m > 8) throw std::logic_error("step_batch: row_counts[i] must be in 1..8");
+        const int64_t s_pos = (seqs[i] == bound_) ? pos_ : seqs_[(size_t) seqs[i]].pos;
+        if (s_pos + m > opt_.max_context)
+            throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
+        R += m;
+    }
+    const int max_r = std::min(rows_, batch_df2_max_rows());
+    if (R > max_r) throw std::logic_error("step_batch: total rows exceed batch_df2_max_rows()");
+
+    const int home = bound_;
+    const auto use = [&](int s) { hold(s); };
+    struct RestoreBound {
+        Engine& e;
+        int home;
+        ~RestoreBound() {
+            if (e.bound_ != home) {
+                try { e.hold(home); } catch (...) {}
+            }
+        }
+    } restore_bound{*this, home};
+
+    std::vector<int> rseq;
+    std::vector<int32_t> rtok;
+    std::vector<int64_t> at;
+    std::vector<int> first_of((size_t) n, 0);
+    std::vector<int64_t> pos0_of((size_t) n, 0);
+    rseq.reserve((size_t) R);
+    rtok.reserve((size_t) R);
+    at.reserve((size_t) R);
+    for (int i = 0, off = 0; i < n; ++i) {
+        use(seqs[i]);
+        const int m = row_counts[i];
+        first_of[(size_t) i] = off;
+        pos0_of[(size_t) i] = pos_;
+        cover(pos_ + m);
+        for (int j = 0; j < m; ++j) {
+            rseq.push_back(seqs[i]);
+            rtok.push_back(tokens[off + j]);
+            at.push_back(pos_ + j);
+        }
+        off += m;
+    }
+
+    picks_ = picks;
+    picks_has_logits_ = picks && keep_logits;
+    graph_room();
+
+    sync_st("step_batch");
+    moe_left_ = false;
+    moe_left_scale_ = nullptr;
+    reset_call_state();
+    if (n_swap_ > 0) follow(R);
+    tok_ = rtok.data();
+    windowed_ = false;
+    snap_bits_ = 0;
+
+    const size_t e_row = (size_t) n_embd_, r_row = (size_t) streams() * e_row;
+    const float scale = embed_scale();
+    for (int i = 0; i < R; ++i) {
+        use(rseq[(size_t) i]);
+        float* r = h_r_ + (size_t) i * r_row;
+        if (!input(rtok[(size_t) i], at[(size_t) i], r) && scale != 1.f)
+            for (size_t k = 0; k < e_row; ++k) r[k] *= scale;
+        for (int h = 1; h < streams(); ++h) std::memcpy(r + (size_t) h * e_row, r, e_row * sizeof(float));
+        h_at_[2 * i] = at[(size_t) i];
+        h_at_[2 * i + 1] = turn(at[(size_t) i]);
+    }
+    copy2(h_r_, r_, R * (int) r_row, nullptr, nullptr, 0, st_);
+    carry_in(0, R);
+    copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
+
+    const size_t rec = (size_t) R - 1;
+    const bool replay = opt_.graphs && can_record(2) && !opt_.dump && !prompt_scratch_;
+    const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
+        if (made.size() <= key) made.resize(key + 1, nullptr);
+        if (!made[key]) made[key] = record(work);
+        if (made[key]) {
+            on_graph_launch();
+            ck(cudaGraphLaunch((cudaGraphExec_t) made[key], cs(st_)), "layer graph");
+            return true;
+        }
+        return false;
+    };
+
+    const bool defer_call = opt_.defer_rank >= 0 && !all_cached() && !opt_.dump && !split_ && R < kStageRows;
+    finish_async_loan_return(false);
+    bell_ = bell_on(R);
+    bell_chunk_rows_ = (bell_ && R * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
+    bell_counts_ |= bell_;
+#if !defined(STRATA_GPU_METAL)
+    if (bell_ && pool_ && prompt_rows_ >= 4096) {
+        rekeep();
+        pool_reseed();
+    }
+    bell_defer_ = bell_ && defer_call && !ecard_ && bell_chunk_rows_ == 0;
+#else
+    bell_defer_ = bell_ && defer_call && !tail_by_rows() && metal_bell_defer_ok();
+#endif
+    struct BellOff {
+        Engine& e;
+        const int unwinding = std::uncaught_exceptions();
+        ~BellOff() {
+            if (e.bell_pending_ || (e.bell_ && std::uncaught_exceptions() > unwinding)) e.bell_unwind();
+            e.bell_ = false;
+            e.bell_defer_ = false;
+            e.bell_chunk_rows_ = 0;
+        }
+    } bell_off{*this};
+
+    const bool card = R < kStageRows && card_moe(R);
+    std::vector<Row> rows;
+    rows.reserve((size_t) R);
+    for (int i = 0; i < R; ++i) rows.push_back({rseq[(size_t) i], at[(size_t) i], nullptr});
+    struct Clear {
+        const Row*& p;
+        ~Clear() { p = nullptr; }
+    } clear{rows_of_};
+    rows_of_ = rows.data();
+    n_rows_of_ = R;
+    begin_step(rtok.data(), R);
+    rows_of_ = nullptr;
+
+    const auto logits_rows = [&](int r0, int m) {
+        float* lg = wlogits_ + (size_t) r0 * n_vocab_;
+        output_rows(0, m, xn_);
+        if (picks && !keep_logits && try_bitplane_picks(xn_, m, d_picks_ + r0)) {
+            ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                               cs(st_)),
+               "logits");
+        } else {
+            lin(output_, xn_, lg, m);
+            finish_logits(lg, m);
+            if (picks) {
+                likeliest_rows(lg, n_vocab_, m, d_picks_ + r0, st_);
+                ck(cudaMemcpyAsync(h_picks_ + r0, d_picks_ + r0, (size_t) m * sizeof(Likeliest), cudaMemcpyDeviceToHost,
+                                   cs(st_)),
+                   "logits");
+            } else if (!wlogits_host_ || wlogits_host_ == h_wlogits_) {
+                ck(cudaMemcpyAsync(h_wlogits_ + (size_t) r0 * n_vocab_, lg, (size_t) m * n_vocab_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, cs(st_)),
+                   "logits");
+            }
+        }
+    };
+
+    bool whole = replay && card && batch_heads() && !next_;
+    for (int il = lo_; il < hi_ && whole; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        whole = L.fixed && (!L.moe || (L.card == 1 && !batched(L, R)));
+    }
+    if (whole) {
+        const int64_t keep = pos_;
+        std::vector<int> wkey{-2, R, picks ? (keep_logits ? 2 : 1) : 0,
+                              bell_ ? (bell_defer_ ? 2 : (bell_chunk_rows_ > 0 ? 3 : 1)) : 0};
+        for (int i = 0; i < R; ++i) {
+            pos_ = at[(size_t) i];
+            wkey.push_back(rseq[(size_t) i]);
+            for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, 1));
+        }
+        pos_ = keep;
+        const auto whole_work = [&] {
+            struct Whole {
+                bool& on;
+                bool pdl;
+                ~Whole() { on = false, whole_pdl_scope() = pdl; }
+            } whole_rec{whole_rec_, whole_pdl_scope()};
+            whole_rec_ = tail_by_rows();
+            whole_pdl_scope() = whole_pdl();
+            int prev_il = -1, prev_pass = 0;
+            for (int il = lo_; il < hi_; il = next_layer(il)) {
+                Layer& L = layers_[(size_t) il];
+                rows_of_ = rows.data();
+                n_rows_of_ = R;
+                layer_head(L, il, R);
+                if (!tail_by_rows() || !L.moe) rows_of_ = nullptr;
+                if (!L.moe) continue;
+                const bool pre_rung = bell_ && bell_early_ring() &&
+                                      moe_card_ring(L, il, R, bell_defer_, bell_defer_ && can_defer_step(il));
+                moe_shared(L, il, R);
+                moe_card(L, il, R, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il), pre_rung);
+                prev_il = il;
+                prev_pass = current_pass();
+                if (bell_ && (direct_ || !recording_)) bell_serve();
+                layer_tail(L, il, R);
+                rows_of_ = nullptr;
+            }
+            logits_rows(0, R);
+        };
+        constexpr size_t kMaxBatchStepGraphs = 24;
+        if (!step_passes_.count(wkey) && step_passes_.size() >= kMaxBatchStepGraphs) {
+            auto victim_it = step_passes_.end();
+            uint64_t oldest = UINT64_MAX;
+            for (auto it = step_passes_.begin(); it != step_passes_.end(); ++it) {
+                const auto u = step_used_.find(it->second);
+                const uint64_t seen = u != step_used_.end() ? u->second : 0;
+                if (seen < oldest) {
+                    oldest = seen;
+                    victim_it = it;
+                }
+            }
+            if (victim_it != step_passes_.end()) {
+                void* g = victim_it->second;
+                step_passes_.erase(victim_it);
+                graphs_.erase(std::remove(graphs_.begin(), graphs_.end(), g), graphs_.end());
+                step_used_.erase(g);
+                rec_made_.erase(g);
+                ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "a step_batch recording");
+                ++step_dropped_;
+            }
+        }
+        void*& pass = step_passes_[wkey];
+        if (!pass) pass = record(whole_work);
+        if (pass) {
+            step_used_[pass] = step_no_;
+            on_graph_launch();
+            ck(cudaGraphLaunch((cudaGraphExec_t) pass, cs(st_)), "step_batch graph");
+            if (bell_) bell_pending_ = true;
+        }
+        for (int il = lo_; il < hi_; il = next_layer(il))
+            stats_.gpu_experts += layers_[(size_t) il].moe ? R * n_used_ : 0;
+        if (bell_) bell_serve();
+    } else {
+        for (int il = lo_; il < hi_; il = next_layer(il)) {
+            Layer& L = layers_[(size_t) il];
+            rows_of_ = rows.data();
+            n_rows_of_ = R;
+            layer_head(L, il, R);
+            rows_of_ = nullptr;
+            if (!L.moe) continue;
+            if (batched(L, R)) {
+                moe_rows(L, il, R);
+            } else {
+                const bool early_bell = bell_ && bell_early_ring() && card;
+                bool on_card = true;
+                if (early_bell) {
+                    const bool pre_rung = moe_card_ring(L, il, R, false, false);
+                    if (!pre_rung) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                    if (replay && shared_recorded()) replayed(L.shared, rec, [&] { moe_shared(L, il, R); });
+                    else moe_shared(L, il, R);
+                    on_card = pre_rung && moe_card(L, il, R, false, -1, 0, false, true);
+                } else {
+                    ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+                    if (replay && shared_recorded()) replayed(L.shared, rec, [&] { moe_shared(L, il, R); });
+                    else moe_shared(L, il, R);
+                    on_card = card && moe_card(L, il, R);
+                }
+                if (on_card) {
+                    stats_.gpu_experts += R * n_used_;
+                    if (bell_) bell_serve();
+                } else if (moe(L, il, R)) {
+                    moe_add(R);
+                }
+            }
+            rows_of_ = rows.data();
+            n_rows_of_ = R;
+            layer_tail(L, il, R);
+            rows_of_ = nullptr;
+        }
+        logits_rows(0, R);
+    }
+
+    sync_st("step_batch");
+    step_batch_seqs_.assign(seqs, seqs + n);
+    step_batch_rows_.assign(row_counts, row_counts + n);
+    step_batch_first_ = std::move(first_of);
+    step_batch_tok_ = std::move(rtok);
+    step_batch_pos0_ = std::move(pos0_of);
+    step_batch_pad_.assign((size_t) n, 0);
+    if (pad_mask) {
+        for (int i = 0; i < n; ++i) step_batch_pad_[(size_t) i] = pad_mask[i] ? 1 : 0;
+    }
+    use(home);
+}
+
+void Engine::keep_step_batch(const int* kept) {
+    if (step_batch_seqs_.empty()) throw std::logic_error("keep_step_batch: no pending step_batch()");
+    OnCard here(device_, split_);
+    const int home = bound_;
+    struct RestoreBound {
+        Engine& e;
+        int home;
+        ~RestoreBound() {
+            if (e.bound_ != home) {
+                try { e.hold(home); } catch (...) {}
+            }
+        }
+    } restore_bound{*this, home};
+
+    const int n = (int) step_batch_seqs_.size();
+    for (int i = 0; i < n; ++i) {
+        const int k = kept[i];
+        const int m = step_batch_rows_[(size_t) i];
+        if (step_batch_pad_[(size_t) i]) {
+            if (k != 0) throw std::logic_error("keep_step_batch: pad slot must keep 0 tokens");
+        } else if (k < 0 || k > m) {
+            throw std::logic_error("keep_step_batch: kept[i] out of range [0, row_counts[i]]");
+        }
+    }
+
+    commit_step_ro_verify(step_batch_seqs_.data(), step_batch_first_.data(), kept, step_batch_tok_.data(),
+                          step_batch_pos0_.data(), n);
+
+    for (int i = 0; i < n; ++i) {
+        const int k = kept[i];
+        if (k <= 0) continue;
+        const int m = step_batch_rows_[(size_t) i];
+        hold(step_batch_seqs_[(size_t) i]);
+        if (k < m) on_keep_truncate(pos_ + k, k, m);
+        on_after_keep(pos_ + k);
+        pos_ += k;
+        if (!draft_) draft_pos_ = pos_;
+        ahead_pos_ = -1;
+        stats_.tokens += k;
+    }
+    step_batch_seqs_.clear();
+    step_batch_rows_.clear();
+    step_batch_first_.clear();
+    step_batch_tok_.clear();
+    step_batch_pos0_.clear();
+    step_batch_pad_.clear();
     hold(home);
 }
 

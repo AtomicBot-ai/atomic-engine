@@ -765,6 +765,55 @@ void q4_gdn_decode_fused_seqs(const float* qkv_gate, const float* beta_alpha, co
                               const float* dt, const float* a, const float* o_norm,
                               float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
                               float eps, void* stream);
+
+/// Per-layer read-only stash descriptor for multi-slot batch speculative verify (Engine::step_batch).
+struct Q4BatchGdnRoLayer {
+    size_t past_off = 0;       ///< float offset of S.past from Engine::state_
+    size_t state_off = 0;      ///< float offset of S.s from Engine::state_
+    float* raw_qkv = nullptr;  ///< [max_rows, conv_dim]
+    float* qkv = nullptr;      ///< [max_rows, conv_dim]
+    float* alpha = nullptr;    ///< [max_rows, v_heads]
+    float* beta = nullptr;     ///< [max_rows, v_heads]
+};
+
+/// Per-sequence commit metadata for single-launch multi-slot GDN & PLE commit (keep[sg] == 0 skips pad slots).
+struct Q4BatchCommitSegs {
+    static constexpr int kMax = 32;
+    int n_segs = 0;
+    int first[kMax] = {};
+    int keep[kMax] = {};
+    float* state_base[kMax] = {};
+};
+
+/// By-value row gather map for compacting committed batch verify tap rows into DFlash2Drafter::batch_taps().
+struct Q4TapGatherMap {
+    static constexpr int kMax = 64;
+    int n_rows = 0;
+    int src_row[kMax] = {};
+};
+
+/// Read-only multi-sequence fused GDN verify (never mutates per-slot past/state; stashes raw_qkv/qkv/alpha/beta).
+void q4_gdn_decode_fused_seqs_ro(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
+                                 const Q4GdnSegs& segs, float* ro_raw_qkv, float* ro_qkv, float* ro_alpha,
+                                 float* ro_beta, const float* dt, const float* a, const float* o_norm,
+                                 float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int total_rows,
+                                 float eps, void* stream);
+
+/// Single-launch commit of ALL GDN layers across ALL batch segments with exact per-segment keep[sg] (0 = no-op).
+void q4_gdn_commit_segs_all_layers(const Q4BatchGdnRoLayer* d_layers, int n_layers, const Q4BatchCommitSegs& segs,
+                                   int s_dim, int v_heads, int k_heads, void* stream);
+
+/// Read-only multi-sequence PLE dilated causal conv + SiLU + residual add (never mutates per-slot ple_hist).
+void q4_ple_conv_res_segs_ro(const float* conv_in, const float* gated, const float* w_conv, const SeqStates& seqs,
+                             float* ro_in, float* hidden, int channels, int conv_k, int dil, void* stream);
+
+/// Single-launch commit of PLE conv history across ALL batch segments with exact per-segment keep[sg] (0 = no-op).
+void q4_ple_hist_commit_segs(const float* ro_in, size_t ple_hist_off, const Q4BatchCommitSegs& segs,
+                             int channels, int conv_k, int dil, void* stream);
+
+/// Compact committed batch verify tap rows from `step_taps` into contiguous `dst_taps` in one launch.
+void q4_gather_batch_df2_taps(const float* step_taps, float* dst_taps, const Q4TapGatherMap& map,
+                              int tap_floats, void* stream);
 #else
 struct Q4MetalKvSeqs {
     static constexpr int kMax = 16;

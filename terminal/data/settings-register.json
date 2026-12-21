@@ -39661,6 +39661,80 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_BATCH_DF2",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/batch_df2_buckets.hpp",
+     "line": 100,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN4_POLY.md:488"
+   ],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Set to 1 to verify concurrent Qwen4 requests with an external DFlash2 drafter on one CUDA GPU. Requires 2–4 slots, fused GDN and batch MTP off.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "73acac41be",
+   "first_date": "2026-12-21",
+   "last_commit": "73acac41be",
+   "last_date": "2026-12-21",
+   "since": null
+  },
+  {
+   "name": "STRATA_POLY_BATCH_DF2_BUCKETS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 4580,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 6644,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "poly",
+   "note": "Optional proposal widths by active slot count for STRATA_POLY_BATCH_DF2. The default allows three proposals for two slots and two for three or four, subject to a 12-row total cap.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "73acac41be",
+   "first_date": "2026-12-21",
+   "last_commit": "73acac41be",
+   "last_date": "2026-12-21",
+   "since": null
+  },
+  {
    "name": "STRATA_POLY_BATCH_KV_F16",
    "backends": [
     "cuda-hip"
@@ -41422,6 +41496,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DISK_PREFIX_MARKS",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 3837,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Index disk checkpoint positions at startup and validate the selected position on restore.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "d7ccdb8443",
+   "first_date": "2026-12-21",
+   "last_commit": "d7ccdb8443",
+   "last_date": "2026-12-21",
+   "since": null
+  },
+  {
    "name": "STRATA_POLY_DMTP_CB_Q4",
    "backends": [
     "cuda-hip"
@@ -42565,6 +42674,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_KV_TIGHT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3757,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Retry denied CUDA KV growth with required blocks only, without speculative rows.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "579f266d57",
+   "first_date": "2026-12-21",
+   "last_commit": "579f266d57",
+   "last_date": "2026-12-21",
+   "since": null
+  },
+  {
+   "name": "STRATA_POLY_KV_TRANSACTION",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 3750,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Stage QSA index and KV growth together on a single device and roll both back on failure.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "f5dfe90dda",
+   "first_date": "2026-12-21",
+   "last_commit": "f5dfe90dda",
+   "last_date": "2026-12-21",
+   "since": null
+  },
+  {
    "name": "STRATA_POLY_LEVIATHAN",
    "backends": [
     "cuda-hip"
@@ -42825,6 +43000,47 @@
    "note": "",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_MODE_AUDIT",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 4883,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8646,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "poly",
+   "note": "Log resolved speculation settings on startup. With trace events, also log per-slot DFlash2 verification.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "908d84be17",
+   "first_date": "2026-12-21",
+   "last_commit": "73acac41be",
+   "last_date": "2026-12-21",
+   "since": null
   },
   {
    "name": "STRATA_POLY_MOE_FUSED",
@@ -43345,6 +43561,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_PLE_PARK_RESERVE",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8350,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Account for explicitly reserved conversation capacity before warming the Qwen4 PLE table.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "b33a82d0b0",
+   "first_date": "2026-12-21",
+   "last_commit": "b33a82d0b0",
+   "last_date": "2026-12-21",
+   "since": null
+  },
+  {
    "name": "STRATA_POLY_POOL_SPIN_1MS",
    "backends": [
     "cuda-hip"
@@ -43573,6 +43824,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_PREFIX_PRESSURE",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 1160,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Apply the host memory pressure policy to optional prefix copies.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "a257c1d101",
+   "first_date": "2026-12-21",
+   "last_commit": "a257c1d101",
+   "last_date": "2026-12-21",
+   "since": null
+  },
+  {
    "name": "STRATA_POLY_PROMPT_BLAS",
    "backends": [
     "cuda-hip"
@@ -43610,6 +43896,41 @@
    "note": "[reviewed] =1: every prompt product by the BLAS path, as on Turing and on an AMD card without the matrix cores, to check that path on a card that has the tiles (on RDNA3/RDNA4: the products as before the matrix-core tiles) (engine/src/poly/mmq_own.cu:179)",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PROTECT_RECENT_TURNS",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8353,
+     "backend": "cuda-hip",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Keep a recent longer completed turn when parking a shorter unmarked request would evict it.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "c8425ef2fb",
+   "first_date": "2026-12-21",
+   "last_commit": "c8425ef2fb",
+   "last_date": "2026-12-21",
+   "since": null
   },
   {
    "name": "STRATA_POLY_Q8_PLANES",
@@ -45728,6 +46049,39 @@
    "note": "0: roll back CUDA VRAM reclamation pack (cuBLAS :16:8 + 4 MiB workspace, cuobjdump-measured cudaLimitStackSize trim, Windows WDDM pinned-host VRAM tax probe, PCIe H2D swap scaling, GraphLru cap=16) (default ON on CUDA; measured +12.2% AR / +3.6% DF2 on RTX 5060 8 GB with peak VRAM <= 7,006 MiB; engine/src/poly/engine.cpp, main.cpp)",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_VMM_PREPARE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 2449,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Reserve handle records before mapping non-pooled virtual memory.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "756dc08f85",
+   "first_date": "2026-12-21",
+   "last_commit": "756dc08f85",
+   "last_date": "2026-12-21",
+   "since": null
   },
   {
    "name": "STRATA_POLY_VRAM_BOUNDARY_GROW",

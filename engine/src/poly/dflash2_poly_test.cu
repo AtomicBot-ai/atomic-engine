@@ -1211,6 +1211,187 @@ bool run_synthetic_suite() {
                 }
                 std::fprintf(stderr, "[PASS] safetensors byte-length mismatch rejection: %s\n", berr.c_str());
             }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            // Batched multi-slot draft_slots() parity vs serial per-slot draft() + graph replay + copy_slot_ring
+            {
+                DFlash2Drafter df_bat, df_ser;
+                std::string berr;
+                DFlash2Drafter::LoadOptions bopt;
+                bopt.quant = DFlash2Drafter::WeightQuant::kBF16;
+                bopt.target_n_layer = 4;
+                bopt.target_n_embd = N;
+                bopt.target_n_vocab = ref.V;
+                if (!df_bat.load(tmpdir.string(), 0, berr, bopt) ||
+                    !df_bat.bind_device_embed(d_emb, 0u, ref.V, berr) ||
+                    !df_bat.bind_head(d_head, 0u, ref.V, {}, berr) ||
+                    !df_bat.ensure_slot_rings(4, berr) ||
+                    !df_ser.load(tmpdir.string(), 0, berr, bopt) ||
+                    !df_ser.bind_device_embed(d_emb, 0u, ref.V, berr) ||
+                    !df_ser.bind_head(d_head, 0u, ref.V, {}, berr) ||
+                    !df_ser.ensure_slot_rings(4, berr)) {
+                    std::fprintf(stderr, "FAIL batch_slots setup: %s\n", berr.c_str());
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                const int pre_lens[4] = {10, 14, 18, 22};
+                const int new_lens[4] = {0, 1, 2, 3};
+                const int32_t anchors[4] = {5, 19, 37, 61};
+                std::vector<std::vector<float>> slot_pre(4), slot_new(4);
+                float* d_stmp = nullptr;
+                cudaMalloc(&d_stmp, 32u * (size_t) TAP_N * sizeof(float));
+                for (int s = 0; s < 4; ++s) {
+                    slot_pre[(size_t) s].resize((size_t) pre_lens[s] * TAP_N);
+                    for (float& x : slot_pre[(size_t) s]) x = rng.uniform(-0.35f, 0.35f);
+                    slot_new[(size_t) s].resize((size_t) std::max(1, new_lens[s]) * TAP_N);
+                    for (float& x : slot_new[(size_t) s]) x = rng.uniform(-0.35f, 0.35f);
+                    cudaMemcpy(d_stmp, slot_pre[(size_t) s].data(),
+                               slot_pre[(size_t) s].size() * sizeof(float), cudaMemcpyHostToDevice);
+                    if (!df_bat.context_slot(s, d_stmp, pre_lens[s], 0, berr) ||
+                        !df_ser.context_slot(s, d_stmp, pre_lens[s], 0, berr)) {
+                        std::fprintf(stderr, "FAIL batch_slots context_slot %d: %s\n", s, berr.c_str());
+                        cudaFree(d_stmp);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                }
+                // Serial reference across all 4 slots (nd = 3)
+                const int nd_bat = 3;
+                df_ser.set_max_drafts(nd_bat);
+                int32_t ser_tok[4][DFlash2Drafter::kMaxDrafts] = {};
+                float ser_prob[4][DFlash2Drafter::kMaxDrafts] = {};
+                for (int s = 0; s < 4; ++s) {
+                    df_ser.set_active_slot(s);
+                    const float* tp = nullptr;
+                    if (new_lens[s] > 0) {
+                        cudaMemcpy(df_ser.landing(), slot_new[(size_t) s].data(),
+                                   (size_t) new_lens[s] * TAP_N * sizeof(float), cudaMemcpyHostToDevice);
+                        tp = df_ser.landing();
+                    }
+                    if (!df_ser.draft(tp, new_lens[s], pre_lens[s], anchors[s], ser_tok[s], ser_prob[s], berr)) {
+                        std::fprintf(stderr, "FAIL batch_slots serial draft %d: %s\n", s, berr.c_str());
+                        cudaFree(d_stmp);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                }
+                // Batched draft_slots() across all 4 slots in one call
+                float* btaps = df_bat.batch_taps(berr);
+                if (!btaps) {
+                    std::fprintf(stderr, "FAIL batch_slots batch_taps: %s\n", berr.c_str());
+                    cudaFree(d_stmp);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                int off_rows = 0;
+                DFlash2Drafter::BatchSlotItem items[4] = {};
+                int32_t bat_tok[4][DFlash2Drafter::kMaxDrafts] = {};
+                float bat_prob[4][DFlash2Drafter::kMaxDrafts] = {};
+                for (int s = 0; s < 4; ++s) {
+                    items[s].slot = s;
+                    items[s].n_new = new_lens[s];
+                    items[s].pos0 = pre_lens[s];
+                    items[s].anchor = anchors[s];
+                    items[s].out_drafts = bat_tok[s];
+                    items[s].out_probs = bat_prob[s];
+                    items[s].taps_in_batch = (new_lens[s] > 0);
+                    if (new_lens[s] > 0) {
+                        cudaMemcpy(btaps + (size_t) off_rows * TAP_N, slot_new[(size_t) s].data(),
+                                   (size_t) new_lens[s] * TAP_N * sizeof(float), cudaMemcpyHostToDevice);
+                        off_rows += new_lens[s];
+                    }
+                }
+                if (!df_bat.draft_slots(items, 4, nd_bat, berr)) {
+                    std::fprintf(stderr, "FAIL batch_slots draft_slots: %s\n", berr.c_str());
+                    cudaFree(d_stmp);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                float max_pdiff = 0.0f;
+                for (int s = 0; s < 4; ++s) {
+                    for (int d = 0; d < nd_bat; ++d) {
+                        const float pd = std::fabs(bat_prob[s][d] - ser_prob[s][d]);
+                        if (pd > max_pdiff) max_pdiff = pd;
+                        if (bat_tok[s][d] != ser_tok[s][d] || pd > 2e-3f) {
+                            std::fprintf(stderr,
+                                         "FAIL batch_slots mismatch slot=%d d=%d: bat=(%d,%.5f) ser=(%d,%.5f)\n",
+                                         s, d, bat_tok[s][d], bat_prob[s][d], ser_tok[s][d], ser_prob[s][d]);
+                            cudaFree(d_stmp);
+                            cudaFree(d_emb);
+                            cudaFree(d_head);
+                            cudaFree(d_taps);
+                            return false;
+                        }
+                    }
+                }
+                // Replay (hits captured CUDA graph) + copy_slot_ring(0 -> 3) check
+                int32_t rep_tok[4][DFlash2Drafter::kMaxDrafts] = {};
+                float rep_prob[4][DFlash2Drafter::kMaxDrafts] = {};
+                for (int s = 0; s < 4; ++s) {
+                    items[s].n_new = 0;
+                    items[s].pos0 = pre_lens[s] + new_lens[s];
+                    items[s].taps_in_batch = false;
+                    items[s].out_drafts = rep_tok[s];
+                    items[s].out_probs = rep_prob[s];
+                }
+                if (!df_bat.draft_slots(items, 4, nd_bat, berr) ||
+                    !df_bat.draft_slots(items, 4, nd_bat, berr)) {
+                    std::fprintf(stderr, "FAIL batch_slots graph replay: %s\n", berr.c_str());
+                    cudaFree(d_stmp);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                if (!df_bat.copy_slot_ring(0, 3, berr)) {
+                    std::fprintf(stderr, "FAIL batch_slots copy_slot_ring: %s\n", berr.c_str());
+                    cudaFree(d_stmp);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                int32_t c0[DFlash2Drafter::kMaxDrafts] = {}, c3[DFlash2Drafter::kMaxDrafts] = {};
+                float p0[DFlash2Drafter::kMaxDrafts] = {}, p3[DFlash2Drafter::kMaxDrafts] = {};
+                df_bat.set_max_drafts(nd_bat);
+                df_bat.set_active_slot(0);
+                const bool ok0 = df_bat.draft(nullptr, 0, pre_lens[0], anchors[0], c0, p0, berr);
+                df_bat.set_active_slot(3);
+                const bool ok3 = df_bat.draft(nullptr, 0, pre_lens[0], anchors[0], c3, p3, berr);
+                if (!ok0 || !ok3) {
+                    std::fprintf(stderr, "FAIL batch_slots copy verify: %s\n", berr.c_str());
+                    cudaFree(d_stmp);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                for (int d = 0; d < nd_bat; ++d) {
+                    if (c0[d] != c3[d] || std::fabs(p0[d] - p3[d]) > 1e-6f) {
+                        std::fprintf(stderr, "FAIL batch_slots copy_slot_ring diff d=%d: %d vs %d\n", d, c0[d], c3[d]);
+                        cudaFree(d_stmp);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                }
+                cudaFree(d_stmp);
+                std::fprintf(stderr,
+                             "[PASS] batch_slots(causal=%d, S=4, nd=3): 12/12 exact token match vs serial "
+                             "(max_pdiff=%.6f), graph replay + copy_slot_ring OK\n",
+                             is_causal ? 1 : 0, max_pdiff);
+            }
+#endif
         }
 
         cudaFree(d_emb);
