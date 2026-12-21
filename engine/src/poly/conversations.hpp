@@ -172,6 +172,7 @@ struct CacheOptions {
     int64_t prefault_mib = 0;                          ///< opt-in prefaulted host buffer pool in MiB (#1933; 0: off)
     uint64_t disk_identity = 0;                        ///< optional explicit model/KV fingerprint (0: auto-derived)
     uint64_t disk_space_floor_bytes = 4ull << 30;      ///< free space floor kept on disk volume (default 4 GiB)
+    bool protect_recent_turns = false;              ///< keep a recent tool turn over a shorter unmarked request
     bool read_disk_env = true;                         ///< read STRATA_POLY_CONV_DISK_* env vars when disk_dir empty
 };
 
@@ -4260,6 +4261,18 @@ private:
             if (h.bytes + extra <= budget && h.count - leaving <= (size_t) o_.park_slots) break;
             const EvictionVictim out = pick_eviction_victim(keep);
             if (out.index == slots_.size()) return false;
+            // On a general LRU eviction only, give a larger, completed
+            // conversation one rotation of the parked slots. Expire this
+            // preference even if there is a continuous stream of short jobs.
+            if (o_.protect_recent_turns && out.tier == 4) {
+                const Slot& old = slots_[out.index];
+                const Slot& incoming = slots_[cur_];
+                if (old.known_turn > 0 && !old.incomplete && incoming.known_turn <= 0 &&
+                    !old.marks.empty() && !incoming.marks.empty() &&
+                    old.marks.back().pos > incoming.marks.back().pos &&
+                    clock_ - old.stamp <= uint64_t(o_.park_slots) + 1)
+                    return false;  // the existing guard restores any staged victims
+            }
             staged.push_back({out.index, out.tier, std::move(slots_[out.index])});
             slots_[out.index] = Slot{};
         }

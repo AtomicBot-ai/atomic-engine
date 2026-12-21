@@ -10340,11 +10340,69 @@ void radix_explicit_prefix_marks() {
     check(c.kept.max_reach(probe) == 768, "explicit periodic checkpoint added to a prior pin");
 }
 
+void protect_recent_turns() {
+    for (int sessions : {1, 2, 4, 8}) {
+        for (bool enabled : {false, true}) {
+            CacheOptions o = options(16, sessions);
+            o.park_min = 128;
+            o.protect_recent_turns = enabled;
+            Chat c(o);
+            std::vector<std::vector<int32_t>> agents;
+            for (int i = 0; i < sessions; ++i) {
+                auto p = text(5000 + i, 2048);
+                c.ask(p, 1, 1024);
+                agents.push_back(p);
+            }
+            auto one = text(5040, 512), two = text(5041, 512);
+            c.ask(one, 1);
+            const int64_t saves = c.e.save_rows_calls;
+            c.ask(two, 1);
+            check(c.kept.parked() == size_t(sessions), "bounded slot count");
+            check((c.e.save_rows_calls == saves) == enabled, "reject the short scan before copying its rows");
+            const auto peak = c.kept.parked_bytes();
+            const auto evicted = c.kept.evictions();
+            auto next = agents[0] + text(5042, 128);
+            const auto at = c.ask(next, 1, 2048);
+            check(enabled ? at == 2047 : at == 0, "return to displaced tool conversation");
+            std::printf("sessions=%d flag=%d reused=%lld parked_bytes=%zu evictions=%zu\n",
+                        sessions, int(enabled), (long long) at, peak, evicted);
+            // Branch and then compact to an unrelated prompt. Check the
+            // complete recurrent state and all rows via Chat::ask each time.
+            next[1500] ^= 1;
+            c.ask(next, 1);
+            auto summary = text(5050, 256);
+            c.ask(summary, 1);
+            c.kept.drop();
+            c.e.reset();
+            auto reconnect = agents.back() + text(5051, 32);
+            c.ask(reconnect, 1);
+            c.kept.rewind();
+            check(c.e.holds(c.kept.seq()), "cancelled continuation owns only committed rows");
+        }
+    }
+    CacheOptions o = options(16, 1);
+    o.park_min = 128;
+    o.protect_recent_turns = true;
+    Chat c(o);
+    auto old = text(5052, 2048);
+    c.ask(old, 1, 1024);
+    for (int i = 0; i < 3; ++i) {
+        auto q = text(5060 + i, 512);
+        c.ask(q, 1);
+    }
+    check(c.kept.max_reach(old) == 0, "an idle conversation loses protection after one rotation");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--disk-prefix-marks") == 0) {
         persistent_shared_prefix(true);
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--protect-recent-turns") == 0) {
+        protect_recent_turns();
+        return 0;
+    }
+    protect_recent_turns();
     spill();
     spill_read_pin_releases_heap();
     lazy_spill_read_pin_offload_test();
