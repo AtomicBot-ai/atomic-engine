@@ -2443,6 +2443,16 @@ void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
     access.location = prop.location;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     piece = std::max(grain_, piece / grain_ * grain_);
+    // A successful driver map must never be followed by a throwing vector
+    // growth: rollback can only see handles already in the piece ledger.
+    static const bool prepare_pieces = [] {
+        const char* v = std::getenv("STRATA_POLY_VMM_PREPARE");
+        return v && v[0] == '1';
+    }();
+    if (prepare_pieces && !pool_on_ && bytes > m.mapped) {
+        const size_t extra = 1 + (bytes - m.mapped - 1) / piece;
+        m.pieces.reserve(m.pieces.size() + extra);
+    }
     while (m.mapped < bytes) {
         const size_t n = std::min(bytes - m.mapped, piece);
         CUmemGenericAllocationHandle h = 0;
