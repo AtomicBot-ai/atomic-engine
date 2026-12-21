@@ -3755,7 +3755,7 @@ void Engine::cover_rows(int64_t end) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     static const bool tight_growth = [] {
         const char* v = std::getenv("STRATA_POLY_KV_TIGHT");
-        return v && v[0] == '1';
+        return !v || v[0] == '1';
     }();
     tight = tight_growth && !split_ && !pool_on_ && !opt_.batch && !opt_.kv_resident && !opt_.auto_kv &&
             !kv_staged_ && kv_lazy_.empty() && !opt_.basinkv && end <= opt_.max_context;
