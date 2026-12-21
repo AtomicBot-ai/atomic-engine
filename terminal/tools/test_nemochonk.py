@@ -1,6 +1,7 @@
 """Small text and protocol checks for the opt-in Nano build.
 
-The GPU check runs only when NEMOCHONK_ENGINE and NEMOCHONK_MODEL are set.
+GPU checks require NEMOCHONK_ENGINE and NEMOCHONK_MODEL. Speculative parity
+also requires NEMOCHONK_DFLASH2 pointing at TensorFold's model.safetensors.
 """
 import os
 import subprocess
@@ -14,6 +15,7 @@ from strata_tokenizer import BYTE_TO_UNICODE  # noqa: E402
 
 ENGINE = os.environ.get("NEMOCHONK_ENGINE")
 MODEL = os.environ.get("NEMOCHONK_MODEL")
+DRAFT = os.environ.get("NEMOCHONK_DFLASH2")
 
 
 class NanoText(unittest.TestCase):
@@ -68,6 +70,50 @@ class NanoText(unittest.TestCase):
         answer = tok.decode(turns[0][:-1]).rsplit("[/THINK]", 1)[-1].strip()
         self.assertEqual(answer, "4")
         self.assertEqual(sum(line.startswith("DONE ") for line in output), 2)
+
+    @unittest.skipUnless(ENGINE and MODEL and DRAFT, "requires Nano, TensorFold and CUDA")
+    def test_speculative_parity(self):
+        tok = Tokenizer.from_gguf(MODEL)
+        math = prompt_ids(tok, "What is 2 + 2? Answer with just the number.")
+        body = (" []\n    for record in records:\n"
+                '        name = record.get("name", "").strip()\n'
+                "        if not name:\n            continue\n"
+                "        result.append(name.lower())\n    return sorted(set(result))")
+        edit = prompt_ids(tok, "Rename normalize_names to unique_names. Return just the Python "
+                          "function, without markdown.\n\ndef normalize_names(records):\n"
+                          "    result =" + body + "\n")
+        edit += ([tok.ids["[THINK]"]] + tok.encode("Only the name changes. Copy the original "
+                 "function body exactly.") + [tok.ids["[/THINK]"]]
+                 + tok.encode("def unique_names(records):\n    result ="))
+        requests = "".join(f"GEN {limit} temperature=0 {','.join(map(str, ids))}\n"
+                           for limit, ids in [(96, math), (64, edit)]) + "QUIT\n"
+
+        def run(*options):
+            result = subprocess.run(
+                [ENGINE, "--serve", "--nemochonk", "--model", MODEL,
+                 "--prefill-batch", "64", *options], input=requests, capture_output=True,
+                text=True, timeout=320)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            turns = []
+            for line in result.stdout.splitlines():
+                if line == "RESUME 0":
+                    turns.append([])
+                elif line.startswith("T "):
+                    turns[-1].append(int(line[2:]))
+                elif line.startswith("DONE "):
+                    self.assertEqual(line.split()[5], "stop")
+            self.assertEqual(len(turns), 2)
+            for turn in turns:
+                self.assertEqual(turn[-1], tok.ids["</s>"])
+            if options:
+                self.assertRegex(result.stderr, r"accepted=[1-9]")
+            return turns
+
+        expected = run()
+        self.assertEqual(tok.decode(expected[0][:-1]).rsplit("[/THINK]", 1)[-1].strip(), "4")
+        self.assertEqual(tok.decode(expected[1][:-1]).rstrip(), body)
+        self.assertEqual(run("--stage-decode", "--dflash2", DRAFT), expected)
+        self.assertEqual(run("--stage-decode", "--lookup", "3"), expected)
 
 
 if __name__ == "__main__":

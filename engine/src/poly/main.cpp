@@ -6834,6 +6834,22 @@ static bool poly_load_control_vectors(const Options& o, std::string& err) {
 
 
 #ifdef STRATA_POLY_NEMOCHONK
+// Propose a continuation of the longest suffix seen earlier in this turn.
+// Prefer the most recent occurrence on ties. Do not copy past known history.
+static int nano_lookup(const std::vector<int32_t>& history, int minimum, int limit, int* result) {
+    const int n = int(history.size());
+    for (int length = std::min(n-1, 16); length >= minimum; --length) {
+        for (int end = n-1; end >= length; --end) {
+            if (history[end-1] != history.back() ||
+                !std::equal(history.end()-length, history.end(), history.begin()+end-length)) continue;
+            int count = std::min(limit, n-end);
+            std::copy_n(history.begin()+end, count, result);
+            return count;
+        }
+    }
+    return 0;
+}
+
 // GEN only. Each prompt starts at zero and the weights survive between turns.
 // READY deliberately advertises neither STOP nor batch slots.
 static int nemochonk_main(int argc, char** argv) {
@@ -6842,15 +6858,27 @@ static int nemochonk_main(int argc, char** argv) {
         bool serve = false;
         std::string path, tokens;
         long long limit = 128;
-        int batch = 1;
+        int batch = 1, lookup = 0, depth = 0;
+        bool staged = false, cache = false;
+        std::string draft_path;
         for (int i = 1; i < argc; ++i) {
             std::string flag = argv[i];
             if (flag == "--nemochonk") continue;
             if (flag == "--serve") { serve = true; continue; }
+            if (flag == "--expert-cache") { cache = true; continue; }
+            if (flag == "--stage-decode") { staged = true; continue; }
             if (++i == argc) throw std::invalid_argument("missing value for " + flag);
             if (flag == "--model") path = argv[i];
             else if (flag == "--tokens") tokens = argv[i];
-            else if (flag == "--prefill-batch") {
+            else if (flag == "--dflash2") draft_path = argv[i];
+            else if (flag == "--lookup" || flag == "--draft-tokens") {
+                size_t used = 0;
+                int value = std::stoi(argv[i], &used);
+                if (argv[i][used] || value < 1 || value > (flag == "--lookup" ? 16 : Model::max_depth))
+                    throw std::invalid_argument("invalid " + flag);
+                if (flag == "--lookup") lookup = value;
+                else depth = value;
+            } else if (flag == "--prefill-batch") {
                 size_t used = 0;
                 batch = std::stoi(argv[i], &used);
                 if (argv[i][used] || batch < 1 || batch > Model::max_batch)
@@ -6873,7 +6901,11 @@ static int nemochonk_main(int argc, char** argv) {
         // A one-shot prompt already has a known size. Leave any unused
         // scratch budget for resident experts on small cards.
         if (!serve) batch = std::min(batch, int(ids.size()));
-        auto model = Model::open(path, batch);
+        if (lookup && !draft_path.empty()) throw std::invalid_argument("choose --lookup or --dflash2");
+        if (lookup || !draft_path.empty()) {
+            if (!depth) depth = 3;
+        } else if (depth) throw std::invalid_argument("--draft-tokens requires --lookup or --dflash2");
+        auto model = Model::open(path, std::max(batch, depth+1), depth, draft_path, staged, cache);
         if (serve) {
             std::printf("READY %d\n", Model::context);
             std::fflush(stdout);
@@ -6913,18 +6945,41 @@ static int nemochonk_main(int argc, char** argv) {
             model->prefill(ids.data(), pos, batch);
             int id = pick();
             auto first = Clock::now();
-            int count = 0;
-            while (true) {
-                std::printf("T %d\n", id);
+            int count = 0, proposed = 0, accepted = 0, rounds = 0;
+            auto emit = [&](int token) {
+                std::printf("T %d\n", token);
                 std::fflush(stdout);
+                ids.push_back(token);
                 ++count;
-                if (id == Model::eos || count == limit) break;
-                ids.push_back(id);
-                model->step(id, pos++);
-                id = pick();
+            };
+            emit(id);
+            const bool speculate = depth && Sampler::greedy(sampling);
+            while (id != Model::eos && count < limit) {
+                int window[Model::max_depth+1] = {id};
+                int out[Model::max_depth+1];
+                int n = speculate ? std::min<int>(depth, int(limit-count-1)) : 0;
+                if (n && lookup) n = nano_lookup(ids, lookup, n, window+1);
+                else if (n) model->propose(id, pos, n, window+1);
+                ++rounds;
+                if (!n) {
+                    model->step(id, pos++);
+                    id = pick();
+                    emit(id);
+                    continue;
+                }
+                proposed += n;
+                int produced = model->advance(window, n+1, pos, out);
+                pos += produced;
+                accepted += produced-1;
+                id = out[produced-1];
+                if (id == Model::eos && produced <= n && id == window[produced]) ++accepted;
+                for (int j = 0; j < produced; ++j) emit(out[j]);
             }
             using Ms = std::chrono::duration<double, std::milli>;
             double ttft = Ms(first-start).count(), decode = Ms(Clock::now()-first).count();
+            if (depth) std::fprintf(stderr,
+                "Nano speculation: mode=%s rounds=%d proposed=%d accepted=%d\n",
+                !speculate ? "fallback" : lookup ? "lookup" : "dflash2", rounds, proposed, accepted);
             const char* finish = id == Model::eos ? "stop" : "length";
             if (serve) {
                 std::printf("DONE %d %zu %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %zu 0\n",

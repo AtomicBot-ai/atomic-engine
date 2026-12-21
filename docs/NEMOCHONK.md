@@ -49,7 +49,33 @@ Use `strata-poly --serve --nemochonk --model PATH --prefill-batch 256` for the t
 `T` token IDs up to `DONE`. The raw IDs include reasoning. Send `QUIT` to exit.
 Only one request runs at a time. Each new prompt resets the recurrent state and overwrites
 the attention cache. There is no prefix reuse, mid-request cancellation, grammar,
-vision, draft model, or automatic setup registration.
+vision or automatic setup registration.
+
+## Optional decoding modes
+
+The helper and the engine accept either of the following options for greedy generation.
+
+* `--lookup 3` looks for the longest repeated suffix of 3 to 16 tokens in the
+  prompt and output. It proposes tokens that followed the previous occurrence.
+  Try this when editing text that should stay mostly unchanged.
+* `--dflash2 PATH` takes the
+  [TensorFold model.safetensors](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2/tree/58774b4a72a121a0ed1dfdb33de1504649b11a3f)
+  file with SHA-256 `7c0a4ac72bc969c3dcef2f78ad68e23997580f71423c361c5f7cb50af8c071e1`.
+  The loader converts the draft matrices to Q4_0. The selector keeps its BF16
+  tables in system RAM. The draft model shares the target embedding and output
+  weights. Extra GPU memory for the draft model and rollback can displace experts.
+
+Both use a single chain of up to three suggestions by default. Set
+`--draft-tokens N` to choose 1 to 4. The main model checks the suggestions
+together and restores recurrent state at the first mismatch. Sampling falls
+back to the usual single-token path. The engine reports proposed and accepted
+token counts on standard error. Compare decode time as well as acceptance.
+
+Two independent options change how weights reach the GPU. `--expert-cache`
+uses part of the expert budget to keep frequently selected experts from
+different layers in VRAM. `--stage-decode` groups uploads through pinned host
+memory even for one token. The extra CPU copies can slow generation. All
+four modes are off by default.
 
 The [llama.cpp model graph](https://github.com/ggml-org/llama.cpp/blob/80ca635e13fe0baadbb82861e5937b0400ce7ba2/src/models/nemochonk.cpp)
 is the math reference. This implementation uses Strata's GGUF reader and CUDA matrix kernels.

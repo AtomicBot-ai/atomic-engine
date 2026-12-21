@@ -26,6 +26,12 @@ def main():
     parser.add_argument("--effort", choices=["low", "high", "max"], default="low")
     parser.add_argument("--max-new", type=int, default=256)
     parser.add_argument("--prefill-batch", type=int, default=1, help="tokens per prompt batch (1-256)")
+    method = parser.add_mutually_exclusive_group()
+    method.add_argument("--dflash2", type=Path, help="TensorFold Nano model.safetensors, quantized to Q4 at load")
+    method.add_argument("--lookup", type=int, choices=range(1, 17), help="minimum repeated suffix length")
+    parser.add_argument("--draft-tokens", type=int, choices=range(1, 5), default=3)
+    parser.add_argument("--expert-cache", action="store_true", help="cache frequently selected expert weights")
+    parser.add_argument("--stage-decode", action="store_true", help="group expert uploads during single-token decode")
     parser.add_argument("prompt")
     args = parser.parse_args()
     if not 1 <= args.prefill_batch <= 256:
@@ -37,6 +43,16 @@ def main():
     cmd = [str(args.engine.resolve()), "--nemochonk", "--model", str(args.model),
            "--prefill-batch", str(args.prefill_batch), "--tokens", ",".join(map(str, ids)),
            "--max-new", str(args.max_new)]
+    if args.dflash2:
+        cmd.extend(["--dflash2", str(args.dflash2)])
+    if args.lookup:
+        cmd.extend(["--lookup", str(args.lookup)])
+    if args.lookup or args.dflash2:
+        cmd.extend(["--draft-tokens", str(args.draft_tokens)])
+    if args.expert_cache:
+        cmd.append("--expert-cache")
+    if args.stage_decode:
+        cmd.append("--stage-decode")
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     thinking = False
     answered = False

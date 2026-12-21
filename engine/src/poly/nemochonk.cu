@@ -3,6 +3,7 @@
 // The indexer retains every position up through 2048. Never extend this limit
 // without implementing its sparse mask. Prefill batches independent work within a layer.
 #include "nemochonk.hpp"
+#include "../image/vae/safetensors_lite.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -103,7 +104,7 @@ __global__ void interleave(const float* src, float* dst) {
 }
 
 // A causal four-tap convolution over the concatenated Q, three K and three V projections.
-__global__ void convolve(float* qkv, float* history, const float* taps, int count) {
+__global__ void convolve(float* qkv, float* history, const float* taps, int count, float* snapshots) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     float* h = history + i * 3;
     const float* w = taps + i * 4;
@@ -113,6 +114,10 @@ __global__ void convolve(float* qkv, float* history, const float* taps, int coun
         float f = a*w[0] + b*w[1] + c*w[2] + v*w[3];
         a = b; b = c; c = v;
         qkv[i] = f * sigmoid(f);
+        if (snapshots && t+1 < count) {
+            float* dst = snapshots + (t*Channels + i%Channels)*3;
+            dst[0] = a; dst[1] = b; dst[2] = c;
+        }
     }
     h[0] = a; h[1] = b; h[2] = c;
 }
@@ -127,7 +132,7 @@ __global__ void normalize_keys(float* qkv) {
 // Decay once per token, apply the three rank-one corrections in order,
 // and only then read the updated state with the token's query.
 __global__ void delta(float* state, const float* qkv, const float* alpha, const float* beta,
-                      const float* a, const float* dt, float* gated, int count) {
+                      const float* a, const float* dt, float* gated, int count, float* snapshots) {
     int h = blockIdx.x / Value, k = threadIdx.x;
     int col = h * Key + k, idx = blockIdx.x * Key + k;
     float s = state[idx];
@@ -146,6 +151,7 @@ __global__ void delta(float* state, const float* qkv, const float* alpha, const 
             float g = gated[blockIdx.x];
             gated[blockIdx.x] = out * (g * sigmoid(g));
         }
+        if (snapshots && t+1 < count) snapshots[t*Inner*Key+idx] = s;
         qkv += Channels;
         alpha += Groups;
         beta += Groups*Steps;
@@ -257,11 +263,56 @@ struct Matrix {
     const Byte* data = nullptr;
 };
 
+#include "nemochonk_dflash.cuh"
+
+struct Selection { int id, row; };
+
+// The slots hold immutable weights, never activations. Recompute the preferred
+// set once per layer batch. Keep an existing entry on equal frequency.
+struct ExpertCache {
+    int capacity;
+    Byte* base;
+    std::array<float, Experts> frequency{};
+    std::array<Byte*, Experts> ready{}, fill{};
+    std::vector<Byte*> free;
+
+    ExpertCache(Device& gpu, size_t stride, int count) : capacity(count), base(gpu.alloc<Byte>(stride*count)) {
+        for (int i = 0; i < count; ++i) free.push_back(base + i*stride);
+    }
+
+    void plan(const Selection* selected, int n) {
+        float decay = std::exp2(-float(n)/32.f);
+        for (float& f : frequency) f *= decay;
+        for (int j = 0; j < n*Top; ++j) frequency[selected[j].id] += 1.f;
+        std::array<int, Experts> order;
+        std::iota(order.begin(), order.end(), 0);
+        std::nth_element(order.begin(), order.begin()+capacity, order.end(), [&](int a, int b) {
+            if (frequency[a] != frequency[b]) return frequency[a] > frequency[b];
+            return ready[a] && !ready[b];
+        });
+        for (int j = capacity; j < Experts; ++j) {
+            int id = order[j];
+            if (ready[id]) free.push_back(ready[id]);
+            ready[id] = nullptr;
+        }
+        std::array<bool, Experts> active{};
+        for (int j = 0; j < n*Top; ++j) active[selected[j].id] = true;
+        for (int j = 0; j < capacity; ++j) {
+            int id = order[j];
+            if (!ready[id] && active[id]) {
+                fill[id] = free.back();
+                free.pop_back();
+            }
+        }
+    }
+};
+
 struct ExpertBank {
     int type = 0;
     size_t stride = 0;
     const Byte* host = nullptr;
     const Byte* resident = nullptr;
+    std::unique_ptr<ExpertCache> cache;
 };
 
 struct Connection {
@@ -274,6 +325,7 @@ struct Layer {
     Matrix q, k, v, out, gate, alpha, beta;
     const float *conv = nullptr, *decay = nullptr, *dt = nullptr, *scale = nullptr;
     float *state = nullptr, *history = nullptr, *keys = nullptr, *values = nullptr;
+    float *states = nullptr, *histories = nullptr;
     Matrix up, down, compress, expand;
     ExpertBank up_experts, down_experts;
     const float *router = nullptr, *shortcut = nullptr;
@@ -284,7 +336,10 @@ struct Layer {
 class Nano final : public strata::poly::NemoChonk {
     strata::GgufFile file;
     const int capacity;
+    const int depth;
+    const bool staged;
     Device gpu;
+    std::unique_ptr<draft::TensorFold> drafter;
     cudaStream_t stream = gpu.stream;
     std::array<Layer, Layers> layers{};
     Matrix head;
@@ -427,6 +482,10 @@ class Nano final : public strata::poly::NemoChonk {
             l.scale = vector_f32(prefix + "ssm_norm.weight", Inner);
             l.history = gpu.alloc<float>(3*Channels);
             l.state = gpu.alloc<float>(Inner*Key);
+            if (depth) {
+                l.states = gpu.alloc<float>(depth*Inner*Key);
+                l.histories = gpu.alloc<float>(depth*3*Channels);
+            }
         }
         auto dense = meta("feed_forward_length").items[i].u;
         auto expert = meta("expert_feed_forward_length").items[i].u;
@@ -452,14 +511,14 @@ class Nano final : public strata::poly::NemoChonk {
         l.down = matrix(prefix + "ffn_down_shexp.weight", Wide, D);
     }
 
-    void place_experts() {
+    void place_experts(bool cache) {
         size_t max_stride = 0;
         for (const auto& l : layers)
             max_stride = std::max({max_stride, l.up_experts.stride, l.down_experts.stride});
         require(max_stride > 0, "no routed layers");
-        stage_bytes = (capacity == 1 ? Top : kMmvqSlotsMax)*max_stride;
+        stage_bytes = (capacity == 1 && !staged ? Top : kMmvqSlotsMax)*max_stride;
         uploads[0].device = gpu.alloc<Byte>(stage_bytes);
-        if (capacity > 1) uploads[1].device = gpu.alloc<Byte>(stage_bytes);
+        if (capacity > 1 || staged) uploads[1].device = gpu.alloc<Byte>(stage_bytes);
         // On Windows a large upload out of the mapped view can keep most of
         // the GPU weights in the process working set as well. If the file
         // exceeds available RAM, read resident banks into a reusable buffer.
@@ -477,11 +536,14 @@ class Nano final : public strata::poly::NemoChonk {
         }
 #endif
         size_t cached = 0, mapped = 0;
+        // Limit extra mapped data on low-RAM machines. Use whole banks for
+        // the rest, preserving the existing buffered upload and VRAM floor.
+        size_t pool = cache ? std::min(gpu.available, size_t(2048) << 20) : 0;
         for (auto& l : layers) {
             for (auto bank : {&l.up_experts, &l.down_experts}) {
                 size_t bytes = bank->stride * Experts;
                 if (!bytes) continue;
-                if (bytes <= gpu.available) {
+                if (bytes <= gpu.available - pool) {
                     if (buffer.empty()) {
                         bank->resident = gpu.alloc<Byte>(bytes, bank->host);
                     } else {
@@ -498,6 +560,19 @@ class Nano final : public strata::poly::NemoChonk {
                     }
                     cached += bytes;
                 } else mapped += bytes;
+            }
+        }
+        if (pool && mapped) {
+            size_t reserve = size_t(32) << 20;
+            int slots = gpu.available > reserve ?
+                int(std::min<size_t>(Experts-1, (gpu.available-reserve)*Experts/mapped)) : 0;
+            if (slots) {
+                for (auto& l : layers)
+                    for (auto bank : {&l.up_experts, &l.down_experts})
+                        if (bank->stride && !bank->resident)
+                            bank->cache = std::make_unique<ExpertCache>(gpu, bank->stride, slots);
+                std::fprintf(stderr, "Nano expert cache: %d slots per mapped bank (%zu MiB)\n",
+                             slots, (mapped/Experts*slots) >> 20);
             }
         }
         check(cudaStreamSynchronize(stream));
@@ -517,7 +592,7 @@ class Nano final : public strata::poly::NemoChonk {
         multiply(w, dst, n);
     }
 
-    void attend(const Layer& l, int pos, int n) {
+    void attend(const Layer& l, int pos, int n, bool save) {
         native_quantize_q8_1(x, quant, n*D, 1, stream);
         if (l.keys) {
             multiply(l.q, qkv, n);
@@ -540,20 +615,20 @@ class Nano final : public strata::poly::NemoChonk {
             multiply(l.gate, gated, n);
             multiply(l.alpha, alpha, n);
             multiply(l.beta, beta, n);
-            convolve<<<Channels/256,256,0,stream>>>(qkv, l.history, l.conv, n);
+            convolve<<<Channels/256,256,0,stream>>>(qkv, l.history, l.conv, n, save ? l.histories : nullptr);
             normalize_keys<<<dim3(Groups*(1+Steps),n),Key,0,stream>>>(qkv);
-            delta<<<Inner,Key,0,stream>>>(l.state, qkv, alpha, beta, l.decay, l.dt, gated, n);
+            delta<<<Inner,Key,0,stream>>>(l.state, qkv, alpha, beta, l.decay, l.dt, gated, n, save ? l.states : nullptr);
             norm_groups<<<dim3(Groups,n),Value,0,stream>>>(gated, l.scale);
         }
         project(l.out, gated, update, n);
     }
 
-    struct Selection { int id, row; };
-
     // Sorted selections for the same expert share a weight pointer. Keep
     // activation and result row indices in the original token/top-k order.
     void experts(const ExpertBank& bank, const Selection* selected, int n, bool down) {
         const int in = down ? Wide : Latent, out = down ? Latent : Wide;
+        auto* cache = bank.cache.get();
+        if (cache) cache->plan(selected, n);
         quantize_q8_1_rows(down ? hidden : latent, down ? n*Top : n, in, quant, stream);
         for (int start = 0; start < n*Top; ) {
             int count = std::min(n*Top - start, kMmvqSlotsMax);
@@ -565,7 +640,7 @@ class Nano final : public strata::poly::NemoChonk {
                 if (end) count = end;
             }
             Upload* upload = nullptr;
-            if (!bank.resident && n > 1) {
+            if (!bank.resident && (n > 1 || staged)) {
                 if (!copies.handle) check(cudaStreamCreateWithFlags(&copies.handle, cudaStreamNonBlocking));
                 upload = &uploads[next_upload];
                 next_upload ^= 1;
@@ -583,6 +658,7 @@ class Nano final : public strata::poly::NemoChonk {
                 const auto& item = selected[start+j];
                 size_t offset = item.id * bank.stride;
                 if (bank.resident) slots.w[j] = bank.resident + offset;
+                else if (cache && cache->ready[item.id]) slots.w[j] = cache->ready[item.id];
                 else if (j && item.id == selected[start+j-1].id) slots.w[j] = slots.w[j-1];
                 else {
                     slots.w[j] = stage + bytes;
@@ -594,14 +670,25 @@ class Nano final : public strata::poly::NemoChonk {
                 slots.x[j] = quant + (down ? item.row : item.row/Top)*native_q8_1_bytes(in);
                 slots.y[j] = (down ? expert_out : hidden) + item.row*out;
             }
-            if (upload) {
+            if (upload && bytes) {
                 check(cudaStreamWaitEvent(copies.handle, upload->consumed, 0));
                 check(cudaMemcpyAsync(stage, upload->ptr, bytes, cudaMemcpyHostToDevice, copies.handle));
                 check(cudaEventRecord(upload->done, copies.handle));
                 check(cudaStreamWaitEvent(stream, upload->done, 0));
             }
             require(native_mmvq_slots(bank.type, slots, count, in, out, stream), "unsupported expert product");
-            if (upload) check(cudaEventRecord(upload->consumed, stream));
+            // The product and cache fills run on the same stream. A subsequent
+            // launch may use the new pointer only after this copy is queued.
+            if (cache) {
+                for (int j = 0; j < count; ++j) {
+                    int id = selected[start+j].id;
+                    if (!cache->fill[id]) continue;
+                    check(cudaMemcpyAsync(cache->fill[id], slots.w[j], bank.stride, cudaMemcpyDeviceToDevice, stream));
+                    cache->ready[id] = cache->fill[id];
+                    cache->fill[id] = nullptr;
+                }
+            }
+            if (upload && bytes) check(cudaEventRecord(upload->consumed, stream));
             start += count;
         }
     }
@@ -648,7 +735,7 @@ class Nano final : public strata::poly::NemoChonk {
         project(l.expand, latent, update, n);
     }
 
-    void forward(const int* ids, int pos, int n) {
+    void forward(const int* ids, int pos, int n, bool save = false) {
         constexpr size_t row = D / 32 * 34;
         for (int t = 0; t < n; ++t) {
             require(ids[t] >= 0 && ids[t] < Vocab, "token out of range");
@@ -662,30 +749,39 @@ class Nano final : public strata::poly::NemoChonk {
             if (l.shortcut) read_norm<<<n,256,0,stream>>>(streams, l.shortcut, l.pre_norm, skip);
             // The shortcut depends only on the input streams. Get the routes
             // early so host sorting and the first DMA can overlap attention.
-            if (l.shortcut && n > 1) select_experts(l, n);
-            attend(l, pos, n);
+            if (l.shortcut && (n > 1 || staged)) select_experts(l, n);
+            attend(l, pos, n, save);
             write_streams<<<dim3(D/256,n),256,0,stream>>>(streams, a.mix, a.write, update, nullptr);
             const auto& f = l.ffn;
-            if (!f.read) continue;
-            read_norm<<<n,256,0,stream>>>(streams, f.read, f.norm, x);
-            project(l.up, x, hidden, n);
-            activate<<<n*l.up.out/256,256,0,stream>>>(hidden);
-            project(l.down, hidden, shared, n);
-            if (l.shortcut) {
-                if (n == 1) {
-                    select_experts(l, n);
-                    moe<1>(l, n);
-                } else if (n <= 64) moe<64>(l, n);
-                else moe<Batch>(l, n);
+            if (f.read) {
+                read_norm<<<n,256,0,stream>>>(streams, f.read, f.norm, x);
+                project(l.up, x, hidden, n);
+                activate<<<n*l.up.out/256,256,0,stream>>>(hidden);
+                project(l.down, hidden, shared, n);
+                if (l.shortcut) {
+                    if (n == 1) {
+                        if (!staged) select_experts(l, n);
+                        moe<1>(l, n);
+                    } else if (n <= 64) moe<64>(l, n);
+                    else moe<Batch>(l, n);
+                }
+                write_streams<<<dim3(D/256,n),256,0,stream>>>(streams, f.mix, f.write, shared, l.shortcut ? update : nullptr);
             }
-            write_streams<<<dim3(D/256,n),256,0,stream>>>(streams, f.mix, f.write, shared, l.shortcut ? update : nullptr);
+            if (drafter) {
+                int layer = int(&l - layers.data());
+                for (int k = 0; k < draft::Taps; ++k)
+                    if (layer == draft::LayersTapped[k])
+                        draft::capture<<<dim3(D/256,n),256,0,stream>>>(streams, read_head, drafter->features, k);
+            }
         }
         output_streams = streams + (n-1)*3*D;
         check(cudaGetLastError());
     }
 
 public:
-    Nano(const std::string& path, int batch) : file(path), capacity(batch), host_logits(Vocab) {
+    Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache)
+        : file(path), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
+        require(depth >= 0 && depth <= max_depth && depth < batch, "bad Nano lookahead");
         require(batch >= 1 && batch <= Batch, "bad Nano batch capacity");
         validate();
         embedding = file.tensor_data(tensor("token_embd.weight", D, Vocab, 1, 8));
@@ -707,9 +803,17 @@ public:
         hidden = gpu.alloc<float>(capacity*Top*Wide);
         expert_out = gpu.alloc<float>(capacity*Top*Latent);
         probabilities.resize(capacity*Experts);
-        device_logits = gpu.alloc<float>(Vocab);
+        host_logits.resize((depth+1)*Vocab);
+        device_logits = gpu.alloc<float>((depth+1)*Vocab);
         quant = gpu.alloc<Byte>(capacity*Top*native_q8_1_bytes(Wide));
-        place_experts();
+        if (!draft_path.empty()) {
+            require(depth > 0, "missing draft depth");
+            size_t before = gpu.available;
+            drafter = std::make_unique<draft::TensorFold>(gpu, draft_path, capacity, depth);
+            std::fprintf(stderr, "TensorFold Nano DFlash2 Q4_0: %zu MiB device, %d proposals, BF16 host selector\n",
+                         (before-gpu.available) >> 20, depth);
+        }
+        place_experts(cache);
     }
 
     void reset() override {
@@ -723,13 +827,54 @@ public:
 
     void prefill(const int* ids, int count, int batch) override {
         require(ids && count > 0 && count <= Context && batch >= 1 && batch <= capacity, "bad Nano prompt");
-        for (int pos = 0; pos < count; pos += batch)
-            forward(ids + pos, pos, std::min(batch, count - pos));
+        for (int pos = 0; pos < count; pos += batch) {
+            int n = std::min(batch, count-pos);
+            forward(ids + pos, pos, n);
+            if (drafter) drafter->commit(pos, n);
+        }
     }
 
     void step(int id, int pos) override {
         require(pos >= 0 && pos < Context, "position out of range");
         forward(&id, pos, 1);
+        if (drafter) drafter->commit(pos, 1);
+    }
+
+    void propose(int anchor, int pos, int count, int* ids) override {
+        require(drafter && anchor >= 0 && anchor < Vocab && pos >= 0 && pos < Context &&
+                count > 0 && count <= depth, "bad TensorFold request");
+        drafter->propose(anchor, pos, embedding, head, count, ids);
+    }
+
+    int advance(const int* tokens, int n, int pos, int* emitted) override {
+        require(n > 0 && n <= depth+1 && pos >= 0 && pos <= Context-n, "bad verification window");
+        forward(tokens, pos, n, true);
+        read_norm<<<n,256,0,stream>>>(streams, read_head, norm_head, x);
+        project(head, x, device_logits, n);
+        check(cudaMemcpyAsync(host_logits.data(), device_logits, n*Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+        int keep = 0;
+        while (keep < n) {
+            const float* row = host_logits.data() + keep*Vocab;
+            int id = int(std::max_element(row, row+Vocab)-row);
+            for (int j = 0; j < Vocab; ++j)
+                if (!std::isfinite(row[j])) throw std::runtime_error("non-finite verification logits");
+            emitted[keep++] = id;
+            if (id == eos || keep == n || id != tokens[keep]) break;
+        }
+        // Every emitted token except the last is a confirmed proposal. The
+        // last token is the next pending anchor, not part of committed state.
+        // Future MQA positions are overwritten before they can be attended to.
+        if (keep < n) {
+            for (const auto& l : layers) if (l.state) {
+                check(cudaMemcpyAsync(l.state, l.states+(keep-1)*Inner*Key, Inner*Key*sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream));
+                check(cudaMemcpyAsync(l.history, l.histories+(keep-1)*3*Channels, 3*Channels*sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+        if (drafter) drafter->commit(pos, keep);
+        return keep;
     }
 
     const float* logits() override {
@@ -744,6 +889,7 @@ public:
 
 }  // namespace
 
-std::unique_ptr<strata::poly::NemoChonk> strata::poly::NemoChonk::open(const std::string& path, int capacity) {
-    return std::make_unique<Nano>(path, capacity);
+std::unique_ptr<strata::poly::NemoChonk> strata::poly::NemoChonk::open(
+        const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache) {
+    return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache);
 }
