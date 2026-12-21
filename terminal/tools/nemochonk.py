@@ -29,6 +29,9 @@ def main():
     method = parser.add_mutually_exclusive_group()
     method.add_argument("--dflash2", type=Path, help="TensorFold Nano model.safetensors, quantized to Q4 at load")
     method.add_argument("--lookup", type=int, choices=range(1, 17), help="minimum repeated suffix length")
+    parser.add_argument("--gpu-pick", action="store_true", help="select greedy tokens and DFlash2 shortlists on CUDA")
+    parser.add_argument("--draft-tree", action="store_true", help="allow DFlash2 alternative branches")
+    parser.add_argument("--draft-adaptive", action="store_true", help="reduce DFlash2 work after rejections")
     parser.add_argument("--draft-tokens", type=int, choices=range(1, 5), default=3)
     parser.add_argument("--cpu-experts", type=int, metavar="THREADS",
                         help="run cold IQ2_S and IQ3_S projections on AVX2 workers during decode")
@@ -56,6 +59,14 @@ def main():
     cmd = [str(args.engine.resolve()), "--nemochonk", "--model", str(args.model),
            "--prefill-batch", str(args.prefill_batch), "--tokens", ",".join(map(str, ids)),
            "--max-new", str(args.max_new)]
+    if (args.draft_tree or args.draft_adaptive) and not args.dflash2:
+        parser.error("--draft-tree and --draft-adaptive require --dflash2")
+    if args.gpu_pick:
+        cmd.append("--gpu-pick")
+    if args.draft_tree:
+        cmd.append("--draft-tree")
+    if args.draft_adaptive:
+        cmd.append("--draft-adaptive")
     if args.dflash2:
         cmd.extend(["--dflash2", str(args.dflash2)])
     if args.lookup:

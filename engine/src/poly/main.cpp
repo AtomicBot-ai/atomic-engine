@@ -6861,6 +6861,7 @@ static int nemochonk_main(int argc, char** argv) {
         int batch = 1, lookup = 0, depth = 0;
         Model::CpuOptions cpu;
         Model::PrefillOptions prefill_opts;
+        bool draft_tree = false, draft_adaptive = false;
         bool staged = false, cache = false;
         std::string draft_path;
         for (int i = 1; i < argc; ++i) {
@@ -6869,6 +6870,9 @@ static int nemochonk_main(int argc, char** argv) {
             if (flag == "--serve") { serve = true; continue; }
             if (flag == "--expert-cache") { cache = true; continue; }
             if (flag == "--cpu-fused") { cpu.fused = true; continue; }
+            if (flag == "--gpu-pick") { prefill_opts.gpu_pick = true; continue; }
+            if (flag == "--draft-tree") { draft_tree = true; continue; }
+            if (flag == "--draft-adaptive") { draft_adaptive = true; continue; }
             if (flag == "--iq2s-tc") { prefill_opts.iq2s_tc = true; continue; }
             if (flag == "--async-load") { prefill_opts.async_load = true; continue; }
             if (flag == "--profile-nano") { cpu.profile = true; continue; }
@@ -6922,6 +6926,8 @@ static int nemochonk_main(int argc, char** argv) {
         // A one-shot prompt already has a known size. Leave any unused
         // scratch budget for resident experts on small cards.
         if (!serve) batch = std::min(batch, int(ids.size()));
+        if ((draft_tree || draft_adaptive) && draft_path.empty())
+            throw std::invalid_argument("--draft-tree and --draft-adaptive require --dflash2");
         if (lookup && !draft_path.empty()) throw std::invalid_argument("choose --lookup or --dflash2");
         if (lookup || !draft_path.empty()) {
             if (!depth) depth = 3;
@@ -6960,7 +6966,10 @@ static int nemochonk_main(int argc, char** argv) {
                 }
             }
             std::mt19937_64 rng(sampling.seed);
-            auto pick = [&] { return sampler.pick(model->logits(), Model::vocab, sampling, ids, rng); };
+            auto pick = [&] {
+                if (prefill_opts.gpu_pick && Sampler::greedy(sampling)) return model->greedy_pick();
+                return sampler.pick(model->logits(), Model::vocab, sampling, ids, rng);
+            };
             auto start = Clock::now();
             model->reset();
             int pos = int(ids.size());
@@ -6973,6 +6982,8 @@ static int nemochonk_main(int argc, char** argv) {
             int id = pick();
             auto first = Clock::now();
             int count = 0, proposed = 0, accepted = 0, rounds = 0;
+            int budget = depth, misses = 0, cooldown = 0;
+            int branches = 0, side_hits = 0, skipped = 0, verified = 0;
             auto emit = [&](int token) {
                 std::printf("T %d\n", token);
                 std::fflush(stdout);
@@ -6984,9 +6995,16 @@ static int nemochonk_main(int argc, char** argv) {
             while (id != Model::eos && count < limit) {
                 int window[Model::max_depth+1] = {id};
                 int out[Model::max_depth+1];
-                int n = speculate ? std::min<int>(depth, int(limit-count-1)) : 0;
+                Model::DraftTree tree{};
+                auto* plan = draft_tree ? &tree : nullptr;
+                int n = speculate ? std::min<int>(budget, int(limit-count-1)) : 0;
+                if (n && cooldown) {
+                    --cooldown;
+                    ++skipped;
+                    n = 0;
+                }
                 if (n && lookup) n = nano_lookup(ids, lookup, n, window+1);
-                else if (n) model->propose(id, pos, n, window+1);
+                else if (n) model->propose(id, pos, n, window+1, plan);
                 ++rounds;
                 if (!n) {
                     model->step(id, pos++);
@@ -6995,16 +7013,39 @@ static int nemochonk_main(int argc, char** argv) {
                     continue;
                 }
                 proposed += n;
-                int produced = model->advance(window, n+1, pos, out);
+                int produced = model->advance(window, n+1, pos, out, plan);
                 pos += produced;
-                accepted += produced-1;
                 id = out[produced-1];
-                if (id == Model::eos && produced <= n && id == window[produced]) ++accepted;
+                const bool matched_eos = plan ? tree.matched_eos :
+                    (id == Model::eos && produced <= n && id == window[produced]);
+                int hits = produced-1 + int(matched_eos);
+                accepted += hits;
+                ++verified;
+                branches += tree.branches;
+                side_hits += tree.side_hits;
+                // Recover a slot after a successful probe. Two consecutive
+                // empty rounds temporarily avoid the entire draft pass.
+                if (draft_adaptive) {
+                    if (hits) {
+                        misses = 0;
+                        budget = std::min(depth, budget+1);
+                    } else {
+                        budget = std::max(1, budget-1);
+                        if (++misses == 2) {
+                            cooldown = 8;
+                            misses = 0;
+                            budget = 1;
+                        }
+                    }
+                }
                 for (int j = 0; j < produced; ++j) emit(out[j]);
             }
             using Ms = std::chrono::duration<double, std::milli>;
             double ttft = Ms(first-start).count(), decode = Ms(Clock::now()-first).count();
             if (cpu.threads) model->report();
+            if (draft_tree || draft_adaptive)
+                std::fprintf(stderr, "Nano draft: verified=%d skipped=%d branches=%d side_hits=%d\n",
+                             verified, skipped, branches, side_hits);
             if (depth) std::fprintf(stderr,
                 "Nano speculation: mode=%s rounds=%d proposed=%d accepted=%d\n",
                 !speculate ? "fallback" : lookup ? "lookup" : "dflash2", rounds, proposed, accepted);

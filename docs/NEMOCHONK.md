@@ -100,6 +100,26 @@ together and restores recurrent state at the first mismatch. Sampling falls
 back to the usual single-token path. The engine reports proposed and accepted
 token counts on standard error. Compare decode time as well as acceptance.
 
+With DFlash2, two experimental options can be combined.
+
+* `--draft-tree` spends the same token budget on a chain or on alternatives.
+  It ranks candidates by cumulative probability within the top 32 at each
+  step. The target checks each token with its own ancestors. Only the path
+  matching greedy generation enters the next step. The log counts edges
+  that skip a row in `branches` and accepted ones in `side_hits`.
+* `--draft-adaptive` starts with the requested budget. A miss removes one
+  slot and a hit restores one, within the range from 1 to the requested
+  budget. After two consecutive misses the engine skips drafting for eight
+  steps, then tries one suggestion. This resets for each request. The
+  drafter stays loaded and still updates its context during the pause.
+
+`--gpu-pick` selects the top 32 scores on CUDA for each position. The CPU
+uses the best token for greedy generation and verification. For DFlash2
+it applies the selector to the shortlist. Lower token IDs win ties in
+the CUDA shortlist, so draft proposals at the cutoff can change. Sampling
+still uses the full output on the CPU. This option also works with lookup
+or without a drafter. All three options are off by default.
+
 Two independent options change how weights reach the GPU. `--expert-cache`
 uses part of the expert budget to keep frequently selected experts from
 different layers in VRAM. `--stage-decode` groups uploads through pinned host

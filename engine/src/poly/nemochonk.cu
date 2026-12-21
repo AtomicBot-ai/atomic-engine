@@ -13,6 +13,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
+#include <cub/block/block_radix_sort.cuh>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -119,13 +120,27 @@ __global__ void interleave(const float* src, float* dst) {
     dst[t*Channels+i] = src[start*n + t*width + i-start];
 }
 
+// Only populated for non-linear verification. Row zero is the anchor.
+// path[r] lists the exact logical sequence visible to row r, including r.
+struct VerifyPaths {
+    static constexpr int Rows = 1 + strata::poly::NemoChonk::max_depth;
+    int parent[Rows], length[Rows], path[Rows][Rows];
+};
+
 // A causal four-tap convolution over the concatenated Q, three K and three V projections.
-__global__ void convolve(float* qkv, float* history, const float* taps, int count, float* snapshots) {
+template<bool Tree>
+__global__ void convolve(float* qkv, float* history, const float* taps, int count, float* snapshots, VerifyPaths paths) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     float* h = history + i * 3;
     const float* w = taps + i * 4;
     float a = h[0], b = h[1], c = h[2];
     for (int t = 0; t < count; ++t, i += Channels) {
+        if constexpr (Tree) {
+            if (t && paths.parent[t] != t-1) {
+                const float* src = snapshots + (paths.parent[t]*Channels + i%Channels)*3;
+                a = src[0]; b = src[1]; c = src[2];
+            }
+        }
         float v = qkv[i];
         float f = a*w[0] + b*w[1] + c*w[2] + v*w[3];
         a = b; b = c; c = v;
@@ -147,12 +162,16 @@ __global__ void normalize_keys(float* qkv) {
 // One block owns a value row of a head's 64 x 128 recurrent state.
 // Decay once per token, apply the three rank-one corrections in order,
 // and only then read the updated state with the token's query.
+template<bool Tree>
 __global__ void delta(float* state, const float* qkv, const float* alpha, const float* beta,
-                      const float* a, const float* dt, float* gated, int count, float* snapshots) {
+                      const float* a, const float* dt, float* gated, int count, float* snapshots, VerifyPaths paths) {
     int h = blockIdx.x / Value, k = threadIdx.x;
     int col = h * Key + k, idx = blockIdx.x * Key + k;
     float s = state[idx];
     for (int t = 0; t < count; ++t) {
+        if constexpr (Tree) {
+            if (t && paths.parent[t] != t-1) s = snapshots[paths.parent[t]*Inner*Key+idx];
+        }
         float z = alpha[h] + dt[h];
         float softplus = fmaxf(z, 0.f) + log1pf(expf(-fabsf(z)));
         s *= expf(a[h] * softplus);
@@ -184,15 +203,22 @@ __global__ void norm_groups(float* gated, const float* norm) {
 }
 
 // 16 queries share one unrotated K/V head. One warp scores one position.
-__global__ void attention(const float* q, const float* keys, const float* values, int n, float* result) {
+template<bool Tree>
+__global__ void attention(const float* q, const float* keys, const float* values, int pos, float* result,
+                          VerifyPaths paths) {
     q += blockIdx.y * 4096;
     result += blockIdx.y * 4096;
-    n += blockIdx.y;
+    const int n = pos + (Tree ? paths.length[blockIdx.y] : int(blockIdx.y)+1);
+    // Keep reduction indices identical to single-sequence attention.
+    auto physical = [&](int p) {
+        if constexpr (Tree) if (p >= pos) return pos + paths.path[blockIdx.y][p-pos];
+        return p;
+    };
     __shared__ float scores[Context];
     int t = threadIdx.x, head = blockIdx.x, lane = t % 32;
     for (int p = t / 32; p < n; p += 8) {
         float dot = 0;
-        for (int i = lane; i < 256; i += 32) dot += q[head*256+i] * keys[p*256+i];
+        for (int i = lane; i < 256; i += 32) dot += q[head*256+i] * keys[physical(p)*256+i];
         dot = warp_sum(dot);
         if (!lane) scores[p] = dot / 16.f;
     }
@@ -211,7 +237,7 @@ __global__ void attention(const float* q, const float* keys, const float* values
     }
     float denom = block_sum(sum);
     float a = 0;
-    for (int p = 0; p < n; ++p) a += scores[p] * values[p*256+t];
+    for (int p = 0; p < n; ++p) a += scores[p] * values[physical(p)*256+t];
     result[head*256+t] = a / denom;
 }
 
@@ -352,6 +378,56 @@ struct Matrix {
     const Byte* data = nullptr;
 };
 
+// Keep 32 candidates per tile. Any discarded token already has 32
+// predecessors in its tile, so it cannot make the final shortlist.
+// Stable descending sorts preserve the lowest token ID on exact ties.
+struct Pick { float score; int id; };
+
+template<int Items, bool First>
+__global__ void shortlist_tiles(const float* logits, const Pick* input, Pick* output) {
+    using Sort = cub::BlockRadixSort<float, 256, Items, int>;
+    __shared__ typename Sort::TempStorage temp;
+    float scores[Items];
+    int ids[Items];
+    #pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        const int j = (blockIdx.x * 256 + threadIdx.x) * Items + i;
+        if constexpr (First) {
+            float v = logits[j];
+            // Propagate invalid rows to the first slot for the host check.
+            scores[i] = (__float_as_uint(v) & 0x7f800000u) == 0x7f800000u ? CUDART_INF_F : v;
+            ids[i] = j % Vocab;
+        } else {
+            scores[i] = input[j].score;
+            ids[i] = input[j].id;
+        }
+    }
+    Sort(temp).SortDescendingBlockedToStriped(scores, ids);
+    if (threadIdx.x < 32) output[blockIdx.x * 32 + threadIdx.x] = {scores[0], ids[0]};
+}
+
+struct GpuPicks {
+    Pick *tiles, *merged, *result;
+    Pick host[32 * (strata::poly::NemoChonk::max_depth + 1)];
+    explicit GpuPicks(Device& gpu, int rows)
+        : tiles(gpu.alloc<Pick>(rows*8192)), merged(gpu.alloc<Pick>(rows*256)),
+          result(gpu.alloc<Pick>(rows*32)) {}
+
+    void collect(const float* logits, int rows, cudaStream_t stream) {
+        static_assert(Vocab == 256*1024);
+        shortlist_tiles<4,true><<<rows*256,256,0,stream>>>(logits, nullptr, tiles);
+        shortlist_tiles<4,false><<<rows*8,256,0,stream>>>(nullptr, tiles, merged);
+        shortlist_tiles<1,false><<<rows,256,0,stream>>>(nullptr, merged, result);
+        check(cudaMemcpyAsync(host, result, rows*32*sizeof(Pick), cudaMemcpyDeviceToHost, stream));
+    }
+
+    const Pick* row(int t) const {
+        const Pick* p = host + 32*t;
+        if (!std::isfinite(p->score)) throw std::runtime_error("non-finite GPU logits");
+        return p;
+    }
+};
+
 #include "nemochonk_dflash.cuh"
 #include "nemochonk_iq2s.cuh"
 
@@ -457,6 +533,7 @@ class Nano final : public strata::poly::NemoChonk {
     float *streams, *x, *skip, *qkv, *gated, *alpha, *beta, *update, *shared;
     float *scores, *latent, *hidden, *expert_out, *device_logits;
     std::vector<float> host_logits;
+    std::unique_ptr<GpuPicks> picks;
     Byte *quant;
     size_t stage_bytes = 0;
     float *output_streams;
@@ -791,13 +868,14 @@ class Nano final : public strata::poly::NemoChonk {
         multiply(w, dst, n);
     }
 
-    void attend(const Layer& l, int pos, int n, bool save) {
+    template<bool Tree>
+    void attend(const Layer& l, int pos, int n, bool save, VerifyPaths paths) {
         native_quantize_q8_1(x, quant, n*D, 1, stream);
         if (l.keys) {
             multiply(l.q, qkv, n);
             multiply(l.k, l.keys + 256*pos, n);
             multiply(l.v, l.values + 256*pos, n);
-            attention<<<dim3(16,n),256,0,stream>>>(qkv, l.keys, l.values, pos+1, gated);
+            attention<Tree><<<dim3(16,n),256,0,stream>>>(qkv, l.keys, l.values, pos, gated, paths);
         } else {
             // Projections have contiguous columns. Interleave Q/K/V by token
             // for the temporal convolution, which owns one channel per thread.
@@ -814,9 +892,11 @@ class Nano final : public strata::poly::NemoChonk {
             multiply(l.gate, gated, n);
             multiply(l.alpha, alpha, n);
             multiply(l.beta, beta, n);
-            convolve<<<Channels/256,256,0,stream>>>(qkv, l.history, l.conv, n, save ? l.histories : nullptr);
+            convolve<Tree><<<Channels/256,256,0,stream>>>(qkv, l.history, l.conv, n,
+                                                       save ? l.histories : nullptr, paths);
             normalize_keys<<<dim3(Groups*(1+Steps),n),Key,0,stream>>>(qkv);
-            delta<<<Inner,Key,0,stream>>>(l.state, qkv, alpha, beta, l.decay, l.dt, gated, n, save ? l.states : nullptr);
+            delta<Tree><<<Inner,Key,0,stream>>>(l.state, qkv, alpha, beta, l.decay, l.dt, gated, n,
+                                                   save ? l.states : nullptr, paths);
             norm_groups<<<dim3(Groups,n),Value,0,stream>>>(gated, l.scale);
         }
         project(l.out, gated, update, n);
@@ -992,7 +1072,7 @@ class Nano final : public strata::poly::NemoChonk {
     }
 #endif
 
-    void forward(const int* ids, int pos, int n, bool save = false) {
+    void forward(const int* ids, int pos, int n, bool save = false, const VerifyPaths* paths = nullptr) {
         constexpr size_t row = D / 32 * 34;
         for (int t = 0; t < n; ++t) {
             require(ids[t] >= 0 && ids[t] < Vocab, "token out of range");
@@ -1012,7 +1092,8 @@ class Nano final : public strata::poly::NemoChonk {
                         l.up_experts.resident && l.down_experts.resident;
 #endif
             if (l.shortcut && !on_device && (n > 1 || staged) && !fuse_layer(l)) select_experts(l, n);
-            attend(l, pos, n, save);
+            if (paths) attend<true>(l, pos, n, save, *paths);
+            else attend<false>(l, pos, n, save, {});
             write_streams<<<dim3(D/256,n),256,0,stream>>>(streams, a.mix, a.write, update, nullptr);
             const auto& f = l.ffn;
             if (f.read) {
@@ -1075,6 +1156,7 @@ public:
         probabilities.resize(capacity*Experts);
         host_logits.resize((depth+1)*Vocab);
         device_logits = gpu.alloc<float>((depth+1)*Vocab);
+        if (options.gpu_pick) picks = std::make_unique<GpuPicks>(gpu, depth+1);
         quant = gpu.alloc<Byte>(capacity*Top*native_q8_1_bytes(Wide));
         if (!draft_path.empty()) {
             require(depth > 0, "missing draft depth");
@@ -1166,36 +1248,85 @@ public:
         if (drafter) drafter->commit(pos, 1);
     }
 
-    void propose(int anchor, int pos, int count, int* ids) override {
+    void propose(int anchor, int pos, int count, int* ids, DraftTree* tree) override {
         require(drafter && anchor >= 0 && anchor < Vocab && pos >= 0 && pos < Context &&
                 count > 0 && count <= depth, "bad TensorFold request");
-        drafter->propose(anchor, pos, embedding, head, count, ids);
+        drafter->propose(anchor, pos, embedding, head, count, ids, tree, picks.get());
     }
 
-    int advance(const int* tokens, int n, int pos, int* emitted) override {
+    int advance(const int* tokens, int n, int pos, int* emitted, DraftTree* tree) override {
         require(n > 0 && n <= depth+1 && pos >= 0 && pos <= Context-n, "bad verification window");
-        forward(tokens, pos, n, true);
+        VerifyPaths paths{};
+        paths.length[0] = 1;
+        if (tree) {
+            for (int i = 1; i < n; ++i) {
+                int parent = tree->parent[i];
+                require(parent >= 0 && parent < i, "invalid draft parent");
+                paths.parent[i] = parent;
+                int len = paths.length[parent];
+                std::copy_n(paths.path[parent], len, paths.path[i]);
+                paths.path[i][len] = i;
+                paths.length[i] = len+1;
+            }
+        }
+        forward(tokens, pos, n, true, tree && tree->branches ? &paths : nullptr);
         read_norm<<<n,256,0,stream>>>(streams, read_head, norm_head, x);
         project(head, x, device_logits, n);
-        check(cudaMemcpyAsync(host_logits.data(), device_logits, n*Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        if (picks) picks->collect(device_logits, n, stream);
+        else check(cudaMemcpyAsync(host_logits.data(), device_logits, n*Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));
         check(cudaStreamSynchronize(stream));
-        int keep = 0;
+        int keep = 0, last = 0;
         while (keep < n) {
-            const float* row = host_logits.data() + keep*Vocab;
-            int id = int(std::max_element(row, row+Vocab)-row);
-            for (int j = 0; j < Vocab; ++j)
-                if (!std::isfinite(row[j])) throw std::runtime_error("non-finite verification logits");
+            int id;
+            if (picks) id = picks->row(last)->id;
+            else {
+                const float* row = host_logits.data() + last*Vocab;
+                id = int(std::max_element(row, row+Vocab)-row);
+                for (int j = 0; j < Vocab; ++j)
+                    if (!std::isfinite(row[j])) throw std::runtime_error("non-finite verification logits");
+            }
             emitted[keep++] = id;
-            if (id == eos || keep == n || id != tokens[keep]) break;
+            if (!tree) {
+                if (id == eos || keep == n || id != tokens[keep]) break;
+                last = keep;
+                continue;
+            }
+            int child = last+1;
+            while (child < n && (paths.parent[child] != last || tokens[child] != id)) ++child;
+            if (child == n) break;
+            if (id == eos) {
+                tree->matched_eos = true;
+                break;
+            }
+            tree->side_hits += child != last+1;
+            last = child;
+        }
+        // Path indices increase strictly. Moving rows towards the front
+        // in order cannot overwrite a later source. Recurrent snapshots
+        // already contain the state for their own parent chain.
+        if (tree && tree->branches) {
+            for (int dst = 1; dst < keep; ++dst) {
+                int src = paths.path[last][dst];
+                if (src == dst) continue;
+                auto compact = [&](float* p, int width) {
+                    check(cudaMemcpyAsync(p+dst*width, p+src*width, width*sizeof(float),
+                                          cudaMemcpyDeviceToDevice, stream));
+                };
+                for (const auto& l : layers) if (l.keys) {
+                    compact(l.keys + 256*pos, 256);
+                    compact(l.values + 256*pos, 256);
+                }
+                compact(drafter->features, draft::Taps*D);
+            }
         }
         // Every emitted token except the last is a confirmed proposal. The
         // last token is the next pending anchor, not part of committed state.
         // Future MQA positions are overwritten before they can be attended to.
-        if (keep < n) {
+        if (last != n-1) {
             for (const auto& l : layers) if (l.state) {
-                check(cudaMemcpyAsync(l.state, l.states+(keep-1)*Inner*Key, Inner*Key*sizeof(float),
+                check(cudaMemcpyAsync(l.state, l.states+last*Inner*Key, Inner*Key*sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream));
-                check(cudaMemcpyAsync(l.history, l.histories+(keep-1)*3*Channels, 3*Channels*sizeof(float),
+                check(cudaMemcpyAsync(l.history, l.histories+last*3*Channels, 3*Channels*sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream));
             }
         }
@@ -1203,10 +1334,11 @@ public:
         return keep;
     }
 
-    const float* logits() override {
+    void output(bool greedy) {
         read_norm<<<1,256,0,stream>>>(output_streams, read_head, norm_head, x);
         project(head, x, device_logits);
-        check(cudaMemcpyAsync(host_logits.data(), device_logits, Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        if (greedy) picks->collect(device_logits, 1, stream);
+        else check(cudaMemcpyAsync(host_logits.data(), device_logits, Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         int invalid = 0;
         if (resident_routes)
@@ -1216,6 +1348,16 @@ public:
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (invalid) throw std::runtime_error("non-finite expert score");
 #endif
+    }
+
+    int greedy_pick() override {
+        require(bool(picks), "GPU token selection is disabled");
+        output(true);
+        return picks->row(0)->id;
+    }
+
+    const float* logits() override {
+        output(false);
         for (float v : host_logits) if (!std::isfinite(v)) throw std::runtime_error("non-finite output");
         return host_logits.data();
     }

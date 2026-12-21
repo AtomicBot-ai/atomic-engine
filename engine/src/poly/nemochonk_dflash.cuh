@@ -1,5 +1,5 @@
 // TensorFold/NemoChonk-Nano-95B-A7B-DFlash2, revision 58774b4a.
-// Included inside nemochonk.cu's private namespace. Linear proposals only.
+// Included inside nemochonk.cu's private namespace.
 // The drafter shares the target embedding and Q8 head. Nothing here samples
 // the target or commits unverified context.
 namespace draft {
@@ -244,7 +244,8 @@ public:
         for (int i = 0; i < 5; ++i) kv(layers[i], x, n, pos, i != 4);
     }
 
-    void propose(int anchor, int pos, const Byte* embedding, const Matrix& head, int count, int* ids) {
+    void propose(int anchor, int pos, const Byte* embedding, const Matrix& head, int count, int* ids,
+                 strata::poly::NemoChonk::DraftTree* tree, GpuPicks* picks) {
         constexpr size_t row = D/32*34;
         check(cudaMemcpyAsync(quant, embedding + row*anchor, row, cudaMemcpyHostToDevice, stream));
         check(cudaMemcpyAsync(quant + row, embedding + row*Mask, row, cudaMemcpyHostToDevice, stream));
@@ -277,13 +278,23 @@ public:
         native_quantize_q8_1(x, quant, count*D, 1, stream);
         native_q8_0_mmvq(head.data, quant, logits, D, Vocab, count, stream);
         check(cudaMemcpyAsync(host_rank.data(), rank, count*Rank*sizeof(float), cudaMemcpyDeviceToHost, stream));
-        check(cudaMemcpyAsync(host_logits.data(), logits, count*Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        if (picks) picks->collect(logits, count, stream);
+        else check(cudaMemcpyAsync(host_logits.data(), logits, count*Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));
         check(cudaStreamSynchronize(stream));
 
-        // Walk the top-32 candidates conditionally on the previous proposal.
-        for (int t = 0; t < count; ++t) {
+        // Each masked position has one shared shortlist. The transition
+        // score inside it depends on the token at the parent node.
+        auto shortlist = [&](int t) {
             const float* scores = host_logits.data() + t*Vocab;
             std::array<int,32> top;
+            if (picks) {
+                const Pick* row = picks->row(t);
+                for (int j = 0; j < 32; ++j) {
+                    top[j] = row[j].id;
+                    host_logits[t*Vocab+top[j]] = row[j].score;
+                }
+                return top;
+            }
             auto better = [&](int a, int b) { return scores[a] > scores[b]; };
             std::iota(top.begin(), top.end(), 0);
             std::make_heap(top.begin(), top.end(), better);
@@ -293,12 +304,59 @@ public:
                 top.back() = j;
                 std::push_heap(top.begin(), top.end(), better);
             }
+            return top;
+        };
+        auto transition = [&](int t, int from, int j) {
+            float score = host_logits[t*Vocab+j];
+            for (int k = 0; k < Rank; ++k)
+                score += host_rank[t*Rank+k] * bf16(prev[from*Rank+k]) * bf16(next[j*Rank+k]);
+            return score;
+        };
+        if (tree) {
+            // Best-first expansion by cumulative log probability, inspired by
+            // TensorFold's tree_draft.zig. One expansion per output slot.
+            // Children can never outrank an unexpanded ancestor.
+            constexpr int N = strata::poly::NemoChonk::max_depth;
+            struct Candidate { float logp; int id, parent; };
+            Candidate frontier[32*N];
+            std::array<int,32> top[N];
+            int levels[N+1]{}, used = 0, computed = 0;
+            float prefix[N+1]{};
+            for (int row = 0; row < count; ++row) {
+                const int t = levels[row], from = row ? ids[row-1] : anchor;
+                if (from != strata::poly::NemoChonk::eos) {
+                    if (t == computed) top[computed++] = shortlist(t);
+                    float peak = -INFINITY;
+                    const int start = used;
+                    for (int id : top[t]) {
+                        float score = transition(t, from, id);
+                        require(std::isfinite(score), "non-finite TensorFold tree score");
+                        peak = std::max(peak, score);
+                        frontier[used++] = {score, id, row};
+                    }
+                    float sum = 0;
+                    for (int j = start; j < used; ++j) sum += std::exp(frontier[j].logp-peak);
+                    float offset = prefix[row] - std::log(sum);
+                    for (int j = start; j < used; ++j) frontier[j].logp = (frontier[j].logp-peak) + offset;
+                }
+                int best = 0;
+                for (int j = 1; j < used; ++j)
+                    if (frontier[j].logp > frontier[best].logp) best = j;
+                auto chosen = frontier[best];
+                frontier[best] = frontier[--used];
+                ids[row] = chosen.id;
+                tree->parent[row+1] = chosen.parent;
+                levels[row+1] = levels[chosen.parent]+1;
+                prefix[row+1] = chosen.logp;
+                tree->branches += chosen.parent != row;
+            }
+            return;
+        }
+        for (int t = 0; t < count; ++t) {
             int pick = -1;
             float best = -INFINITY;
-            for (int j : top) {
-                float score = scores[j];
-                for (int k = 0; k < Rank; ++k)
-                    score += host_rank[t*Rank+k] * bf16(prev[anchor*Rank+k]) * bf16(next[j*Rank+k]);
+            for (int j : shortlist(t)) {
+                float score = transition(t, anchor, j);
                 if (score > best) { best = score; pick = j; }
             }
             require(pick >= 0 && std::isfinite(best), "non-finite TensorFold score");
