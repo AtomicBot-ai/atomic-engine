@@ -51,9 +51,9 @@ Switching a control vector per request requires an in-memory cache and idle batc
 
 ### Memory and cache safeguards
 
-The following settings are on by default. To turn off one safeguard, set its
-environment variable to `0` before starting the worker. They do not enable a
-disk cache, allocate a conversation cache or raise an existing memory limit.
+With `--serve`, the [RAM conversation cache](GLM.md#several-conversations-at-once) defaults to
+`--conversation-cache-mib auto`. Set a limit in MiB or use `0` to keep only the current chat.
+Disk storage stays off by default. Set any safeguard below to `0` to disable it independently.
 
 | Variable | When it applies |
 | --- | --- |
