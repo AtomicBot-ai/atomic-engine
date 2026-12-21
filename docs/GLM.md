@@ -240,8 +240,14 @@ The API reports what was not read again as `usage.prompt_tokens_details.cached_t
 `input_tokens_details.cached_tokens`, Messages: `cache_read_input_tokens`), and the web app's Monitor has a
 Conversation cache card.
 
-It is off by default, as it is in `strata`. Without it the engine still keeps the last conversation: a next turn
-goes on from where it stopped, and an edit goes back to the nearest checkpoint.
+With `strata-poly --serve`, omitting `--conversation-cache-mib` selects `auto`. The worker sets a limit
+after loading the model. It uses up to 40% of the available RAM above the free memory reserve, rounded
+down in 256 MiB steps and capped at 8192 MiB. The cache stays off if the limit is below 1024 MiB or
+available memory is unknown. The worker reports the result at startup and uses RAM as conversations arrive.
+
+Use `--conversation-cache-mib 0` to keep only the current conversation. Older setup versions omitted the
+flag when the cache was off. To keep it off when launching an old command directly, add the explicit zero.
+The installer preserves that choice when rewriting an old configuration.
 
 ## Options
 
@@ -274,7 +280,7 @@ goes on from where it stopped, and an edit goes back to the nearest checkpoint.
 | `--cpu-share F` | as the times say | in a batch of fewer tokens than `--stage-ahead`, the share of the experts outside VRAM that the CPU computes while the others are copied: the ones the fewest tokens chose; 0 = none |
 | `--prompt-cache N` | 6 | checkpoints kept of a conversation; 0 = only a next turn is not read again |
 | `--prompt-cache-every N` | 2048 | a checkpoint every N prompt tokens, besides the one at a prompt's end; 0 = none |
-| `--conversation-cache-mib N` | 0 | RAM for parked conversations; 0 = off |
+| `--conversation-cache-mib N` | `auto` | RAM limit in MiB for parked conversations. Use `0` to turn it off. |
 | `--conversation-cache-slots N` | 4 | parked conversations at most |
 | `--conversation-cache-min-tokens N` | 1024 | a shorter conversation is not parked |
 | `--conversation-cache-min-free-mib N` | 2560 | park only while this much physical RAM stays free |

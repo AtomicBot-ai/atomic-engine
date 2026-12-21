@@ -764,7 +764,7 @@ std::string index_disk_pin_named(Session& ss, const std::string& slot_name, cons
 struct CacheFlags {
     CacheOptions o;
     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
-    bool park_auto = false;          // --conversation-cache-mib auto: park_mib from the RAM free once loaded
+    bool park_auto = true;           // --serve sizes the cache after loading unless given a numeric budget
     std::string conv_cache_dir;      // --conversation-cache-dir: optional disk spill tier for parked conversations
     long long conv_cache_disk_mib = -1;   // --conversation-cache-disk-mib: -1 unset (defaults to 2048 when dir set)
     std::string shared_prefix_dir;   // --shared-prefix-dir: persistent disk cache for auto-captured shared prefixes
@@ -7143,9 +7143,9 @@ void usage() {
                  "                         0 = a prompt is read from its start unless it goes on from the last token)\n"
                  "  --prompt-cache-every N a checkpoint every N prompt tokens, besides the one at a prompt's end\n"
                  "                         (default 2048, 0 = none)\n"
-                 "  --conversation-cache-mib N   RAM for parked conversations, so that several can take turns\n"
-                 "                         without being read again (default 0 = off; auto: 40%% of the RAM free\n"
-                 "                         once loaded, above the floor below, at most 8192)\n"
+                 "  --conversation-cache-mib N|auto  RAM in MiB for conversations that take turns\n"
+                 "                         (0 = off, default auto). Auto uses 40%% of RAM left above the free\n"
+                 "                         memory floor after load, capped at 8192 MiB. Below 1024 MiB it stays off.\n"
                  "  --conversation-cache-slots N        parked conversations at most (default 4)\n"
                  "  --conversation-cache-min-tokens N   a conversation shorter than this is not parked (default 1024)\n"
                  "  --conversation-cache-min-free-mib N park only while this much physical RAM stays free (default\n"

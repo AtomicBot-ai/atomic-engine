@@ -10797,7 +10797,8 @@ def poly_saved_kv(paths) -> str | None:
 
 def poly_saved_conv(paths) -> int | str | None:
     """--conversation-cache-mib of an earlier run config of this model (the first of `paths` there is): MiB, or "auto";
-    0 when that config has none; None without an earlier config: setup then asks."""
+    Older setup versions omitted the flag for an opt-out. Preserve that as 0 on reinstall.
+    Return None on a fresh install so setup asks."""
     for p in paths:
         if p is None or not p.is_file():
             continue
@@ -11637,11 +11638,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         say("  short side requests). With the cache, one that makes room for another is kept in RAM and comes back")
         say(f"  without being read again. It takes what it holds, up to {POLY_CONV_CACHE_MIB // 1024} GB of RAM, and")
         say("  less when little RAM is left free once the model is loaded.")
-        room = ram >= need_ram + POLY_CONV_CACHE_MIB / 1024
-        conv = "auto" if ask("Keep several conversations in RAM?", ["y", "n"], "y" if room else "n",
-                             a.yes) == "y" else 0
+        conv = "auto" if ask("Keep several conversations in RAM?", ["y", "n"], "y", a.yes) == "y" else 0
     if conv == "auto":
-        ok(f"conversation cache: 40% of the RAM free once the model is loaded, up to {POLY_CONV_CACHE_MIB} MiB")
+        ok(f"conversation cache: 40% of free RAM above the reserve after loading, up to {POLY_CONV_CACHE_MIB} MiB")
     else:
         ok("conversation cache: " + (f"up to {conv} MiB of RAM" if conv else "off (the last conversation is kept)"))
 
@@ -11838,8 +11837,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         args += ["--draft-model", str(draft)]
     elif draft_choice is False and (d.get("draft") == "own" or fam.get("draft")):
         args.append("--no-draft")
-    if conv:
-        args += ["--conversation-cache-mib", str(conv)]
+    args += ["--conversation-cache-mib", str(conv)]  # Omission means auto, so preserve an explicit 0.
     if a.vram_reserve_mib is not None:
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
         ok(f"VRAM kept free for other programs: {a.vram_reserve_mib} MiB (--vram-reserve-mib; the expert cache takes "
@@ -13346,9 +13344,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
 
     conv = poly_saved_conv([cfg_path, earlier])
     if conv is None:
-        room = ram >= md["ram_gb"] + POLY_CONV_CACHE_MIB / 1024
-        conv = "auto" if ask("Keep several conversations in RAM?", ["y", "n"], "y" if room else "n",
-                             a.yes) == "y" else 0
+        conv = "auto" if ask("Keep several conversations in RAM?", ["y", "n"], "y", a.yes) == "y" else 0
 
     drafter = getattr(a, "drafter", None)
     draft_choice = poly_draft_on(a, [cfg_path, earlier])
@@ -13503,8 +13499,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         args += ["--draft-model", str(mtp_sidecar)]
     elif not draft_choice:
         args.append("--no-draft")
-    if conv:
-        args += ["--conversation-cache-mib", str(conv)]
+    args += ["--conversation-cache-mib", str(conv)]  # Omission means auto, so preserve an explicit 0.
     try:
         bkv_args = poly_basinkv_args(family, a, gpu=gpu)
     except ValueError as e:

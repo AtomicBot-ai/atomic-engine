@@ -422,6 +422,21 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
             self._run_install(root, args)
             self.assertEqual(profile.read_text(), "0 1 42\n")
 
+    def test_conversation_cache_defaults_to_auto_and_preserves_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            args = self._base_args(t)
+            path = t / "strata-qwen4-ud-q4_k_xl.json"
+            for expected in ("auto", "0"):
+                rc, out, *_ = self._run_install(t, args)
+                self.assertEqual(rc, 0, out)
+                cfg = json.loads(path.read_text(encoding="utf-8"))
+                i = cfg["args"].index("--conversation-cache-mib") + 1
+                self.assertEqual(cfg["args"][i], expected)
+                if expected == "auto":
+                    cfg["args"][i] = "0"
+                    path.write_text(json.dumps(cfg), encoding="utf-8")
+
     def test_install_qwen4_uses_strata_poly_tokenizer_and_no_iq_pack(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
