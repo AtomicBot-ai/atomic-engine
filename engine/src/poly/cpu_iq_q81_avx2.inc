@@ -60,11 +60,19 @@ inline void iq_group(const uint8_t* w, int g, __m256i& grid, __m256i& signs) {
 
 template <int Type, int M>
 void iq_tile(int n, float* out, const uint8_t* w, const void* const* a) {
-    constexpr int bytes = Type == 17 ? sizeof(block_iq2_xs) : Type == 22 ? sizeof(block_iq2_s) : sizeof(block_iq3_xxs);
+    constexpr int bytes = Type == 17 ? sizeof(block_iq2_xs) : Type == 22 ? sizeof(block_iq2_s) :
+                           Type == 21 ? sizeof(block_iq3_s) : sizeof(block_iq3_xxs);
     __m256 acc[M][4] = {};
     for (int i = 0; i < n / 256; ++i, w += bytes) {
         __m256i lo, hi;
-        if constexpr (Type == 18) {
+        if constexpr (Type == 21) {
+            // IQ3_S packs two odd multipliers per byte, one per 32 values.
+            uint32_t packed = u32_le(w + 106);
+            __m256i shifts = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
+            __m256i nibble = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(packed), shifts),
+                                              _mm256_set1_epi32(15));
+            lo = _mm256_or_si256(_mm256_slli_epi32(nibble, 1), _mm256_set1_epi32(1));
+        } else if constexpr (Type == 18) {
             lo = _mm256_srli_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + 66)), 28);
         } else {
             const __m256i sc = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(w + bytes - 8)));
@@ -98,7 +106,9 @@ void iq_tile(int n, float* out, const uint8_t* w, const void* const* a) {
             const __m256i v = _mm256_permute2x128_si256(half[t][0], half[t][1], 0x31);
             const __m256i total = _mm256_add_epi32(u, v);
             __m256i dot;
-            if constexpr (Type == 18) {
+            if constexpr (Type == 21) {
+                dot = _mm256_mullo_epi32(total, lo);
+            } else if constexpr (Type == 18) {
                 dot = div_trunc<1>(_mm256_add_epi32(_mm256_mullo_epi32(total, lo), div_trunc<1>(total)));
             } else {
                 const __m256i scaled = _mm256_add_epi32(_mm256_mullo_epi32(u, lo), _mm256_mullo_epi32(v, hi));
@@ -146,6 +156,7 @@ void iq_q81_rows(int n, int rows, float* out, const void* w, const void* const* 
     template void iq_q81_one<T>(int, float*, const void*, const void*)
 STRATA_INSTANTIATE_IQ_Q81(17);
 STRATA_INSTANTIATE_IQ_Q81(18);
+STRATA_INSTANTIATE_IQ_Q81(21);
 STRATA_INSTANTIATE_IQ_Q81(22);
 #undef STRATA_INSTANTIATE_IQ_Q81
 }  // namespace strata::poly::detail

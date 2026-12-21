@@ -77,6 +77,35 @@ different layers in VRAM. `--stage-decode` groups uploads through pinned host
 memory even for one token. The extra CPU copies can slow generation. All
 four modes are off by default.
 
+## Computing cold experts on the CPU
+
+Add `--cpu-experts 16` to the helper or the engine to use 16 CPU threads
+including the calling thread. This optional mode requires an x86 CUDA build
+with AVX2, FMA and F16C. The range is 1 to 64. Omit the option for GPU-only
+expert computation.
+
+The option enables the expert cache. Prompt processing fills it on the GPU.
+During generation the cache keeps that set of weights until the next prompt.
+For IQ2_S and IQ3_S matrices outside fully resident banks, the GPU computes
+cache hits while CPU workers read misses directly from the GGUF. The GPU
+still quantizes the input to each projection, applies the activation and
+combines the rows in their original routing order. Other formats keep the
+existing GPU path. This mode also runs during speculative verification.
+
+With `--cpu-limit 4`, at most four of the ten selected experts per projection
+run on the CPU during single-token decode. Further misses upload to the GPU
+while the CPU works. The range is 1 to 10. The default sends all misses to
+the CPU. Multi-token verification keeps all misses on the CPU so that
+several tokens can share a weight read.
+
+The `Nano split` line reports the number of CPU and cached GPU projections in
+partially resident banks. `uploaded` counts extra projections sent to the GPU
+under the limit. `mixed` counts projections with work on both devices.
+These counts include proposals that were later rejected. They exclude prompt work
+and fully resident banks. Compare with `--expert-cache` alone on the same
+prompts. The CPU exchanges activations and results with the GPU twice per
+routed layer with misses in both projections, which can outweigh the savings.
+
 The [llama.cpp model graph](https://github.com/ggml-org/llama.cpp/blob/80ca635e13fe0baadbb82861e5937b0400ce7ba2/src/models/nemochonk.cpp)
 is the math reference. This implementation uses Strata's GGUF reader and CUDA matrix kernels.
 The shared matrices stay on the GPU. The engine budgets 1,536 MiB of free VRAM and places

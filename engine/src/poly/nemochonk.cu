@@ -3,6 +3,11 @@
 // The indexer retains every position up through 2048. Never extend this limit
 // without implementing its sparse mask. Prefill batches independent work within a layer.
 #include "nemochonk.hpp"
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+#include "cpu_experts.hpp"
+#include "cpu_iq_q81.hpp"
+#include "strata/quant/isa.hpp"
+#endif
 #include "../image/vae/safetensors_lite.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -315,6 +320,8 @@ struct ExpertBank {
     std::unique_ptr<ExpertCache> cache;
 };
 
+#include "nemochonk_cpu.cuh"
+
 struct Connection {
     const float *read = nullptr, *write = nullptr, *norm = nullptr;
     const half* mix = nullptr;
@@ -339,6 +346,10 @@ class Nano final : public strata::poly::NemoChonk {
     const int depth;
     const bool staged;
     Device gpu;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    std::unique_ptr<ColdPool> cpu;
+#endif
+    bool decoding = false;
     std::unique_ptr<draft::TensorFold> drafter;
     cudaStream_t stream = gpu.stream;
     std::array<Layer, Layers> layers{};
@@ -627,6 +638,13 @@ class Nano final : public strata::poly::NemoChonk {
     // activation and result row indices in the original token/top-k order.
     void experts(const ExpertBank& bank, const Selection* selected, int n, bool down) {
         const int in = down ? Wide : Latent, out = down ? Latent : Wide;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (cpu && decoding && !bank.resident && (bank.type == 22 || bank.type == 21)) {
+            cpu->split(bank, selected, n, down, down ? hidden : latent, quant,
+                       down ? expert_out : hidden, uploads[0].device);
+            return;
+        }
+#endif
         auto* cache = bank.cache.get();
         if (cache) cache->plan(selected, n);
         quantize_q8_1_rows(down ? hidden : latent, down ? n*Top : n, in, quant, stream);
@@ -779,7 +797,7 @@ class Nano final : public strata::poly::NemoChonk {
     }
 
 public:
-    Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache)
+    Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, int threads, int limit)
         : file(path), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
         require(depth >= 0 && depth <= max_depth && depth < batch, "bad Nano lookahead");
         require(batch >= 1 && batch <= Batch, "bad Nano batch capacity");
@@ -813,10 +831,35 @@ public:
             std::fprintf(stderr, "TensorFold Nano DFlash2 Q4_0: %zu MiB device, %d proposals, BF16 host selector\n",
                          (before-gpu.available) >> 20, depth);
         }
-        place_experts(cache);
+        if (threads) {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+            require(threads > 0 && threads <= 64 && strata::quant::isa_ok(strata::quant::Isa::Avx2),
+                    "CPU experts need AVX2, FMA, F16C and 1..64 threads");
+            require(limit >= 0 && limit <= Top, "invalid CPU expert limit");
+            cpu = std::make_unique<ColdPool>(threads, limit, stream);
+            std::fprintf(stderr, "Nano CPU experts: %d threads, AVX2 Q8_1\n", threads);
+#else
+            throw std::runtime_error("Nano CPU experts require the AVX2 IQ build");
+#endif
+        }
+        place_experts(cache || threads);
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (cpu) require(stage_bytes >= MaxJobs*Wide*sizeof(float), "insufficient CPU staging space");
+#endif
+    }
+
+    void report() override {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (cpu) std::fprintf(stderr, "Nano split: cpu=%lld cached=%lld mixed=%lld uploaded=%lld\n",
+                              cpu->misses, cpu->hits, cpu->mixed, cpu->uploaded);
+#endif
     }
 
     void reset() override {
+        decoding = false;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (cpu) cpu->misses = cpu->hits = cpu->mixed = cpu->uploaded = 0;
+#endif
         // MQA only reads rows 0..pos, which the new request overwrites before use.
         for (const auto& l : layers) {
             if (!l.state) continue;
@@ -832,6 +875,7 @@ public:
             forward(ids + pos, pos, n);
             if (drafter) drafter->commit(pos, n);
         }
+        decoding = true;
     }
 
     void step(int id, int pos) override {
@@ -890,6 +934,6 @@ public:
 }  // namespace
 
 std::unique_ptr<strata::poly::NemoChonk> strata::poly::NemoChonk::open(
-        const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache) {
-    return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache);
+        const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache, int threads, int limit) {
+    return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache, threads, limit);
 }

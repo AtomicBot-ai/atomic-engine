@@ -30,6 +30,10 @@ def main():
     method.add_argument("--dflash2", type=Path, help="TensorFold Nano model.safetensors, quantized to Q4 at load")
     method.add_argument("--lookup", type=int, choices=range(1, 17), help="minimum repeated suffix length")
     parser.add_argument("--draft-tokens", type=int, choices=range(1, 5), default=3)
+    parser.add_argument("--cpu-experts", type=int, metavar="THREADS",
+                        help="run cold IQ2_S and IQ3_S projections on AVX2 workers during decode")
+    parser.add_argument("--cpu-limit", type=int, choices=range(1, 11),
+                        help="maximum CPU jobs per projection during single-token decode")
     parser.add_argument("--expert-cache", action="store_true", help="cache frequently selected expert weights")
     parser.add_argument("--stage-decode", action="store_true", help="group expert uploads during single-token decode")
     parser.add_argument("prompt")
@@ -49,6 +53,14 @@ def main():
         cmd.extend(["--lookup", str(args.lookup)])
     if args.lookup or args.dflash2:
         cmd.extend(["--draft-tokens", str(args.draft_tokens)])
+    if args.cpu_experts is not None:
+        if not 1 <= args.cpu_experts <= 64:
+            parser.error("--cpu-experts must be between 1 and 64")
+        cmd.extend(["--cpu-experts", str(args.cpu_experts)])
+    if args.cpu_limit is not None:
+        if args.cpu_experts is None:
+            parser.error("--cpu-limit requires --cpu-experts")
+        cmd.extend(["--cpu-limit", str(args.cpu_limit)])
     if args.expert_cache:
         cmd.append("--expert-cache")
     if args.stage_decode:

@@ -14,6 +14,7 @@ struct NemoChonk {
 
     virtual ~NemoChonk() = default;
     virtual void reset() = 0;
+    virtual void report() = 0;
     static constexpr int max_batch = 256;
     virtual void prefill(const int* ids, int count, int batch) = 0;
     virtual void step(int id, int pos) = 0;
@@ -23,7 +24,7 @@ struct NemoChonk {
     // Evaluates anchor + proposals. Commit only the anchor and accepted prefix.
     virtual int advance(const int* tokens, int n, int pos, int* emitted) = 0;
     static std::unique_ptr<NemoChonk> open(const std::string& path, int capacity, int depth,
-                                           const std::string& draft_path, bool staged, bool cache);
+                                           const std::string& draft_path, bool staged, bool cache, int threads, int limit);
 };
 
 }  // namespace strata::poly

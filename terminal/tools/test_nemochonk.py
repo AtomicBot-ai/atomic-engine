@@ -2,6 +2,7 @@
 
 GPU checks require NEMOCHONK_ENGINE and NEMOCHONK_MODEL. Speculative parity
 also requires NEMOCHONK_DFLASH2 pointing at TensorFold's model.safetensors.
+Set NEMOCHONK_CPU_THREADS for the split CPU/CUDA test on a partial offload.
 """
 import os
 import subprocess
@@ -16,6 +17,7 @@ from strata_tokenizer import BYTE_TO_UNICODE  # noqa: E402
 ENGINE = os.environ.get("NEMOCHONK_ENGINE")
 MODEL = os.environ.get("NEMOCHONK_MODEL")
 DRAFT = os.environ.get("NEMOCHONK_DFLASH2")
+CPU_THREADS = os.environ.get("NEMOCHONK_CPU_THREADS")
 
 
 class NanoText(unittest.TestCase):
@@ -71,8 +73,7 @@ class NanoText(unittest.TestCase):
         self.assertEqual(answer, "4")
         self.assertEqual(sum(line.startswith("DONE ") for line in output), 2)
 
-    @unittest.skipUnless(ENGINE and MODEL and DRAFT, "requires Nano, TensorFold and CUDA")
-    def test_speculative_parity(self):
+    def _parity(self, baseline, *variants):
         tok = Tokenizer.from_gguf(MODEL)
         math = prompt_ids(tok, "What is 2 + 2? Answer with just the number.")
         body = (" []\n    for record in records:\n"
@@ -105,15 +106,26 @@ class NanoText(unittest.TestCase):
             self.assertEqual(len(turns), 2)
             for turn in turns:
                 self.assertEqual(turn[-1], tok.ids["</s>"])
-            if options:
+            if "--cpu-experts" in options:
+                self.assertRegex(result.stderr, r"Nano split: cpu=[1-9]\d* cached=[1-9]\d* mixed=[1-9]")
+            if "--lookup" in options or "--dflash2" in options:
                 self.assertRegex(result.stderr, r"accepted=[1-9]")
             return turns
 
-        expected = run()
+        expected = run(*baseline)
         self.assertEqual(tok.decode(expected[0][:-1]).rsplit("[/THINK]", 1)[-1].strip(), "4")
         self.assertEqual(tok.decode(expected[1][:-1]).rstrip(), body)
-        self.assertEqual(run("--stage-decode", "--dflash2", DRAFT), expected)
-        self.assertEqual(run("--stage-decode", "--lookup", "3"), expected)
+        for options in variants:
+            self.assertEqual(run(*options), expected)
+
+    @unittest.skipUnless(ENGINE and MODEL and DRAFT, "requires Nano, TensorFold and CUDA")
+    def test_speculative_parity(self):
+        self._parity((), ("--stage-decode", "--dflash2", DRAFT), ("--stage-decode", "--lookup", "3"))
+
+    @unittest.skipUnless(ENGINE and MODEL and CPU_THREADS, "requires AVX2, CUDA and partial offload")
+    def test_cpu_expert_parity(self):
+        flags = ("--expert-cache", "--lookup", "3")
+        self._parity(flags, (*flags, "--cpu-experts", CPU_THREADS))
 
 
 if __name__ == "__main__":
