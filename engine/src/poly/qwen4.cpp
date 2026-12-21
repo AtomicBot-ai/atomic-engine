@@ -3973,11 +3973,16 @@ void Qwen4::finish_ple_setup() {
     // decoder cannot measure its headroom.
     const auto warm_room = [this]() -> size_t {
         const size_t physical = host_ram_available();
-        if (!opt_.auto_window) return physical;
-        return std::min<uint64_t>(physical, effective_host_avail_bytes().value_or(0));
+        const size_t available = opt_.auto_window
+            ? std::min<uint64_t>(physical, effective_host_avail_bytes().value_or(0)) : physical;
+        return ple_warm_room(available, opt_.ple_park_bytes);
     };
     const size_t avail = warm_room();
     const size_t pending_cold = pending_cold_expert_ram_bytes();
+    if (opt_.ple_park_bytes)
+        std::fprintf(stderr, "strata-poly: PLE warm budget after parking %zu MiB: %zu MiB available, "
+                             "%zu MiB table, %zu MiB pending experts\n",
+                     opt_.ple_park_bytes >> 20, avail >> 20, total >> 20, pending_cold >> 20);
     // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
     // holds the entire PLE table alongside pending cold routed experts plus >= 4 GiB headroom.
     if (opt_.auto_window && opt_.ple_direct < 0) {

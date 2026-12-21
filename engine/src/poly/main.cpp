@@ -7756,6 +7756,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0 && cache.o.park_mib > 0 &&
+        env_flag_truthy("STRATA_POLY_PLE_PARK_RESERVE")) {
+        o.ple_park_bytes = (size_t) std::min<uint64_t>(cache.o.park_mib, SIZE_MAX >> 20) << 20;
+    }
+
     if (o.host_budget_bytes) {
         cache.min_free_mib = std::max(cache.min_free_mib, 4096LL);
         o.host_physical_floor = uint64_t(cache.min_free_mib) << 20;

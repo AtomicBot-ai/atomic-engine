@@ -334,6 +334,7 @@ struct Options {
     bool all_logits = false;      ///< size wlogits_ / Mmq::work for sliced eval_all_logits()
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
     std::vector<int> stage_vram_pool_mib; ///< optional per-stage VRAM pool caps (MiB) for --layer-split elastic KV
+    size_t ple_park_bytes = 0;    ///< optional room for parked conversations while warming Qwen4's PLE table
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
