@@ -40,6 +40,9 @@ def main():
                         help="learn how many cold experts to upload per layer during single-token decode")
     parser.add_argument("--cpu-limit", type=int, choices=range(1, 11),
                         help="maximum CPU jobs per projection during single-token decode")
+    parser.add_argument("--iq2s-tc", action="store_true", help="group repeated prompt experts on CUDA SM80+")
+    parser.add_argument("--async-load", action="store_true", help="overlap Windows expert reads and GPU work")
+    parser.add_argument("--profile-nano", action="store_true", help="time fused CPU work and router waits")
     parser.add_argument("--expert-cache", action="store_true", help="cache frequently selected expert weights")
     parser.add_argument("--stage-decode", action="store_true", help="group expert uploads during single-token decode")
     parser.add_argument("prompt")
@@ -81,6 +84,12 @@ def main():
         if args.cpu_experts is None:
             parser.error("--cpu-limit requires --cpu-experts")
         cmd.extend(["--cpu-limit", str(args.cpu_limit)])
+    if args.iq2s_tc:
+        cmd.append("--iq2s-tc")
+    if args.async_load:
+        cmd.append("--async-load")
+    if args.profile_nano:
+        cmd.append("--profile-nano")
     if args.expert_cache:
         cmd.append("--expert-cache")
     if args.stage_decode:

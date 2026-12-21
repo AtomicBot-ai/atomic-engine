@@ -6860,6 +6860,7 @@ static int nemochonk_main(int argc, char** argv) {
         long long limit = 128;
         int batch = 1, lookup = 0, depth = 0;
         Model::CpuOptions cpu;
+        Model::PrefillOptions prefill_opts;
         bool staged = false, cache = false;
         std::string draft_path;
         for (int i = 1; i < argc; ++i) {
@@ -6868,6 +6869,9 @@ static int nemochonk_main(int argc, char** argv) {
             if (flag == "--serve") { serve = true; continue; }
             if (flag == "--expert-cache") { cache = true; continue; }
             if (flag == "--cpu-fused") { cpu.fused = true; continue; }
+            if (flag == "--iq2s-tc") { prefill_opts.iq2s_tc = true; continue; }
+            if (flag == "--async-load") { prefill_opts.async_load = true; continue; }
+            if (flag == "--profile-nano") { cpu.profile = true; continue; }
             if (flag == "--cpu-adaptive") { cpu.adaptive = true; continue; }
             if (flag == "--cpu-vnni") { cpu.vnni = true; continue; }
             if (flag == "--cpu-skip-zero") { cpu.skip_zero = true; continue; }
@@ -6928,7 +6932,7 @@ static int nemochonk_main(int argc, char** argv) {
             throw std::invalid_argument("--cpu-adaptive requires --cpu-fused and excludes --cpu-limit");
         if (cpu.fused && !cpu.threads) throw std::invalid_argument("--cpu-fused requires --cpu-experts");
         if (cpu.limit && !cpu.threads) throw std::invalid_argument("--cpu-limit requires --cpu-experts");
-        auto model = Model::open(path, std::max(batch, depth+1), depth, draft_path, staged, cache, cpu);
+        auto model = Model::open(path, std::max(batch, depth+1), depth, draft_path, staged, cache, cpu, prefill_opts);
         if (serve) {
             std::printf("READY %d\n", Model::context);
             std::fflush(stdout);

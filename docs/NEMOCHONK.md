@@ -42,6 +42,35 @@ VRAM. One-shot mode caps the allocation at the actual prompt length. With
 `--serve`, the engine reserves space for the configured batch at startup.
 The first prompt may spend much of its time reading weights from disk.
 
+### Optional IQ2_S Tensor Cores
+
+Use `--iq2s-tc` with a CUDA build for SM80 or newer. For prompt batches
+of at least 32 tokens, the engine groups selections of the same expert.
+Groups of five to eight use INT8 Tensor Cores. Smaller groups and other
+weight types use the usual CUDA kernels. The two 16-value dot products
+retain the IQ2_S integer rounding steps and the order of the final sum.
+This flag affects prompt processing only.
+
+`Nano TC` reports how many IQ2_S projections used Tensor Cores (`grouped`)
+out of all IQ2_S projections in those batches (`eligible`). A token can
+select several experts. Compare prompt times on the same inputs because
+sorting and small groups can outweigh the savings.
+
+### Optional Windows loading
+
+`--async-load` changes how expert weights are read on Windows. When
+available RAM is smaller than the file, the loader reads up to eight
+4 MiB chunks concurrently into pinned RAM for GPU uploads. It waits for
+each copy before reusing its buffer. This uses 32 MiB of pinned memory
+in place of the usual 8 MiB host buffer.
+
+When the file fits and available RAM covers the mapped expert banks plus
+4 GiB, a background thread asks Windows to prefetch those banks in layer
+order. It checks free memory between requests and stops before reaching
+the reserve. The log shows bytes submitted to Windows. Pages can still
+fault on first use. Measure both startup to `READY` and the time to the
+first token. Starting a new process leaves the OS file cache intact.
+
 ## Keeping the weights in memory
 
 Use `strata-poly --serve --nemochonk --model PATH --prefill-batch 256` for the text line protocol. Wait for
@@ -121,6 +150,13 @@ Other formats keep the previous path. Prompt processing stays on CUDA.
 `fused_layers` counts calls to the new path during generation, including
 speculative verification. CPU and CUDA math can round differently near a
 quantization boundary, so compare generated tokens as well as speed.
+
+Add `--profile-nano` to a fused CPU run for two per-request wall times.
+`wait_ms` measures the existing wait for CUDA to finish the packed router
+and activation copy, including outstanding work on that stream. `cold_ms`
+measures CPU computation of the two cold projections and the operations
+between them, including any page faults. It can overlap GPU computation.
+These timings cover fused layers only.
 
 ### Adaptive expert placement
 

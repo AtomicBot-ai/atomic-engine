@@ -23,12 +23,16 @@ struct NemoChonk {
     virtual void propose(int anchor, int pos, int count, int* ids) = 0;
     // Evaluates anchor + proposals. Commit only the anchor and accepted prefix.
     virtual int advance(const int* tokens, int n, int pos, int* emitted) = 0;
+    struct PrefillOptions {
+        bool iq2s_tc = false, async_load = false;
+    };
     struct CpuOptions {
         int threads = 0, limit = 0;
-        bool fused = false, vnni = false, skip_zero = false, adaptive = false;
+        bool profile = false, fused = false, vnni = false, skip_zero = false, adaptive = false;
     };
     static std::unique_ptr<NemoChonk> open(const std::string& path, int capacity, int depth,
-                                           const std::string& draft_path, bool staged, bool cache, CpuOptions cpu);
+                                           const std::string& draft_path, bool staged, bool cache, CpuOptions cpu,
+                                           PrefillOptions prefill);
 };
 
 }  // namespace strata::poly

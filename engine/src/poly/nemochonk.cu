@@ -16,6 +16,14 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
+#include "strata/quant/strata-quant-common.h"
+
+#ifdef _WIN32
+#include <atomic>
+#include <thread>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -25,6 +33,7 @@
 #include <cstring>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -344,6 +353,7 @@ struct Matrix {
 };
 
 #include "nemochonk_dflash.cuh"
+#include "nemochonk_iq2s.cuh"
 
 struct Selection { int id, row; };
 
@@ -426,7 +436,18 @@ class Nano final : public strata::poly::NemoChonk {
     int* route_invalid = nullptr;
     long long resident_routes = 0;
 #endif
-    bool decoding = false;
+    bool decoding = false, tensor_cores = false;
+    long long grouped = 0, eligible = 0;
+#ifdef _WIN32
+    struct ReadAhead {
+        std::atomic<bool> stop{false};
+        std::thread worker;
+        ~ReadAhead() {
+            stop.store(true);
+            if (worker.joinable()) worker.join();
+        }
+    } read_ahead;
+#endif
     std::unique_ptr<draft::TensorFold> drafter;
     cudaStream_t stream = gpu.stream;
     std::array<Layer, Layers> layers{};
@@ -599,7 +620,7 @@ class Nano final : public strata::poly::NemoChonk {
         l.down = matrix(prefix + "ffn_down_shexp.weight", Wide, D);
     }
 
-    void place_experts(bool cache) {
+    void place_experts(bool cache, bool async_load) {
         size_t max_stride = 0;
         for (const auto& l : layers)
             max_stride = std::max({max_stride, l.up_experts.stride, l.down_experts.stride});
@@ -616,18 +637,38 @@ class Nano final : public strata::poly::NemoChonk {
         // Leave the untouched expert ranges mapped for demand paging.
         std::ifstream reader;
         std::vector<char> buffer;
+        constexpr size_t ChunkBytes = 8 << 20;
+        // Each stream has its own file position. Pending reads join before
+        // their pinned buffers or file handles are released, even on failure.
+        struct ReadSlot {
+            std::ifstream source;
+            Upload buffer;
+            std::future<void> pending;
+        };
+        constexpr size_t ReadBytes = 4 << 20;
+        std::array<ReadSlot, 8> ring;
 #ifdef _WIN32
         MEMORYSTATUSEX memory{};
         memory.dwLength = sizeof(memory);
         if (!GlobalMemoryStatusEx(&memory) || memory.ullAvailPhys < file.file_size()) {
             reader.open(file.path(), std::ios::binary);
             require(reader.is_open(), "cannot open Nano expert stream");
-            buffer.resize(8 << 20);
-            std::fprintf(stderr, "NemoChonk: buffered expert upload (8 MiB)\n");
+            if (async_load) {
+                for (auto& slot : ring) {
+                    slot.source.open(file.path(), std::ios::binary);
+                    require(slot.source.is_open(), "cannot open parallel Nano expert stream");
+                    check(cudaEventCreateWithFlags(&slot.buffer.done, cudaEventDisableTiming));
+                    check(cudaMallocHost(&slot.buffer.ptr, ReadBytes));
+                }
+                std::fprintf(stderr, "NemoChonk: parallel expert upload (8 x 4 MiB)\n");
+            } else {
+                buffer.resize(ChunkBytes);
+                std::fprintf(stderr, "NemoChonk: buffered expert upload (8 MiB)\n");
+            }
         }
 #endif
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
-        if (cpu && cpu->adaptive) cpu->demand_paged = !buffer.empty();
+        if (cpu && cpu->adaptive) cpu->demand_paged = reader.is_open();
 #endif
         size_t cached = 0, mapped = 0;
         // Limit extra mapped data on low-RAM machines. Use whole banks for
@@ -638,13 +679,40 @@ class Nano final : public strata::poly::NemoChonk {
                 size_t bytes = bank->stride * Experts;
                 if (!bytes) continue;
                 if (bytes <= gpu.available - pool) {
-                    if (buffer.empty()) {
+                    if (!reader.is_open()) {
                         bank->resident = gpu.alloc<Byte>(bytes, bank->host);
+                    } else if (async_load) {
+                        Byte* dst = gpu.alloc<Byte>(bytes);
+                        const auto base = bank->host - file.mapped_base();
+                        auto issue = [&](ReadSlot& slot, size_t offset) {
+                            if (offset >= bytes) return;
+                            check(cudaEventSynchronize(slot.buffer.done));
+                            const size_t n = std::min(ReadBytes, bytes-offset);
+                            slot.pending = std::async(std::launch::async, [&slot, base, offset, n] {
+                                slot.source.seekg(base + offset);
+                                if (!slot.source.read(reinterpret_cast<char*>(slot.buffer.ptr), n))
+                                    throw std::runtime_error("short parallel read of Nano expert weights");
+                            });
+                        };
+                        for (size_t i = 0; i < ring.size(); ++i) issue(ring[i], i*ReadBytes);
+                        for (size_t offset = 0; offset < bytes; offset += ReadBytes) {
+                            auto& slot = ring[offset/ReadBytes % ring.size()];
+                            slot.pending.get();
+                            size_t n = std::min(ReadBytes, bytes-offset);
+                            check(cudaMemcpyAsync(dst + offset, slot.buffer.ptr, n, cudaMemcpyHostToDevice, stream));
+                            check(cudaEventRecord(slot.buffer.done, stream));
+                            // Refill the previous slot while this transfer is in flight.
+                            if (offset >= ReadBytes) {
+                                size_t next = offset + (ring.size()-1)*ReadBytes;
+                                issue(ring[next/ReadBytes % ring.size()], next);
+                            }
+                        }
+                        bank->resident = dst;
                     } else {
                         Byte* dst = gpu.alloc<Byte>(bytes);
                         reader.seekg(bank->host - file.mapped_base());
-                        for (size_t offset = 0; offset < bytes; offset += buffer.size()) {
-                            size_t n = std::min(buffer.size(), bytes - offset);
+                        for (size_t offset = 0; offset < bytes; offset += ChunkBytes) {
+                            size_t n = std::min(ChunkBytes, bytes - offset);
                             if (!reader.read(buffer.data(), n))
                                 throw std::runtime_error("short read of Nano expert weights");
                             check(cudaMemcpyAsync(dst + offset, buffer.data(), n, cudaMemcpyHostToDevice, stream));
@@ -680,6 +748,35 @@ class Nano final : public strata::poly::NemoChonk {
         check(cudaStreamSynchronize(stream));
         std::fprintf(stderr, "NemoChonk CUDA: expert weights %zu MiB resident, %zu MiB mapped\n",
                      cached >> 20, mapped >> 20);
+#ifdef _WIN32
+        // With no resident banks, page in the mapped file in layer order
+        // during the first request. The worker only owns immutable ranges.
+        static constexpr size_t Reserve = size_t(4) << 30;
+        if (async_load && mapped && !reader.is_open() && GlobalMemoryStatusEx(&memory)
+            && memory.ullAvailPhys >= mapped + Reserve) {
+            std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+            for (const auto& layer : layers)
+                for (const auto* bank : {&layer.up_experts, &layer.down_experts}) {
+                    if (bank->resident || !bank->stride) continue;
+                    size_t bytes = bank->stride * Experts;
+                    constexpr size_t Step = size_t(64) << 20;
+                    for (size_t off = 0; off < bytes; off += Step)
+                        ranges.push_back({const_cast<Byte*>(bank->host + off), std::min(Step, bytes-off)});
+                }
+            read_ahead.worker = std::thread([this, ranges] {
+                MEMORYSTATUSEX status{};
+                status.dwLength = sizeof(status);
+                size_t prefetched = 0;
+                for (auto range : ranges) {
+                    if (read_ahead.stop.load() || !GlobalMemoryStatusEx(&status)
+                        || status.ullAvailPhys < Reserve + range.NumberOfBytes) break;
+                    if (!PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0)) break;
+                    prefetched += range.NumberOfBytes;
+                }
+                std::fprintf(stderr, "Nano mapped prefetch submitted: %zu MiB\n", prefetched >> 20);
+            });
+        }
+#endif
     }
 
     // The exact multi-column Q8 kernel supports at most eight columns.
@@ -736,6 +833,7 @@ class Nano final : public strata::poly::NemoChonk {
             return;
         }
 #endif
+        const bool group = tensor_cores && !decoding && n >= 32 && bank.type == 22;
         auto* cache = bank.cache.get();
         if (cache) cache->plan(selected, n);
         quantize_q8_1_rows(down ? hidden : latent, down ? n*Top : n, in, quant, stream);
@@ -743,7 +841,7 @@ class Nano final : public strata::poly::NemoChonk {
             int count = std::min(n*Top - start, kMmvqSlotsMax);
             // Do not split runs of a repeated expert unless a single run
             // exceeds the kernel's slot count.
-            if (!bank.resident && start + count < n*Top) {
+            if ((!bank.resident || group) && start + count < n*Top) {
                 int end = count;
                 while (end && selected[start+end-1].id == selected[start+count].id) --end;
                 if (end) count = end;
@@ -785,7 +883,10 @@ class Nano final : public strata::poly::NemoChonk {
                 check(cudaEventRecord(upload->done, copies.handle));
                 check(cudaStreamWaitEvent(stream, upload->done, 0));
             }
-            require(native_mmvq_slots(bank.type, slots, count, in, out, stream), "unsupported expert product");
+            if (group) {
+                grouped += grouped_iq2s(slots, count, in, out, stream);
+                eligible += count;
+            } else require(native_mmvq_slots(bank.type, slots, count, in, out, stream), "unsupported expert product");
             // The product and cache fills run on the same stream. A subsequent
             // launch may use the new pointer only after this copy is queued.
             if (cache) {
@@ -846,7 +947,8 @@ class Nano final : public strata::poly::NemoChonk {
                 selected[t*Top+j] = {ids[j], t*Top+j};
             }
         }
-        if (n > 1 && (!l.up_experts.resident || !l.down_experts.resident))
+        if (n > 1 && (!l.up_experts.resident || !l.down_experts.resident ||
+                      (tensor_cores && !decoding && n >= 32)))
             std::sort(selected.begin(), selected.begin()+n*Top,
                       [](Selection a, Selection b) { return a.id < b.id; });
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
@@ -947,7 +1049,7 @@ class Nano final : public strata::poly::NemoChonk {
     }
 
 public:
-    Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, CpuOptions opts)
+    Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, CpuOptions opts, PrefillOptions options)
         : file(path), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
         require(depth >= 0 && depth <= max_depth && depth < batch, "bad Nano lookahead");
         require(batch >= 1 && batch <= Batch, "bad Nano batch capacity");
@@ -1002,14 +1104,23 @@ public:
             throw std::runtime_error("Nano CPU experts require the AVX2 IQ build");
 #endif
         }
-        place_experts(cache || threads);
+        if (options.iq2s_tc) {
+            cudaFuncAttributes attr{};
+            check(cudaFuncGetAttributes(&attr, nano_iq2s_tc<Latent>));
+            require(attr.binaryVersion >= 80 && attr.ptxVersion >= 80, "IQ2_S Tensor Cores require an SM80+ CUDA build");
+            tensor_cores = true;
+        }
+        place_experts(cache || threads, options.async_load);
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu) require(stage_bytes >= MaxJobs*Wide*sizeof(float), "insufficient CPU staging space");
 #endif
     }
 
     void report() override {
+        if (tensor_cores) std::fprintf(stderr, "Nano TC: grouped=%lld eligible=%lld\n", grouped, eligible);
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (cpu && cpu->profile)
+            std::fprintf(stderr, "Nano fused timings: wait_ms=%.3f cold_ms=%.3f\n", cpu->wait_ms, cpu->cold_ms);
         if (cpu) std::fprintf(stderr, "Nano split: cpu=%lld cached=%lld mixed=%lld uploaded=%lld fused_layers=%lld\n",
                               cpu->misses, cpu->hits, cpu->mixed, cpu->uploaded, cpu->joined);
         if (cpu && cpu->adaptive) cpu->balance.report();
@@ -1022,7 +1133,9 @@ public:
 
     void reset() override {
         decoding = false;
+        grouped = eligible = 0;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (cpu) cpu->wait_ms = cpu->cold_ms = 0;
         if (cpu) cpu->misses = cpu->hits = cpu->mixed = cpu->uploaded = cpu->joined = 0;
         if (cpu && cpu->adaptive) cpu->balance.reset_counts();
         resident_routes = 0;
@@ -1111,6 +1224,6 @@ public:
 }  // namespace
 
 std::unique_ptr<strata::poly::NemoChonk> strata::poly::NemoChonk::open(
-        const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache, CpuOptions opts) {
-    return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache, opts);
+        const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache, CpuOptions opts, PrefillOptions options) {
+    return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache, opts, options);
 }

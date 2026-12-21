@@ -107,6 +107,9 @@ struct ColdPool {
     long long vnni_rows = 0, skipped8 = 0, total8 = 0;
     std::vector<CpuBlock> intermediate;
     long long joined = 0;
+    bool profile = false;
+    using Timer = std::chrono::steady_clock;
+    double wait_ms = 0, cold_ms = 0;
     std::unique_ptr<strata::poly::Aside> aside;
     long long hits = 0, misses = 0, mixed = 0, uploaded = 0;
 
@@ -114,6 +117,7 @@ struct ColdPool {
         : workers(opts.threads), stream(s), limit(opts.limit), fused(opts.fused),
           vnni(opts.vnni), skip_zero(opts.skip_zero), adaptive(opts.adaptive),
           intermediate(fused ? MaxJobs*(Wide/256) : 0) {
+        profile = opts.profile;
         if (limit || adaptive) aside = std::make_unique<strata::poly::Aside>();
         check(cudaMallocHost(&inputs, MaxJobs * (Wide/256) * sizeof(CpuBlock)));
         auto status = cudaMallocHost(&results, MaxJobs * Wide * sizeof(float));
@@ -215,7 +219,9 @@ struct ColdPool {
         quantize_q8_1_rows(latent, n, Latent, quant, stream);
         pack_cpu_input<<<n*Latent/256,8,0,stream>>>(quant, reinterpret_cast<CpuBlock*>(scratch));
         check(cudaMemcpyAsync(inputs, scratch, bytes+n*Experts*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        auto begin = profile ? Timer::now() : Timer::time_point{};
         check(cudaStreamSynchronize(stream));
+        if (profile) wait_ms += std::chrono::duration<double, std::milli>(Timer::now()-begin).count();
         std::memcpy(probabilities, reinterpret_cast<const Byte*>(inputs)+bytes, n*Experts*sizeof(float));
         if (adaptive) balance.finish();
         ++joined;
@@ -351,9 +357,11 @@ struct ColdPool {
             gpu_rows(down, true);
         };
         auto run_cpu = [&] {
+            auto begin = profile ? Timer::now() : Timer::time_point{};
             compute<22, true>(up, cold, c, Latent, Wide, false);
             if (down.type == 22) compute<22, true>(down, cold, c, Wide, Latent, true);
             else compute<21, true>(down, cold, c, Wide, Latent, true);
+            if (profile) cold_ms += std::chrono::duration<double, std::milli>(Timer::now()-begin).count();
         };
         if (extra && c) {
             const std::function<void()> task = run_cpu;
