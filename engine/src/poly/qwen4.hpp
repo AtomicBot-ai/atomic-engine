@@ -1007,7 +1007,7 @@ private:
     uint32_t dense_type_ = 0;
     bool dense_requant_head_ = false;
 
-    // Per-slot DFlash2 state, enabled only by STRATA_POLY_BATCH_DF2 on CUDA.
+    // Per-slot DFlash2 state, for compatible CUDA workers with an external drafter.
     static constexpr int kBatchRoMaxRows = kPolyBatchDf2Rows;
     static_assert(kBatchRoMaxRows <= 16, "batch verification exceeds GR lo scratch");
     bool batch_df2_on_ = false;

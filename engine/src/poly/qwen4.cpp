@@ -1587,7 +1587,8 @@ void Qwen4::load_block_drafter() {
         return;
     }
     if (opt_.draft_model.empty() || !opt_.draft || opt_.window <= 1 || dg_) return;
-    const bool requested = opt_.batch > 0 && poly_batch_df2_enabled() && !hybrid_df2_enabled();
+    const bool requested = opt_.batch > 0 && poly_batch_df2_mode() != PolyBatchDf2Mode::Off &&
+                           !hybrid_df2_enabled();
     const bool want_batch_df2 =
         requested && poly_batch_df2_shape_supported(opt_.batch, opt_.prompt_batch, s_dim_, n_gdn_slots_) &&
         !split_ && !next_ && !pass_ && !basinkv_on() && kv_ring() == 0 && !loop_on() &&
@@ -8496,7 +8497,8 @@ void Qwen4::alloc_step_ro_verify() {
     extra_bytes += tap_bytes;
 
     std::fprintf(stderr,
-                 "strata-poly: qwen4: native batch DFlash2 active (%d slot rings, max_rows=%d, %.1f MiB RO stash)\n",
+                 "strata-poly: qwen4: native batch DFlash2 active (mode=%s, %d slot rings, max_rows=%d, %.1f MiB RO stash)\n",
+                 poly_batch_df2_mode() == PolyBatchDf2Mode::Auto ? "auto" : "on",
                  df2_->num_slot_rings(), kBatchRoMaxRows, (double) (total_bytes + extra_bytes) / 1048576.0);
 #endif
 }

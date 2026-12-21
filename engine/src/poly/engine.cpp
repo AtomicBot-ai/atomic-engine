@@ -8833,7 +8833,11 @@ void Engine::load(const Options& o) {
         if (std::strcmp(v, "gdn") == 0) fused = Qwen4Fused::gdn;
         else if (std::strcmp(v, "hc") == 0) fused = Qwen4Fused::hc;
         else if (std::strcmp(v, "1") == 0) fused = Qwen4Fused::all;
-    } else if (opt_.auto_window) {
+    } else if (opt_.auto_window ||
+               (want_draft && !draft_gguf && !opt_.draft_model.empty() && !split_ && !opt_.basinkv &&
+                !opt_.kv_resident && !batch_mtp_enabled() && !hybrid_df2_enabled() &&
+                opt_.batch >= 2 && opt_.batch <= 4 && opt_.prompt_batch >= kPolyBatchDf2Rows &&
+                poly_batch_df2_mode() != PolyBatchDf2Mode::Off)) {
         fused = Qwen4Fused::all;  // the GGUF reader validates each available fused tensor
     }
 #endif
