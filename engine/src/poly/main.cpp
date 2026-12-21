@@ -8351,7 +8351,7 @@ int main(int argc, char** argv) {
         env_flag_truthy("STRATA_POLY_PLE_PARK_RESERVE", true)) {
         o.ple_park_bytes = (size_t) std::min<uint64_t>(cache.o.park_mib, SIZE_MAX >> 20) << 20;
     }
-    if (want_serve) cache.o.protect_recent_turns = env_flag_truthy("STRATA_POLY_PROTECT_RECENT_TURNS");
+    if (want_serve) cache.o.protect_recent_turns = env_flag_truthy("STRATA_POLY_PROTECT_RECENT_TURNS", true);
 
     if (o.host_budget_bytes) {
         cache.min_free_mib = std::max(cache.min_free_mib, 4096LL);
