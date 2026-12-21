@@ -1,6 +1,6 @@
 // TensorFold/NemoChonk-Nano-95B-A7B-DFlash2, revision 58774b4a.
 // Included inside nemochonk.cu's private namespace.
-// The drafter shares the target embedding and Q8 head. Nothing here samples
+// The drafter shares the target embedding and output head. Nothing here samples
 // the target or commits unverified context.
 namespace draft {
 constexpr int Block = 16, KV = 1024, FF = 12288, Dyn = 1536, Taps = 5, Rank = 256;
@@ -156,7 +156,7 @@ struct Loader {
         }
         auto dst = gpu.alloc<Byte>(packed.size(), packed.data());
         check(cudaStreamSynchronize(gpu.stream));
-        return {in, out, dst};
+        return {in, out, dst, 2};
     }
 };
 
@@ -244,14 +244,14 @@ public:
         for (int i = 0; i < 5; ++i) kv(layers[i], x, n, pos, i != 4);
     }
 
-    void propose(int anchor, int pos, const Byte* embedding, const Matrix& head, int count, int* ids,
+    void propose(int anchor, int pos, const Embedding& embedding, const Matrix& head, int count, int* ids,
                  strata::poly::NemoChonk::DraftTree* tree, GpuPicks* picks) {
-        constexpr size_t row = D/32*34;
-        check(cudaMemcpyAsync(quant, embedding + row*anchor, row, cudaMemcpyHostToDevice, stream));
-        check(cudaMemcpyAsync(quant + row, embedding + row*Mask, row, cudaMemcpyHostToDevice, stream));
+        const size_t row = embedding.stride;
+        check(cudaMemcpyAsync(quant, embedding.data + row*anchor, row, cudaMemcpyHostToDevice, stream));
+        check(cudaMemcpyAsync(quant + row, embedding.data + row*Mask, row, cudaMemcpyHostToDevice, stream));
         for (int i = 2; i < Block; ++i)
             check(cudaMemcpyAsync(quant + i*row, quant + row, row, cudaMemcpyDeviceToDevice, stream));
-        iq_dequant_f32(8, quant, Block*D, res, stream);
+        iq_dequant_f32(embedding.type, quant, Block*D, res, stream);
         dim3 grid(D/256, Block);
         for (int i = 0; i < 5; ++i) {
             auto& l = layers[i];
@@ -276,7 +276,7 @@ public:
         norm<<<count,256,0,stream>>>(res+D, final_norm, x);
         project4(selector, x, rank, count);
         native_quantize_q8_1(x, quant, count*D, 1, stream);
-        native_q8_0_mmvq(head.data, quant, logits, D, Vocab, count, stream);
+        project_quantized(head, quant, logits, count, stream);
         check(cudaMemcpyAsync(host_rank.data(), rank, count*Rank*sizeof(float), cudaMemcpyDeviceToHost, stream));
         if (picks) picks->collect(logits, count, stream);
         else check(cudaMemcpyAsync(host_logits.data(), logits, count*Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));

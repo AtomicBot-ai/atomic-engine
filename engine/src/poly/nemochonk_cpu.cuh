@@ -183,7 +183,9 @@ struct ColdPool {
                 a[j] = source + (down ? row : row/Top) * (in/256);
             }
             float* dst = results + first*out + base;
-            if constexpr (Type == 39) {
+            if constexpr (Type == 12 || Type == 14) {
+                nano_k_avx2(Type, in, count, dst, out, w, a);
+            } else if constexpr (Type == 39) {
                 nano_mxfp4_avx2(in, count, dst, out, w, a);
             } else if (dot) {
                 dot(in, count, dst, out, w, a, sparse[g] ? masks[g] : nullptr);
@@ -360,9 +362,12 @@ struct ColdPool {
         };
         auto run_cpu = [&] {
             auto begin = profile ? Timer::now() : Timer::time_point{};
-            if (up.type == 39) compute<39, true>(up, cold, c, Latent, Wide, false);
+            if (up.type == 12) compute<12, true>(up, cold, c, Latent, Wide, false);
+            else if (up.type == 39) compute<39, true>(up, cold, c, Latent, Wide, false);
             else compute<22, true>(up, cold, c, Latent, Wide, false);
-            if (down.type == 39) compute<39, true>(down, cold, c, Wide, Latent, true);
+            if (down.type == 12) compute<12, true>(down, cold, c, Wide, Latent, true);
+            else if (down.type == 14) compute<14, true>(down, cold, c, Wide, Latent, true);
+            else if (down.type == 39) compute<39, true>(down, cold, c, Wide, Latent, true);
             else if (down.type == 22) compute<22, true>(down, cold, c, Wide, Latent, true);
             else compute<21, true>(down, cold, c, Wide, Latent, true);
             if (profile) cold_ms += std::chrono::duration<double, std::milli>(Timer::now()-begin).count();
@@ -425,7 +430,9 @@ struct ColdPool {
             check(cudaStreamSynchronize(stream));
         }
         auto run_cpu = [&] {
-            if (bank.type == 39) compute<39>(bank, cold, c, in, out, down);
+            if (bank.type == 12) compute<12>(bank, cold, c, in, out, down);
+            else if (bank.type == 14) compute<14>(bank, cold, c, in, out, down);
+            else if (bank.type == 39) compute<39>(bank, cold, c, in, out, down);
             else if (bank.type == 22) compute<22>(bank, cold, c, in, out, down);
             else compute<21>(bank, cold, c, in, out, down);
         };

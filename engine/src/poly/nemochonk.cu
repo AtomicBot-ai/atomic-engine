@@ -376,6 +376,21 @@ struct Device {
 struct Matrix {
     int in = 0, out = 0;
     const Byte* data = nullptr;
+    int type = 8;
+};
+
+// Use the same kernels for the target head and the shared draft head.
+// Keep the original per-format arithmetic across prefill and verification.
+void project_quantized(const Matrix& w, const Byte* input, float* dst, int n, cudaStream_t stream) {
+    if (w.type == 12) native_q4_k_mmvq(w.data, input, dst, w.in, w.out, n, stream);
+    else if (w.type == 14) native_q6_k_mmvq(w.data, input, dst, w.in, w.out, n, stream);
+    else native_q8_0_mmvq(w.data, input, dst, w.in, w.out, n, stream);
+}
+
+struct Embedding {
+    const Byte* data;
+    size_t stride;
+    int type;
 };
 
 // Keep 32 candidates per tile. Any discarded token already has 32
@@ -530,7 +545,7 @@ class Nano final : public strata::poly::NemoChonk {
     cudaStream_t stream = gpu.stream;
     std::array<Layer, Layers> layers{};
     Matrix head;
-    const Byte* embedding = nullptr;
+    Embedding embedding{};
     const float *read_head = nullptr, *norm_head = nullptr;
     float *streams, *x, *skip, *qkv, *gated, *alpha, *beta, *update, *shared;
     float *scores, *latent, *hidden, *expert_out, *device_logits;
@@ -636,13 +651,14 @@ class Nano final : public strata::poly::NemoChonk {
         return gpu.alloc<float>(size_t(a)*b, t.data);
     }
     Matrix matrix(const std::string& name, int in, int out) {
-        auto t = tensor(name, in, out, 1, 8);
-        return {in, out, gpu.alloc<Byte>(t.bytes, t.data)};
+        auto t = tensor(name, in, out, 1, -1);
+        require(t.type == 8 || t.type == 12 || t.type == 14, "expected Q8_0, Q4_K or Q6_K in " + name);
+        return {in, out, gpu.alloc<Byte>(t.bytes, t.data), t.type};
     }
     ExpertBank bank(const std::string& name, int in, int out) {
         auto t = tensor(name, in, out, Experts, -1);
-        require(t.type == 16 || t.type == 17 || t.type == 21 || t.type == 22 || t.type == 39,
-                "expected IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S or MXFP4 experts in " + name);
+        require(t.type == 12 || t.type == 14 || t.type == 16 || t.type == 17 || t.type == 21 || t.type == 22 || t.type == 39,
+                "expected Q4_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_S or MXFP4 experts in " + name);
         return {t.type, t.bytes / Experts, t.data, t.shard};
     }
 
@@ -879,11 +895,10 @@ class Nano final : public strata::poly::NemoChonk {
 #endif
     }
 
-    // The exact multi-column Q8 kernel supports at most eight columns.
+    // The multi-column kernel supports at most eight columns.
     void multiply(const Matrix& w, float* dst, int n) {
         for (int t = 0; t < n; t += 8)
-            native_q8_0_mmvq(w.data, quant + t*native_q8_1_bytes(w.in), dst + t*w.out,
-                              w.in, w.out, std::min(n-t, 8), stream);
+            project_quantized(w, quant + t*native_q8_1_bytes(w.in), dst + t*w.out, std::min(n-t, 8), stream);
     }
 
     void project(const Matrix& w, const float* src, float* dst, int n = 1) {
@@ -930,7 +945,8 @@ class Nano final : public strata::poly::NemoChonk {
     void experts(const ExpertBank& bank, const Selection* selected, int n, bool down) {
         const int in = down ? Wide : Latent, out = down ? Latent : Wide;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
-        if (cpu && decoding && !bank.resident && (bank.type == 22 || bank.type == 21 || bank.type == 39)) {
+        if (cpu && decoding && !bank.resident &&
+            (bank.type == 12 || bank.type == 14 || bank.type == 22 || bank.type == 21 || bank.type == 39)) {
             cpu->split(bank, selected, n, down, down ? hidden : latent, quant,
                        down ? expert_out : hidden, uploads[0].device);
             return;
@@ -1017,7 +1033,8 @@ class Nano final : public strata::poly::NemoChonk {
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         const int up = l.up_experts.type, down = l.down_experts.type;
         return cpu && cpu->fused && decoding &&
-               ((up == 22 && (down == 22 || down == 21)) || (up == 39 && down == 39)) &&
+               ((up == 22 && (down == 22 || down == 21)) || (up == 39 && down == 39) ||
+                (up == 12 && (down == 12 || down == 14))) &&
                (!l.up_experts.resident || !l.down_experts.resident);
 #else
         return false;
@@ -1097,12 +1114,12 @@ class Nano final : public strata::poly::NemoChonk {
 #endif
 
     void forward(const int* ids, int pos, int n, bool save = false, const VerifyPaths* paths = nullptr) {
-        constexpr size_t row = D / 32 * 34;
+        const size_t row = embedding.stride;
         for (int t = 0; t < n; ++t) {
             require(ids[t] >= 0 && ids[t] < Vocab, "token out of range");
-            check(cudaMemcpyAsync(quant + t*row, embedding + ids[t]*row, row, cudaMemcpyHostToDevice, stream));
+            check(cudaMemcpyAsync(quant + t*row, embedding.data + ids[t]*row, row, cudaMemcpyHostToDevice, stream));
         }
-        iq_dequant_f32(8, quant, n*D, x, stream);
+        iq_dequant_f32(embedding.type, quant, n*D, x, stream);
         start_streams<<<dim3(D/256,n),256,0,stream>>>(streams, x);
         for (const auto& l : layers) {
             const auto& a = l.attn;
@@ -1159,7 +1176,9 @@ public:
         require(depth >= 0 && depth <= max_depth && depth < batch, "bad Nano lookahead");
         require(batch >= 1 && batch <= Batch, "bad Nano batch capacity");
         validate();
-        embedding = tensor("token_embd.weight", D, Vocab, 1, 8).data;
+        const auto emb = tensor("token_embd.weight", D, Vocab, 1, -1);
+        require(emb.type == 8 || emb.type == 12, "expected Q8_0 or Q4_K embedding");
+        embedding = {emb.data, emb.bytes / Vocab, emb.type};
         head = matrix("output.weight", D, Vocab);
         norm_head = vector_f32("output_norm.weight", D);
         read_head = vector_f32("hc_head_read.weight", 3);
@@ -1207,7 +1226,11 @@ public:
             const bool mx = std::any_of(layers.begin(), layers.end(), [](const Layer& l) {
                 return l.up_experts.type == 39 || l.down_experts.type == 39;
             });
-            if (mx) std::fprintf(stderr, "Nano CPU experts: %d threads, MXFP4 AVX2 Q8_1\n", threads);
+            const bool kquant = std::any_of(layers.begin(), layers.end(), [](const Layer& l) {
+                return l.up_experts.type == 12 || l.down_experts.type == 14;
+            });
+            if (kquant) std::fprintf(stderr, "Nano CPU experts: %d threads, K-quants AVX2 Q8_1\n", threads);
+            else if (mx) std::fprintf(stderr, "Nano CPU experts: %d threads, MXFP4 AVX2 Q8_1\n", threads);
             else std::fprintf(stderr, "Nano CPU experts: %d threads, IQ2_S %s Q8_1, skip_zero=%d\n",
                               threads, opts.vnni ? "AVX-VNNI" : "AVX2", int(opts.skip_zero));
 #else

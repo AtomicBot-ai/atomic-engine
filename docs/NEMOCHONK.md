@@ -7,11 +7,19 @@ of Mistral 5 Nano Preview (95B-A7B). Read the model's
 before use. The single file is 34,709,497,440 bytes. Its SHA-256 is
 `c2dd934ffc6a39a110ba631eacce42eba028d86d7238b731d33153f4380ebd02`.
 
-The [AtomicChat MXFP4_MOE GGUF](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/tree/bba6846a4e3ac82f21905d03d70607fab2810fda/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE)
-also works. Keep both parts (53.38 GB total) together and pass the file ending
-in `-00001-of-00002.gguf` to `--model`. Its routed experts use MXFP4.
-The engine reads each matrix directly from its part. The IQ2_S Tensor Core
-prefill and IQ2_S CPU options do not accelerate MXFP4.
+Two larger AtomicChat files use two parts each. Keep both parts of the
+same build together and pass the file ending in `-00001-of-00002.gguf` to
+`--model`. The engine reads each matrix directly from its part.
+
+* [MXFP4_MOE](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/tree/bba6846a4e3ac82f21905d03d70607fab2810fda/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE)
+  is 53.38 GB. It keeps the original MXFP4 experts and uses Q8_0 for the
+  embedding and output.
+* [Q4_K_M](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/tree/bba6846a4e3ac82f21905d03d70607fab2810fda/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M)
+  is 59.05 GB. It uses Q4_K for the embedding and Q6_K for the output.
+  The expert matrices use a mix of Q4_K and Q6_K.
+
+The IQ2_S Tensor Core prefill and IQ2_S CPU options do not accelerate these
+two builds.
 
 ## One question
 
@@ -141,7 +149,8 @@ expert computation.
 
 The option enables the expert cache. Prompt processing fills it on the GPU.
 By default the cache keeps that set of weights until the next prompt.
-For IQ2_S, IQ3_S and MXFP4 matrices outside fully resident banks, the GPU computes
+For IQ2_S, IQ3_S, MXFP4, Q4_K and Q6_K matrices outside fully resident banks,
+the GPU computes
 cache hits while CPU workers read misses directly from the GGUF. The GPU
 still quantizes the input to each projection, applies the activation and
 combines the rows in their original routing order. Other formats keep the
@@ -172,7 +181,8 @@ final output rows return to the GPU for the weighted sum. This also applies
 when just one matrix is missing. The optional CPU limit still applies.
 
 This mode supports IQ2_S up weights with IQ2_S or IQ3_S down weights.
-It also supports MXFP4 up and down weights together.
+It also supports pairs of MXFP4 matrices and Q4_K up weights with Q4_K or
+Q6_K down weights.
 Other formats keep the previous path. Prompt processing stays on CUDA.
 `fused_layers` counts calls to the new path during generation, including
 speculative verification. CPU and CUDA math can round differently near a

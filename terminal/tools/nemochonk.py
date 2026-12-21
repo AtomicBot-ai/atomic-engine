@@ -34,7 +34,7 @@ def main():
     parser.add_argument("--draft-adaptive", action="store_true", help="reduce DFlash2 work after rejections")
     parser.add_argument("--draft-tokens", type=int, choices=range(1, 5), default=3)
     parser.add_argument("--cpu-experts", type=int, metavar="THREADS",
-                        help="run cold IQ2_S, IQ3_S and MXFP4 projections on AVX2 workers during decode")
+                        help="run cold IQ2_S, IQ3_S, MXFP4, Q4_K and Q6_K projections on AVX2 workers during decode")
     parser.add_argument("--cpu-fused", action="store_true",
                         help="keep the activation and intermediate Q8_1 on the CPU for cold experts")
     parser.add_argument("--cpu-vnni", action="store_true", help="use AVX-VNNI for cold IQ2_S dots")

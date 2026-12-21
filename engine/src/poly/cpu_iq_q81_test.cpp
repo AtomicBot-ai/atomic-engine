@@ -32,7 +32,7 @@ struct Device {
 template<int Type>
 bool compare(int dim, int rows, cudaStream_t stream) {
     constexpr int outputs = 32;
-    constexpr int bytes = Type == 39 ? 8 * 17 : Type == 17 ? 74 : Type == 22 ? 82 : 98;
+    constexpr int bytes = Type == 12 ? 144 : Type == 14 ? 210 : Type == 39 ? 8 * 17 : Type == 17 ? 74 : Type == 22 ? 82 : 98;
     const int blocks = dim / 256;
     const size_t stride = gpu::native_q8_1_bytes(dim);
     std::mt19937 rng(Type * 1024 + dim);
@@ -43,7 +43,11 @@ bool compare(int dim, int rows, cudaStream_t stream) {
             weights[b] = static_cast<uint8_t>(111 + rng() % 28);
     } else for (size_t b = 0; b < weights.size(); b += bytes) {
         const uint16_t scale = static_cast<uint16_t>(0x1400 + (rng() & 1023));
-        std::memcpy(&weights[b], &scale, sizeof(scale));
+        std::memcpy(&weights[b + (Type == 14 ? 208 : 0)], &scale, sizeof(scale));
+        if constexpr (Type == 12) {
+            const uint16_t minimum = static_cast<uint16_t>(0x1000 + (rng() & 1023));
+            std::memcpy(&weights[b+2], &minimum, sizeof(minimum));
+        }
     }
     // Known half ties, a zero block and varying exact binary scales. Avoid
     // ambiguous roundoff at other boundaries in the CUDA fast divide.
@@ -77,9 +81,11 @@ bool compare(int dim, int rows, cudaStream_t stream) {
         ptr[i] = packed.data() + i * blocks;
     }
     int diff = 0;
-    if constexpr (Type == 39) {
+    if constexpr (Type == 39 || Type == 12 || Type == 14) {
         std::vector<float> actual(expected.size());
-        cpu::nano_mxfp4_avx2(dim, rows, actual.data(), outputs, weights.data(), ptr.data());
+        if constexpr (Type == 12 || Type == 14)
+            cpu::nano_k_avx2(Type, dim, rows, actual.data(), outputs, weights.data(), ptr.data());
+        else cpu::nano_mxfp4_avx2(dim, rows, actual.data(), outputs, weights.data(), ptr.data());
         for (size_t i = 0; i < expected.size(); ++i)
             if (std::memcmp(&actual[i], &expected[i], sizeof(float))) ++diff;
     } else for (int k = 0; k < outputs; ++k) {
@@ -166,6 +172,15 @@ int main(int argc, char** argv) try {
     cudaStream_t stream;
     check(cudaStreamCreate(&stream));
     bool ok = true;
+    if (argc == 2 && std::strcmp(argv[1], "--nano-q4km") == 0) {
+        for (int rows : {1, 5}) {
+            ok &= compare<12>(768, rows, stream);
+            ok &= compare<12>(4096, rows, stream);
+            ok &= compare<14>(4096, rows, stream);
+        }
+        check(cudaStreamDestroy(stream));
+        return ok ? 0 : 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--nano-mxfp4") == 0) {
         for (int rows : {1, 5}) {
             ok &= compare<39>(768, rows, stream);

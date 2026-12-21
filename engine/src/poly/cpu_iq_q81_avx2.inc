@@ -283,6 +283,90 @@ void nano_mxfp4_avx2(int n, int rows, float* out, int pitch, const void* weights
     }
 }
 
+// K-quant cold experts use the same lane assignment and floating-point
+// reduction as Q4KTraits/Q6KTraits in native_mmvq_slots_kernel.
+static inline __m256i sums4(__m256i mag, __m256i signed_values) {
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(mag, signed_values), _mm256_set1_epi16(1));
+}
+
+static inline __m128 q4k_scaled(__m256i dots, int scale) {
+    auto pairs = _mm_add_epi32(_mm256_castsi256_si128(dots), _mm256_extracti128_si256(dots, 1));
+    return _mm_cvtepi32_ps(_mm_mullo_epi32(pairs, _mm_set1_epi32(scale)));
+}
+
+static float nano_q4k_dot(int blocks, const uint8_t* w, const IqQ81Block* x) {
+    __m128 lanes[32]{};
+    for (int b = 0; b < blocks; ++b, w += 144) {
+        const auto d = _mm_set1_ps(h2f(u16_le(w)));
+        const auto dm = _mm_set1_ps(h2f(u16_le(w+2)));
+        const uint8_t* s = w+4;
+        for (int g = 0; g < 4; ++g) {
+            const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w+16+32*g));
+            __m128 sd = _mm_setzero_ps(), sm = _mm_setzero_ps();
+            for (int i = 0; i < 2; ++i) {
+                int j = 2*g+i;
+                int sc = j < 4 ? s[j]&63 : (s[j+4]&15) | ((s[j-4]>>6)<<4);
+                int mn = j < 4 ? s[j+4]&63 : (s[j+4]>>4) | ((s[j]>>6)<<4);
+                const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[b].qs+32*j));
+                const auto q = _mm256_and_si256(i ? _mm256_srli_epi16(v, 4) : v, _mm256_set1_epi8(15));
+                const auto dx = _mm_set1_ps(x[b].scale[j]);
+                sd = _mm_fmadd_ps(dx, q4k_scaled(sums4(q, a), sc), sd);
+                sm = _mm_fmadd_ps(dx, q4k_scaled(sums4(_mm256_set1_epi8(1), a), mn), sm);
+            }
+            auto& lane = lanes[(b%8)*4+g];
+            lane = _mm_add_ps(lane, _mm_fmsub_ps(d, sd, _mm_mul_ps(dm, sm)));
+        }
+    }
+    for (int i = 8; i < 32; ++i) lanes[i%8] = _mm_add_ps(lanes[i%8], lanes[i]);
+    for (int n = 4; n; n /= 2)
+        for (int i = 0; i < n; ++i) lanes[i] = _mm_add_ps(lanes[i], lanes[i+n]);
+    auto v = _mm_add_ps(lanes[0], _mm_movehl_ps(lanes[0], lanes[0]));
+    return _mm_cvtss_f32(_mm_add_ss(v, _mm_movehdup_ps(v)));
+}
+
+static float nano_q6k_dot(int blocks, const uint8_t* w, const IqQ81Block* x) {
+    __m256 lanes[16]{};
+    for (int b = 0; b < blocks; ++b, w += 210) {
+        const auto d = _mm256_set1_ps(h2f(u16_le(w+208)));
+        const auto* scales = reinterpret_cast<const int8_t*>(w+192);
+        for (int g = 0; g < 4; ++g) {
+            const auto lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w+32*g));
+            auto hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w+128+32*(g/2)));
+            if (g%2) hi = _mm256_srli_epi16(hi, 2);
+            const auto high = _mm256_and_si256(_mm256_slli_epi16(hi, 4), _mm256_set1_epi8(0x30));
+            const auto qlo = _mm256_or_si256(_mm256_and_si256(lo, _mm256_set1_epi8(15)), high);
+            const auto qhi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lo, 4), _mm256_set1_epi8(15)),
+                                             _mm256_and_si256(hi, _mm256_set1_epi8(0x30)));
+            __m256 sum = _mm256_setzero_ps();
+            for (int i = 0; i < 2; ++i) {
+                const int j = 4*(g/2) + g%2 + 2*i;
+                const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x[b].qs+32*j));
+                const auto q = _mm256_sub_epi8(i ? qhi : qlo, _mm256_set1_epi8(32));
+                const auto dots = sums4(_mm256_abs_epi8(a), _mm256_sign_epi8(q, a));
+                const auto sc = _mm256_set_m128i(_mm_set1_epi32(scales[2*j+1]), _mm_set1_epi32(scales[2*j]));
+                const auto term = _mm256_cvtepi32_ps(_mm256_mullo_epi32(dots, sc));
+                sum = _mm256_fmadd_ps(_mm256_set1_ps(x[b].scale[j]), term, sum);
+            }
+            auto& lane = lanes[(b%4)*4+g];
+            lane = _mm256_fmadd_ps(d, sum, lane);
+        }
+    }
+    for (int i = 4; i < 16; ++i) lanes[i%4] = _mm256_add_ps(lanes[i%4], lanes[i]);
+    return hsum_iq2xs(_mm256_add_ps(_mm256_add_ps(lanes[0], lanes[2]), _mm256_add_ps(lanes[1], lanes[3])));
+}
+
+void nano_k_avx2(int type, int n, int rows, float* out, int pitch, const void* weights, const void* const* a) {
+    assert((type == 12 || type == 14) && (n == 768 || n == 4096));
+    const int blocks = n/256;
+    auto* w = static_cast<const uint8_t*>(weights);
+    for (int k = 0; k < NanoIq2sTile; ++k, w += blocks*(type == 12 ? 144 : 210)) {
+        for (int t = 0; t < rows; ++t) {
+            auto* x = static_cast<const IqQ81Block*>(a[t]);
+            out[t*pitch+k] = type == 12 ? nano_q4k_dot(blocks, w, x) : nano_q6k_dot(blocks, w, x);
+        }
+    }
+}
+
 void nano_activate_q81(float* tile, IqQ81Block& block, int group) {
     // Match the small-argument polynomial and FMA order emitted for the
     // CUDA 13.0 activation kernel. A one-ulp change can move a Q8_1 code.
