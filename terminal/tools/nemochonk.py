@@ -36,6 +36,8 @@ def main():
                         help="keep the activation and intermediate Q8_1 on the CPU for cold experts")
     parser.add_argument("--cpu-vnni", action="store_true", help="use AVX-VNNI for cold IQ2_S dots")
     parser.add_argument("--cpu-skip-zero", action="store_true", help="skip zero IQ2_S groups in the down projection")
+    parser.add_argument("--cpu-adaptive", action="store_true",
+                        help="learn how many cold experts to upload per layer during single-token decode")
     parser.add_argument("--cpu-limit", type=int, choices=range(1, 11),
                         help="maximum CPU jobs per projection during single-token decode")
     parser.add_argument("--expert-cache", action="store_true", help="cache frequently selected expert weights")
@@ -71,6 +73,10 @@ def main():
         if args.cpu_experts is None:
             parser.error("--cpu-fused requires --cpu-experts")
         cmd.append("--cpu-fused")
+    if args.cpu_adaptive:
+        if not args.cpu_fused or args.cpu_limit is not None:
+            parser.error("--cpu-adaptive requires --cpu-fused and excludes --cpu-limit")
+        cmd.append("--cpu-adaptive")
     if args.cpu_limit is not None:
         if args.cpu_experts is None:
             parser.error("--cpu-limit requires --cpu-experts")

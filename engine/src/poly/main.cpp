@@ -6868,6 +6868,7 @@ static int nemochonk_main(int argc, char** argv) {
             if (flag == "--serve") { serve = true; continue; }
             if (flag == "--expert-cache") { cache = true; continue; }
             if (flag == "--cpu-fused") { cpu.fused = true; continue; }
+            if (flag == "--cpu-adaptive") { cpu.adaptive = true; continue; }
             if (flag == "--cpu-vnni") { cpu.vnni = true; continue; }
             if (flag == "--cpu-skip-zero") { cpu.skip_zero = true; continue; }
             if (flag == "--stage-decode") { staged = true; continue; }
@@ -6923,6 +6924,8 @@ static int nemochonk_main(int argc, char** argv) {
         } else if (depth) throw std::invalid_argument("--draft-tokens requires --lookup or --dflash2");
         if ((cpu.vnni || cpu.skip_zero) && !cpu.fused)
             throw std::invalid_argument("--cpu-vnni and --cpu-skip-zero require --cpu-fused");
+        if (cpu.adaptive && (!cpu.fused || cpu.limit))
+            throw std::invalid_argument("--cpu-adaptive requires --cpu-fused and excludes --cpu-limit");
         if (cpu.fused && !cpu.threads) throw std::invalid_argument("--cpu-fused requires --cpu-experts");
         if (cpu.limit && !cpu.threads) throw std::invalid_argument("--cpu-limit requires --cpu-experts");
         auto model = Model::open(path, std::max(batch, depth+1), depth, draft_path, staged, cache, cpu);

@@ -15,9 +15,11 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -230,6 +232,79 @@ __global__ void combine(const float* rows, Weights<N> weights, const float* norm
     latent[i] = a * rsqrtf(block_sum(a*a) / Latent + Eps) * norm[i];
 }
 
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+// For a fully resident bank the host never needs the route. Reuse the
+// upload scratch for an indirect MMVQ task list, consumed in stream order.
+struct ResidentRoute {
+    const void* up[Top];
+    const void* down[Top];
+    int32_t slot[Top];
+    float weight[Top];
+};
+struct ResidentBias { float value[Experts]; };
+
+__global__ void select_resident(const float* scores, ResidentBias bias, float scale,
+                                const Byte* up, size_t up_stride, const Byte* down, size_t down_stride,
+                                ResidentRoute* task, int* invalid) {
+    constexpr unsigned mask = 0xffffffffu;
+    int lane = threadIdx.x;
+    float rank[Experts/32];
+    bool bad = false;
+    #pragma unroll
+    for (int i = 0; i < Experts/32; ++i) {
+        int id = 32*i+lane;
+        float v = scores[id] + bias.value[id];
+        bad |= !isfinite(v);
+        rank[i] = isfinite(v) ? v : 0.f;
+    }
+    if (__any_sync(mask, bad) && !lane) *invalid = 1;
+    float sum = 0.f;
+    for (int j = 0; j < Top; ++j) {
+        int id = lane;
+        float best = rank[0];
+        #pragma unroll
+        for (int i = 1; i < Experts/32; ++i) {
+            if (rank[i] > best) {
+                best = rank[i];
+                id = 32*i+lane;
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) {
+            float other = __shfl_xor_sync(mask, best, d);
+            int k = __shfl_xor_sync(mask, id, d);
+            if (other > best || (other == best && k < id)) {
+                best = other;
+                id = k;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < Experts/32; ++i)
+            if (32*i+lane == id) rank[i] = -CUDART_INF_F;
+        if (!lane) {
+            task->slot[j] = j;
+            task->up[j] = up + id*up_stride;
+            task->down[j] = down + id*down_stride;
+            task->weight[j] = scores[id];
+            sum += scores[id];
+        }
+    }
+    if (!lane) {
+        float denom = fmaxf(sum, 6.103515625e-5f);
+        for (int j = 0; j < Top; ++j)
+            task->weight[j] = __fdiv_rn(__fmul_rn(scale, task->weight[j]), denom);
+    }
+}
+
+__global__ void combine_resident(const float* rows, const ResidentRoute* task,
+                                 const float* norm, float* latent) {
+    int i = threadIdx.x;
+    float a = 0.f;
+    for (int j = 0; j < Top; ++j) a += task->weight[j] * rows[j*Latent+i];
+    latent[i] = a * rsqrtf(block_sum(a*a) / Latent + Eps) * norm[i];
+}
+#endif
+
 struct Device {
     cudaStream_t stream = nullptr;
     std::vector<void*> allocations;
@@ -348,6 +423,8 @@ class Nano final : public strata::poly::NemoChonk {
     Device gpu;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
     std::unique_ptr<ColdPool> cpu;
+    int* route_invalid = nullptr;
+    long long resident_routes = 0;
 #endif
     bool decoding = false;
     std::unique_ptr<draft::TensorFold> drafter;
@@ -527,6 +604,9 @@ class Nano final : public strata::poly::NemoChonk {
         for (const auto& l : layers)
             max_stride = std::max({max_stride, l.up_experts.stride, l.down_experts.stride});
         require(max_stride > 0, "no routed layers");
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (cpu && cpu->adaptive) cpu->allocate_staging(max_stride);
+#endif
         stage_bytes = (capacity == 1 && !staged ? Top : kMmvqSlotsMax)*max_stride;
         uploads[0].device = gpu.alloc<Byte>(stage_bytes);
         if (capacity > 1 || staged) uploads[1].device = gpu.alloc<Byte>(stage_bytes);
@@ -545,6 +625,9 @@ class Nano final : public strata::poly::NemoChonk {
             buffer.resize(8 << 20);
             std::fprintf(stderr, "NemoChonk: buffered expert upload (8 MiB)\n");
         }
+#endif
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (cpu && cpu->adaptive) cpu->demand_paged = !buffer.empty();
 #endif
         size_t cached = 0, mapped = 0;
         // Limit extra mapped data on low-RAM machines. Use whole banks for
@@ -573,6 +656,14 @@ class Nano final : public strata::poly::NemoChonk {
                 } else mapped += bytes;
             }
         }
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (cpu && cpu->adaptive && std::any_of(layers.begin(), layers.end(), [](const Layer& l) {
+                return l.up_experts.resident && l.down_experts.resident;
+            })) {
+            require(stage_bytes >= sizeof(ResidentRoute), "insufficient resident route scratch");
+            route_invalid = gpu.alloc<int>(1);
+        }
+#endif
         if (pool && mapped) {
             size_t reserve = size_t(32) << 20;
             int slots = gpu.available > reserve ?
@@ -775,6 +866,30 @@ class Nano final : public strata::poly::NemoChonk {
         project(l.expand, latent, update, n);
     }
 
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    void resident_moe(const Layer& l) {
+        ++resident_routes;
+        auto& up = l.up_experts;
+        auto& down = l.down_experts;
+        auto* task = reinterpret_cast<ResidentRoute*>(uploads[0].device);
+        ResidentBias bias;
+        std::memcpy(bias.value, l.bias.data(), sizeof(bias.value));
+        route<<<Experts,256,0,stream>>>(skip, l.router, scores);
+        select_resident<<<1,32,0,stream>>>(scores, bias, expert_scale, up.resident, up.stride,
+                                           down.resident, down.stride, task, route_invalid);
+        project(l.compress, skip, latent);
+        quantize_q8_1_rows(latent, 1, Latent, quant, stream);
+        MmvqIds a{task->up, task->slot, 0, quant, native_q8_1_bytes(Latent), Top, hidden, Wide};
+        require(native_mmvq_ids(up.type, a, Top, Latent, Wide, stream), "unsupported resident up");
+        activate<<<Top*Wide/256,256,0,stream>>>(hidden);
+        quantize_q8_1_rows(hidden, Top, Wide, quant, stream);
+        MmvqIds b{task->down, task->slot, 0, quant, native_q8_1_bytes(Wide), 1, expert_out, Latent};
+        require(native_mmvq_ids(down.type, b, Top, Wide, Latent, stream), "unsupported resident down");
+        combine_resident<<<1,Latent,0,stream>>>(expert_out, task, l.routed_norm, latent);
+        project(l.expand, latent, update);
+    }
+#endif
+
     void forward(const int* ids, int pos, int n, bool save = false) {
         constexpr size_t row = D / 32 * 34;
         for (int t = 0; t < n; ++t) {
@@ -789,7 +904,12 @@ class Nano final : public strata::poly::NemoChonk {
             if (l.shortcut) read_norm<<<n,256,0,stream>>>(streams, l.shortcut, l.pre_norm, skip);
             // The shortcut depends only on the input streams. Get the routes
             // early so host sorting and the first DMA can overlap attention.
-            if (l.shortcut && (n > 1 || staged) && !fuse_layer(l)) select_experts(l, n);
+            bool on_device = false;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+            on_device = route_invalid && decoding && n == 1 && !save &&
+                        l.up_experts.resident && l.down_experts.resident;
+#endif
+            if (l.shortcut && !on_device && (n > 1 || staged) && !fuse_layer(l)) select_experts(l, n);
             attend(l, pos, n, save);
             write_streams<<<dim3(D/256,n),256,0,stream>>>(streams, a.mix, a.write, update, nullptr);
             const auto& f = l.ffn;
@@ -799,6 +919,10 @@ class Nano final : public strata::poly::NemoChonk {
                 activate<<<n*l.up.out/256,256,0,stream>>>(hidden);
                 project(l.down, hidden, shared, n);
                 if (l.shortcut) {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+                    if (on_device) resident_moe(l);
+                    else
+#endif
                     if (n == 1) {
                         if (!staged && !fuse_layer(l)) select_experts(l, n);
                         moe<1>(l, n);
@@ -814,6 +938,10 @@ class Nano final : public strata::poly::NemoChonk {
                         draft::capture<<<dim3(D/256,n),256,0,stream>>>(streams, read_head, drafter->features, k);
             }
         }
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        // Do not charge sampling or time between requests to the last routed layer.
+        if (cpu && cpu->adaptive) cpu->balance.cancel();
+#endif
         output_streams = streams + (n-1)*3*D;
         check(cudaGetLastError());
     }
@@ -858,6 +986,7 @@ public:
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
             require(threads > 0 && threads <= 64 && strata::quant::isa_ok(strata::quant::Isa::Avx2),
                     "CPU experts need AVX2, FMA, F16C and 1..64 threads");
+            require(!opts.adaptive || (opts.fused && !opts.limit), "invalid adaptive CPU options");
             require(opts.limit >= 0 && opts.limit <= Top, "invalid CPU expert limit");
             if (opts.vnni) {
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
@@ -883,6 +1012,8 @@ public:
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu) std::fprintf(stderr, "Nano split: cpu=%lld cached=%lld mixed=%lld uploaded=%lld fused_layers=%lld\n",
                               cpu->misses, cpu->hits, cpu->mixed, cpu->uploaded, cpu->joined);
+        if (cpu && cpu->adaptive) cpu->balance.report();
+        if (route_invalid) std::fprintf(stderr, "Nano GPU routes: %lld\n", resident_routes);
         if (cpu && (cpu->vnni || cpu->skip_zero))
             std::fprintf(stderr, "Nano IQ2_S: vnni_rows=%lld skipped8=%lld total8=%lld\n",
                          cpu->vnni_rows, cpu->skipped8, cpu->total8);
@@ -893,6 +1024,9 @@ public:
         decoding = false;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu) cpu->misses = cpu->hits = cpu->mixed = cpu->uploaded = cpu->joined = 0;
+        if (cpu && cpu->adaptive) cpu->balance.reset_counts();
+        resident_routes = 0;
+        if (route_invalid) check(cudaMemsetAsync(route_invalid, 0, sizeof(int), stream));
         if (cpu) cpu->vnni_rows = cpu->skipped8 = cpu->total8 = 0;
 #endif
         // MQA only reads rows 0..pos, which the new request overwrites before use.
@@ -960,7 +1094,15 @@ public:
         read_norm<<<1,256,0,stream>>>(output_streams, read_head, norm_head, x);
         project(head, x, device_logits);
         check(cudaMemcpyAsync(host_logits.data(), device_logits, Vocab*sizeof(float), cudaMemcpyDeviceToHost, stream));
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        int invalid = 0;
+        if (resident_routes)
+            check(cudaMemcpyAsync(&invalid, route_invalid, sizeof(int), cudaMemcpyDeviceToHost, stream));
+#endif
         check(cudaStreamSynchronize(stream));
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (invalid) throw std::runtime_error("non-finite expert score");
+#endif
         for (float v : host_logits) if (!std::isfinite(v)) throw std::runtime_error("non-finite output");
         return host_logits.data();
     }

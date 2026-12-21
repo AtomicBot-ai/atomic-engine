@@ -113,6 +113,9 @@ class NanoText(unittest.TestCase):
                 for stat in stats:
                     self.assertRegex(stat, r"fused_layers=[1-9]" if "--cpu-fused" in options
                                      else r"fused_layers=0$")
+            if "--cpu-adaptive" in options:
+                self.assertRegex(result.stderr, r"uploaded=[1-9]")
+                self.assertRegex(result.stderr, r"Nano adaptive: .*retained=[1-9]")
             if "--lookup" in options or "--dflash2" in options:
                 self.assertRegex(result.stderr, r"accepted=[1-9]")
             return turns
@@ -136,6 +139,11 @@ class NanoText(unittest.TestCase):
     def test_fused_expert_parity(self):
         flags = ("--expert-cache", "--lookup", "3", "--cpu-experts", CPU_THREADS)
         self._parity(flags, (*flags, "--cpu-fused"))
+
+    @unittest.skipUnless(ENGINE and MODEL and CPU_THREADS, "requires AVX2, CUDA and partial offload")
+    def test_adaptive_expert_parity(self):
+        flags = ("--expert-cache", "--cpu-experts", CPU_THREADS, "--cpu-fused")
+        self._parity(flags, (*flags, "--cpu-adaptive"))
 
 
 if __name__ == "__main__":

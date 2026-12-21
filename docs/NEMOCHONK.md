@@ -85,7 +85,7 @@ with AVX2, FMA and F16C. The range is 1 to 64. Omit the option for GPU-only
 expert computation.
 
 The option enables the expert cache. Prompt processing fills it on the GPU.
-During generation the cache keeps that set of weights until the next prompt.
+By default the cache keeps that set of weights until the next prompt.
 For IQ2_S and IQ3_S matrices outside fully resident banks, the GPU computes
 cache hits while CPU workers read misses directly from the GGUF. The GPU
 still quantizes the input to each projection, applies the activation and
@@ -100,7 +100,7 @@ several tokens can share a weight read.
 
 The `Nano split` line reports the number of CPU and cached GPU projections in
 partially resident banks. `uploaded` counts extra projections sent to the GPU
-under the limit. `mixed` counts projections with work on both devices.
+under the limit or adaptive mode. `mixed` counts projections with work on both devices.
 These counts include proposals that were later rejected. They exclude prompt work
 and fully resident banks. Compare with `--expert-cache` alone on the same
 prompts. The CPU exchanges activations and results with the GPU twice per
@@ -121,6 +121,37 @@ Other formats keep the previous path. Prompt processing stays on CUDA.
 `fused_layers` counts calls to the new path during generation, including
 speculative verification. CPU and CUDA math can round differently near a
 quantization boundary, so compare generated tokens as well as speed.
+
+### Adaptive expert placement
+
+Add `--cpu-adaptive` to `--cpu-experts N --cpu-fused` to let the engine try
+different splits during single-token decode. Leave out `--cpu-limit`.
+The engine compares keeping eligible misses on the CPU, uploading all of them,
+and up to two intermediate splits. It measures elapsed time through the
+next CPU router sync, including other work in between. No extra sync is
+needed. It learns separately for each eligible miss count and samples
+alternatives. It keeps those timings across requests in the same process.
+
+On Windows, when RAM is too low to hold the GGUF and the loader switches
+to buffered uploads, a first use can stall on disk. In that case the CPU
+handles misses until the expert has a recent use or enough prompt hits.
+Each decode step multiplies previous counts by 15/16. A score of at least
+0.5 before adding the current hit makes an expert eligible for upload.
+
+The CPU works on its share while the GPU receives missing weights through
+a pinned host buffer (about 26 MiB for this GGUF). Frequently selected
+experts get first choice of the uploads. The cache keeps an uploaded
+matrix if a slot is free or it can replace a less frequently selected
+matrix outside the current selection. Prefill and multi-token verification
+keep their previous scheduling. When both matrices of a layer are fully
+resident, the GPU picks the top ten experts without a host round trip.
+
+`Nano adaptive` counts layers with misses. `cpu_only`, `split` and
+`gpu_only` describe where the misses ran. Cache hits still run on the GPU.
+`retained` counts uploaded matrices admitted to the cache, including
+replacements. `Nano GPU routes` counts fully resident selections.
+The scheduler uses elapsed times, so two runs can make different placement
+decisions. Check token parity and speed on the intended hardware.
 
 ### Optional IQ2_S CPU kernels
 

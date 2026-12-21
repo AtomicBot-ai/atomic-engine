@@ -19,13 +19,91 @@ __global__ void scatter_cpu(const float* src, float* dst, ColdRows rows, int wid
     dst[rows.row[blockIdx.y]*width+i] = src[blockIdx.y*width+i];
 }
 
+// Time the whole overlap interval, including DMA and GPU execution, at
+// the next existing router fence. No event or extra synchronization.
+// Each miss count learns separately. Small probe sets include zero uploads
+// so busy PCIe links can fall back to the CPU-only miss path.
+struct NanoBalance {
+    using Clock = std::chrono::steady_clock;
+    struct Trial {
+        int count = 0;
+        double us = 0;
+        void add(double elapsed) {
+            // Limit the influence of a page fault or a descheduled worker.
+            if (count >= 3) elapsed = std::clamp(elapsed, us*0.5, us*2);
+            us += (elapsed-us) / std::min(++count, 16);
+        }
+    };
+    struct Bucket {
+        int visits = 0;
+        Trial trial[4];
+        int pick(int misses) {
+            const int last = std::min(3, misses);
+            // Interleave three observations per choice, then probe one
+            // alternative every 32 decisions to track changing load.
+            int turn = visits++;
+            if (turn < 3*(last+1)) return turn % (last+1);
+            if (turn % 32 == 0) return (turn/32) % (last+1);
+            int best = 0;
+            for (int i = 1; i <= last; ++i)
+                if (trial[i].us < trial[best].us * 0.97) best = i;
+            return best;
+        }
+    } buckets[Top+1];
+    Clock::time_point start;
+    Trial* pending = nullptr;
+    int pending_misses = 0;
+    long long kept = 0, split = 0, moved = 0, retained = 0;
+
+    int begin(int misses, int total) {
+        if (!misses) return 0;
+        auto& b = buckets[misses];
+        int i = b.pick(misses);
+        int last = std::min(3, misses);
+        int uploads = (misses*i + last/2)/last;
+        if (!uploads) ++kept;
+        else if (uploads == total) ++moved;
+        else ++split;
+        pending_misses = misses;
+        pending = &b.trial[i];
+        start = Clock::now();
+        return uploads;
+    }
+    void finish() {
+        if (pending) {
+            pending->add(std::chrono::duration<double, std::micro>(Clock::now()-start).count());
+            pending = nullptr;
+        }
+    }
+    void cancel() {
+        if (pending) {
+            // A skipped measurement must not count towards initial coverage.
+            --buckets[pending_misses].visits;
+            pending = nullptr;
+        }
+    }
+    void reset_counts() { kept = split = moved = retained = 0; }
+    void report() const {
+        std::fprintf(stderr, "Nano adaptive: cpu_only=%lld split=%lld gpu_only=%lld retained=%lld\n",
+                     kept, split, moved, retained);
+    }
+};
+
 struct ColdPool {
     strata::poly::Workers workers;
     CpuBlock* inputs = nullptr;
     float* results = nullptr;
     cudaStream_t stream;
     const int limit;
-    const bool fused, vnni, skip_zero;
+    const bool fused, vnni, skip_zero, adaptive;
+    NanoBalance balance;
+    bool demand_paged = false;
+    Byte* staging = nullptr;
+    size_t stage_stride = 0;
+    void allocate_staging(size_t stride) {
+        stage_stride = stride;
+        check(cudaMallocHost(&staging, 2 * Top * stride));
+    }
     long long vnni_rows = 0, skipped8 = 0, total8 = 0;
     std::vector<CpuBlock> intermediate;
     long long joined = 0;
@@ -34,8 +112,9 @@ struct ColdPool {
 
     ColdPool(strata::poly::NemoChonk::CpuOptions opts, cudaStream_t s)
         : workers(opts.threads), stream(s), limit(opts.limit), fused(opts.fused),
-          vnni(opts.vnni), skip_zero(opts.skip_zero), intermediate(fused ? MaxJobs*(Wide/256) : 0) {
-        if (limit) aside = std::make_unique<strata::poly::Aside>();
+          vnni(opts.vnni), skip_zero(opts.skip_zero), adaptive(opts.adaptive),
+          intermediate(fused ? MaxJobs*(Wide/256) : 0) {
+        if (limit || adaptive) aside = std::make_unique<strata::poly::Aside>();
         check(cudaMallocHost(&inputs, MaxJobs * (Wide/256) * sizeof(CpuBlock)));
         auto status = cudaMallocHost(&results, MaxJobs * Wide * sizeof(float));
         if (status != cudaSuccess) {
@@ -47,6 +126,7 @@ struct ColdPool {
     ~ColdPool() {
         cudaStreamSynchronize(stream);
         cudaFreeHost(inputs);
+        if (staging) cudaFreeHost(staging);
         cudaFreeHost(results);
     }
 
@@ -137,12 +217,39 @@ struct ColdPool {
         check(cudaMemcpyAsync(inputs, scratch, bytes+n*Experts*sizeof(float), cudaMemcpyDeviceToHost, stream));
         check(cudaStreamSynchronize(stream));
         std::memcpy(probabilities, reinterpret_cast<const Byte*>(inputs)+bytes, n*Experts*sizeof(float));
+        if (adaptive) balance.finish();
         ++joined;
     }
 
     static const Byte* ready(const ExpertBank& bank, int id) {
         return bank.resident ? bank.resident + id*bank.stride :
                bank.cache ? bank.cache->ready[id] : nullptr;
+    }
+
+    // Cache only weights already being uploaded. Never evict another
+    // selected expert (including one whose projection is still pending).
+    static Byte* promote(ExpertCache& cache, int id, const Selection* selected) {
+        Byte* slot;
+        if (!cache.free.empty()) {
+            slot = cache.free.back();
+            cache.free.pop_back();
+        } else {
+            int victim = -1;
+            float lowest = cache.frequency[id];
+            for (int i = 0; i < Experts; ++i) {
+                if (!cache.ready[i] || cache.frequency[i] >= lowest) continue;
+                int j = 0;
+                while (j < Top && selected[j].id != i) ++j;
+                if (j != Top) continue;
+                victim = i;
+                lowest = cache.frequency[i];
+            }
+            if (victim < 0) return nullptr;
+            slot = cache.ready[victim];
+            cache.ready[victim] = nullptr;
+        }
+        cache.ready[id] = slot;
+        return slot;
     }
 
     void evaluate(const ExpertBank& up, const ExpertBank& down, const Selection* selected, int n,
@@ -162,6 +269,35 @@ struct ColdPool {
                 order.row[c++] = job.row;
             }
         }
+        if (adaptive && n == 1) {
+            // Discount old prompt counts. Use the same ranking for both
+            // projections, even if only one of the banks needs an upload.
+            auto* rank = up.cache ? up.cache.get() : down.cache.get();
+            if (rank) {
+                for (float& f : rank->frequency) f *= 0.9375f;
+                for (int j = 0; j < Top; ++j) rank->frequency[selected[j].id] += 1.f;
+                if (up.cache && down.cache) down.cache->frequency = rank->frequency;
+            }
+            // With a GGUF larger than available RAM, the first touch may
+            // page in a whole matrix. Let the CPU workers share that work
+            // instead of blocking the CUDA submitter on a staging memcpy.
+            // A prior use within ten decode steps still contributes >= 0.5.
+            int eligible = c;
+            if (rank && demand_paged) {
+                for (int j = 0; j < c; ++j)
+                    if (rank->frequency[cold[j].id] < 1.5f) --eligible;
+                if (c && !eligible) ++balance.kept;
+            }
+            const int move = balance.begin(eligible, c);
+            if (move) {
+                if (rank) std::sort(cold, cold+c, [&](Selection a, Selection b) {
+                    return rank->frequency[a.id] < rank->frequency[b.id];
+                });
+                for (int j = 0; j < move; ++j) hot[h++] = cold[--c];
+                for (int j = 0; j < c; ++j) order.row[j] = cold[j].row;
+                extra = move;
+            }
+        }
         // Keep the original token/top-k order for the final CUDA reduction.
         // GPU intermediate rows are dense. CPU blocks use the original row.
         misses += 2*c;
@@ -178,11 +314,23 @@ struct ColdPool {
                     auto job = hot[i];
                     const Byte* w = ready(bank, job.id);
                     if (!w) {
-                        // Only the capped single-token path uploads. The previous
-                        // projection consumes these slots before their next use.
-                        Byte* dst = scratch + copies++*bank.stride;
-                        check(cudaMemcpyAsync(dst, bank.host + job.id*bank.stride, bank.stride,
-                                              cudaMemcpyHostToDevice, stream));
+                        // Up and down share device scratch in stream order. The
+                        // next prepare() fence protects both pinned host slices.
+                        Byte* dst = scratch + copies*bank.stride;
+                        const Byte* src = bank.host + job.id*bank.stride;
+                        if (adaptive) {
+                            Byte* buf = staging + (int(second)*Top + copies)*stage_stride;
+                            std::memcpy(buf, src, bank.stride);
+                            src = buf;
+                            if (bank.cache) {
+                                if (auto* slot = promote(*bank.cache, job.id, selected)) {
+                                    dst = slot;
+                                    ++balance.retained;
+                                }
+                            }
+                        }
+                        ++copies;
+                        check(cudaMemcpyAsync(dst, src, bank.stride, cudaMemcpyHostToDevice, stream));
                         w = dst;
                     }
                     slots.w[j] = w;
@@ -207,7 +355,7 @@ struct ColdPool {
             if (down.type == 22) compute<22, true>(down, cold, c, Wide, Latent, true);
             else compute<21, true>(down, cold, c, Wide, Latent, true);
         };
-        if (extra) {
+        if (extra && c) {
             const std::function<void()> task = run_cpu;
             aside->start(task);
             try { run_gpu(); }

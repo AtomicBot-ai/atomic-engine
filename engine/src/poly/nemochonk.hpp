@@ -25,7 +25,7 @@ struct NemoChonk {
     virtual int advance(const int* tokens, int n, int pos, int* emitted) = 0;
     struct CpuOptions {
         int threads = 0, limit = 0;
-        bool fused = false, vnni = false, skip_zero = false;
+        bool fused = false, vnni = false, skip_zero = false, adaptive = false;
     };
     static std::unique_ptr<NemoChonk> open(const std::string& path, int capacity, int depth,
                                            const std::string& draft_path, bool staged, bool cache, CpuOptions cpu);
