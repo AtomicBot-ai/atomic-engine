@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 
 namespace strata::poly::detail {
 namespace {
@@ -20,6 +21,7 @@ inline __m256i quant_codes(__m256 x, __m256 d) {
     return _mm256_sub_epi32(_mm256_xor_si256(codes, sign), sign);
 }
 
+template<bool ExactDivision = false>
 inline void quant_group(const float* x, float& scale, int8_t* dst) {
     const __m256 a = _mm256_loadu_ps(x), b = _mm256_loadu_ps(x + 8);
     const __m256 c = _mm256_loadu_ps(x + 16), d = _mm256_loadu_ps(x + 24);
@@ -28,7 +30,7 @@ inline void quant_group(const float* x, float& scale, int8_t* dst) {
     __m128 h = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
     h = _mm_max_ps(h, _mm_movehl_ps(h, h));
     const float amax = _mm_cvtss_f32(_mm_max_ss(h, _mm_movehdup_ps(h)));
-    const float step = std::min(amax * (1.f / 127.f), 65504.f);
+    const float step = std::min(ExactDivision ? amax / 127.f : amax * (1.f / 127.f), 65504.f);
     const __m128i half_step = _mm_cvtps_ph(_mm_set_ss(step), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     scale = h2f(static_cast<uint16_t>(_mm_cvtsi128_si32(half_step)));
     const __m256 div = _mm256_set1_ps(step > 0.f ? step : 1.f);
@@ -125,6 +127,34 @@ void iq_tile(int n, float* out, const uint8_t* w, const void* const* a) {
     }
 }
 }  // namespace
+
+void nano_activate_q81(float* tile, IqQ81Block& block, int group) {
+    // Match the small-argument polynomial and FMA order emitted for the
+    // CUDA 13.0 activation kernel. A one-ulp change can move a Q8_1 code.
+    for (int k = 0; k < 32; k += 8) {
+        const __m256 x = _mm256_max_ps(_mm256_loadu_ps(tile+k), _mm256_setzero_ps());
+        const __m256 z = _mm256_mul_ps(x, _mm256_set1_ps(1.f/16.f));
+        const __m256 zz = _mm256_mul_ps(z, z);
+        __m256 p = _mm256_fmadd_ps(zz, _mm256_set1_ps(0x1.01e104p-6f), _mm256_set1_ps(-0x1.ac795cp-5f));
+        p = _mm256_fmadd_ps(p, zz, _mm256_set1_ps(0x1.10b282p-3f));
+        p = _mm256_fmadd_ps(p, zz, _mm256_set1_ps(-0x1.5553dap-2f));
+        p = _mm256_fmadd_ps(_mm256_mul_ps(p, zz), z, z);
+        const __m256 a = _mm256_mul_ps(_mm256_set1_ps(16.f), p);
+        const int large = _mm256_movemask_ps(_mm256_cmp_ps(z, _mm256_set1_ps(0.6f), _CMP_GE_OQ));
+        if (!large) {
+            _mm256_storeu_ps(tile+k, _mm256_mul_ps(a, a));
+        } else {
+            // CUDA uses approximate hardware exp2/reciprocal in this range.
+            alignas(32) float values[8];
+            _mm256_store_ps(values, a);
+            for (int i = 0; i < 8; ++i) {
+                float v = (large & (1<<i)) ? 16.f*std::tanh(tile[k+i]*(1.f/16.f)) : values[i];
+                tile[k+i] = v*v;
+            }
+        }
+    }
+    quant_group<true>(tile, block.scale[group], block.qs + group*32);
+}
 
 void quantize_iq_q81(const float* x, void* dst, int64_t n) {
     assert(n % 256 == 0);

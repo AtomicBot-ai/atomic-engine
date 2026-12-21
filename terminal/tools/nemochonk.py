@@ -32,6 +32,8 @@ def main():
     parser.add_argument("--draft-tokens", type=int, choices=range(1, 5), default=3)
     parser.add_argument("--cpu-experts", type=int, metavar="THREADS",
                         help="run cold IQ2_S and IQ3_S projections on AVX2 workers during decode")
+    parser.add_argument("--cpu-fused", action="store_true",
+                        help="keep the activation and intermediate Q8_1 on the CPU for cold experts")
     parser.add_argument("--cpu-limit", type=int, choices=range(1, 11),
                         help="maximum CPU jobs per projection during single-token decode")
     parser.add_argument("--expert-cache", action="store_true", help="cache frequently selected expert weights")
@@ -57,6 +59,10 @@ def main():
         if not 1 <= args.cpu_experts <= 64:
             parser.error("--cpu-experts must be between 1 and 64")
         cmd.extend(["--cpu-experts", str(args.cpu_experts)])
+    if args.cpu_fused:
+        if args.cpu_experts is None:
+            parser.error("--cpu-fused requires --cpu-experts")
+        cmd.append("--cpu-fused")
     if args.cpu_limit is not None:
         if args.cpu_experts is None:
             parser.error("--cpu-limit requires --cpu-experts")

@@ -718,8 +718,22 @@ class Nano final : public strata::poly::NemoChonk {
         check(cudaStreamSynchronize(stream));
     }
 
+    bool fuse_layer(const Layer& l) const {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        return cpu && cpu->fused && decoding && l.up_experts.type == 22 &&
+               (l.down_experts.type == 22 || l.down_experts.type == 21) &&
+               (!l.up_experts.resident || !l.down_experts.resident);
+#else
+        return false;
+#endif
+    }
+
     template<int N> void moe(const Layer& l, int n) {
         project(l.compress, skip, latent, n);
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (fuse_layer(l))
+            cpu->prepare(latent, skip, l.router, n, quant, uploads[0].device, probabilities.data());
+#endif
         std::array<Selection, N*Top> selected;
         // Keep the by-value CUDA arguments below 4 KiB even for long prompts.
         constexpr int Chunk = N < 64 ? N : 64;
@@ -744,9 +758,17 @@ class Nano final : public strata::poly::NemoChonk {
         if (n > 1 && (!l.up_experts.resident || !l.down_experts.resident))
             std::sort(selected.begin(), selected.begin()+n*Top,
                       [](Selection a, Selection b) { return a.id < b.id; });
-        experts(l.up_experts, selected.data(), n, false);
-        activate<<<n*Top*Wide/256,256,0,stream>>>(hidden);
-        experts(l.down_experts, selected.data(), n, true);
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (fuse_layer(l)) {
+            cpu->evaluate(l.up_experts, l.down_experts, selected.data(), n, quant,
+                          hidden, expert_out, uploads[0].device);
+        } else
+#endif
+        {
+            experts(l.up_experts, selected.data(), n, false);
+            activate<<<n*Top*Wide/256,256,0,stream>>>(hidden);
+            experts(l.down_experts, selected.data(), n, true);
+        }
         for (int t = 0; t < n; t += Chunk)
             combine<Chunk><<<std::min(n-t, Chunk),Latent,0,stream>>>(
                 expert_out + t*Top*Latent, weights[t/Chunk], l.routed_norm, latent + t*Latent);
@@ -767,7 +789,7 @@ class Nano final : public strata::poly::NemoChonk {
             if (l.shortcut) read_norm<<<n,256,0,stream>>>(streams, l.shortcut, l.pre_norm, skip);
             // The shortcut depends only on the input streams. Get the routes
             // early so host sorting and the first DMA can overlap attention.
-            if (l.shortcut && (n > 1 || staged)) select_experts(l, n);
+            if (l.shortcut && (n > 1 || staged) && !fuse_layer(l)) select_experts(l, n);
             attend(l, pos, n, save);
             write_streams<<<dim3(D/256,n),256,0,stream>>>(streams, a.mix, a.write, update, nullptr);
             const auto& f = l.ffn;
@@ -778,7 +800,7 @@ class Nano final : public strata::poly::NemoChonk {
                 project(l.down, hidden, shared, n);
                 if (l.shortcut) {
                     if (n == 1) {
-                        if (!staged) select_experts(l, n);
+                        if (!staged && !fuse_layer(l)) select_experts(l, n);
                         moe<1>(l, n);
                     } else if (n <= 64) moe<64>(l, n);
                     else moe<Batch>(l, n);
@@ -797,7 +819,7 @@ class Nano final : public strata::poly::NemoChonk {
     }
 
 public:
-    Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, int threads, int limit)
+    Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, int threads, int limit, bool fused)
         : file(path), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
         require(depth >= 0 && depth <= max_depth && depth < batch, "bad Nano lookahead");
         require(batch >= 1 && batch <= Batch, "bad Nano batch capacity");
@@ -836,7 +858,7 @@ public:
             require(threads > 0 && threads <= 64 && strata::quant::isa_ok(strata::quant::Isa::Avx2),
                     "CPU experts need AVX2, FMA, F16C and 1..64 threads");
             require(limit >= 0 && limit <= Top, "invalid CPU expert limit");
-            cpu = std::make_unique<ColdPool>(threads, limit, stream);
+            cpu = std::make_unique<ColdPool>(threads, limit, stream, fused);
             std::fprintf(stderr, "Nano CPU experts: %d threads, AVX2 Q8_1\n", threads);
 #else
             throw std::runtime_error("Nano CPU experts require the AVX2 IQ build");
@@ -850,15 +872,15 @@ public:
 
     void report() override {
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
-        if (cpu) std::fprintf(stderr, "Nano split: cpu=%lld cached=%lld mixed=%lld uploaded=%lld\n",
-                              cpu->misses, cpu->hits, cpu->mixed, cpu->uploaded);
+        if (cpu) std::fprintf(stderr, "Nano split: cpu=%lld cached=%lld mixed=%lld uploaded=%lld fused_layers=%lld\n",
+                              cpu->misses, cpu->hits, cpu->mixed, cpu->uploaded, cpu->joined);
 #endif
     }
 
     void reset() override {
         decoding = false;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
-        if (cpu) cpu->misses = cpu->hits = cpu->mixed = cpu->uploaded = 0;
+        if (cpu) cpu->misses = cpu->hits = cpu->mixed = cpu->uploaded = cpu->joined = 0;
 #endif
         // MQA only reads rows 0..pos, which the new request overwrites before use.
         for (const auto& l : layers) {
@@ -934,6 +956,6 @@ public:
 }  // namespace
 
 std::unique_ptr<strata::poly::NemoChonk> strata::poly::NemoChonk::open(
-        const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache, int threads, int limit) {
-    return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache, threads, limit);
+        const std::string& path, int capacity, int depth, const std::string& draft_path, bool staged, bool cache, int threads, int limit, bool fused) {
+    return std::make_unique<Nano>(path, capacity, depth, draft_path, staged, cache, threads, limit, fused);
 }

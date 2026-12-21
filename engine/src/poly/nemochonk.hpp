@@ -24,7 +24,7 @@ struct NemoChonk {
     // Evaluates anchor + proposals. Commit only the anchor and accepted prefix.
     virtual int advance(const int* tokens, int n, int pos, int* emitted) = 0;
     static std::unique_ptr<NemoChonk> open(const std::string& path, int capacity, int depth,
-                                           const std::string& draft_path, bool staged, bool cache, int threads, int limit);
+                                           const std::string& draft_path, bool staged, bool cache, int threads, int limit, bool fused);
 };
 
 }  // namespace strata::poly

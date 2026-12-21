@@ -6859,13 +6859,14 @@ static int nemochonk_main(int argc, char** argv) {
         std::string path, tokens;
         long long limit = 128;
         int batch = 1, lookup = 0, depth = 0, cpu_threads = 0, cpu_limit = 0;
-        bool staged = false, cache = false;
+        bool staged = false, cache = false, fused = false;
         std::string draft_path;
         for (int i = 1; i < argc; ++i) {
             std::string flag = argv[i];
             if (flag == "--nemochonk") continue;
             if (flag == "--serve") { serve = true; continue; }
             if (flag == "--expert-cache") { cache = true; continue; }
+            if (flag == "--cpu-fused") { fused = true; continue; }
             if (flag == "--stage-decode") { staged = true; continue; }
             if (++i == argc) throw std::invalid_argument("missing value for " + flag);
             if (flag == "--model") path = argv[i];
@@ -6917,9 +6918,10 @@ static int nemochonk_main(int argc, char** argv) {
         if (lookup || !draft_path.empty()) {
             if (!depth) depth = 3;
         } else if (depth) throw std::invalid_argument("--draft-tokens requires --lookup or --dflash2");
+        if (fused && !cpu_threads) throw std::invalid_argument("--cpu-fused requires --cpu-experts");
         if (cpu_limit && !cpu_threads) throw std::invalid_argument("--cpu-limit requires --cpu-experts");
         auto model = Model::open(path, std::max(batch, depth+1), depth, draft_path, staged, cache,
-                                 cpu_threads, cpu_limit);
+                                 cpu_threads, cpu_limit, fused);
         if (serve) {
             std::printf("READY %d\n", Model::context);
             std::fflush(stdout);

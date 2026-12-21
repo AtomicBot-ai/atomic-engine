@@ -106,6 +106,22 @@ and fully resident banks. Compare with `--expert-cache` alone on the same
 prompts. The CPU exchanges activations and results with the GPU twice per
 routed layer with misses in both projections, which can outweigh the savings.
 
+### Keeping intermediate activations on the CPU
+
+Add `--cpu-fused` to `--cpu-experts 16` to try one exchange per routed layer.
+The GPU sends the router scores and quantized input together. An expert
+with both matrices on the GPU stays there. For a miss, the CPU computes
+both projections, applies the squared positive part of `16 * tanh(x / 16)`
+and quantizes the intermediate values to Q8_1 in groups of 32. Only the
+final output rows return to the GPU for the weighted sum. This also applies
+when just one matrix is missing. The optional CPU limit still applies.
+
+This mode supports IQ2_S up weights with IQ2_S or IQ3_S down weights.
+Other formats keep the previous path. Prompt processing stays on CUDA.
+`fused_layers` counts calls to the new path during generation, including
+speculative verification. CPU and CUDA math can round differently near a
+quantization boundary, so compare generated tokens as well as speed.
+
 The [llama.cpp model graph](https://github.com/ggml-org/llama.cpp/blob/80ca635e13fe0baadbb82861e5937b0400ce7ba2/src/models/nemochonk.cpp)
 is the math reference. This implementation uses Strata's GGUF reader and CUDA matrix kernels.
 The shared matrices stay on the GPU. The engine budgets 1,536 MiB of free VRAM and places

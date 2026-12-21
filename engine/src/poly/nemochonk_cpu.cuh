@@ -1,5 +1,5 @@
 // Included in nemochonk.cu's private namespace. The CPU reads the same
-// rounded Q8_1 codes as CUDA. Keep activation and mixture reduction on CUDA.
+// rounded Q8_1 codes as CUDA. The final mixture reduction always stays on CUDA.
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
 using CpuBlock = strata::poly::detail::IqQ81Block;
 constexpr int MaxJobs = Top * (1 + strata::poly::NemoChonk::max_depth);
@@ -25,10 +25,14 @@ struct ColdPool {
     float* results = nullptr;
     cudaStream_t stream;
     const int limit;
+    const bool fused;
+    std::vector<CpuBlock> intermediate;
+    long long joined = 0;
     std::unique_ptr<strata::poly::Aside> aside;
     long long hits = 0, misses = 0, mixed = 0, uploaded = 0;
 
-    ColdPool(int threads, int cap, cudaStream_t s) : workers(threads), stream(s), limit(cap) {
+    ColdPool(int threads, int cap, cudaStream_t s, bool fuse)
+        : workers(threads), stream(s), limit(cap), fused(fuse), intermediate(fuse ? MaxJobs*(Wide/256) : 0) {
         if (limit) aside = std::make_unique<strata::poly::Aside>();
         check(cudaMallocHost(&inputs, MaxJobs * (Wide/256) * sizeof(CpuBlock)));
         auto status = cudaMallocHost(&results, MaxJobs * Wide * sizeof(float));
@@ -46,7 +50,7 @@ struct ColdPool {
 
     // Repeated selections of one expert in a verification window share a
     // weight read. Distribute output tiles even if just one expert missed.
-    template<int Type>
+    template<int Type, bool Fuse = false>
     void compute(const ExpertBank& bank, const Selection* cold, int jobs, int in, int out, bool down) {
         using namespace strata::poly::detail;
         int offsets[MaxJobs+1] = {0};
@@ -62,7 +66,8 @@ struct ColdPool {
             const void* a[MaxJobs/Top];
             for (int j = 0; j < count; ++j) {
                 int row = cold[first+j].row;
-                a[j] = inputs + (down ? row : row/Top) * (in/256);
+                const CpuBlock* source = Fuse && down ? intermediate.data() : inputs;
+                a[j] = source + (down ? row : row/Top) * (in/256);
             }
             float* dst = results + first*out + base;
             if (count == 1) {
@@ -75,7 +80,116 @@ struct ColdPool {
                     for (int j = 0; j < count; ++j) dst[j*out+k] = values[j];
                 }
             }
+            if constexpr (Fuse) {
+                if (!down) {
+                    // The worker still owns this 32-value up tile. Quantize it
+                    // before leaving the task. The next worker batch reads it.
+                    for (int j = 0; j < count; ++j) {
+                        int row = cold[first+j].row;
+                        nano_activate_q81(dst+j*out, intermediate[row*(Wide/256)+base/256], (base/32)%8);
+                    }
+                }
+            }
         });
+    }
+
+    // One synchronization per routed layer. Copy the packed latent and
+    // scores together, then let each device finish its own experts.
+    void prepare(const float* latent, const float* skip, const float* router, int n,
+                 Byte* quant, Byte* scratch, float* probabilities) {
+        size_t bytes = n*(Latent/256)*sizeof(CpuBlock);
+        static_assert((Latent/256)*sizeof(CpuBlock) + Experts*sizeof(float)
+                      <= Top*(Wide/256)*sizeof(CpuBlock));
+        route<<<dim3(Experts,n),256,0,stream>>>(skip, router, reinterpret_cast<float*>(scratch+bytes));
+        quantize_q8_1_rows(latent, n, Latent, quant, stream);
+        pack_cpu_input<<<n*Latent/256,8,0,stream>>>(quant, reinterpret_cast<CpuBlock*>(scratch));
+        check(cudaMemcpyAsync(inputs, scratch, bytes+n*Experts*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+        std::memcpy(probabilities, reinterpret_cast<const Byte*>(inputs)+bytes, n*Experts*sizeof(float));
+        ++joined;
+    }
+
+    static const Byte* ready(const ExpertBank& bank, int id) {
+        return bank.resident ? bank.resident + id*bank.stride :
+               bank.cache ? bank.cache->ready[id] : nullptr;
+    }
+
+    void evaluate(const ExpertBank& up, const ExpertBank& down, const Selection* selected, int n,
+                  Byte* quant, float* hidden, float* output, Byte* scratch) {
+        Selection hot[MaxJobs], cold[MaxJobs];
+        ColdRows order{};
+        int h = 0, c = 0, extra = 0;
+        for (int i = 0; i < n*Top; ++i) {
+            Selection job = selected[i];
+            if (ready(up, job.id) && ready(down, job.id)) {
+                hot[h++] = job;
+            } else if (limit && n == 1 && c >= limit) {
+                hot[h++] = job;
+                ++extra;
+            } else {
+                cold[c] = job;
+                order.row[c++] = job.row;
+            }
+        }
+        // Keep the original token/top-k order for the final CUDA reduction.
+        // GPU intermediate rows are dense. CPU blocks use the original row.
+        misses += 2*c;
+        mixed += h && c ? 2 : 0;
+        auto gpu_rows = [&](const ExpertBank& bank, bool second) {
+            const int in = second ? Wide : Latent, out = second ? Latent : Wide;
+            const size_t stride = native_q8_1_bytes(in);
+            int copies = 0;
+            for (int start = 0; start < h; start += kMmvqSlotsMax) {
+                MmvqSlots slots{};
+                int count = std::min(h-start, kMmvqSlotsMax);
+                for (int j = 0; j < count; ++j) {
+                    int i = start+j;
+                    auto job = hot[i];
+                    const Byte* w = ready(bank, job.id);
+                    if (!w) {
+                        // Only the capped single-token path uploads. The previous
+                        // projection consumes these slots before their next use.
+                        Byte* dst = scratch + copies++*bank.stride;
+                        check(cudaMemcpyAsync(dst, bank.host + job.id*bank.stride, bank.stride,
+                                              cudaMemcpyHostToDevice, stream));
+                        w = dst;
+                    }
+                    slots.w[j] = w;
+                    slots.x[j] = quant + (second ? i : job.row/Top)*stride;
+                    slots.y[j] = second ? output + job.row*Latent : hidden + i*Wide;
+                }
+                require(native_mmvq_slots(bank.type, slots, count, in, out, stream),
+                        "unsupported fused Nano projection");
+            }
+            uploaded += copies;
+            hits += h-copies;
+        };
+        auto run_gpu = [&] {
+            if (!h) return;
+            gpu_rows(up, false);
+            activate<<<h*Wide/256,256,0,stream>>>(hidden);
+            quantize_q8_1_rows(hidden, h, Wide, quant, stream);
+            gpu_rows(down, true);
+        };
+        auto run_cpu = [&] {
+            compute<22, true>(up, cold, c, Latent, Wide, false);
+            if (down.type == 22) compute<22, true>(down, cold, c, Wide, Latent, true);
+            else compute<21, true>(down, cold, c, Wide, Latent, true);
+        };
+        if (extra) {
+            const std::function<void()> task = run_cpu;
+            aside->start(task);
+            try { run_gpu(); }
+            catch (...) { aside->finish(); throw; }
+            aside->finish();
+        } else {
+            run_gpu();
+            if (c) run_cpu();
+        }
+        if (!c) return;
+        // The next layer's input fence protects this pinned output buffer.
+        check(cudaMemcpyAsync(scratch, results, c*Latent*sizeof(float), cudaMemcpyHostToDevice, stream));
+        scatter_cpu<<<dim3(Latent/256,c),256,0,stream>>>(reinterpret_cast<float*>(scratch), output, order, Latent);
     }
 
     void split(const ExpertBank& bank, const Selection* selected, int n, bool down,

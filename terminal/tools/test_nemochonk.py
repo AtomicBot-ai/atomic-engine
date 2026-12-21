@@ -108,6 +108,11 @@ class NanoText(unittest.TestCase):
                 self.assertEqual(turn[-1], tok.ids["</s>"])
             if "--cpu-experts" in options:
                 self.assertRegex(result.stderr, r"Nano split: cpu=[1-9]\d* cached=[1-9]\d* mixed=[1-9]")
+                stats = [s for s in result.stderr.splitlines() if s.startswith("Nano split:")]
+                self.assertEqual(len(stats), len(turns))
+                for stat in stats:
+                    self.assertRegex(stat, r"fused_layers=[1-9]" if "--cpu-fused" in options
+                                     else r"fused_layers=0$")
             if "--lookup" in options or "--dflash2" in options:
                 self.assertRegex(result.stderr, r"accepted=[1-9]")
             return turns
@@ -126,6 +131,11 @@ class NanoText(unittest.TestCase):
     def test_cpu_expert_parity(self):
         flags = ("--expert-cache", "--lookup", "3")
         self._parity(flags, (*flags, "--cpu-experts", CPU_THREADS))
+
+    @unittest.skipUnless(ENGINE and MODEL and CPU_THREADS, "requires AVX2, CUDA and partial offload")
+    def test_fused_expert_parity(self):
+        flags = ("--expert-cache", "--lookup", "3", "--cpu-experts", CPU_THREADS)
+        self._parity(flags, (*flags, "--cpu-fused"))
 
 
 if __name__ == "__main__":

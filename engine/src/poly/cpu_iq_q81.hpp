@@ -12,6 +12,9 @@ struct IqQ81Block {
     int8_t qs[256];
 };
 
+// Activate one 32-value Nano tile and write one private Q8_1 group.
+void nano_activate_q81(float* tile, IqQ81Block& block, int group);
+
 void quantize_iq_q81(const float* x, void* dst, int64_t n);
 
 template <int Type>
