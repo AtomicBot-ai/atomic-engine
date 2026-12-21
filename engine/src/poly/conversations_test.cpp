@@ -115,6 +115,7 @@ struct ChatT {
     E e;
     Conversations<E> kept;
     std::mt19937 rng{7};
+    bool release_between_requests = true;
     std::vector<std::pair<int64_t, uint8_t*>> due;
     explicit ChatT(const CacheOptions& o) : kept(e, o) {}
 
@@ -180,7 +181,7 @@ struct ChatT {
             const int64_t bp = kept.reused_branch_pos();
             if (bp > 0 && bp < n && bp > pinned_deep) (void) kept.pin_auto_prefix(bp);
         }
-        kept.release();   // between requests, as the server does: what comes back is read from the file cache
+        if (release_between_requests) kept.release();   // as the server does between requests
         return from;
     }
 };
@@ -600,6 +601,9 @@ void evict_to_ram_budget_cases() {
     dyn = std::make_unique<Chat>(o3);
     check(pinned(*dyn, pin_bin) == Restored::ok, "pinned entry loaded");
     std::vector<int32_t> q1 = text(11, 2200), q2 = text(12, 2200), q3 = text(13, 2200), qcur = text(14, 2200);
+    // Compare LRU within one residency class. Async release could file q1 and q2
+    // first, making q3 the only heap-backed slot and thus the first RAM victim.
+    dyn->release_between_requests = false;
     dyn->ask(q1);
     dyn->ask(q2);
     dyn->ask(q3);
@@ -611,6 +615,9 @@ void evict_to_ram_budget_cases() {
     check(ev == 2 && dyn->kept.parked() == 1 && dyn->kept.evictions() == 2,
           "evict_to_ram_budget stops once avail recovers past floor");
     check(dyn->kept.pinned_tokens() == 1500 && dyn->kept.seq() == qcur, "pinned and cur_ preserved");
+
+    check(dyn->kept.max_reach(q1) == 0 && dyn->kept.max_reach(q2) == 0 && dyn->kept.max_reach(q3) > 2000,
+          "only q3 remains reachable before another request changes the LRU order");
 
     // Verify q1 (LRU) was evicted while q3 (MRU) stayed parked!
     std::vector<int32_t> q1_next = q1 + text(15, 5);
@@ -10394,6 +10401,10 @@ void protect_recent_turns() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--ram-eviction") == 0) {
+        evict_to_ram_budget_cases();
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--disk-prefix-marks") == 0) {
         persistent_shared_prefix(true);
         return 0;
