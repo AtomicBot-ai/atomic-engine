@@ -7965,6 +7965,10 @@ static int nemochonk_main(int argc, char** argv) {
 }
 #endif
 
+#ifdef STRATA_DS41_IMPACT_PROBE
+#include "dsv41_impact.inc"
+#endif
+
 int main(int argc, char** argv) {
 #ifdef STRATA_POLY_NEMOCHONK
     if (std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; }) ||
@@ -8953,6 +8957,16 @@ int main(int argc, char** argv) {
                          (long long)(free_bytes >> 20), o.prompt_batch, o.threads, o.vram_reserve_mib, o.window);
         }
 #endif
+#ifdef STRATA_DS41_IMPACT_PROBE
+        const bool impact = strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_IMPACT");
+        if (impact) {
+            if (!want_serve || o.graphs || o.draft || o.window != 1 || o.batch ||
+                !o.layer_split.empty() || !o.draft_model.empty() ||
+                std::getenv("STRATA_POLY_DS41_DSPARK") || !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41"))
+                throw std::runtime_error("DS41 impact requires --serve --no-graphs --no-draft --window 1");
+            o.all_logits = true;
+        }
+#endif
         check_options_abi(o, "main");
         // Upload control vectors before Engine::open() captures any CUDA graph.
         std::string cvec_err;
@@ -9223,6 +9237,11 @@ int main(int argc, char** argv) {
         if (strata::poly::Dsv41Memory::active == &mapped) engine.bind_ds41_budget();
 #endif
         int rc = 0;
+#ifdef STRATA_DS41_IMPACT_PROBE
+        if (impact) {
+            rc = impact_serve(engine);
+        } else
+#endif
         if (want_serve) {
             rc = serve(ss);
         } else if ((long long) ids.size() + max_new > engine.max_context()) {

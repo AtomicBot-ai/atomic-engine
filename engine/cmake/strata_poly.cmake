@@ -432,6 +432,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_poly_driver}
                                            Threads::Threads)
   _strata_poly_attach_stack(strata-poly)
+  option(STRATA_DS41_IMPACT_PROBE "Build local DS41 layer sensitivity diagnostics (CUDA)" OFF)
+  if(STRATA_DS41_IMPACT_PROBE)
+    if(NOT STRATA_ENABLE_CUDA)
+      message(FATAL_ERROR "STRATA_DS41_IMPACT_PROBE requires CUDA")
+    endif()
+    target_compile_definitions(strata-poly PRIVATE STRATA_DS41_IMPACT_PROBE=1)
+  endif()
   option(STRATA_POLY_NEMOCHONK "Enable experimental NemoChonk Nano text inference (CUDA)" OFF)
   if(STRATA_POLY_NEMOCHONK)
     if(NOT STRATA_ENABLE_CUDA)

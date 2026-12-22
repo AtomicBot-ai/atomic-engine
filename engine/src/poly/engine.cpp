@@ -15,6 +15,9 @@
 
 #include "deepseek4.hpp"
 #include "dsv41_groups.hpp"
+#ifdef STRATA_DS41_IMPACT_PROBE
+#include "dsv41_impact.hpp"
+#endif
 #include "gemma4.hpp"
 #include "glm5next.hpp"
 #include "kolibri1.hpp"
@@ -20976,6 +20979,34 @@ void Engine::run(const int32_t* tokens, int n) {
         }
         up(il, n, (size_t) n - 1);
         if (!L.moe) continue;
+#ifdef STRATA_DS41_IMPACT_PROBE
+        // up() has enqueued the shared expert in fo_ but has not yet
+        // combined the routed result. Preserve the normal HC residual
+        // update, attention, Engram, positions and subsequent routers.
+        auto* const probe = Dsv41Impact::active;
+        if (probe) {
+            if (n_embd_ != Dsv41Impact::width || !opt_.all_logits || batched(L, n) ||
+                split_ || pending.active || defer_call || replay || windowed_ || will_bell)
+                throw std::logic_error("DS41 diagnostic needs direct single-stream prefill");
+            const bool omit = probe->begin_layer(il, n);
+            const size_t bytes = size_t(n) * n_embd_ * sizeof(float);
+            if (probe->fitting || (omit && probe->scaled)) {
+                ck(cudaMemcpyAsync(probe->shared.data(), fo_, bytes, cudaMemcpyDeviceToHost, cs(st_)),
+                   "DS41 diagnostic shared");
+                sync_st("DS41 diagnostic shared");
+            }
+            if (omit) {
+                if (probe->scaled) {
+                    probe->adjust(il, n);
+                    ck(cudaMemcpyAsync(fo_, probe->shared.data(), bytes, cudaMemcpyHostToDevice, cs(st_)),
+                       "DS41 diagnostic compact FFN");
+                    sync_st("DS41 diagnostic compact FFN");
+                }
+                tail(il, n, (size_t) n - 1);
+                continue;
+            }
+        }
+#endif
         if (batched(L, n)) {
             if (pending.active) {
                 defer_finish(pending);
@@ -21008,6 +21039,14 @@ void Engine::run(const int32_t* tokens, int n) {
                 bell_serve();
             }
         }
+#ifdef STRATA_DS41_IMPACT_PROBE
+        if (probe && probe->fitting) {
+            ck(cudaMemcpyAsync(probe->total.data(), fo_, size_t(n) * n_embd_ * sizeof(float),
+                               cudaMemcpyDeviceToHost, cs(st_)), "DS41 diagnostic teacher");
+            sync_st("DS41 diagnostic teacher");
+            probe->accumulate(il, n);
+        }
+#endif
         tail(il, n, (size_t) n - 1);
     }
     if (pending.active) {
