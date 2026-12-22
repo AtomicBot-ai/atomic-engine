@@ -14,6 +14,9 @@
 
 namespace strata::poly {
 
+struct Dsv41Hybrid;
+struct Dsv41Attention;
+
 class DeepSeek4 final : public Engine {
 public:
     size_t card_row_bytes() const override;
@@ -76,6 +79,9 @@ private:
 
     bool batch_heads() const override { return !v41_; }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    std::shared_ptr<Dsv41Attention> attn_stage_;
+    void prefetch_layer(int il, int n) override;
+    Dev attention_weight(int il, const char* name, int in, int out, int part);
     struct SparkLayer {
         Block block;
         Dev attn_norm, ffn_norm, router, shared_gate, shared_up, shared_down;
@@ -83,6 +89,10 @@ private:
     };
     struct Spark {
         std::shared_ptr<Shards> file;
+        bool mre = false;
+        int expert_type = 39;  // MXFP4 in the original companion.
+        bool plan_hybrid = false;
+        std::shared_ptr<Dsv41Hybrid> hybrid;
         SparkLayer layers[3];
         Dev fc, encoder_norm, norm, w1, w2;
         // Packed CPU matrices own the bytes that their Dev views point into.
@@ -110,6 +120,7 @@ private:
     int draft_block_cap() const override { return own_blocks() ? 5 : Engine::draft_block_cap(); }
     void guess_block(int32_t token) override;
     void spark_cache();
+    void spark_hybrid();
     void spark_sync(const char* label);
     Dev spark_stage(Dev w);
     void spark_ffn(SparkLayer& b);

@@ -12,8 +12,10 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -182,6 +184,80 @@ static std::vector<int32_t> engram_map(const Shards& model, int vocab) {
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
 #include "dsv41_dspark.inc"
+#include "dsv41_hybrid.inc"
+
+// DS41 1214 only. Each of these Q5_K matrices is 27.5 MiB. Keep
+// layer-specific host storage but just two stable pairs on the GPU. CUDA
+// graphs reference the same addresses on replay as during capture.
+struct Dsv41Attention {
+    static constexpr size_t matrix = size_t(1280) * 32768 / 256 * 176;
+    static constexpr size_t step = matrix + kTail;
+    static constexpr size_t pair = 2 * step;
+    static constexpr int layers = 40;
+    uint8_t* src[layers]{};
+    uint8_t* dst = nullptr;
+    Ds41Stream dma;
+    Ds41Event ready[2], consumed;
+    int loaded[2] = {-1, -1};
+    int active = -1;
+
+    ~Dsv41Attention() {
+        // A final look-ahead can still be reading pinned input on unwind.
+        if (dma.p) cudaStreamSynchronize(dma.p);
+    }
+    void copy(int il) {
+        const int slot = il & 1;
+        if (loaded[slot] == il) return;
+        ck(cudaMemcpyAsync(dst + slot * pair, src[il], pair, cudaMemcpyHostToDevice, dma.p),
+           "DS41 prefetch attention");
+        ready[slot].record(dma.p);
+        loaded[slot] = il;
+        if (auto* g = Dsv41Groups::current) g->attention_bytes += pair;
+    }
+    void prepare(int il, cudaStream_t compute) {
+        if (active == il) return;
+        // Only overwrite a slot after all prior readers on the compute
+        // stream have finished. The copy of the NEXT layer doesn't block
+        // the current one. A jump or a cancelled window may miss both.
+        consumed.record(compute);
+        ck(cudaStreamWaitEvent(dma.p, consumed.p, 0), "DS41 attention reuse");
+        copy(il);
+        ck(cudaStreamWaitEvent(compute, ready[il & 1].p, 0), "DS41 attention ready");
+        copy((il + 1) % layers);
+        active = il;
+    }
+};
+
+// The hook runs outside the graph on every replay of an eval layer.
+void DeepSeek4::prefetch_layer(int il, int) {
+    if (attn_stage_) attn_stage_->prepare(il, cs(st_));
+}
+
+Dev DeepSeek4::attention_weight(int il, const char* name, int in, int out, int part) {
+    using A = Dsv41Attention;
+    const auto* t = tensor(il, name);
+    constexpr uint32_t type = uint32_t(strata::quant::Type::Q5_K);
+    if (!t || t->type != type || t->shape.size() != 2 || t->shape[0] != uint64_t(in) ||
+        t->shape[1] != uint64_t(out) || home(*t).payload(*t) != A::matrix ||
+        !kernels::native_mmvq_supported(int(type)))
+        throw std::invalid_argument("DS41 attention staging requires the 1214 Q5_K projections");
+    Dev d{nullptr, type, in, out};
+    if (!dense_) return d;  // sizing pass excludes both weights
+    auto& a = *attn_stage_;
+    if (!a.dst) {
+        a.dst = static_cast<uint8_t*>(dmalloc(2 * A::pair, "DS41 attention buffers"));
+        std::fprintf(stderr,
+            "strata-poly: DS41_ATTN_INIT layers=%d pinned_bytes=%zu device_bytes=%zu pair_bytes=%zu\n",
+            A::layers, A::layers * A::pair, 2 * A::pair, A::pair);
+    }
+    if (!a.src[il]) a.src[il] = static_cast<uint8_t*>(hmalloc(A::pair, "DS41 pinned attention"));
+    auto* p = a.src[il] + part * A::step;
+    std::memcpy(p, home(*t).data(*t), A::matrix);
+    std::memset(p + A::matrix, 0, kTail);
+    d.p = a.dst + (il & 1) * A::pair + part * A::step;
+    mats_.push_back(d);  // preserve the same dense scratch requirements
+    return d;
+}
 #endif
 
 void DeepSeek4::geometry41() {
@@ -204,6 +280,31 @@ void DeepSeek4::geometry41() {
         for (auto& i : a->items) out.push_back(i.u);
         return out;
     };
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool stage = Dsv41Groups::enabled("STRATA_POLY_DS41_ATTN_STREAM");
+    const char* trunk = std::getenv("STRATA_POLY_DS41_TRUNK");
+    if (trunk && *trunk && std::strcmp(trunk, "q5_k")) {
+        if (stage) throw std::invalid_argument("DS41 trunk requantization requires resident attention");
+        using Q = strata::quant::Type;
+        ds41_attention_only_ = !std::strcmp(trunk, "attn_q4_k");
+        if (ds41_attention_only_ || !std::strcmp(trunk, "q4_k")) guess_type_ = uint32_t(Q::Q4_K);
+        else if (!std::strcmp(trunk, "q3_k")) guess_type_ = uint32_t(Q::Q3_K);
+        else throw std::invalid_argument("STRATA_POLY_DS41_TRUNK expects q5_k, q4_k, q3_k or attn_q4_k");
+        if (!kernels::native_mmvq_supported(int(guess_type_)))
+            throw std::invalid_argument("DS41 target format needs native CUDA MMVQ");
+        ds41_requant_ = true;
+    }
+    if (stage || ds41_requant_ || Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_TRIPLES")) {
+        const auto* path = std::getenv("STRATA_POLY_DS41_DSPARK");
+        if (!path || !*path || !opt_.draft || opt_.gpu_experts || opt_.window != 6 ||
+            !Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_GU_HOT") ||
+            !Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_GU") ||
+            !Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_DOWN") ||
+            !Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID"))
+            throw std::invalid_argument("DS41 VRAM experiment needs DSpark and the mapped hot GU lane");
+        if (stage) attn_stage_ = std::make_shared<Dsv41Attention>();
+    }
+#endif
     const auto src = array("attention.kv_source_layers", 4);
     int last = -1;
     size_t cursor = 0;
@@ -257,6 +358,7 @@ void DeepSeek4::begin_step(const int32_t* tokens, int n) {
         throw std::runtime_error("deepseek41: invalid sequence");
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if (spark_.file) {
+        if (auto* g = Dsv41Groups::current; g && g->allow_hybrid) g->hybrid = spark_.hybrid.get();
         // A new step overwrites any rejected suffix. Do not mix in cached turns for
         // which the three feature rows have not been captured by this process.
         if (pos_ > spark_.captured) throw std::runtime_error("DSpark needs an uncached text prompt");
@@ -298,7 +400,15 @@ void DeepSeek4::load_layer(int il) {
     Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
-    auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
+    auto mat = [&](const char* n, int64_t a, int64_t b) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        if (attn_stage_) {
+            if (!std::strcmp(n, "attn_q_b.weight")) return attention_weight(il, n, int(a), int(b), 0);
+            if (!std::strcmp(n, "attn_output_b.weight")) return attention_weight(il, n, int(a), int(b), 1);
+        }
+#endif
+        return upload(tensor(il, n), blk(il, n), a, b, kAnyMat);
+    };
     const int n_mix = kHc * (2 + kHc);
 
     B.ratio = ratio_[(size_t) il];
@@ -691,6 +801,13 @@ void DeepSeek4::router_scores(const Layer& L, int n) {
 }
 
 void DeepSeek4::layer_head(Layer& L, int il, int n) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    // Unrecorded prompt paths may enter directly, without prefetch_layer().
+    if (attn_stage_ && attn_stage_->active != il) {
+        if (recording_) throw std::logic_error("DS41 missing attention prefetch before graph capture");
+        prefetch_layer(il, n);
+    }
+#endif
     // Match scalar decode's projection kernels. A change of quantized reduction
     // order can flip a token even when every accepted proposal is correct.
     // The MoE dispatch still sees all rows, with one run per distinct expert.

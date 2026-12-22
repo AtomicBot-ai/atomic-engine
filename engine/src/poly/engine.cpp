@@ -7,6 +7,7 @@
 #include "basinkv.hpp"
 #include "device_pick.hpp"
 #include "q4k_quant.hpp"
+#include "q3k_quant.hpp"
 #include "stage_copy.hpp"
 #include "win_direct_io.hpp"
 #include "vram_kv_fallback.hpp"
@@ -1373,201 +1374,6 @@ size_t ram_available(bool* own = nullptr) {
 
 }  // namespace
 
-Dsv41Memory::Dsv41Memory(const void* engine, bool eligible) : owner(engine) {
-#ifdef _WIN32
-    if (!eligible) return;
-    trace = Dsv41Groups::enabled("STRATA_POLY_DS41_EXPERT_RAM_TRACE");
-    prefer = Dsv41Groups::enabled("STRATA_POLY_DS41_KEEP_DECODE");
-    select_history = prefer && Dsv41Groups::enabled("STRATA_POLY_DS41_MATCH_DECODE");
-    if (trace || prefer) {
-        state.reserve(40 * 384);
-        active = this;
-    }
-#else
-    (void) eligible;
-#endif
-}
-
-Dsv41Memory::Snapshot Dsv41Memory::snapshot() {
-#ifdef _WIN32
-    PROCESS_MEMORY_COUNTERS pm{};
-    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof(pm)))
-        throw std::runtime_error("DS41 process memory counters unavailable");
-    return {(std::uint32_t) pm.PageFaultCount, (std::uint64_t) pm.WorkingSetSize};
-#else
-    return {};
-#endif
-}
-
-void Dsv41Memory::change(int next) {
-    if (trace && phase >= 0) {
-        const auto now = snapshot();
-        const auto& s = stats;
-        const auto count = [](std::uint64_t n) { return (unsigned long long) n; };
-        std::fprintf(stderr,
-            "strata-poly: DS41_MEMORY request=%u phase=%d prefer=%d faults=%u cpu_faults=%llu affected_faults=%llu "
-            "calls=%llu groups=%llu new_groups=%llu from_prompt=%llu from_decode=%llu from_end=%llu bytes=%llu "
-            "absent_returned=%llu absent_other=%llu samples=%llu bad_samples=%llu trims=%llu hot_trims=%llu "
-            "released=%llu dropped_decode=%llu ranked=%llu trim_ms=%.3f ws_before=%llu ws_after=%llu\n",
-            request, phase, (int) prefer, (unsigned) (now.faults - initial.faults), count(s.cpu_faults),
-            count(s.affected_faults), count(s.calls), count(s.groups), count(s.new_groups), count(s.returned[0]),
-            count(s.returned[1]), count(s.returned[2]), count(s.return_bytes), count(s.absent_returned),
-            count(s.absent_other), count(s.samples), count(s.bad_samples), count(s.trims), count(s.hot_trims),
-            count(s.released), count(s.dropped_decode), count(s.ranked), s.trim_ms,
-            count(initial.working), count(now.working));
-    }
-    if (next == 0) ++request;
-    phase = next;
-    stats = {};
-    if (trace && phase >= 0) initial = snapshot();
-}
-
-// Select a previous answer before any expert pages of this request are
-// trimmed. Only overlap of four-token spans is used. Work and storage are
-// bounded even when a caller passes a long shared prefix.
-void Dsv41Memory::predict(const std::vector<std::int32_t>& ids) {
-    match = 0;
-    pending.id = request;
-    auto& q = pending.grams;
-    q.clear();
-    constexpr size_t limit = 512, span = 4;
-    const size_t start = ids.size() > limit ? ids.size() - limit : 0;
-    for (size_t i = start + span; i <= ids.size(); ++i) {
-        std::uint64_t h = 14695981039346656037ull;
-        for (size_t j = i - span; j < i; ++j)
-            h = (h ^ static_cast<std::uint32_t>(ids[j])) * 1099511628211ull;
-        q.push_back(h);
-    }
-    std::sort(q.begin(), q.end());
-    q.erase(std::unique(q.begin(), q.end()), q.end());
-
-    // Require at least half the spans by Dice similarity. Prefer the
-    // newest answer on ties. Use the original recency rule on a miss.
-    unsigned source = 0;
-    size_t best = 0, denom = 1;
-    for (int k = 0; k < history_size && history[k].id; ++k) {
-        const auto& g = history[k].grams;
-        size_t overlap = 0, n = g.size() + q.size();
-        for (size_t a = 0, b = 0; a < g.size() && b < q.size();) {
-            if (g[a] < q[b]) ++a;
-            else if (g[a] > q[b]) ++b;
-            else { ++overlap; ++a; ++b; }
-        }
-        if (overlap && 4 * overlap >= n && overlap * denom > best * n) {
-            source = history[k].id;
-            match = 1u << k;
-            best = overlap;
-            denom = n;
-        }
-    }
-    if (trace) {
-        unsigned predicted = 0, dropped = 0;
-        for (const auto& pair : state) {
-            if (!(pair.second.history & match)) continue;
-            ++predicted;
-            dropped += pair.second.dropped >= 0;
-        }
-        std::fprintf(stderr,
-            "strata-poly: DS41_MATCH request=%u source=%u permille=%u predicted=%u dropped=%u\n",
-            request, source, (unsigned) (2000 * best / denom), predicted, dropped);
-    }
-}
-
-void Dsv41Memory::record() {
-    unsigned used = 0, overlap = 0;
-    for (const auto& pair : state) {
-        if (pair.second.last_decode != request) continue;
-        ++used;
-        overlap += (pair.second.history & match) != 0;
-    }
-    if (trace)
-        std::fprintf(stderr, "strata-poly: DS41_REUSE request=%u unique=%u overlap=%u\n", request, used, overlap);
-    match = 0;
-    if (!used || pending.grams.empty()) return;
-    for (int k = history_size - 1; k > 0; --k) history[k] = std::move(history[k - 1]);
-    history[0] = std::move(pending);
-    for (auto& pair : state) {
-        auto& e = pair.second;
-        e.history = static_cast<unsigned char>(((e.history << 1) | (e.last_decode == request))
-                                               & ((1u << history_size) - 1u));
-    }
-}
-
-// Current verification takes priority. The normal frequency rank breaks
-// ties and ram_keep still accounts for bytes in all tiers.
-float Dsv41Memory::priority(const std::uint8_t* key) const {
-    const auto it = state.find(key);
-    if (it == state.end() || !it->second.last_decode) return 0.f;
-    const unsigned age = request - it->second.last_decode;
-    if (age == 0) return 2.f;
-    if (match) return (it->second.history & match) ? 1.f : 0.f;
-    return age == 1 ? 1.f : 0.f;
-}
-
-void Dsv41Memory::drop(const std::uint8_t* key) {
-    const auto it = state.find(key);
-    if (it == state.end() || it->second.dropped >= 0) return;
-    it->second.dropped = phase;
-    ++stats.released;
-    if (priority(key) > 0) ++stats.dropped_decode;
-}
-
-std::uint32_t Dsv41Memory::visit(const CpuExpert* jobs, const int* order, const int* runs, int count,
-                                std::uint64_t bytes, bool verification) {
-    if (phase < 0) return 0;
-    ++stats.calls;
-    stats.groups += count;
-    affected = false;
-#ifdef _WIN32
-    // Sample one interior page of each matrix without touching the model file.
-    // The full count comes from the process counters around the worker calls.
-    constexpr int batch = 48;
-    PSAPI_WORKING_SET_EX_INFORMATION probes[3 * batch];
-    bool after_drop[batch];
-    int at = 0;
-#endif
-    for (int u = 0; u < count; ++u) {
-        const CpuExpert& e = jobs[order[runs[u]]];
-        auto entry = state.try_emplace(e.gate);
-        auto& item = entry.first->second;
-        if (verification) item.last_decode = request;
-        if (!trace) continue;
-        if (entry.second) ++stats.new_groups;
-        const bool returning = item.dropped >= 0;
-        if (returning) {
-            ++stats.returned[item.dropped];
-            stats.return_bytes += bytes;
-            item.dropped = -1;
-            affected = true;
-        }
-#ifdef _WIN32
-        after_drop[at] = returning;
-        int j = 3 * at++;
-        for (auto* ptr : {e.gate, e.up, e.down}) {
-            probes[j] = {};
-            probes[j++].VirtualAddress = const_cast<std::uint8_t*>(ptr + page_bytes());
-        }
-        if (at == batch || u + 1 == count) {
-            if (QueryWorkingSetEx(GetCurrentProcess(), probes, (DWORD) (3 * at * sizeof(probes[0])))) {
-                stats.samples += 3 * at;
-                for (int k = 0; k < 3 * at; ++k)
-                    if (!probes[k].VirtualAttributes.Valid)
-                        ++(after_drop[k / 3] ? stats.absent_returned : stats.absent_other);
-            } else stats.bad_samples += 3 * at;
-            at = 0;
-        }
-#endif
-    }
-    return trace ? snapshot().faults : 0;
-}
-
-void Dsv41Memory::finish(std::uint32_t before) {
-    if (!trace || phase < 0) return;
-    const auto delta = snapshot().faults - before;
-    stats.cpu_faults += delta;
-    if (affected) stats.affected_faults += delta;
-}
-
 // One expert on its way into the cache.  The engine's thread asks, the follower copies and sends, and the engine's
 // thread gives it the slot once the upload has arrived.
 struct Engine::Swap {
@@ -1874,6 +1680,8 @@ void* Engine::dmalloc(size_t bytes, const char* what) {
                                  " MiB): " + cudaGetErrorString(e));
     }
     dev_allocs_.push_back(p);
+    if (Dsv41Groups::enabled("STRATA_POLY_DS41_VRAM_TRACE"))
+        std::fprintf(stderr, "strata-poly: DS41_ALLOC bytes=%zu label=%s\n", std::max<size_t>(bytes, 256), what);
     return p;
 }
 
@@ -5234,7 +5042,19 @@ const Shards& Engine::home(const TensorInfo& t) const {
 // model's tensors through twice).
 Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                    float (*fix)(float)) {
-    Dev d = upload_as(t, name, n_in, n_out, want, fix);
+    const size_t before = dense_at_;
+    // Route the target's resident Q5_K matrices through the existing
+    // two-pass packer. Draft tensors and mapped routed experts bypass upload().
+    const bool convert = ds41_requant_ && want == kAnyMat && t &&
+                         t->type == uint32_t(strata::quant::Type::Q5_K) &&
+                         (!ds41_attention_only_ || name.ends_with(".attn_q_b.weight") ||
+                          name.ends_with(".attn_output_a.weight") || name.ends_with(".attn_output_b.weight"));
+    Dev d = upload_as(t, name, n_in, n_out, convert ? kGuessMat : want, fix);
+    if (convert && d.type != guess_type_)
+        throw std::runtime_error("DS41 cannot requantize " + name);
+    if (dense_ && Dsv41Groups::enabled("STRATA_POLY_DS41_VRAM_TRACE"))
+        std::fprintf(stderr, "strata-poly: DS41_MATRIX bytes=%zu type=%u name=%s\n",
+                     dense_at_ - before, unsigned(d.type), name.c_str());
     d.scale = global_scale(*t);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const bool is_custom_mat = (d.type == hc_fp8::kTypeHcFp8);
@@ -5296,6 +5116,7 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
         if (out > 0 && out < bytes) {
             const Dev d{dense_ ? dense_ + dense_at_ : nullptr, guess_type_, (int) n_in, (int) n_out};
             void (*quantize)(const float*, void*, int64_t) = guess_type_ == 6    ? strata::quant::quantize_q5_0_ref
+                                                             : guess_type_ == 11 ? strata::poly::quantize_q3_K_ref
                                                              : guess_type_ == 12 ? strata::poly::quantize_q4_K_ref
                                                              : guess_type_ == 13 ? strata::quant::quantize_q5_K_ref
                                                              : guess_type_ == 14 ? strata::quant::quantize_q6_K_ref
@@ -9539,6 +9360,13 @@ void Engine::load(const Options& o) {
                      hc_fp8_count_, pack_mib, orig_mib, freed_mib);
     }
 #endif
+    if (ds41_requant_) {
+        if (!requant_tensors_ || !requant_saved_bytes_)
+            throw std::runtime_error("DS41 trunk requantization found no Q5_K matrices");
+        std::fprintf(stderr, "strata-poly: DS41_TRUNK format=%s matrices=%d saved_bytes=%zu dense_bytes=%zu\n",
+                     ds41_attention_only_ ? "attn_q4_k" : (guess_type_ == 11 ? "q3_k" : "q4_k"),
+                     requant_tensors_, requant_saved_bytes_, dense_bytes_);
+    }
     if (!opt_.dense_requant.empty()) {
         std::fprintf(stderr, "strata-poly: dense requant (%s): %d tensors requantized, saved %.1f MiB VRAM\n",
                      opt_.dense_requant.c_str(), requant_tensors_, (double) requant_saved_bytes_ / 1048576.0);
@@ -9943,6 +9771,28 @@ void Engine::load(const Options& o) {
                                        bounded_pinned_, cold_pool && std::strcmp(cold_pool, "1") == 0);
 #else
     constexpr bool kIsWindows = false;
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+    // DS41 identifies an expert by its immutable GGUF address. A pool buffer
+    // can represent different experts over time. Do not mix the two modes.
+    const auto* linux_arch = gg_->get("general.architecture");
+    if (linux_arch && linux_arch->s == "deepseek41" && own_blocks() && Dsv41Memory::linux_requested()) {
+        if (opt_.gpu_experts || opt_.lock_experts || opt_.pool_uncached || opt_.cold_lut || opt_.cold_q2_lut ||
+            !prior_.empty() || Dsv41Groups::enabled("STRATA_COLD_POOL"))
+            throw std::invalid_argument("DS41 mapped history needs --no-gpu-experts --no-pool-uncached, "
+                                        "unlocked weights, no cold LUT, pool override or routing profile");
+        // Honour the resolved host budget above. Under a cgroup, normal
+        // read pools use O_DIRECT. This mode only maps the original files
+        // and separately limits touched bytes against the cgroup headroom.
+        pool_uncached_ = false;
+        // An automatic "all fit" result must still track the mapped set so
+        // that later changes in host / cgroup headroom can trigger a trim.
+        if (opt_.ram_experts_mib < 0)
+            opt_.ram_experts_mib = (int64_t) (saturating_add_sz(outside_bytes_, (1u << 20) - 1) >> 20);
+        soft_mmap_ = true;
+        std::fprintf(stderr, "strata-poly: DS41 Linux mapped experts, effective RAM budget %lld MiB\n",
+                     (long long) opt_.ram_experts_mib);
+    }
+#endif
 #endif
     size_t lut_budget_bytes = cold_lut_budget(opt_.ram_experts_mib);
     bool have_selected_lut = false;
@@ -11361,16 +11211,22 @@ void Engine::warmup_serve_graphs() {
 
 // Drop whole mapped pages in contiguous expert runs. During pressure, stop as soon as the OS
 // reports enough available RAM. A later poll can trim pages that have since been faulted back in.
-void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
+void Engine::trim_mapped_experts(bool hot, uint64_t target_free, size_t limit) {
     // When all routed experts run on the CPU, no slot trades update kept_. Use the routes
     // observed so far, including during the first request. Re-ranking touches no weight pages.
     auto* const mem = Dsv41Memory::active;
-    const bool observe = mem && mem->owner == this && mem->phase >= 0 && mem->trace;
+    const bool active = mem && mem->owner == this && mem->phase >= 0;
+    const bool observe = active && mem->trace;
+#ifdef __linux__
+    const bool track = active && soft_mmap_;
+#else
+    const bool track = observe;
+#endif
     const auto started = observe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool direct = soft_mmap_ && !opt_.gpu_experts && !pool_ && !opt_.lock_experts &&
                         prior_.empty() && n_swap_ == 0;
-    const bool prefer = direct && mem && mem->owner == this && mem->prefer && mem->phase >= 0 &&
-                        !mem->state.empty() && mirror_of_.empty() && !cold_lut_active();
+    const bool prefer = direct && active && mem->prefer && !mem->state.empty() &&
+                        mirror_of_.empty() && !cold_lut_active();
     if (!hot && direct) {
         const auto* arch = gg_->get("general.architecture");
         if (arch && arch->s == "deepseek41" && prefer) {
@@ -11381,11 +11237,11 @@ void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
                 for (size_t e = 0; e < (size_t) n_expert_; ++e)
                     rank[il * n_expert_ + e] = mem->priority(layer.exp_gate + e * layer.gu_stride);
             }
-            kept_ = ram_keep(&rank);
+            kept_ = ram_keep(&rank, limit);
             ++mem->stats.ranked;
         } else if (arch && arch->s == "deepseek41" &&
                    std::any_of(use_.begin(), use_.end(), [](int64_t u) { return u > 0; })) {
-            kept_ = ram_keep();
+            kept_ = ram_keep(nullptr, limit);
         }
     }
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
@@ -11411,10 +11267,13 @@ void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
                 const size_t x = il * (size_t) n_expert_ + (size_t) e;
                 if (L.slot[(size_t) e] || (kept_[x] != 0) != hot ||
                     (locks_ready && !locked_.empty() && locked_[x])) return false;
-                if (tiered || observe) {
+                if (tiered || track) {
                     const auto* key = L.exp_gate + (size_t) e * L.gu_stride;
+#ifdef __linux__
+                    if (track && !mem->held(key)) return false;
+#endif
                     if (tiered && mem->priority(key) != (float) tier) return false;
-                    if (observe) mem->drop(key);
+                    if (track) mem->drop(key);
                 }
                 return true;
             }, drop_pages);
@@ -11432,8 +11291,48 @@ void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
     }
 }
 
+bool Engine::poll_mapped_budget() const {
+#ifdef __linux__
+    // A zero free-memory floor does not disable --ram-experts-mib.
+    return soft_mmap_ && Dsv41Memory::active && Dsv41Memory::active->owner == this;
+#else
+    return soft_mmap_ && host_min_free_bytes_;
+#endif
+}
+
+#ifdef __linux__
+void Engine::bind_ds41_budget() {
+    auto* const mem = Dsv41Memory::active;
+    if (!soft_mmap_ || !mem || mem->owner != this || kept_.empty()) return;
+    const size_t configured = opt_.ram_experts_mib < 0 ? SIZE_MAX : size_t(opt_.ram_experts_mib) << 20;
+    mem->after_experts = [this, mem, configured] {
+        // Check the cheap local counter every time. Sample system pressure
+        // less frequently to avoid reading procfs on every layer.
+        if (mem->live_bytes > configured || (mem->stats.calls & 15) == 0)
+            trim_soft_budget(host_min_free_bytes_);
+    };
+}
+#endif
+
 void Engine::trim_soft_budget(uint64_t target_free) {
     const size_t available = ram_available();
+#ifdef __linux__
+    auto* const mem = Dsv41Memory::active;
+    if (soft_mmap_ && mem && mem->owner == this && mem->phase >= 0 && !kept_.empty()) {
+        const size_t configured = opt_.ram_experts_mib < 0 ? SIZE_MAX : size_t(opt_.ram_experts_mib) << 20;
+        const size_t limit = Dsv41Memory::linux_budget(configured, available, target_free);
+        if (mem->live_bytes > limit) {
+            // Evict in batches instead of sorting all experts after every
+            // layer. Reserve at most 512 MiB inside the soft limit for growth.
+            const size_t room = limit - std::min<size_t>(limit / 16, size_t(512) << 20);
+            std::lock_guard<std::mutex> l(swap_m_);
+            trim_mapped_experts(false, 0, room);
+            if (available && available < host_min_free_bytes_)
+                trim_mapped_experts(true, host_min_free_bytes_);
+            return;
+        }
+    }
+#endif
     if (!available || available >= target_free || kept_.empty()) return;
     std::lock_guard<std::mutex> l(swap_m_);
     trim_mapped_experts(false, target_free);
@@ -11991,6 +11890,9 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         switch ((strata::quant::Type) w.type) {
             case strata::quant::Type::Q8_0:   mul = kernels::native_q8_0_mmvq; break;
             case strata::quant::Type::Q4_0:   mul = kernels::native_q4_0_mmvq; break;
+            case strata::quant::Type::Q3_K:
+                if (ds41_requant_) mul = kernels::native_q3_k_mmvq;
+                break;
             case strata::quant::Type::Q4_K:   mul = kernels::native_q4_k_mmvq; break;
             case strata::quant::Type::Q5_K:   mul = kernels::native_q5_k_mmvq; break;
             case strata::quant::Type::Q6_K:   mul = kernels::native_q6_k_mmvq; break;
@@ -12394,7 +12296,7 @@ int Engine::first_moe_layer() const {
 // The CPU's experts this process keeps in its working set, by (layer, expert): the most used lately, then by the
 // profile's and this run's counts, as many as Options::ram_experts_mib holds past pool_; every one without a budget.
 // The card's are none of them.
-std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
+std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately, size_t limit) const {
     const size_t ne = (size_t) n_expert_;
     std::vector<uint8_t> keep(layers_.size() * ne, 1);
     if (opt_.ram_experts_mib < 0) return keep;
@@ -12420,6 +12322,7 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     });
     size_t room = remaining_expert_ram(cold_lut_budget(opt_.ram_experts_mib), pool_bytes_,
                                         cold_lut_reserved_, warm_pin_bytes_);
+    room = std::min(room, limit);
     for (const Cand& c : cands) {
         size_t bytes = 0;
         expert_bytes(layers_[c.i / ne], 0, 1, [&](const uint8_t*, size_t n) { bytes += n; });
@@ -13763,6 +13666,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // for them.  `first` moves the buffers to the other half's rows while it runs, so this call's are taken now.
         const float* x = h_x_ + (size_t) at * e_row;
         const bool aside = meanwhile && aside_;
+        const auto* const group = Dsv41Groups::current;
+        const auto* const lane = group && group->hybrid ? &group->hybrid_stats : nullptr;
+        const int hits_before = lane ? lane->hit_routes : 0;
+        const int uploads_before = lane ? lane->transfers() : 0;
+        const auto bytes_before = lane ? lane->bytes : 0;
         if (aside) aside_->start(*meanwhile);
         try {
             cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
@@ -13776,6 +13684,15 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             throw;
         }
         if (aside) aside_->finish();
+        if (lane) {
+            // DONE reports cache hits. A miss staged on CUDA remains a miss.
+            // DS41_HYBRID counts all routes executed on CUDA separately.
+            const int hits = lane->hit_routes - hits_before;
+            stats_.cpu_experts -= hits;
+            stats_.gpu_experts += hits;
+            stats_.htod_count += lane->transfers() - uploads_before;
+            stats_.htod_bytes += lane->bytes - bytes_before;
+        }
 #if !defined(STRATA_GPU_METAL)
         if (n_far > 0) ecard_->finish_into(cpu);
 #endif
@@ -17194,7 +17111,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     const int rr = n * n_used_;
-    if (soft_mmap_ && host_min_free_bytes_ && !all_cached()) {
+    if (poll_mapped_budget() && !all_cached()) {
         // A long prefill can fault in many GiB before it returns to the server's pressure poll.
         // Leave room for this layer's distinct experts. Only sacrifice hot pages below the floor itself.
         const size_t layer_bytes = saturating_mul_sz((size_t) std::min(n_expert_, rr), L.gu2() + L.d_bytes);
@@ -23721,7 +23638,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         w_p0 = w_p1;
                         continue;
                     }
-                    if (soft_mmap_ && host_min_free_bytes_ && !all_cached()) {
+                    if (poll_mapped_budget() && !all_cached()) {
                         // A long prefill can fault in many GiB before it returns to the server's pressure poll.
                         // Leave room for this layer's distinct experts. Only sacrifice hot pages below the floor itself.
                         const size_t layer_bytes = saturating_mul_sz(

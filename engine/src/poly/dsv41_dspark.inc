@@ -51,16 +51,20 @@ void DeepSeek4::load_block_drafter() {
                 throw std::runtime_error("unexpected DSpark clamp");
         }
     }
+    using Q = strata::quant::Type;
+    const char* mode = std::getenv("STRATA_POLY_DS41_DENSE");
+    if (!mode || !*mode) mode = "bf16";
+    d.mre = !std::strcmp(mode, "mre");
+    d.expert_type = d.mre ? int(Q::IQ2_XXS) : 39;
     std::string err;
-    if (!cpu_expert_types_ok(39, 39, n_embd_, kSparkFf, err)) throw std::runtime_error("DSpark MXFP4: " + err);
+    if (!cpu_expert_types_ok(d.expert_type, d.expert_type, n_embd_, kSparkFf, err))
+        throw std::runtime_error("DSpark expert type: " + err);
     d.eps = (float) scalar("dflash.attention.layer_norm_rms_epsilon");
     if (!(d.eps > 0 && d.eps < 1.f)) throw std::runtime_error("bad DSpark RMS epsilon");
     d.stride = opt_.max_context + kSparkRows;
     const size_t f = sizeof(float);
     const auto device = [&](size_t n) { return dmalloc(n, "DSpark 1214"); };
     const auto pinned = [&](size_t n) { return (float*) hmalloc(n * f, "DSpark 1214"); };
-    const char* mode = std::getenv("STRATA_POLY_DS41_DENSE");
-    if (!mode || !*mode) mode = "bf16";
     uint32_t dtype = kTypeBF16;
     strata::quant::ActQuantFn pack = nullptr;
     if (std::strcmp(mode, "q8_0") == 0) {
@@ -69,8 +73,14 @@ void DeepSeek4::load_block_drafter() {
     } else if (std::strcmp(mode, "q4_0") == 0) {
         dtype = (uint32_t) strata::quant::Type::Q4_0;
         pack = strata::quant::quantize_q4_0_ref;
+    } else if (d.mre) {
+        // MicaQuant 1214 stores its own calibrated dense matrices. Leave
+        // the Markov projections in BF16 and use the native Q6_K / Q8_0 kernels.
+        dtype = uint32_t(Q::Q6_K);
+        if (!kernels::native_mmvq_supported(int(Q::Q6_K)) || !kernels::native_mmvq_supported(int(Q::Q8_0)))
+            throw std::runtime_error("DSpark MRE needs native Q6_K and Q8_0 projections");
     } else if (std::strcmp(mode, "bf16") != 0) {
-        throw std::runtime_error("STRATA_POLY_DS41_DENSE expects bf16, q8_0 or q4_0");
+        throw std::runtime_error("STRATA_POLY_DS41_DENSE expects bf16, q8_0, q4_0 or mre");
     }
     std::unique_ptr<Workers> packers;
     std::unique_ptr<Shards> source;
@@ -81,13 +91,16 @@ void DeepSeek4::load_block_drafter() {
         // mapping in d.file remains valid, including for mixed BF16/MXFP4 files.
         source = std::make_unique<Shards>(path);
         packers = std::make_unique<Workers>(opt_.threads > 0 ? std::min(opt_.threads, 8) : 8);
+    }
+    if (pack || d.mre) {
         // The three concatenated taps can exceed the trunk's Q8 activation scratch.
         d.fc_q8 = device(kSparkRows * kernels::native_q8_1_bytes(3 * n_embd_));
     }
     d.plan_cache = Dsv41Groups::enabled("STRATA_POLY_DS41_DRAFT_CACHE");
+    d.plan_hybrid = Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID");
     d.profile = Dsv41Groups::enabled("STRATA_POLY_DS41_DRAFT_PROFILE");
-    if (d.plan_cache && dtype != (uint32_t) strata::quant::Type::Q4_0)
-        throw std::runtime_error("DS41 draft weight cache requires Q4_0");
+    if (d.plan_cache && !d.mre && dtype != uint32_t(Q::Q4_0))
+        throw std::runtime_error("DS41 draft weight cache requires Q4_0 or MRE");
     d.stage_bytes = spark_matrix_bytes(dtype, 8192, 5120);
     d.stage = device(d.stage_bytes);
     d.features = (float*) device(size_t(opt_.max_context) * 3 * n_embd_ * f);
@@ -120,8 +133,14 @@ void DeepSeek4::load_block_drafter() {
     int matrices = 0;
     double convert_ms = 0;
     auto dense = [&](const char* key, int in, int out, bool on_card = false) {
-        const uint8_t* src = tensor(key, kTypeBF16, in, out);
-        const size_t bytes = spark_matrix_bytes(dtype, in, out);
+        uint32_t type = dtype;
+        if (d.mre) {
+            if (!std::strcmp(key, "markov_w1.weight") || !std::strcmp(key, "markov_w2.weight")) type = kTypeBF16;
+            else if (!std::strcmp(key, "attn_kv.weight") || !std::strcmp(key, "attn_q_a.weight") ||
+                     !std::strcmp(key, "ffn_down_shexp.weight")) type = uint32_t(Q::Q8_0);
+        }
+        const uint8_t* src = tensor(key, d.mre ? type : kTypeBF16, in, out);
+        const size_t bytes = spark_matrix_bytes(type, in, out);
         if (!bytes || in % 32) throw std::runtime_error("bad DSpark block layout");
         std::unique_ptr<uint8_t[]> buf;
         if (pack) {
@@ -145,12 +164,12 @@ void DeepSeek4::load_block_drafter() {
         ++matrices;
         dense_bytes += bytes;
         if (on_card) {
-            Dev w{device(bytes), dtype, in, out};
+            Dev w{device(bytes), type, in, out};
             ck(cudaMemcpy(w.p, src, bytes, cudaMemcpyHostToDevice), "DSpark resident projection");
             return w;
         }
         if (buf) d.packed.emplace_back(std::move(buf));
-        return Dev{const_cast<uint8_t*>(src), dtype, in, out};
+        return Dev{const_cast<uint8_t*>(src), type, in, out};
     };
     // Keep the same placement in all three modes. The encoder and KV
     // projections stay on the GPU. W1 needs only one host row per prediction.
@@ -158,7 +177,9 @@ void DeepSeek4::load_block_drafter() {
     d.encoder_norm = resident("enc.output_norm.weight", n_embd_);
     d.norm = resident("output_norm.weight", n_embd_);
     d.w1 = dense("markov_w1.weight", 256, n_vocab_);
-    d.w2 = dense("markov_w2.weight", 256, n_vocab_);
+    // At 63 MiB the MRE head is larger than every staged projection.
+    // Keeping it resident also avoids a second, head-sized staging buffer.
+    d.w2 = dense("markov_w2.weight", 256, n_vocab_, d.mre);
     d.confidence.resize(n_embd_ + 256);
     std::memcpy(d.confidence.data(), tensor("conf_proj.weight", kTypeF32, n_embd_ + 256),
                 d.confidence.size() * sizeof(float));
@@ -190,15 +211,16 @@ void DeepSeek4::load_block_drafter() {
         l.shared_gate = dense("ffn_gate_shexp.weight", n_embd_, kSparkFf);
         l.shared_up = dense("ffn_up_shexp.weight", n_embd_, kSparkFf);
         l.shared_down = dense("ffn_down_shexp.weight", kSparkFf, n_embd_);
-        l.gate = tensor("ffn_gate_exps.weight", 39, n_embd_, kSparkFf, kSparkExperts);
-        l.up = tensor("ffn_up_exps.weight", 39, n_embd_, kSparkFf, kSparkExperts);
-        l.down = tensor("ffn_down_exps.weight", 39, kSparkFf, n_embd_, kSparkExperts);
+        l.gate = tensor("ffn_gate_exps.weight", d.expert_type, n_embd_, kSparkFf, kSparkExperts);
+        l.up = tensor("ffn_up_exps.weight", d.expert_type, n_embd_, kSparkFf, kSparkExperts);
+        l.down = tensor("ffn_down_exps.weight", d.expert_type, kSparkFf, n_embd_, kSparkExperts);
         b.probs_b.resize(kSparkExperts);
         std::memcpy(b.probs_b.data(), tensor("exp_probs_b.bias", kTypeF32, kSparkExperts), kSparkExperts * f);
     }
     std::fprintf(stderr, "strata-poly: DS41_PACK format=%s matrices=%d bytes=%zu stage_bytes=%zu convert_ms=%.3f\n",
                  mode, matrices, dense_bytes, d.stage_bytes, convert_ms);
-    std::fprintf(stderr, "strata-poly: native DSpark 1214, block 5, taps 37..39, grouped MXFP4 on CPU\n");
+    std::fprintf(stderr, "strata-poly: native DSpark 1214, block 5, taps 37..39, grouped %s on CPU\n",
+                 d.mre ? "IQ2_XXS" : "MXFP4");
 }
 
 // Plan only after the trunk, prompt buffers and KV cache have been allocated.
@@ -211,8 +233,15 @@ void DeepSeek4::spark_cache() {
     ck(cudaMemGetInfo(&avail, &total), "DSpark cache budget");
     const size_t reserve = size_t(std::max({1024, opt_.vram_reserve_mib, asked_reserve_mib_})) << 20;
     const size_t floor = reserve + (size_t(128) << 20);  // leave space for CUDA graphs
-    const size_t budget = avail > floor ? avail - floor : 0;
-    std::vector<Dev> weights{d.w2};
+    size_t budget = avail > floor ? avail - floor : 0;
+    // On 8 GiB cards the draft cache alone can take all available space.
+    // Share that space, never the configured reserve or the graph margin.
+    if (d.plan_hybrid) budget -= std::min(d.mre ? budget : budget / 2, size_t(96) << 20);
+    // Keep the 1214 control's seven resident draft matrices. Only give
+    // newly available space to the target, not to the draft.
+    if (attn_stage_ || ds41_requant_) budget = std::min(budget, size_t(131235840));
+    std::vector<Dev> weights;
+    if (!d.mre) weights.push_back(d.w2);
     for (const auto& l : d.layers) {
         const auto& b = l.block;
         weights.insert(weights.end(), {b.q_a, b.q_b, b.wo_a, b.wo_b,
@@ -229,7 +258,7 @@ void DeepSeek4::spark_cache() {
         used += size;
     }
     if (used) {
-        auto* out = static_cast<uint8_t*>(dmalloc(used, "DSpark Q4 cache"));
+        auto* out = static_cast<uint8_t*>(dmalloc(used, d.mre ? "DSpark MRE cache" : "DSpark Q4 cache"));
         for (const auto& w : selected) {
             ck(cudaMemcpyAsync(out, w.p, bytes(w), cudaMemcpyHostToDevice, cs(st_)), "DSpark cache fill");
             d.copies.push_back({w.p, out});
@@ -254,7 +283,8 @@ void DeepSeek4::spark_sync(const char* label) {
 
 Dev DeepSeek4::spark_stage(Dev w) {
     const size_t bytes = spark_matrix_bytes(w.type, w.n_in, w.n_out);
-    if (!bytes || w.type != spark_.fc.type || bytes > spark_.stage_bytes)
+    if (!bytes || (w.type != spark_.fc.type && !(spark_.mre && w.type == uint32_t(strata::quant::Type::Q8_0))) ||
+        bytes > spark_.stage_bytes)
         throw std::logic_error("DSpark stage overflow");
     if (spark_.use_cache) {
         for (const auto& c : spark_.copies) {
@@ -279,7 +309,7 @@ Dev DeepSeek4::spark_stage(Dev w) {
 void DeepSeek4::spark_ffn(SparkLayer& l) {
     auto& d = spark_;
     constexpr int n = kSparkRows, width = n * kSparkFf;
-    const size_t row = size_t(n_embd_) * kSparkFf / 32 * 17;
+    const size_t row = spark_matrix_bytes(d.expert_type, n_embd_, kSparkFf);
     lin(l.router, xn_, d.router, n);
     ck(cudaMemcpyAsync(d.h_router, d.router, n * kSparkExperts * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
        "DSpark router");
@@ -313,7 +343,7 @@ void DeepSeek4::spark_ffn(SparkLayer& l) {
     swiglu_clamp(gate, up, product, width, 10.f, st_);
     lin(spark_stage(l.shared_down), product, fo_, n);
     const auto t0 = d.profile ? SparkClock::now() : SparkClock::time_point{};
-    cpu_experts(*workers_, jobs, n * kSparkUsed, n, 39, 39, 39, n_embd_, kSparkFf,
+    cpu_experts(*workers_, jobs, n * kSparkUsed, n, d.expert_type, d.expert_type, d.expert_type, n_embd_, kSparkFf,
                 d.h_x, 10.f, false, d.h_cpu);
     if (d.profile) d.experts_ms += spark_elapsed(t0);
     ck(cudaMemcpyAsync(d.cpu, d.h_cpu, n * n_embd_ * sizeof(float), cudaMemcpyHostToDevice, cs(st_)),
@@ -330,6 +360,7 @@ void DeepSeek4::guess_block(int32_t token) {
     if (pos_ < 1 || pos_ > d.captured || pos_ < d.injected || pos_ > opt_.max_context || rows_ < n)
         throw std::logic_error("DSpark features outside committed prefix");
     if (d.plan_cache) spark_cache();
+    if (d.plan_hybrid) spark_hybrid();
     d.use_cache = !d.copies.empty() && (Dsv41Groups::probe < 0 || (Dsv41Groups::probe & 2));
     d.transferred = d.saved = 0;
     d.hits = d.staged = 0;
@@ -397,7 +428,7 @@ void DeepSeek4::guess_block(int32_t token) {
     lin(output_, xn_, wlogits_, n);
     // Semi-autoregressive Markov bias. Only the previous argmax is needed
     // for the next row. No target prediction enters the chain.
-    const Dev w2 = spark_stage(d.w2);
+    const Dev w2 = d.mre ? d.w2 : spark_stage(d.w2);
     int prev = token;
     for (int t = 0; t < n; ++t) {
         if (prev < 0 || prev >= n_vocab_) throw std::runtime_error("invalid DSpark Markov token");

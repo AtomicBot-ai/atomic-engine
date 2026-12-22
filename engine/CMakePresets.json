@@ -40,6 +40,26 @@
       }
     },
     {
+      "name": "ds41-cuda-native",
+      "inherits": "cuda-compile",
+      "displayName": "DeepSeek 4.1 on the local CUDA GPU",
+      "description": "Build strata-poly for the visible CUDA GPU. Use the portable preset on a host without a GPU.",
+      "cacheVariables": {
+        "STRATA_BUILD_POLY": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "native"
+      }
+    },
+    {
+      "name": "ds41-cuda-portable",
+      "inherits": "cuda-compile",
+      "displayName": "DeepSeek 4.1 with CUDA 13, SM 75 and newer",
+      "description": "Build strata-poly with native GPU code for common CUDA targets and baseline PTX for other compatible devices.",
+      "cacheVariables": {
+        "STRATA_BUILD_POLY": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "75-real;80-real;86-real;89-real;90-real;100-real;120-real;80-virtual"
+      }
+    },
+    {
       "name": "hip-compile",
       "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
       "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. ggml is the vendored third_party/strata-ggml (-DSTRATA_GGML_DIR=<llama.cpp checkout> overrides it); if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
@@ -59,6 +79,8 @@
     { "name": "cpu-check", "configurePreset": "cpu-check", "jobs": 0 },
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
+    { "name": "ds41-cuda-native", "configurePreset": "ds41-cuda-native", "targets": ["strata-poly"], "jobs": 4 },
+    { "name": "ds41-cuda-portable", "configurePreset": "ds41-cuda-portable", "targets": ["strata-poly"], "jobs": 4 },
     { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [

@@ -1,18 +1,28 @@
 // Counts at the CPU worker dispatch point, scoped to a single verification call.
 #pragma once
 
+#include "dsv41_hybrid.hpp"
+
 #include <cstdlib>
+#ifdef __linux__
+#include <functional>
+#endif
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
 
 namespace strata::poly {
-#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
 namespace detail {
-void ds41_iq2xs_rows(int n, int m, float* dst, const void* w, const void* const* a);
-void ds41_iq2xxs_rows(int n, int m, float* dst, const void* w, const void* const* a);
-void ds41_iq1m_one(int n, float* dst, const void* w, const void* a);
-void ds41_iq1m_rows(int n, int m, float* dst, const void* w, const void* const* a);
+struct Dsv41Dots {
+    void (*iq1m_one)(int, float*, const void*, const void*);
+    using Rows = void (*)(int, int, float*, const void*, const void* const*);
+    Rows iq1m_rows, iq2xs_rows, iq2xxs_rows;
+};
+extern const Dsv41Dots ds41_avx2;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+extern const Dsv41Dots ds41_vnni;
+#endif
 }  // namespace detail
 #endif
 
@@ -23,6 +33,10 @@ struct Dsv41Groups {
     int xxs_matrices = 0, xs_matrices = 0;
     int xxs_fast = 0, xs_fast = 0, iq2_checks = 0;
     int gpu_layers = 0, gpu_rows = 0, gpu_mm = 0;
+    bool allow_hybrid = true, allow_gu = false;
+    Dsv41Hybrid* hybrid = nullptr;
+    Dsv41HybridStats hybrid_stats;
+    std::uint64_t attention_bytes = 0;
     static bool enabled(const char* key) {
         const char* v = std::getenv(key);
         return v && v[0] == '1' && v[1] == 0;
@@ -49,12 +63,15 @@ struct Dsv41Groups {
     Dsv41Groups(const Dsv41Groups&) = delete;
 };
 
-// Windows mapped experts, one session on the serving thread. Identity is
+// Mapped experts, one session on the serving thread. Identity is
 // the stable gate address in the read-only GGUF. No weight data is retained.
 struct CpuExpert;
 struct Dsv41Memory {
     struct Entry {
         unsigned last_decode = 0;
+#ifdef __linux__
+        std::uint64_t bytes = 0;
+#endif
         unsigned char history = 0;  // bit 0 is the last completed verification
         int dropped = -1;  // phase of most recent explicit eviction, -1 if touched since
     };
@@ -64,8 +81,27 @@ struct Dsv41Memory {
         std::uint64_t trims = 0, hot_trims = 0, released = 0, dropped_decode = 0, ranked = 0;
         std::uint64_t cpu_faults = 0, affected_faults = 0;
         double trim_ms = 0;
+#ifdef __linux__
+        std::uint64_t peak_after_dispatch = 0;
+#endif
     } stats;
-    struct Snapshot { std::uint32_t faults; std::uint64_t working; };
+    struct Snapshot {
+        std::uint32_t faults;
+        std::uint64_t working;
+#ifdef __linux__
+        std::uint64_t minor, major;
+#endif
+    };
+#ifdef __linux__
+    // File cache is reclaimable on Linux. MemAvailable alone cannot enforce
+    // the engine's budget for file mappings, even inside a cgroup.
+    std::uint64_t live_bytes = 0;
+    std::function<void()> after_experts;
+    bool held(const std::uint8_t* key) const;
+    static bool linux_requested();
+    static std::uint64_t linux_budget(std::uint64_t configured, std::uint64_t available,
+                                      std::uint64_t reserve);
+#endif
     static inline thread_local Dsv41Memory* active = nullptr;
     const void* owner;
     unsigned request = 0;
@@ -88,7 +124,7 @@ struct Dsv41Memory {
     Dsv41Memory(const void* engine, bool eligible);
     Dsv41Memory(const Dsv41Memory&) = delete;
     ~Dsv41Memory() { if (active == this) active = nullptr; }
-    static Snapshot snapshot();
+    static Snapshot snapshot(bool working = true);
     void change(int next);
     float priority(const std::uint8_t* key) const;
     void drop(const std::uint8_t* key);

@@ -7,6 +7,15 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
 #endif
 
 #include "strata/platform/cpu_relax.hpp"
@@ -29,6 +38,8 @@
 #include <utility>
 
 namespace strata::poly {
+#include "dsv41_memory.inc"
+
 #ifdef STRATA_POLY_HAVE_IQ2XS_AVX2
 namespace detail {
 void cpu_iq2xs_avx2_dot_rows(int n, int rows, float* s, const void* w, const void* const* a);
@@ -654,19 +665,24 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
     const bool trace = scope && scope->trace;
     const bool iq1_gu = gu_type == (int) Q::Type::IQ1_M && u_type == gu_type;
     const bool iq1_down = d_type == (int) Q::Type::IQ1_M;
-#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
     // Only the target verification window installs this thread-local scope.
     // Prompt batches, the drafter, and the public quant registry stay unchanged.
     const Rows base_g = tg, base_d = td;
-    if (scope && scope->iq2 && rows <= 6 && cpu_iq8_enabled() && Q::default_arith() == Q::Arith::Avx2 &&
-        Q::isa_ok(Q::Isa::AvxVnni) && cpu_iq8_min_m(16, true) == 5 && cpu_iq8_min_m(17, true) == 2) {
+    const auto* kernel = &detail::ds41_avx2;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    if (scope && Q::isa_ok(Q::Isa::AvxVnni)) kernel = &detail::ds41_vnni;
+#endif
+    const bool can_group = scope && Q::default_arith() == Q::Arith::Avx2 && Q::isa_ok(Q::Isa::Avx2);
+    if (can_group && scope->iq2 && rows <= 6 && cpu_iq8_enabled() &&
+        cpu_iq8_min_m(16, true) == 5 && cpu_iq8_min_m(17, true) == 2) {
         auto select_iq2 = [&](Rows& t) {
             if (t.act_type != (int) Q::Type::Q8_K) return;
             if (t.weight_type == (int) Q::Type::IQ2_XXS && t.dots) {
-                t.dots = detail::ds41_iq2xxs_rows;
+                t.dots = kernel->iq2xxs_rows;
                 ++scope->xxs_fast;
             } else if (t.weight_type == (int) Q::Type::IQ2_XS) {
-                t.dots = detail::ds41_iq2xs_rows;
+                t.dots = kernel->iq2xs_rows;
                 ++scope->xs_fast;
             } else return;
             t.iq2_window = true;
@@ -676,11 +692,10 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
         select_iq2(tu);
         select_iq2(td);
     }
-    if (scope && scope->fast && (iq1_gu || iq1_down) && Q::default_arith() == Q::Arith::Avx2 &&
-        Q::isa_ok(Q::Isa::AvxVnni)) {
-        auto select = [](Rows& t) {
-            t.dot = detail::ds41_iq1m_one;
-            t.dots = detail::ds41_iq1m_rows;
+    if (can_group && scope->fast && (iq1_gu || iq1_down)) {
+        auto select = [kernel](Rows& t) {
+            t.dot = kernel->iq1m_one;
+            t.dots = kernel->iq1m_rows;
             t.x4 = nullptr;
         };
         if (iq1_gu) { select(tg); select(tu); }
@@ -842,11 +857,46 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
     if (left_of.size() < (size_t) n_run) left_of = std::vector<std::atomic<int>>((size_t) n_run);
     for (int u = 0; u < n_run; ++u) left_of[(size_t) u].store(gu_tasks, std::memory_order_relaxed);
     std::atomic<int>* leftp = left_of.data();
+    // A CUDA lane is installed only by the DSpark target. Keep the CPU's
+    // normal grouped dots and the route order. The pinned copies read the same
+    // immutable GGUF mapping, so join before any eviction or exception unwind.
+    struct Pending {
+        Dsv41Hybrid* lane = nullptr;
+        ~Pending() { if (lane) lane->drain(); }
+    } pending;
+    const Dsv41Hybrid::Split* work = nullptr;
+    auto host_started = Timer::time_point{};
+    if (scope && scope->hybrid && !late && !any_lut_gu && !any_lut_d && !gelu && !per_job &&
+        !scope->tiles && situ_beta <= 0.f && n_embd == Dsv41Hybrid::width && n_ff == Dsv41Hybrid::hidden &&
+        gu_type == u_type && rows > 0 && rows <= 6 && n > 1 && n <= Dsv41Hybrid::max_routes) {
+        uint8_t* down_q8k = nullptr;
+        const uint8_t* input_q8k = nullptr;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (can_group && td.act_type == (int) Q::Type::Q8_K && h_bytes == Dsv41Hybrid::q8k_bytes &&
+            (td.iq2_window || (iq1_down && scope->fast))) down_q8k = hqp;
+        if (scope->allow_gu && down_q8k && !own_act && tg.act_type == (int) Q::Type::Q8_K &&
+            a_bytes == Dsv41Hybrid::input_bytes && (tg.iq2_window || (iq1_gu && scope->fast)))
+            input_q8k = actp;
+#endif
+        work = scope->hybrid->submit({experts, byp, runp, x, n_run, rows, gu_type, d_type,
+                                     gu_row * n_ff, d_row * n_embd, limit, down_q8k, input_q8k, hq_from},
+                                     scope->hybrid_stats);
+        if (work) {
+            pending.lane = scope->hybrid;
+            host_started = Timer::now();
+        }
+    }
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
-    workers.run(first + n_run * gu_tasks, [&](int t) {
+    // Give the DMA worker each packed matrix as soon as its last tile arrives.
+    // These are leading tasks of the gate/up batch, with no extra pool barrier.
+    const int copies = work ? work->copy_tasks : 0;
+    workers.run(first + copies + n_run * gu_tasks, [&](int t) {
         if (t < first) return (*meanwhile)();
         t -= first;
+        if (t < copies) return pending.lane->copy_gate_tile(t);
+        t -= copies;
         const int u = orderp[t / gu_tasks], i0 = runp[u], i1 = runp[u + 1];
+        if (work && work->on_gpu[u] && (!work->down_only || work->gpu_gate[u])) return;
         if (late && late[byp[i0]]) (*wait)(byp[i0]);
         const CpuExpert& e = experts[byp[i0]];
         const int r0 = (t % gu_tasks) * per, r1 = std::min(n_ff, r0 + per);
@@ -969,6 +1019,8 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
             }
     });
 
+    if (work && work->down_only)
+        pending.lane->gates_ready(std::chrono::duration<double, std::milli>(Timer::now() - host_started).count());
     const auto split = trace ? Timer::now() : Timer::time_point{};
     static const bool multirow_down = [] {
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
@@ -977,10 +1029,10 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
     const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
     const int d_tasks = (n_embd + d_per - 1) / d_per;
     bool tile_down = false;
-#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
     tile_down = scope && scope->tiles && n_embd == 5120 && n_ff == 2304 && rows > 0 && rows <= 6 &&
                 n > 0 && n <= 6 * rows && !any_lut_d && td.dots &&
-                (td.iq2_window || td.dots == detail::ds41_iq1m_rows);
+                (td.iq2_window || td.dots == kernel->iq1m_rows);
     for (int u = 0; tile_down && u < n_run; ++u)
         tile_down = runp[u + 1] - runp[u] <= 6;
 #endif
@@ -1114,6 +1166,7 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
         // Stream all `span` contiguous weight rows of one expert u before moving to expert u + 1, keeping u's
         // quantized hidden vector(s) hot in L1d and avoiding cross-expert DRAM page thrashing when td.x4 is null.
         for (int u = 0; u < n_run; ++u) {
+            if (work && work->on_gpu[u]) continue;
             const uint8_t* down_base = experts[byp[runp[u]]].down;
             const int i0 = runp[u], i1 = runp[u + 1];
             if (td.iq2_window && i1 - i0 <= 6) {
@@ -1175,6 +1228,17 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
                 r += nr;
             }
         }
+        if (work) {
+            for (int u = 0; u < n_run; ++u) {
+                if (work->on_gpu[u]) continue;
+                for (int i = runp[u]; i < runp[u + 1]; ++i) {
+                    const int j = byp[i];
+                    float* dst = work->output + (size_t) j * n_embd + r0;
+                    for (int q = 0; q < span; ++q) dst[q] = one[(size_t) q * n + j];
+                }
+            }
+            return;
+        }
         if (per_job) {
             for (int j = 0; j < n; ++j)
                 for (int q = 0; q < span; ++q)
@@ -1192,6 +1256,28 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
             }
         }
     });
+    if (work) {
+        const auto elapsed = [](Timer::time_point t) {
+            return std::chrono::duration<double, std::milli>(Timer::now() - t).count();
+        };
+        pending.lane->join(elapsed(host_started));
+        pending.lane = nullptr;
+        const auto merge = Timer::now();
+        // One reduction in router order, even when a group serves several tokens.
+        constexpr int tile = 256;
+        workers.run(n_embd / tile, [&](int t) {
+            int j = 0;
+            for (int row = 0; row < rows; ++row) {
+                float* dst = out + (size_t) row * n_embd + t * tile;
+                std::fill_n(dst, tile, 0.f);
+                for (; j < n && experts[j].row == row; ++j) {
+                    const float* src = work->output + (size_t) j * n_embd + t * tile;
+                    for (int q = 0; q < tile; ++q) dst[q] += experts[j].weight * src[q];
+                }
+            }
+        });
+        scope->hybrid_stats.merge_ms += elapsed(merge);
+    }
     if (memory41) memory41->finish(faults41);
     if (trace) {
         const auto end = Timer::now();
@@ -1217,14 +1303,14 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
         };
         if (gu_type == u_type) count(gu_type, std::chrono::duration<double, std::milli>(split - start).count());
         count(d_type, std::chrono::duration<double, std::milli>(end - split).count());
-#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
         // Once per shape, compare sampled real weight rows with the original
         // AVX2 dots at every window width. This is diagnostic work on the caller.
         if ((scope->fast || scope->iq2) && rows == 6 && n >= 6 && !late && !any_lut_gu && !any_lut_d) {
             static thread_local bool checked_g[3]{}, checked_d[3]{};
             auto check = [&](bool* seen, const Rows& impl, const Rows& ref, int cols, int count,
                              const uint8_t* w, size_t stride, const uint8_t* a, size_t step) {
-                if (!impl.iq2_window && impl.dots != detail::ds41_iq1m_rows) return;
+                if (!impl.iq2_window && impl.dots != kernel->iq1m_rows) return;
                 bool& checked = seen[impl.iq2_window ? (impl.weight_type == 16 ? 1 : 2) : 0];
                 if (checked) return;
                 const void* inputs[6];
@@ -1245,7 +1331,8 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
                 checked = true;
             };
             check(checked_g, tg, base_g, n_embd, n_ff, experts[0].gate, gu_row, actp, a_bytes);
-            check(checked_d, td, base_d, n_ff, n_embd, experts[0].down, d_row, hqp, h_bytes);
+            // The GPU produces its own hidden values. Never probe an unwritten CPU row.
+            if (!work) check(checked_d, td, base_d, n_ff, n_embd, experts[0].down, d_row, hqp, h_bytes);
         }
 #endif
     }

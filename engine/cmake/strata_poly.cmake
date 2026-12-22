@@ -316,7 +316,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/kernels_dsv4.cu
                                          src/poly/wide_mmvq.cu)
   if(STRATA_ENABLE_CUDA)
-    target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj> src/poly/iq_bell.cu)
+    target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj> src/poly/iq_bell.cu src/poly/dsv41_q8k.cu)
   else()
     target_sources(strata_poly_kernels PRIVATE src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
   endif()
@@ -715,6 +715,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_test(NAME poly_cpu_x4_test_iq4xs_v2 COMMAND poly_cpu_x4_test)   # the opt-in IQ4_XS four-row kernel
   set_tests_properties(poly_cpu_x4_test_iq4xs_v2 PROPERTIES ENVIRONMENT "STRATA_QUANT_IQ4XS_X4_V2=1")
   # 8-token AVX2 / AVX-VNNI IQ CPU expert dot kernels (STRATA_POLY_CPU_IQ8=1) parity & microbench, without a model
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(poly_dsv41_linux_test src/poly/dsv41_linux_test.cpp src/poly/cpu_experts.cpp)
+    target_link_libraries(poly_dsv41_linux_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
+    add_test(NAME poly_dsv41_linux_test COMMAND poly_dsv41_linux_test)
+  endif()
   add_executable(poly_cpu_iq8_test src/poly/cpu_iq8_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_cpu_iq8_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
   add_test(NAME poly_cpu_iq8_test COMMAND poly_cpu_iq8_test)

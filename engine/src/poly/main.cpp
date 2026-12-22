@@ -1884,10 +1884,34 @@ struct Session {
             // Zero reproduces the full-block experiment. The confidence head
             // only shortens the proposal, acceptance always uses target tokens.
             float dspark_min = 0.5f;
+            bool hybrid_verify = true;
+            bool gu_verify = false;
             if (dspark41) {
                 using Group = strata::poly::Dsv41Groups;
                 Group::probe = -1;
                 Group::cpu_probe = -1;
+                gu_verify = Group::enabled("STRATA_POLY_DS41_HYBRID_GU");
+                if (!gu_verify && Group::enabled("STRATA_POLY_DS41_HYBRID_GU_HOT"))
+                    throw std::runtime_error("DS41 resident gate/up requires HYBRID_GU");
+                if (gu_verify && (!Group::enabled("STRATA_POLY_DS41_HYBRID") ||
+                                  !Group::enabled("STRATA_POLY_DS41_HYBRID_DOWN")))
+                    throw std::runtime_error("DS41 gate/up requires hybrid Q8_K down");
+                // Paired trials use the same process, mapped weights and scratch
+                // reservation. Each digit selects one request, never one token.
+                if (const char* seq = std::getenv("STRATA_POLY_DS41_HYBRID_SEQUENCE"); seq && *seq) {
+                    static thread_local size_t next_hybrid = 0;
+                    if (!Group::enabled("STRATA_POLY_DS41_HYBRID") ||
+                        !Group::enabled("STRATA_POLY_DS41_EXPERT_TRACE") ||
+                        next_hybrid >= std::strlen(seq) || seq[next_hybrid] < '0' ||
+                        seq[next_hybrid] > (gu_verify ? '2' : '1'))
+                        throw std::runtime_error("invalid DS41 hybrid sequence or configuration");
+                    // 0 = CPU, 1 = existing hybrid, 2 = Q8_K gate/up + down.
+                    const char mode = seq[next_hybrid++];
+                    hybrid_verify = mode != '0';
+                    gu_verify = mode == '2';
+                    std::fprintf(stderr, "strata-poly: DS41_HYBRID_REQUEST request=%zu enabled=%d gu=%d\n",
+                                 next_hybrid, int(hybrid_verify), int(gu_verify));
+                }
                 if (const char* seq = std::getenv("STRATA_POLY_DS41_CPU_SEQUENCE"); seq && *seq) {
                     static thread_local size_t next_cpu = 0;
                     if (!Group::enabled("STRATA_POLY_DS41_EXPERT_TRACE") ||
@@ -1955,6 +1979,8 @@ struct Session {
                     const double draft_ms = ms_since(started);
                     engine.eval_picks();
                     strata::poly::Dsv41Groups groups;
+                    groups.allow_hybrid = hybrid_verify;
+                    groups.allow_gu = gu_verify;
                     engine.window(w, width);
                     int right = 0;
                     bool more = true;
@@ -1970,6 +1996,9 @@ struct Session {
                         "strata-poly: DS41_ROUND width=%d accepted=%d calls=%d routes=%d groups=%d offered=%d draft_ms=%.3f verify_ms=%.3f\n",
                         width, right + int(!more), groups.calls, groups.routes, groups.groups, offered, draft_ms,
                         ms_since(started) - draft_ms);
+                    if (groups.trace && groups.attention_bytes)
+                        std::fprintf(stderr, "strata-poly: DS41_ATTN_TRANSFER bytes=%llu\n",
+                                     (unsigned long long) groups.attention_bytes);
                     if (groups.trace)
                         std::fprintf(stderr,
                             "strata-poly: DS41_EXPERT cpu_ms=%.3f iq1_ms=%.3f matrices=%d fast=%d checks=%d "
@@ -1979,6 +2008,27 @@ struct Session {
                             groups.xxs_ms, groups.xs_ms, groups.xxs_matrices, groups.xs_matrices,
                             groups.xxs_fast, groups.xs_fast, groups.iq2_checks,
                             groups.gpu_layers, groups.gpu_rows, groups.gpu_mm);
+                    if (groups.trace && groups.hybrid) {
+                        const auto& h = groups.hybrid_stats;
+                        std::fprintf(stderr,
+                            "strata-poly: DS41_HYBRID calls=%d split=%d gpu_groups=%d gpu_routes=%d hits=%d hit_routes=%d "
+                            "upload_bytes=%llu host_ms=%.3f worker_ms=%.3f stage_ms=%.3f h2d_ms=%.3f "
+                            "kernel_ms=%.3f wait_ms=%.3f merge_ms=%.3f\n",
+                            h.calls, h.split, h.groups, h.routes, h.hits, h.hit_routes, (unsigned long long) h.bytes,
+                            h.cpu_ms, h.worker_ms, h.stage_ms, h.h2d_ms, h.gpu_ms, h.wait_ms, h.merge_ms);
+                        if (gu_verify)
+                            std::fprintf(stderr,
+                                "strata-poly: DS41_GU groups=%d routes=%d bytes=%llu stage_ms=%.3f copy_ms=%.3f "
+                                "kernel_ms=%.3f activation_ms=%.3f\n",
+                                h.gu_groups, h.gu_routes, (unsigned long long) h.gu_bytes, h.gu_stage_ms, h.gu_copy_ms,
+                                h.gu_kernel_ms, h.gu_activation_ms);
+                        if (gu_verify && h.gu_slots)
+                            std::fprintf(stderr,
+                                "strata-poly: DS41_GU_CACHE slots=%d occupied=%d hits=%d hit_routes=%d fills=%d "
+                                "evictions=%d saved_bytes=%llu joint_hits=%d joint_routes=%d\n",
+                                h.gu_slots, h.gu_occupied, h.gu_hits, h.gu_hit_routes, h.gu_groups - h.gu_hits,
+                                h.gu_evictions, (unsigned long long) h.gu_saved, h.joint_hits, h.joint_routes);
+                    }
                     if (groups.trace && (groups.cpu_probe >= 0 || groups.tiles || std::getenv("STRATA_POLY_DS41_EXPERT_THREADS")))
                         std::fprintf(stderr,
                             "strata-poly: DS41_CPU threads=%d tiles=%d jobs=%d gate_up_ms=%.3f down_ms=%.3f mark=%llu\n",
@@ -4106,8 +4156,6 @@ bool session_file(Session& ss, bool save, const std::string& name, bool batch) {
 
 int serve(Session& ss) {
     Engine& engine = ss.engine;
-    strata::poly::Dsv41Memory mapped(&engine, engine.has_own_blocks() &&
-        engine.meta_u("deepseek41.block_count", 0) == 40 && engine.sequences() == 1);
     std::vector<Slot> slots((size_t) engine.sequences() - 1);
     if (!ss.pinned.empty()) {
         // A file that cannot be used is named and the engine starts without it: the first request that brings the
@@ -6210,7 +6258,6 @@ int serve(Session& ss) {
             saved = Clock::now();
         }
     }
-    if (strata::poly::Dsv41Memory::active) mapped.change(-1);
     std::fprintf(stderr, "strata-poly: %lld of %lld prompt tokens were not read again (%.1f%%); %zu conversations "
                          "parked in %zu MiB, %zu pushed out; %lld MiB of VRAM free at the end\n",
                  ss.reused, ss.asked, ss.asked > 0 ? 100.0 * (double) ss.reused / (double) ss.asked : 0.0,
@@ -8166,6 +8213,18 @@ int main(int argc, char** argv) {
         if (want_lookup_aimd && ss.look && engine.can_burst_window() && engine.max_burst_window() > engine.max_window())
             std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
                          std::min(64, engine.max_burst_window()));
+        // The Linux mapping budget applies to both --tokens and --serve.
+        // On Windows retain the previous server-only diagnostic scope.
+#ifdef __linux__
+        const bool memory41 = engine.uses_mapped_cold_experts();
+#else
+        const bool memory41 = want_serve;
+#endif
+        strata::poly::Dsv41Memory mapped(&engine, memory41 && engine.has_own_blocks() &&
+            engine.meta_u("deepseek41.block_count", 0) == 40 && engine.sequences() == 1);
+#ifdef __linux__
+        if (strata::poly::Dsv41Memory::active == &mapped) engine.bind_ds41_budget();
+#endif
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);
@@ -8223,6 +8282,7 @@ int main(int argc, char** argv) {
             }
             rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, cli_grammar.get());
         }
+        if (strata::poly::Dsv41Memory::active == &mapped) mapped.change(-1);
         engine.save_profile();
         // with the catch below and on_terminate(), every way out the engine takes itself leaves a last line: a log
         // that stops without one is of a process that crashed or that something else ended (#195)
