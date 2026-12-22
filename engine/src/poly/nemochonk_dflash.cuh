@@ -69,7 +69,7 @@ __global__ void attend_block(const float* q, const float* k, const float* v, int
         int p = start + j;
         return local && p >= Ring ? p-Ring : p;
     };
-    float* a = end <= Span ? short_scores : scratch + (blockIdx.y*24 + blockIdx.x)*end;
+    float* a = end <= Span ? short_scores : scratch + size_t(blockIdx.y*24 + blockIdx.x)*end;
     int i = threadIdx.x, head = blockIdx.x, row = blockIdx.y;
     int offset = row*D + head*128;
     k += (head/3)*128;
@@ -77,7 +77,7 @@ __global__ void attend_block(const float* q, const float* k, const float* v, int
     float peak = -INFINITY;
     for (int j = i/32; j < end; j += 4) {
         float dot = 0;
-        for (int d = i%32; d < 128; d += 32) dot += q[offset+d]*k[slot(j)*KV+d];
+        for (int d = i%32; d < 128; d += 32) dot += q[offset+d]*k[size_t(slot(j))*KV+d];
         float score = warp_sum(dot)*rsqrtf(128.f);
         if (!(i%32)) a[j] = score;
         peak = fmaxf(peak, score);
@@ -93,7 +93,7 @@ __global__ void attend_block(const float* q, const float* k, const float* v, int
     }
     float denom = block_sum(sum);
     float acc = 0;
-    for (int j = 0; j < end; ++j) acc += a[j]*v[slot(j)*KV+i];
+    for (int j = 0; j < end; ++j) acc += a[j]*v[size_t(slot(j))*KV+i];
     out[offset+i] = acc/denom;
 }
 
@@ -201,9 +201,9 @@ class TensorFold {
         while (n > 0) {
             int slot = local ? pos % Ring : pos;
             int rows = local ? std::min(n, Ring-slot) : n;
-            auto k = l.keys + slot*KV;
+            auto k = l.keys + size_t(slot)*KV;
             project4(l.k, src, k, rows);
-            project4(l.v, src, l.values + slot*KV, rows);
+            project4(l.v, src, l.values + size_t(slot)*KV, rows);
             prepare<<<dim3(8,rows),128,0,stream>>>(k, l.knorm, pos, local);
             n -= rows;
             src += rows*D;
@@ -216,7 +216,7 @@ public:
     TensorFold(Device& gpu, const std::string& path, int capacity, int depth, int context_limit)
         : stream(gpu.stream), host_logits(depth*Vocab), host_rank(depth*Rank) {
         const int span = context_limit + Block;
-        if (span > Span) scratch = gpu.alloc<float>(Block*24*span);
+        if (span > Span) scratch = gpu.alloc<float>(size_t(Block)*24*span);
         Loader load(gpu, path);
         fc = load.matrix("fc.weight", Taps*D, D);
         selector = load.matrix("candidate_selector.hidden_projection.weight", D, Rank);
@@ -246,8 +246,8 @@ public:
                 l.dyn[side] = load.matrix(name+"kernel_projection.weight", D, Dyn);
             }
             const int slots = i == 4 ? span : std::min(span, Ring);
-            l.keys = gpu.alloc<float>(slots*KV);
-            l.values = gpu.alloc<float>(slots*KV);
+            l.keys = gpu.alloc<float>(size_t(slots)*KV);
+            l.values = gpu.alloc<float>(size_t(slots)*KV);
         }
         int rows = std::max(capacity, Block);
         features = gpu.alloc<float>(capacity*Taps*D);

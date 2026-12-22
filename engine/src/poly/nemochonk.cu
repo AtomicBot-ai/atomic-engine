@@ -315,7 +315,7 @@ __global__ void index_norm(const float* src, const float* scale, const float* bi
 // row's scores can be packed in place before ranking the logical positions.
 __global__ void index_paths(float* scores, int stride, int pos, VerifyPaths paths) {
     int t = threadIdx.x;
-    float* row = scores + t*stride + pos;
+    float* row = scores + size_t(t)*stride + pos;
     for (int j = 0; j < paths.length[t]; ++j) row[j] = row[paths.path[t][j]];
 }
 
@@ -337,7 +337,7 @@ __global__ void attention(const float* q, const float* keys, const float* values
     int t = threadIdx.x, head = blockIdx.x, lane = t % 32;
     for (int p = t / 32; p < n; p += 8) {
         float dot = 0;
-        for (int i = lane; i < 256; i += 32) dot += q[head*256+i] * keys[physical(p)*256+i];
+        for (int i = lane; i < 256; i += 32) dot += q[head*256+i] * keys[size_t(physical(p))*256+i];
         dot = warp_sum(dot);
         if (!lane) scores[p] = dot / 16.f;
     }
@@ -356,7 +356,7 @@ __global__ void attention(const float* q, const float* keys, const float* values
     }
     float denom = block_sum(sum);
     float a = 0;
-    for (int p = 0; p < n; ++p) a += scores[p] * values[physical(p)*256+t];
+    for (int p = 0; p < n; ++p) a += scores[p] * values[size_t(physical(p))*256+t];
     result[head*256+t] = a / denom;
 }
 
@@ -953,8 +953,8 @@ class Nano final : public strata::poly::NemoChonk {
         l.v = matrix(prefix + "attn_v.weight", D, kv ? 256 : Steps*Inner);
         l.out = matrix(prefix + "attn_output.weight", kv ? 4096 : Inner, D);
         if (kv) {
-            l.keys = gpu.alloc<float>(context_limit*256);
-            l.values = gpu.alloc<float>(context_limit*256);
+            l.keys = gpu.alloc<float>(size_t(context_limit)*256);
+            l.values = gpu.alloc<float>(size_t(context_limit)*256);
             if (context_limit > Context) {
                 const auto idx = prefix + "indexer.";
                 l.idx_k = matrix(idx + "attn_k.weight", D, IndexDim);
@@ -964,7 +964,7 @@ class Nano final : public strata::poly::NemoChonk {
                 l.idx_kb = vector_f32(idx + "k_norm.bias", IndexDim);
                 l.idx_qn = vector_f32(idx + "q_norm.weight", D);
                 l.idx_qb = vector_f32(idx + "q_norm.bias", D);
-                l.idx_keys = gpu.alloc<float>(context_limit*IndexDim);
+                l.idx_keys = gpu.alloc<float>(size_t(context_limit)*IndexDim);
             }
         } else {
             l.gate = matrix(prefix + "attn_gate.weight", D, Inner);
@@ -1278,7 +1278,7 @@ class Nano final : public strata::poly::NemoChonk {
     // Reuse the routed FFN scratch for scores and temporary GEMM products.
     template<bool Tree>
     void index(const Layer& l, int pos, int n, VerifyPaths paths) {
-        float* keys = l.idx_keys + pos*IndexDim;
+        float* keys = l.idx_keys + size_t(pos)*IndexDim;
         multiply(l.idx_k, keys, n);
         index_norm<IndexDim><<<n,128,0,stream>>>(keys, l.idx_kn, l.idx_kb, keys);
         const int stride = pos+n;
@@ -1286,22 +1286,32 @@ class Nano final : public strata::poly::NemoChonk {
         multiply(l.idx_proj, index_weights, n);
         index_norm<D><<<n,256,0,stream>>>(x, l.idx_qn, l.idx_qb, shared);
         project(l.idx_q, shared, index_query, n);
-        static_assert(Top*Wide >= max_context);
-        if (mx_blas.handle && n >= 32) {
-            strata::poly::idx_score_batch(mx_blas.handle, index_query, index_weights, l.idx_keys, hidden,
-                stride, IndexDim, IndexHeads, 1, pos, n, reinterpret_cast<float*>(quant),
-                capacity*Top*native_q8_1_bytes(Wide)/sizeof(float), stream);
-        } else {
-            strata::poly::idx_score(index_query, index_weights, l.idx_keys, hidden, stride,
-                                    IndexDim, IndexHeads, 1, pos, n, stream);
-        }
-        if constexpr (Tree) {
-            index_paths<<<1,n,0,stream>>>(hidden, stride, pos, paths);
-            for (int t = 0; t < n; ++t)
-                strata::poly::dsv4_select(hidden+t*stride, stride, selected+t*Context, Context, Context,
-                                          1, pos+paths.length[t]-1, 1, stream);
-        } else {
-            strata::poly::dsv4_select(hidden, stride, selected, Context, Context, 1, pos, n, stream);
+        // Tile queries only. Every row still sees its entire causal prefix.
+        // Selection runs on the same stream before the next tile reuses hidden.
+        const int tile = strata::poly::nano_auto::score_rows(capacity,context_limit,depth,stride);
+        const size_t work = size_t(capacity)*Top*native_q8_1_bytes(Wide)/sizeof(float);
+        for (int first = 0; first < n; first += tile) {
+            const int count = std::min(tile,n-first);
+            auto* q = index_query + first*IndexHeads*IndexDim;
+            auto* w = index_weights + first*IndexHeads;
+            if (mx_blas.handle && n >= 32 && work >= size_t(stride)*IndexHeads) {
+                strata::poly::idx_score_batch(mx_blas.handle, q, w, l.idx_keys, hidden,
+                    stride, IndexDim, IndexHeads, 1, pos+first, count, reinterpret_cast<float*>(quant),
+                    work, stream);
+            } else {
+                strata::poly::idx_score(q, w, l.idx_keys, hidden, stride,
+                                        IndexDim, IndexHeads, 1, pos+first, count, stream);
+            }
+            if constexpr (Tree) {
+                // n <= depth+1, so a verification tree always fits a single tile.
+                index_paths<<<1,n,0,stream>>>(hidden, stride, pos, paths);
+                for (int t = 0; t < n; ++t)
+                    strata::poly::dsv4_select(hidden+size_t(t)*stride, stride, selected+t*Context, Context, Context,
+                                              1, pos+paths.length[t]-1, 1, stream);
+            } else {
+                strata::poly::dsv4_select(hidden, stride, selected+first*Context, Context, Context,
+                                          1, pos+first, count, stream);
+            }
         }
     }
 
@@ -1310,8 +1320,8 @@ class Nano final : public strata::poly::NemoChonk {
         dense_input(x, D, n);
         if (l.keys) {
             multiply(l.q, qkv, n);
-            multiply(l.k, l.keys + 256*pos, n);
-            multiply(l.v, l.values + 256*pos, n);
+            multiply(l.k, l.keys + size_t(pos)*256, n);
+            multiply(l.v, l.values + size_t(pos)*256, n);
             if (l.idx_keys) index<Tree>(l, pos, n, paths);
             if (pos+n > Context) {
                 attention<Tree,true><<<dim3(16,n),256,0,stream>>>(qkv, l.keys, l.values, pos, gated, paths, selected);
@@ -1770,7 +1780,8 @@ public:
             mx_route = gpu.alloc<Pick>(capacity*Top);
         }
         latent = gpu.alloc<float>(capacity*Latent);
-        hidden = gpu.alloc<float>(capacity*Top*Wide);
+        static_assert(Top*Wide == strata::poly::nano_auto::expert_row);
+        hidden = gpu.alloc<float>(strata::poly::nano_auto::scratch_floats(capacity,context_limit,depth));
         expert_out = gpu.alloc<float>(capacity*Top*Latent);
         probabilities.resize(capacity*Experts);
         host_logits.resize((depth+1)*Vocab);
@@ -1887,6 +1898,9 @@ public:
             int n = std::min(batch, count-pos);
             forward(ids + pos, pos, n);
             if (drafter) drafter->commit(pos, n);
+            // Give long-running workers a heartbeat without synchronizing CUDA.
+            if (count > 32768 && (pos+n)/8192 != pos/8192)
+                std::fprintf(stderr, "Nano prefill: submitted %d/%d tokens\n", pos+n, count);
         }
         decoding = true;
         return count;
@@ -1963,9 +1977,9 @@ public:
                                           cudaMemcpyDeviceToDevice, stream));
                 };
                 for (const auto& l : layers) if (l.keys) {
-                    compact(l.keys + 256*pos, 256);
-                    compact(l.values + 256*pos, 256);
-                    if (l.idx_keys) compact(l.idx_keys + IndexDim*pos, IndexDim);
+                    compact(l.keys + size_t(pos)*256, 256);
+                    compact(l.values + size_t(pos)*256, 256);
+                    if (l.idx_keys) compact(l.idx_keys + size_t(pos)*IndexDim, IndexDim);
                 }
                 compact(drafter->features, draft::Taps*D);
             }

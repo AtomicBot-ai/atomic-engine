@@ -6937,9 +6937,10 @@ void usage() {
     std::fprintf(stderr, "Atomic options:\n"
 #ifdef STRATA_POLY_NEMOCHONK
         "  --serve --model PATH --auto    select Nano settings from GGUF, RAM, VRAM and CPU topology\n"
+        "                         --context-cap N sets an upper bound for Nano Auto (tokens, minimum 2)\n"
         "                         --no-draft disables automatic speculation\n"
         "  --serve --nemochonk --model PATH   Nano text worker (use these flags first)\n"
-        "                         --max-context 2..32768, --prefill-batch 1..256 (2048 with --mx-prefill)\n"
+        "                         --max-context N (up to GGUF context), --prefill-batch 1..256 (2048 with --mx-prefill)\n"
         "                         optional --dflash2 PATH to TensorFold Nano model.safetensors\n"
 #endif
         "  --host-budget-mib N    Windows CUDA host memory budget (experts, scratch and conversations)\n"
@@ -7509,6 +7510,7 @@ static int nemochonk_main(int argc, char** argv) {
         bool draft_tree = false, draft_adaptive = false;
         bool auto_mode = false, no_draft = false, auto_decode = false;
         bool batch_set = false, context_set = false;
+        int context_cap = 0;
         bool staged = false, cache = false;
         std::string draft_path;
         for (int i = 1; i < argc; ++i) {
@@ -7553,12 +7555,16 @@ static int nemochonk_main(int argc, char** argv) {
                     throw std::invalid_argument("invalid " + flag);
                 if (flag == "--lookup") lookup = value;
                 else depth = value;
-            } else if (flag == "--max-context") {
+            } else if (flag == "--max-context" || flag == "--context-cap") {
                 size_t used = 0;
-                context_set = true;
-                prefill_opts.context_length = std::stoi(argv[i], &used);
-                if (argv[i][used] || prefill_opts.context_length < 2 || prefill_opts.context_length > Model::max_context)
-                    throw std::invalid_argument("expected --max-context 2..32768");
+                int value = std::stoi(argv[i], &used);
+                if (argv[i][used] || value < 2 || value > Model::max_context)
+                    throw std::invalid_argument("invalid Nano context for " + flag);
+                if (flag == "--context-cap") context_cap = value;
+                else {
+                    context_set = true;
+                    prefill_opts.context_length = value;
+                }
             } else if (flag == "--prefill-batch") {
                 size_t used = 0;
                 batch_set = true;
@@ -7573,8 +7579,11 @@ static int nemochonk_main(int argc, char** argv) {
         }
         if (no_draft && (depth || lookup || !draft_path.empty() || draft_tree || draft_adaptive))
             throw std::invalid_argument("--no-draft conflicts with explicit draft options");
+        if (context_cap && (!auto_mode || context_set))
+            throw std::invalid_argument("--context-cap requires --auto and excludes --max-context");
         if (auto_mode && !path.empty()) {
             auto hw = Model::inspect(path);
+            if (context_cap) hw.max_context = std::min(hw.max_context,context_cap);
             hw.cores = nano_cores();
             automatic::Request request;
             request.context = context_set ? prefill_opts.context_length : 0;
