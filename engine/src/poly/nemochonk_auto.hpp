@@ -3,6 +3,7 @@
 #include "nemochonk.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 
 namespace strata::poly::nano_auto {
@@ -14,7 +15,7 @@ constexpr size_t GiB = 1024*MiB;
 // available excludes the same driver reserve used by Device.
 struct Inputs {
     size_t available = 0, fixed = 0, experts = 0, largest = 0;
-    int cores = 0, max_context = NemoChonk::max_context;
+    int cores = 0, max_context = 0;
     bool mx = true, iq2s = false, cpu_supported = false;
     bool tc = false, avx2 = false, vnni = false, pin_room = false;
 };
@@ -28,6 +29,16 @@ struct Plan {
     bool mx, dflash, cache;
 };
 
+// Score one or more full prefixes at a time. A speculative tree needs all
+// its rows together so that the ancestor remapping can run before selection.
+constexpr size_t expert_row = 10*4096;
+inline size_t scratch_floats(int rows, int ctx, int depth) {
+    return std::max(size_t(rows)*expert_row, size_t(depth+1)*ctx);
+}
+inline int score_rows(int rows, int ctx, int depth, int stride) {
+    return int(scratch_floats(rows,ctx,depth)/stride);
+}
+
 // Upper bound for the common Nano intermediates (including the Q8 workspace,
 // 2048 selected positions per row and both upload slots). Device still checks
 // every allocation. A DFlash cache has four local windows and one global layer.
@@ -37,19 +48,25 @@ inline size_t overhead(const Inputs& hw, int ctx, int batch, int depth, bool df)
     const size_t uploads = 64*(hw.largest/512);
     const size_t draft = df ? 576*MiB + size_t(batch)*108*1024 +
         (size_t(ctx+16) + 4*std::min(ctx+16,4112))*8192 + size_t(ctx+16)*1536 : 0;
-    return hw.fixed + 64*MiB + kv + recurrent + uploads + size_t(batch)*432*1024 + draft;
+    const size_t extra = (scratch_floats(batch,ctx,depth)-size_t(batch)*expert_row)*sizeof(float);
+    return hw.fixed + extra + 64*MiB + kv + recurrent + uploads + size_t(batch)*432*1024 + draft;
 }
 
 inline Plan choose(const Inputs& hw, const Request& r) {
     if (!hw.largest || !hw.experts) throw std::invalid_argument("Nano Auto: missing expert weights");
-    if (r.context > hw.max_context) throw std::invalid_argument("Nano Auto: context exceeds model limit");
+    if (hw.max_context > NemoChonk::max_context || hw.max_context < 2 ||
+        (r.context && (r.context < 2 || r.context > hw.max_context)))
+        throw std::invalid_argument("Nano Auto: context exceeds model limit");
     if (r.force_mx && (!hw.mx || !hw.tc))
         throw std::invalid_argument("Nano Auto: --mx-prefill requires MXFP4 experts and SM80+");
-    // All MX banks have the same size. pin_mx caps non-resident banks at 24 GiB.
+    // All MX banks have the same size. pin_mx caps page-locked banks at 24 GiB.
     const size_t pinned = (24*GiB/hw.largest)*hw.largest;
     const size_t resident = hw.experts > pinned ? hw.experts-pinned : 0;
     const bool try_mx = hw.mx && hw.tc && (hw.pin_room || r.force_mx);
     const int first = r.context ? r.context : hw.max_context;
+    // With no fixed window, preserve MX prefill and full residency when
+    // possible. Remember the largest partial plan if neither fits.
+    std::optional<Plan> fallback;
     for (int ctx = first; ctx >= 2; ctx = r.context || ctx <= 2048 ? 0 : std::max(2048, ctx/2)) {
         for (int depth : {r.no_draft ? 0 : (r.depth ? r.depth : 3), 0}) {
             if (!depth && r.explicit_draft) continue;
@@ -69,11 +86,15 @@ inline Plan choose(const Inputs& hw, const Request& r) {
                     const bool offload = hw.experts > hw.available-base;
                     const int threads = offload && hw.cpu_supported && hw.avx2 ?
                         std::clamp(hw.cores,0,16) : 0;
-                    return {ctx,batch,threads,depth,mx,r.dflash || local,offload};
+                    Plan plan{ctx,batch,threads,depth,mx,r.dflash || local,offload};
+                    const bool can_reside = hw.experts <= hw.available-hw.fixed;
+                    if (r.context || ((!can_reside || !offload) && (!try_mx || mx))) return plan;
+                    if (!fallback || (mx && !fallback->mx)) fallback = plan;
                 }
             }
         }
     }
+    if (fallback) return *fallback;
     throw std::invalid_argument("Nano Auto: no memory plan fits the requested context, batch and draft options");
 }
 

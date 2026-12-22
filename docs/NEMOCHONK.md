@@ -37,11 +37,20 @@ python terminal/tools/nemochonk.py --prefill-batch 256 --engine build-nano/strat
 On Linux omit `.exe`. Python needs `regex`. The helper uses the model's Tekken vocabulary,
 sets reasoning effort to `low` and prints the final answer. It allows 256 generated tokens,
 including reasoning. Increase `--max-new` if the answer is cut short. The default combined limit
-is 2,048 tokens. Set `--max-context 32768` on the helper or engine to allow up to
-32,768 tokens including the answer. Longer contexts require more GPU memory.
+is 2,048 tokens. Use `--max-context 131072` for a fixed 128K window including
+the answer. The worker reads the window from the GGUF. The Nano Preview files
+declare 1,048,576 tokens. Allocating that window requires enough free memory
+and does not guarantee answer quality at that distance.
 After the first 2,048 tokens, each attention layer selects 2,048 positions for
 each query from its full history. The indexer keeps keys across prompt batches.
 The helper sends long lists of token IDs over standard input.
+
+The eight attention layers store 20 KiB per token for keys, values and
+index keys in long windows. That works out to 2.5 GiB at 128K, 5 GiB at
+256K and 20 GiB at 1M before weights, workspace and any draft cache.
+The indexer scores a group of queries at a time and reuses the same
+workspace for the next group. Scoring still scans the entire visible
+history, so doubling the prompt can more than double prefill time.
 
 ## Automatic settings
 
@@ -58,8 +67,11 @@ from the GGUF shards. Keep the two shards of split weights together.
 
 The worker estimates memory for weights, recurrent state, attention caches,
 prompt batches and optional draft state. It keeps the 1,536 MiB device reserve.
-Auto first tries the largest context up to 32,768 tokens. It reduces batch size
-or drops optional speculation before trying a shorter context. Check
+Auto starts at the context length in the GGUF. Use
+`--auto --context-cap 262144` on the worker to lower that ceiling. Auto tries
+smaller batches and optional draft settings, then halves the window. It
+prefers plans that keep all experts on the GPU when possible and preserve
+MXFP4 prefill within the 24 GiB host pin budget. Check
 `READY <context> stop` for the combined input and output limit. Explicit
 `--max-context` and `--prefill-batch` override those choices. A request that
 cannot fit the chosen settings fails. The estimates cannot predict concurrent

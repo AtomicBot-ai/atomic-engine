@@ -4,14 +4,17 @@ GPU checks require NEMOCHONK_ENGINE and NEMOCHONK_MODEL. Speculative parity
 also requires NEMOCHONK_DFLASH2 pointing at TensorFold's model.safetensors.
 Set NEMOCHONK_CPU_THREADS for the split CPU/CUDA test on a partial offload.
 """
+import contextlib
+import io
 import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nemochonk import Tokenizer, prompt_ids  # noqa: E402
+from nemochonk import Tokenizer, main, prompt_ids  # noqa: E402
 from strata_tokenizer import BYTE_TO_UNICODE  # noqa: E402
 
 ENGINE = os.environ.get("NEMOCHONK_ENGINE")
@@ -21,6 +24,26 @@ CPU_THREADS = os.environ.get("NEMOCHONK_CPU_THREADS")
 
 
 class NanoText(unittest.TestCase):
+    def test_auto_context(self):
+        base = ["nemochonk", "--engine", "worker", "--model", "model", "hello"]
+        with patch.object(Tokenizer, "from_gguf") as load, contextlib.redirect_stderr(io.StringIO()):
+            for flags in [["--context-cap", "2"], ["--auto", "--context-cap", "0"],
+                          ["--max-context", "1"],
+                          ["--auto", "--max-context", "8192", "--context-cap", "131072"]]:
+                with patch.object(sys, "argv", base + flags), self.assertRaises(SystemExit):
+                    main()
+            load.assert_not_called()
+            for flag in ["--context-cap", "--max-context"]:
+                with patch.object(sys, "argv", base + ["--auto", flag, "2097152"]), \
+                     patch("nemochonk.prompt_ids", return_value=[1]*262016), \
+                     patch("nemochonk.subprocess.Popen") as launch:
+                    proc = launch.return_value.__enter__.return_value
+                    proc.stdout.readline.return_value = "READY 131072 stop"
+                    self.assertEqual(main(), 1)
+                    cmd = launch.call_args.args[0]
+                    self.assertEqual(cmd[cmd.index(flag)+1], "2097152")
+                    proc.stdin.write.assert_called_once_with("QUIT\n")
+
     def test_instruction_boundary(self):
         controls = ["<s>", "[INST]", "[/INST]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
         tokens = controls + list(BYTE_TO_UNICODE.values()) + ["123", "456"]

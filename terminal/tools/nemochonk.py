@@ -26,7 +26,9 @@ def main():
     parser.add_argument("--effort", choices=["low", "high", "max"], default="low")
     parser.add_argument("--max-new", type=int, default=256)
     parser.add_argument("--auto", action="store_true", help="plan Nano settings from model and hardware")
-    parser.add_argument("--max-context", type=int, help="combined prompt and output limit (2-32768)")
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument("--max-context", type=int, help="fixed combined prompt and output limit (minimum 2)")
+    window.add_argument("--context-cap", type=int, help="upper bound for --auto (minimum 2)")
     parser.add_argument("--prefill-batch", type=int, help="tokens per prompt batch (1-256, up to 2048 with --mx-prefill)")
     method = parser.add_mutually_exclusive_group()
     method.add_argument("--dflash2", type=Path, help="TensorFold Nano model.safetensors, quantized to Q4 at load")
@@ -56,17 +58,22 @@ def main():
     args = parser.parse_args()
     if args.prefill_batch is not None and not 1 <= args.prefill_batch <= (2048 if args.auto or args.mx_prefill else 256):
         parser.error("--prefill-batch accepts 1 to 256, or up to 2048 with --mx-prefill")
-    tokenizer = Tokenizer.from_gguf(args.model)
-    ids = prompt_ids(tokenizer, args.prompt, args.effort)
+    if args.context_cap is not None and not args.auto:
+        parser.error("--context-cap requires --auto")
     if args.max_context is None and not args.auto:
         args.max_context = 2048
-    if args.max_context is not None and not 2 <= args.max_context <= 32768:
-        parser.error("--max-context accepts 2 to 32768")
-    if args.max_new < 1 or len(ids) + args.max_new > (args.max_context or 32768):
-        parser.error("keep the prompt and requested output within --max-context")
+    limit = args.context_cap if args.context_cap is not None else args.max_context
+    if limit is not None and limit < 2:
+        parser.error("context must be at least 2 tokens")
+    tokenizer = Tokenizer.from_gguf(args.model)
+    ids = prompt_ids(tokenizer, args.prompt, args.effort)
+    if args.max_new < 1 or (limit is not None and len(ids) + args.max_new > limit):
+        parser.error("keep the prompt and requested output within the context limit")
     cmd = [str(args.engine.resolve()), "--nemochonk", "--model", str(args.model)]
     if args.auto:
         cmd.append("--auto")
+        if args.context_cap is not None:
+            cmd.extend(["--context-cap", str(args.context_cap)])
     if args.no_draft:
         cmd.append("--no-draft")
     if args.prefill_batch is not None:

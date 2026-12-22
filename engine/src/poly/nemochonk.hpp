@@ -12,7 +12,11 @@ namespace nano_auto { struct Inputs; }
 // Nano's three-stream recurrence and latent experts currently support one
 // sequence. The caller supplies the complete prompt for each new request.
 struct NemoChonk {
-    static constexpr int context = 2048, max_context = 32768;
+    static constexpr int context = 2048;
+    static constexpr int max_batch = context;
+    // Positions use signed 32-bit indices. Leave space for a final padded
+    // batch, draft block and kernel grid rounding. GGUF sets the window.
+    static constexpr int max_context = INT32_MAX - max_batch;
     static constexpr int vocab = 262144;
     static constexpr int eos = 2;
 
@@ -20,7 +24,6 @@ struct NemoChonk {
     virtual ~NemoChonk() = default;
     virtual void reset() = 0;
     virtual void report() = 0;
-    static constexpr int max_batch = context;
     // A STOP belongs to requests read before it, even when another GEN is already queued.
     // Return the number of prompt tokens processed before cancellation.
     virtual int prefill(const int* ids, int count, int batch,
