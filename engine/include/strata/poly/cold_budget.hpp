@@ -54,6 +54,12 @@ inline bool should_warm_ple_table(size_t avail_phys_bytes, size_t ple_bytes, siz
     return avail_phys_bytes > need;
 }
 
+// A configured parking budget is a future claim on host RAM. Automatic
+// parking is sized after load and has no claim yet. Unknown room stays zero.
+inline size_t ple_warm_room(size_t available, size_t park_bytes) noexcept {
+    return available - std::min(available, park_bytes);
+}
+
 // A mapped table can fault in individual rows without a full warm-up. Keep that
 // fallback when the headroom is unknown or even the bounded reader cannot fit.
 enum class PlePlan { WarmMap, Direct, LazyMap };

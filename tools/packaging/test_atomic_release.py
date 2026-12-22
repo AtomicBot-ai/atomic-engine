@@ -15,6 +15,8 @@ CUDA_ENTRIES = (
     b"_ZN6strata4poly43_GLOBAL__N__d13b15d1_10_kernels_cu_34a0089e17attn_score_kernelILb0E",
     b"_ZN6strata4poly50_GLOBAL__N__aac2ce76_17_qwen4_gr_fused_cu_9246ef9f23q4_gr_fused_down_kernelILi14E",
     b"_ZN6strata4poly48_GLOBAL__N__5a8c4884_15_qwen4_qsa_tc_cu_9b37efd920attn_chunk_v2_kernelILi0E",
+    b"_ZN45_GLOBAL__N__c32a7c05_12_nemochonk_cu_7919520b10index_normILi128E",
+    b"_ZN45_GLOBAL__N__c32a7c05_12_nemochonk_cu_7919520b10nano_mx_tcILi4096E",
 )
 
 
@@ -147,6 +149,17 @@ class AtomicReleaseTests(unittest.TestCase):
                     self.component(target, CUDA_ENTRIES[:i] + CUDA_ENTRIES[i + 1:])
                     with self.assertRaisesRegex(ValueError, label):
                         release.pack(folder, target, self.out, self.revision)
+
+    def test_nano_cuda_entries(self):
+        for suffix in ("", ".exe"):
+            binary = self.src / ("strata-poly" + suffix)
+            binary.write_bytes(b"\0".join(CUDA_ENTRIES))
+            release.check_poly_cuda_kernels(binary)
+            for i, label in enumerate(("Nano sparse indexer", "Nano MXFP4"), start=3):
+                with self.subTest(suffix=suffix, missing=label):
+                    binary.write_bytes(b"\0".join(CUDA_ENTRIES[:i] + CUDA_ENTRIES[i+1:]))
+                    with self.assertRaisesRegex(ValueError, label):
+                        release.check_poly_cuda_kernels(binary)
 
     def test_release_channel_matches_engine_version(self):
         prefix = f"atomic-v{self.version}-"

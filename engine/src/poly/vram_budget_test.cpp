@@ -814,6 +814,76 @@ void test_kv_growth_fallback_low_vram_742() {
     CHECK(!kv_growth_fallback_fits(cfg, s_oom, d_lag, 88 * MiB, 0, /*pool_on=*/false));
 }
 
+void test_kv_growth_after_reclaim_529() {
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = cfg.wddm_floor_bytes = 96 * MiB;
+    VramBudgetSnapshot stale{};
+    stale.extra_need_bytes = 180 * MiB;
+    stale.cuda_free_bytes = 121 * MiB;
+    stale.dxgi_valid = true;
+    stale.dxgi_budget_bytes = 10000 * MiB;
+    stale.dxgi_usage_bytes = 9879 * MiB;
+    stale.pending_dxgi_reclaim_bytes = 192 * MiB;
+    CHECK(!kv_growth_fallback_fits(cfg, stale, evaluate_vram_budget(cfg, stale), 180 * MiB, 0, false));
+
+    // Simulate delayed CUDA visibility after releasing three 64 MiB pieces.
+    auto ready = stale;
+    ready.cuda_free_bytes += 192 * MiB;
+    ready.dxgi_usage_bytes -= 192 * MiB;
+    ready.pending_dxgi_reclaim_bytes = 0;
+    int polls = 0;
+    auto snap = stale;
+    const auto delayed = [&](int, uint64_t need) {
+        CHECK(need == 180 * MiB);
+        return ++polls == 1 ? stale : ready;
+    };
+    CHECK(retry_kv_growth_after_reclaim(cfg, snap, 192 * MiB, delayed));
+    CHECK(polls == 2);
+
+    // At the existing CUDA fallback floor the primary margin still does not fit.
+    // The first complete snapshot must suffice without any further waiting.
+    snap = stale;
+    polls = 0;
+    CHECK(retry_kv_growth_after_reclaim(cfg, snap, 192 * MiB, [&](int, uint64_t) {
+        ++polls;
+        auto boundary = ready;
+        boundary.cuda_free_bytes = (180 + 64) * MiB;
+        return boundary;
+    }));
+    CHECK(polls == 1);
+
+    // A real shortage stays a refusal even if one of the two counters recovers.
+    const auto denied = [&](VramBudgetSnapshot next) {
+        snap = stale;
+        polls = 0;
+        CHECK(!retry_kv_growth_after_reclaim(cfg, snap, 192 * MiB, [&](int, uint64_t) {
+            ++polls;
+            return next;
+        }));
+        CHECK(polls == 3);
+    };
+    auto low = ready;
+    low.cuda_free_bytes = (180 + 64) * MiB - 1;
+    denied(low);
+    low = ready;
+    low.dxgi_budget_bytes = low.dxgi_usage_bytes + (180 + 96) * MiB - 1;
+    denied(low);
+    low = ready;
+    low.dxgi_valid = false;
+    denied(low);
+
+    polls = 0;
+    snap = stale;
+    CHECK(!retry_kv_growth_after_reclaim(cfg, snap, 0, delayed));
+    cfg.ignore_dxgi_budget = true;
+    CHECK(!retry_kv_growth_after_reclaim(cfg, snap, 192 * MiB, delayed));
+    cfg.ignore_dxgi_budget = false;
+    cfg.wddm_active = false;
+    CHECK(!retry_kv_growth_after_reclaim(cfg, snap, 192 * MiB, delayed));
+    CHECK(polls == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -835,6 +905,7 @@ int main() {
     test_reclaimable_headroom_honors_grow_reserve_and_raw_dxgi();
     test_vpool_post_prompt_expert_cache_recovery_677();
     test_kv_growth_fallback_low_vram_742();
+    test_kv_growth_after_reclaim_529();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

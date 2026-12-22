@@ -9,3 +9,6 @@
 #define STRATA_POLY_IQ8_FN cpu_iq8_dot_rows_avxvnni
 #include "cpu_iq_avx2_8row.inc"
 #include "dsv41_iq.inc"
+
+// Separate translation unit keeps VEX VNNI out of the AVX2 fallback.
+#include "cpu_iq_q81_avx2.inc"

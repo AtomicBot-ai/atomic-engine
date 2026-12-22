@@ -29,6 +29,8 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_guesses_test src/poly/guesses_test.cpp src/spec/draft_policy.cpp)
   target_include_directories(poly_guesses_test PRIVATE include)
   add_test(NAME poly_guesses_test COMMAND poly_guesses_test)
+  add_executable(poly_nemochonk_auto_test src/poly/nemochonk_auto_test.cpp)
+  add_test(NAME poly_nemochonk_auto_test COMMAND poly_nemochonk_auto_test)
   add_executable(poly_spec_auto_test src/poly/spec_auto_test.cpp)
   add_test(NAME poly_spec_auto_test COMMAND poly_spec_auto_test "${CMAKE_CURRENT_BINARY_DIR}")
   if(WIN32 AND STRATA_ENABLE_CUDA)
@@ -430,6 +432,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_poly_driver}
                                            Threads::Threads)
   _strata_poly_attach_stack(strata-poly)
+  option(STRATA_POLY_NEMOCHONK "Enable experimental NemoChonk Nano text inference (CUDA)" OFF)
+  if(STRATA_POLY_NEMOCHONK)
+    if(NOT STRATA_ENABLE_CUDA)
+      message(FATAL_ERROR "STRATA_POLY_NEMOCHONK requires CUDA")
+    endif()
+    target_sources(strata-poly PRIVATE src/poly/nemochonk.cu)
+    target_compile_definitions(strata-poly PRIVATE STRATA_POLY_NEMOCHONK=1)
+    set_property(TARGET strata-poly PROPERTY CUDA_STANDARD 17)
+  endif()
   # needs the model file, so it is run by hand: poly_expert_parity MODEL.gguf
   add_executable(poly_expert_parity src/poly/expert_parity.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu)
   target_include_directories(poly_expert_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -704,6 +715,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                   ${_strata_gpu_runtime_target} Threads::Threads)
   add_test(NAME poly_dflash2_test COMMAND poly_dflash2_test)
   set_tests_properties(poly_dflash2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  add_executable(poly_batch_df2_buckets_test src/poly/batch_df2_buckets_test.cpp)
+  add_test(NAME poly_batch_df2_buckets_test COMMAND poly_batch_df2_buckets_test)
   # the pool of the CPU experts, without a model
   add_executable(poly_workers_test src/poly/workers_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_workers_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)

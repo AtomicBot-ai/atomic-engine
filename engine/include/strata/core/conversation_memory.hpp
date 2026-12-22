@@ -239,6 +239,13 @@ public:
     uint64_t recover_bytes() const { return recover_bytes_; }
     bool active() const { return active_; }
 
+    // Optional copies should not cross the threshold that triggers reclaim.
+    // The usual poll owns the recovery timer. Admission never resets it.
+    bool admit_prefix(std::optional<uint64_t> available, uint64_t bytes) const {
+        if (!soft_floor_bytes_ || !bytes) return true;
+        return !active_ && conversation_memory_admit(available, bytes, soft_floor_bytes_);
+    }
+
     bool should_poll(Clock::time_point now, bool force = false) const {
         if (soft_floor_bytes_ == 0) return false;
         if (force || !has_polled_) return true;
