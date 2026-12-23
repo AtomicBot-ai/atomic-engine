@@ -11,6 +11,7 @@
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #include <array>
+#include <dispatch/dispatch.h>
 #include <set>
 #include <numeric>
 #include "../image/vae/safetensors_lite.hpp"
@@ -210,6 +211,7 @@ class NanoMetal final : public NemoChonk {
     Byte* quant;
     const float* last = nullptr;
     bool verifying = false;
+    bool draft_active = false;
 
     const strata::MetaValue& meta(const std::string& key) const {
         auto p = file.get("nemochonk." + key);
@@ -386,6 +388,7 @@ class NanoMetal final : public NemoChonk {
         // change to an index score may replace one of the selected keys.
         // Match single-token decode during verification on sparse prefixes.
         if (verifying) {
+            if (native_mmvq_k0_rows(w.type,w.data,quant,dst,w.in,w.out,n,mem.stream)) return;
             for (int j = 0; j < n; ++j)
                 native_mmvq(w.type,w.data,quant+j*native_q8_1_bytes(w.in),dst+j*w.out,w.in,w.out,1,mem.stream);
         } else {
@@ -443,14 +446,38 @@ class NanoMetal final : public NemoChonk {
             // next staged layer reuses these buffers on the same stream.
             finish();
             auto route = static_cast<const int*>(gpu::host_view(picks));
-            for (int side = 0; side < 2; ++side) {
-                const auto& bank = side ? l.down_experts : l.up_experts;
-                auto dst = static_cast<Byte*>(gpu::host_view(staging[side]));
-                for (int j = 0; j < n*Top; ++j) {
-                    require(unsigned(route[j]) < Experts,"invalid Nano expert index");
-                    std::memcpy(dst+j*bank.stride,bank.mapped+route[j]*bank.stride,bank.stride);
+            // Several rows can route to the same expert. Preserve pick order
+            // and weights, but give each distinct pair of matrices one slot.
+            auto host = static_cast<int*>(gpu::host_view(slots));
+            std::array<int,Experts> slot;
+            slot.fill(-1);
+            struct Copies {
+                const ExpertBank& up;
+                const ExpertBank& down;
+                Byte* dst[2];
+                int ids[Tile*Top];
+            } copies{l.up_experts, l.down_experts,
+                     {static_cast<Byte*>(gpu::host_view(staging[0])),
+                      static_cast<Byte*>(gpu::host_view(staging[1]))}, {}};
+            int used = 0;
+            for (int j = 0; j < n*Top; ++j) {
+                const int id = route[j];
+                require(unsigned(id) < Experts,"invalid Nano expert index");
+                if (slot[id] < 0) {
+                    copies.ids[used] = id;
+                    slot[id] = used++;
                 }
+                host[j] = slot[id];
             }
+            // Each pair writes disjoint rows. dispatch_apply_f joins the
+            // copies before either of the two GPU products can read them.
+            dispatch_apply_f(used, DISPATCH_APPLY_AUTO, &copies, [](void* ctx, size_t i) {
+                const auto& c = *static_cast<const Copies*>(ctx);
+                for (int side = 0; side < 2; ++side) {
+                    const auto& bank = side ? c.down : c.up;
+                    std::memcpy(c.dst[side]+i*bank.stride,bank.mapped+c.ids[i]*bank.stride,bank.stride);
+                }
+            });
             route_ids = slots;
         }
         auto product = [&](const ExpertBank& bank, const float* src, float* dst, int in, int out, int every) {
@@ -488,13 +515,13 @@ class NanoMetal final : public NemoChonk {
                 if (l.shortcut) experts(l,n);
                 run("nano_write",{{streams,f.mix,f.write,shared,l.shortcut ? update : nullptr}},D/256,n,256);
             }
-            if (drafter) {
+            if (draft_active) {
                 for (int k = 0; k < draft::Taps; ++k)
                     if (&l-layers == draft::LayersTapped[k])
                         run("nano_capture",{{streams,read_head,drafter->features},k},D/256,n,256);
             }
         }
-        if (drafter && !save) drafter->commit(pos,n);
+        if (draft_active && !save) drafter->commit(pos,n);
         last = streams+(n-1)*3*D;
     }
     void finish() {
@@ -513,8 +540,6 @@ public:
         mem.map(model,staged);
         if (!staged.empty()) {
             slots = mem.alloc<int>(capacity*Top);
-            auto host = static_cast<int*>(gpu::host_view(slots));
-            std::iota(host,host+capacity*Top,0);
             std::fprintf(stderr,"Nano Metal: staging %zu expert layers\n",staged.size()/2);
         }
         size_t shard;
@@ -554,7 +579,9 @@ public:
                      ctx,capacity,drafter ? "dflash2-q4" : depth ? "lookup" : "off",depth);
     }
 
+    void suspend_draft() override { draft_active = false; }
     void reset() override {
+        draft_active = bool(drafter);
         last = nullptr;
         check(gpu::memset_async(invalid,0,sizeof(int),mem.stream));
         for (const auto& l : layers) if (l.state) {
@@ -592,7 +619,7 @@ public:
     }
     void report() override {}
     void propose(int anchor, int pos, int count, int* ids, DraftTree* tree) override {
-        require(drafter && !tree && anchor >= 0 && anchor < Vocab && pos >= 0 && pos < context_limit &&
+        require(draft_active && !tree && anchor >= 0 && anchor < Vocab && pos >= 0 && pos < context_limit &&
                 ids && count > 0 && count <= depth,"invalid Metal DFlash2 request");
         drafter->propose(anchor,pos,embedding,head,count,ids);
     }
@@ -627,7 +654,7 @@ public:
             }
         }
         last = streams+(keep-1)*3*D;
-        if (drafter) drafter->commit(pos,keep);
+        if (draft_active) drafter->commit(pos,keep);
         return keep;
     }
 };

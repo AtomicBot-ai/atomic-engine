@@ -1181,6 +1181,18 @@ void native_add_rms_norm_q8_1(float* x,const float* add,const float* w,float* y,
     poly::rms_norm(x,w,y,n,rows,eps,s);
     native_quantize_q8_1(y,q,n,rows,s);
 }
+bool native_mmvq_k0_rows(int type,const void* w,const void* x,float* y,int ni,int no,int rows,void* s) {
+    // poly_mulr and the 32-lane K0 kernel both accumulate 16 elements
+    // per lane and use dot_q8_0 followed by simd_sum. Exclude K0's L8
+    // variant and other decode kernels with different reduction trees.
+    if(type!=8 || rows<2 || rows>8 || ni%512 || uint64_t(no)<nr4_min() || !k09_active(type)) return false;
+    if(poly::metal_planar_q8_registry_active() && poly::metal_planar_q8_is_registered(w)) return false;
+    QArgs a;
+    a.p[0]=w; a.p[1]=x; a.p[2]=y; a.ni=ni; a.no=no; a.rows=rows;
+    a.xstride=native_q8_1_bytes(ni); a.ystride=no;
+    qrun("poly_mulr_q8_0",a,s,{uint32_t((no+3)/4),1,1},native_mmvq_weight_bytes(type,ni,no));
+    return true;
+}
 void native_mmvq(int type,const void* w,const void* x,float* y,int ni,int no,int rows,void* s) {
     const size_t w_b=native_mmvq_weight_bytes(type,ni,no);
     if(__builtin_expect(type==8 && poly::metal_planar_q8_registry_active() && poly::metal_planar_q8_is_registered(w),0)) {

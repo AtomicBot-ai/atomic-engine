@@ -98,6 +98,12 @@ class TensorFold {
 
     void project4(const Matrix& w, const float* src, float* dst, int n) {
         native_quantize_q8_1(src, quant, n*w.in, 1, stream);
+        // The verifier and output head keep their normal Q8_0 kernels.
+        // Only the drafter's full Q4_0 blocks use this 16-position tile.
+        if (w.type == 2 && n == 16 && w.out % 16 == 0) {
+            run("nano_dproject16",{{w.data,quant,dst},w.in/32,w.out},w.out/16,1,64);
+            return;
+        }
         for (int t = 0; t < n; t += 8)
             native_mmvq(w.type,w.data, quant + t*native_q8_1_bytes(w.in), dst + t*w.out,
                               w.in, w.out, std::min(n-t, 8), stream);
@@ -188,20 +194,23 @@ public:
             run("nano_dnorm",{{res,l.input,x}},Block);
             project4(l.dyn[0],x,dynamic,Block);
             run("nano_dconv",{{x,dynamic,l.base[0],tmp},0},D/256,Block,256);
-            project4(l.q,tmp,q,Block);
-            run("nano_prepare",{{q,l.qnorm},i != 4 ? 24 : -24,pos},24,Block);
+            // All keys and values remain visible. In the last layer the
+            // causal convolutions need only the anchor and requested prefix.
+            const int rows = i == 4 ? count+1 : Block;
+            project4(l.q,tmp,q,rows);
+            run("nano_prepare",{{q,l.qnorm},i != 4 ? 24 : -24,pos},24,rows);
             kv(l,tmp,Block,pos,i != 4);
-            run("nano_dattn",{{q,l.keys,l.values,x},i != 4,pos+Block},24,Block);
-            project4(l.out,x,y,Block);
-            run("nano_dconv",{{y,dynamic,l.base[0],res},1},D/256,Block,256);
-            run("nano_dnorm",{{res,l.post,x}},Block);
-            project4(l.dyn[1],x,dynamic,Block);
-            run("nano_dconv",{{x,dynamic,l.base[1],tmp},0},D/256,Block,256);
-            project4(l.gate,tmp,gate,Block);
-            project4(l.up,tmp,up,Block);
-            run("nano_swiglu",{{gate,up}},Block*FF/256,1,256);
-            project4(l.down,gate,y,Block);
-            run("nano_dconv",{{y,dynamic,l.base[1],res},1},D/256,Block,256);
+            run("nano_dattn",{{q,l.keys,l.values,x},i != 4,pos+Block},24,rows,256);
+            project4(l.out,x,y,rows);
+            run("nano_dconv",{{y,dynamic,l.base[0],res},1},D/256,rows,256);
+            run("nano_dnorm",{{res,l.post,x}},rows);
+            project4(l.dyn[1],x,dynamic,rows);
+            run("nano_dconv",{{x,dynamic,l.base[1],tmp},0},D/256,rows,256);
+            project4(l.gate,tmp,gate,rows);
+            project4(l.up,tmp,up,rows);
+            run("nano_swiglu",{{gate,up}},rows*FF/256,1,256);
+            project4(l.down,gate,y,rows);
+            run("nano_dconv",{{y,dynamic,l.base[1],res},1},D/256,rows,256);
         }
         run("nano_dnorm",{{res+D,final_norm,x}},count);
         project4(selector,x,rank,count);

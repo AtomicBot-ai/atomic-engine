@@ -7599,6 +7599,8 @@ static int nemochonk_main(int argc, char** argv) {
 #endif
             if (context_cap) hw.max_context = std::min(hw.max_context,context_cap);
 #ifdef STRATA_GPU_METAL
+            auto_decode = !draft_path.empty();
+            if (auto_decode) draft_adaptive = true;
             if (!batch_set) batch = 8;
             if (!context_set) prefill_opts.context_length = hw.max_context;
             prefill_opts.gpu_pick = true;
@@ -7708,6 +7710,10 @@ static int nemochonk_main(int argc, char** argv) {
             };
             auto start = Clock::now();
             model->reset();
+#ifdef STRATA_GPU_METAL
+            bool try_draft = !draft_path.empty() && Sampler::greedy(sampling);
+            if (!try_draft) model->suspend_draft();
+#endif
             int pos = int(ids.size());
             const size_t prompt = ids.size();
             if (serve) {
@@ -7741,8 +7747,16 @@ static int nemochonk_main(int argc, char** argv) {
                 const auto tick = tune ? Clock::now() : Clock::time_point{};
                 int n = speculate ? std::min<int>(depth, int(limit-count-1)) : 0;
                 const int match = n && (lookup || tune) ? nano_lookup(ids, lookup ? lookup : 3, n, window+1) : 0;
-                Mode mode = tune ? rates.next(match > 0, n && !draft_path.empty() && !cooldown) :
-                            lookup ? Mode::lookup : Mode::dflash;
+                Mode mode = lookup ? Mode::lookup : Mode::dflash;
+                if (tune) {
+#ifdef STRATA_GPU_METAL
+                    // A rejected sparse block is expensive. Limit exploration
+                    // on short answers, counting the draft and verification.
+                    mode = rates.next(match > 0, n && try_draft && !cooldown, 3, 2);
+#else
+                    mode = rates.next(match > 0, n && !draft_path.empty() && !cooldown);
+#endif
+                }
                 auto* plan = draft_tree && mode == Mode::dflash ? &tree : nullptr;
                 if (n && cooldown) {
                     --cooldown;
@@ -7771,6 +7785,12 @@ static int nemochonk_main(int argc, char** argv) {
                 proposed += n;
                 int produced = model->advance(window, n+1, pos, out, plan);
                 record(mode,produced);
+#ifdef STRATA_GPU_METAL
+                if (tune && mode == Mode::dflash && rates.next(false,true,3,2) == Mode::plain) {
+                    try_draft = false;
+                    model->suspend_draft();
+                }
+#endif
                 pos += produced;
                 id = out[produced-1];
                 const bool matched_eos = plan ? tree.matched_eos :

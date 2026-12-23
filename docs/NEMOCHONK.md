@@ -34,8 +34,18 @@ text or pass the TensorFold file from the AtomicChat repository explicitly.
 python3 terminal/tools/nemochonk.py --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf --dflash2 dflash2/model.safetensors --draft-tokens 3 --max-new 512 "What is 17 times 13 minus 26?"
 ```
 
-The worker packs the draft matrices as Q4_0 at load time. Greedy decoding
-checks one chain of up to four proposals against the target and restores
+The worker packs the draft matrices as Q4_0 at load time. With both
+`--auto` and `--dflash2`, it measures time per emitted token on each
+greedy request. After three ordinary steps, it tries up to two rounds
+per available method before comparing costs. Prompt lookup reuses text
+from the request. DFlash2 proposes new tokens. Both pay for verification
+and rejected proposals. A method needs a 3% advantage over ordinary
+decoding to keep running. If DFlash2 loses to ordinary decoding, the
+worker also stops updating its cache until the next request.
+
+For a fixed DFlash2 comparison, omit `--auto`, set `--prefill-batch 8`
+and choose the same `--max-context` as the control. Greedy decoding
+checks a chain of up to four proposals against the target and restores
 the recurrent state at the first mismatch. Sampling uses ordinary decoding.
 Metal does not support draft trees, CUDA tuning options, Q4_K_M or MXFP4_MOE.
 A window that fits memory does not guarantee accurate retrieval.
@@ -43,9 +53,10 @@ A window that fits memory does not guarantee accurate retrieval.
 In a local M4 Max 48 GiB test with IQ2_M, the worker returned the correct
 cargo code from the start of 4K and 32K conversations but added unwanted
 text. It repeated a return statement in a code edit and gave full records
-when asked for IDs. DFlash2 produced the same token IDs as ordinary Metal
-decoding on these four requests. It was slower in all four single runs.
-Keep it opt-in. The Metal results do not establish parity with CUDA.
+when asked for IDs. The original fixed-depth DFlash2 runs produced the
+same token IDs as ordinary Metal decoding on these four requests and
+were slower in all four single runs. Keep DFlash2 opt-in. The Metal
+results do not establish parity with CUDA.
 
 ## CUDA
 

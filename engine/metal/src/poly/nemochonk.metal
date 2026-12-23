@@ -210,6 +210,56 @@ KERNEL(nano_capture) {
     device float* r=F(0)+g.y*3*D+i;
     F(2)[(g.y*5+a.n)*D+i]=r[0]*F(1)[0]+r[D]*F(1)[1]+r[2*D]*F(1)[2];
 }
+// Q4_0 weights and Q8_1 inputs. Two SIMD groups share a tile of all
+// sixteen draft positions. Accumulate unscaled products as exact integers
+// in FP32 before applying each pair of block scales.
+KERNEL(nano_dproject16) {
+    threadgroup half x[16][32];
+    threadgroup float dx[16];
+    uint lane=t%32;
+    // Coordinates of this lane's pair in an Apple 8 by 8 matrix.
+    uint row=(lane/16)*4+(lane/2)%4, col=((lane/8)%2)*4+(lane%2)*2;
+    uint out=g.x*16+(t/32)*8+row;
+    device const uchar* w=(device const uchar*)a.p[0]+out*a.n*18;
+    device const uchar* src=(device const uchar*)a.p[1]+(t/4)*a.n*36;
+    float2 acc[2]={};
+    for (int k=0;k<a.n;++k) {
+        uint off=t%4*8;
+        device const char4* input=(device const char4*)(src+k*36+4+off);
+        threadgroup half4* dest=(threadgroup half4*)&x[t/4][off];
+        dest[0]=half4(input[0]);
+        dest[1]=half4(input[1]);
+        if (!off) dx[t/4]=float(*(device const half*)(src+k*36));
+        device const uchar* block=w+k*18;
+        float dw=float(*(device const half*)block);
+        uchar2 lo=*(device const uchar2*)(block+2+col);
+        uchar2 hi=*(device const uchar2*)(block+10+col);
+        simdgroup_half8x8 weights[4];
+        for (int i=0;i<4;++i) {
+            uchar2 raw=i%2 ? hi : lo;
+            half2 q=half2(i<2 ? (raw & uchar(15)) : (raw >> uchar(4)))-half(8);
+            weights[i].thread_elements()[0]=q.x;
+            weights[i].thread_elements()[1]=q.y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int r=0;r<2;++r) {
+            simdgroup_float8x8 dot=make_filled_simdgroup_matrix<float,8,8>(0.f);
+            for (int i=0;i<4;++i) {
+                simdgroup_half8x8 input_tile;
+                simdgroup_load(input_tile,&x[r*8][i*8],32,ulong2(0,0),true);
+                simdgroup_multiply_accumulate(dot,weights[i],input_tile,dot);
+            }
+            float2 scale=dw*float2(dx[r*8+col],dx[r*8+col+1]);
+            acc[r]+=scale*float2(dot.thread_elements()[0],dot.thread_elements()[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int r=0;r<2;++r) {
+        F(2)[(r*8+col)*a.pos+out]=acc[r].x;
+        F(2)[(r*8+col+1)*a.pos+out]=acc[r].y;
+    }
+}
+
 KERNEL(nano_dnorm) {
     device float* row=F(0)+g.x*D;
     float sum=0;
@@ -245,23 +295,39 @@ KERNEL(nano_prepare) {
     ((device float2*)row)[t+32]=v1;
 }
 
-// All sixteen positions see the entire proposed block. Each SIMD group
-// streams the softmax with its weighted values, avoiding context-sized scratch.
+// Split the history across eight SIMD groups per query. Combine their
+// online softmax states with a shared maximum, including across ring wrap.
 KERNEL(nano_dattn) {
+    constexpr int parts=8;
+    threadgroup float4 sums[parts*32];
+    threadgroup float2 stats[parts];
+    int lane=t%32, part=t/32;
     int start=a.n?max(0,a.pos-4112):0;
     int offset=g.y*D+g.x*128;
-    float4 q=((device float4*)(F(0)+offset))[t];
+    float4 q=((device float4*)(F(0)+offset))[lane];
     float peak=-INFINITY,total=0;
     float4 acc=0;
-    for (int j=start;j<a.pos;++j) {
+    for (int j=start+part;j<a.pos;j+=parts) {
         ulong k=ulong(a.n?j%4112:j)*1024+(g.x/3)*128;
-        float v=simd_sum(dot(q,((device float4*)(F(1)+k))[t]))*rsqrt(128.f);
+        float v=simd_sum(dot(q,((device float4*)(F(1)+k))[lane]))*rsqrt(128.f);
         float mx=max(peak,v),weight=exp(v-mx),old=exp(peak-mx);
-        acc=acc*old+weight*((device float4*)(F(2)+k))[t];
+        acc=acc*old+weight*((device float4*)(F(2)+k))[lane];
         total=total*old+weight;
         peak=mx;
     }
-    ((device float4*)(F(3)+offset))[t]=acc/total;
+    sums[t]=acc;
+    if (!lane) stats[part]=float2(peak,total);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (part) return;
+    for (int i=1;i<parts;++i) peak=max(peak,stats[i].x);
+    acc=0;
+    total=0;
+    for (int i=0;i<parts;++i) {
+        float weight=exp(stats[i].x-peak);
+        acc+=weight*sums[i*32+lane];
+        total+=weight*stats[i].y;
+    }
+    ((device float4*)(F(3)+offset))[lane]=acc/total;
 }
 KERNEL(nano_swiglu) {
     int i=g.x*256+t;

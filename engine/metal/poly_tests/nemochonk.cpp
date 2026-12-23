@@ -32,15 +32,87 @@ static int selection(g::Stream s) {
     return bad;
 }
 
+// Two output tiles, different signed scales and both Q4_0 nibbles.
+static int draft_projection(g::Stream s) {
+    constexpr int blocks = 3, outputs = 32;
+    struct Q4 { _Float16 d; uint8_t q[16]; };
+    struct Q8 { _Float16 d, sum; int8_t q[32]; };
+    static_assert(sizeof(Q4) == 18 && sizeof(Q8) == 36);
+    Q4 w[outputs][blocks]{};
+    Q8 x[16][blocks]{};
+    for (int i = 0; i < outputs; ++i) for (int b = 0; b < blocks; ++b) {
+        w[i][b].d = _Float16((i%7-b-2)/64.f);
+        for (int k = 0; k < 16; ++k) w[i][b].q[k] = uint8_t(i*37+b*53+k*11);
+    }
+    for (int t = 0; t < 16; ++t) for (int b = 0; b < blocks; ++b) {
+        x[t][b].d = _Float16((t+b+1)/512.f);
+        for (int k = 0; k < 32; ++k) x[t][b].q[k] = (t*41+b*7+k*17)%255-127;
+    }
+    std::vector<float> ref(16*outputs);
+    for (int t = 0; t < 16; ++t) for (int i = 0; i < outputs; ++i)
+        for (int b = 0; b < blocks; ++b) {
+            int dot = 0;
+            for (int k = 0; k < 32; ++k) {
+                int q = (w[i][b].q[k%16] >> (k/16*4)) & 15;
+                dot += (q-8)*x[t][b].q[k];
+            }
+            ref[t*outputs+i] += dot*float(w[i][b].d)*float(x[t][b].d);
+        }
+    Buffer weight(sizeof(w)), input(sizeof(x)), out(ref.size()*sizeof(float));
+    weight.put(w,sizeof(w));
+    input.put(x,sizeof(x));
+    launch(s,"nano_dproject16",{{weight.ptr,input.ptr,out.ptr},blocks,outputs},outputs/16,1,64);
+    ck(g::stream_synchronize(s));
+    return compare(out.read<float>(ref.size()),ref,"DFlash Q4 projection");
+}
+
+// Compare the parallel softmax with a serial FP64 reference. Use uneven
+// partitions and a local window that has already wrapped the KV ring.
+static int draft_attention(g::Stream s) {
+    constexpr int ring = 4112, end = ring+13, width = 128;
+    auto q = values(width), keys = values(end*1024), vals = values(end*1024,.5f);
+    Buffer query(q), k(keys), v(vals), out(width*sizeof(float));
+    int bad = 0;
+    for (int local : {0,1}) {
+        launch(s,"nano_dattn",{{query.ptr,k.ptr,v.ptr,out.ptr},local,end},1,1,256);
+        ck(g::stream_synchronize(s));
+        std::vector<double> sum(width);
+        double total = 0;
+        for (int j = local ? end-ring : 0; j < end; ++j) {
+            const int off = (local ? j%ring : j)*1024;
+            double dot = std::inner_product(q.begin(),q.end(),keys.begin()+off,0.0);
+            double weight = std::exp(dot/std::sqrt(double(width)));
+            for (int i = 0; i < width; ++i) sum[i] += weight*vals[off+i];
+            total += weight;
+        }
+        std::vector<float> ref(width);
+        for (int i = 0; i < width; ++i) ref[i] = float(sum[i]/total);
+        bad += compare(out.read<float>(width),ref,local ? "DFlash local" : "DFlash global");
+    }
+    return bad;
+}
+
 int main(int argc, char** argv) {
     int bad = 0;
     g::Stream s;
     ck(g::stream_create(&s));
+    if (argc == 2 && std::string_view(argv[1]) == "--draft-projection") {
+        bad = draft_projection(s);
+        ck(g::stream_destroy(s));
+        return bad != 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--draft-attention") {
+        bad = draft_attention(s);
+        ck(g::stream_destroy(s));
+        return bad != 0;
+    }
     bad += selection(s);
     if (argc == 2 && std::string_view(argv[1]) == "--select") {
         ck(g::stream_destroy(s));
         return bad != 0;
     }
+    bad += draft_attention(s);
+    bad += draft_projection(s);
     // Two time steps, three ordered updates, distinct keys for every head.
     constexpr int n = 2, inner = 1536, channels = 16896;
     auto state = values(inner*128,.02f), qkv = values(n*channels,.08f);

@@ -21,6 +21,8 @@ struct NemoChonk {
     static constexpr int eos = 2;
 
 #ifdef STRATA_GPU_METAL
+    // Stop updating draft features and KV until the next reset.
+    virtual void suspend_draft() = 0;
     static nano_auto::Inputs inspect(const std::string& path, int depth = 0, bool dflash = false);
 #else
     static nano_auto::Inputs inspect(const std::string& path);
