@@ -9,6 +9,7 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -227,6 +228,38 @@ class NanoText(unittest.TestCase):
                 if proc.poll() is None:
                     send("QUIT")
         self.assertEqual(proc.returncode, 0)
+
+    @unittest.skipUnless(ENGINE and MODEL and sys.platform == "darwin", "requires Nano weights and Metal")
+    def test_metal_auto_fallback(self):
+        tok = Tokenizer.from_gguf(MODEL)
+        ids = prompt_ids(tok, "A shop has 17 boxes of 13 pencils each. It sells 26 pencils. "
+                             "How many pencils remain? Reply with only the integer.")
+        prompt = ",".join(map(str, ids))
+        # Isolate discovery from any real drafter beside the test weights.
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "nano.gguf"
+            path.symlink_to(Path(MODEL).resolve())
+            draft = path.parent / "dflash2" / "model.safetensors"
+            draft.parent.mkdir()
+            draft.write_bytes(b"partial download")
+            result = subprocess.run(
+                [ENGINE, "--serve", "--model", str(path), "--auto"],
+                input=f"GEN 512 temperature=0 {prompt}\nGEN 1 temperature=0 {prompt}\nCLEAR\nQUIT\n",
+                capture_output=True, text=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ignoring unverified local DFlash2", result.stderr)
+        self.assertIn("chat_cache=1 draft=lookup", result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertRegex(lines[0], r"^READY [0-9]+ stop$")
+        self.assertEqual(lines[-1], "CLEARED")
+        done = [line.split() for line in lines if line.startswith("DONE ")]
+        self.assertEqual(len(done), 2)
+        self.assertEqual(done[0][5], "stop")
+        self.assertEqual(int(done[1][8]), len(ids)//8*8)
+        out = [int(line[2:]) for line in lines if line.startswith("T ")]
+        self.assertEqual(out[0], out[-1])
+        self.assertEqual(out[-2], tok.ids["</s>"])
+        self.assertEqual(tok.decode(out[:-2]).rsplit("[/THINK]", 1)[-1].strip(), "195")
 
     def _parity(self, baseline, *variants):
         tok = Tokenizer.from_gguf(MODEL)

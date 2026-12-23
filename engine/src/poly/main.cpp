@@ -18,6 +18,9 @@
 #include "grammar.hpp"
 #include "sampler.hpp"
 #ifdef STRATA_POLY_NEMOCHONK
+#ifdef STRATA_GPU_METAL
+#include <CommonCrypto/CommonDigest.h>
+#endif
 #include "nemochonk.hpp"
 #include "nemochonk_auto.hpp"
 #include "cpu_experts.hpp"
@@ -6936,7 +6939,9 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
 void usage() {
     std::fprintf(stderr, "Atomic options:\n"
 #if defined(STRATA_POLY_NEMOCHONK) && defined(STRATA_GPU_METAL)
-        "  --serve --nemochonk --model PATH --auto   Nano IQ2_M text worker on Metal\n"
+        "  --serve --model PATH --auto    Nano IQ2_M on Metal, chat cache and local DFlash2 tree if available\n"
+        "                         --no-draft for ordinary decode, --no-chat-cache for independent requests\n"
+        "  --serve --nemochonk --model PATH   manual Nano Metal settings\n"
         "                         --context-cap N or --max-context N, --prefill-batch N\n"
         "                         --dflash2 PATH or --lookup N, --draft-tokens 1..4\n"
 #elif defined(STRATA_POLY_NEMOCHONK)
@@ -7484,6 +7489,33 @@ static int nano_cores() {
     return std::max(1,cores - (cores >= 16));
 }
 
+#endif
+
+#ifdef STRATA_GPU_METAL
+// Auto may run without Core. Only discover the pinned AtomicChat TensorFold
+// file. An explicit --dflash2 path remains the caller's choice.
+static bool nano_known_draft(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    std::vector<char> buffer(1024*1024);
+    while (input) {
+        input.read(buffer.data(),buffer.size());
+        if (input.gcount()) CC_SHA256_Update(&hash,buffer.data(),CC_LONG(input.gcount()));
+    }
+    if (!input.eof() || input.bad()) return false;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest,&hash);
+    constexpr char hex[] = "0123456789abcdef";
+    std::string actual;
+    for (auto byte : digest) {
+        actual += hex[byte >> 4];
+        actual += hex[byte & 15];
+    }
+    return actual == "7c0a4ac72bc969c3dcef2f78ad68e23997580f71423c361c5f7cb50af8c071e1";
+}
+#endif
+
 static std::string nano_local_draft(const std::string& path) {
     namespace fs = std::filesystem;
     const auto model = session_path(path);
@@ -7493,15 +7525,20 @@ static std::string nano_local_draft(const std::string& path) {
         if (root != dir && model.filename().string().find("-of-") == std::string::npos) break;
         auto candidate = root / "dflash2" / "model.safetensors";
         std::error_code ec;
-        if (fs::is_regular_file(candidate,ec) && fs::file_size(candidate,ec) == 1843449008ULL)
-            return path_utf8(candidate);
+        if (!fs::is_regular_file(candidate,ec)) continue;
+        const bool size_ok = fs::file_size(candidate,ec) == 1843449008ULL;
+#ifdef STRATA_GPU_METAL
+        if (!size_ok || !nano_known_draft(candidate)) {
+            std::fprintf(stderr,"Nano Auto: ignoring unverified local DFlash2 weights\n");
+            return {};
+        }
+#endif
+        if (size_ok) return path_utf8(candidate);
     }
     return {};
 }
 
-#endif
-
-// GEN only. Each prompt starts at zero and the weights survive between turns.
+// GEN supplies the full prompt. Metal can reuse an exact token prefix.
 // STOP interrupts between prompt batches or decode rounds.
 static int nemochonk_main(int argc, char** argv) {
     using Model = strata::poly::NemoChonk;
@@ -7514,6 +7551,9 @@ static int nemochonk_main(int argc, char** argv) {
         int batch = 1, lookup = 0, depth = 0;
         Model::CpuOptions cpu;
         Model::PrefillOptions prefill_opts;
+#ifdef STRATA_GPU_METAL
+        bool no_chat_cache = false;
+#endif
         bool draft_tree = false, draft_adaptive = false;
         bool auto_mode = false, no_draft = false, auto_decode = false;
         bool batch_set = false, context_set = false;
@@ -7528,6 +7568,7 @@ static int nemochonk_main(int argc, char** argv) {
             if (flag == "--serve") { serve = true; continue; }
 #ifdef STRATA_GPU_METAL
             if (flag == "--chat-cache") { prefill_opts.chat_cache = true; continue; }
+            if (flag == "--no-chat-cache") { no_chat_cache = true; continue; }
 #endif
             if (flag == "--expert-cache") { cache = true; continue; }
             if (flag == "--cpu-fused") { cpu.fused = true; continue; }
@@ -7592,23 +7633,55 @@ static int nemochonk_main(int argc, char** argv) {
         if (context_cap && (!auto_mode || context_set))
             throw std::invalid_argument("--context-cap requires --auto and excludes --max-context");
 #ifdef STRATA_GPU_METAL
+        if (no_chat_cache && prefill_opts.chat_cache)
+            throw std::invalid_argument("--no-chat-cache conflicts with --chat-cache");
+        if (serve && auto_mode && !no_chat_cache) prefill_opts.chat_cache = true;
         if (prefill_opts.chat_cache && !serve) throw std::invalid_argument("--chat-cache requires --serve");
 #endif
         if (auto_mode && !path.empty()) {
 #ifdef STRATA_GPU_METAL
-            auto hw = Model::inspect(path,depth ? depth : (lookup || !draft_path.empty() ? 3 : 0),!draft_path.empty(),prefill_opts.chat_cache);
+            const bool discover = !no_draft && !lookup && draft_path.empty();
+            if (discover) draft_path = nano_local_draft(path);
+            if (!no_draft && !depth) depth = 3;
+            const int fixed = context_set ? prefill_opts.context_length : 0;
+            const int target = fixed ? fixed : (context_cap <= 32768 ? context_cap : 0);
+            auto inspect = [&](bool dflash) {
+                return Model::inspect(path,depth,dflash,prefill_opts.chat_cache,target);
+            };
+            auto hw = inspect(!draft_path.empty());
+            if (discover && !draft_path.empty() && !draft_tree && !draft_adaptive) {
+                // A faster verifier can still lose overall if every token
+                // now needs another layer of pageable expert copies.
+                auto fallback = inspect(false);
+                if (hw.max_context < std::max(fixed,2) ||
+                    (fallback.max_context >= std::max(fixed,2) && hw.staged_layers > fallback.staged_layers)) {
+                    std::fprintf(stderr,"Nano Auto: skipping local DFlash2 for memory "
+                                 "(staged layers with=%d without=%d)\n",
+                                 hw.staged_layers,fallback.staged_layers);
+                    draft_path.clear();
+                    hw = fallback;
+                }
+            }
+            if (discover && draft_path.empty() && hw.max_context < std::max(fixed,2)) {
+                depth = 0;
+                hw = inspect(false);
+            }
+            if (hw.max_context < std::max(fixed,2))
+                throw std::invalid_argument("insufficient Metal memory or GGUF context for Nano");
 #else
             auto hw = Model::inspect(path);
 #endif
             if (context_cap) hw.max_context = std::min(hw.max_context,context_cap);
 #ifdef STRATA_GPU_METAL
-            auto_decode = !draft_path.empty();
-            if (auto_decode) draft_adaptive = true;
+            prefill_opts.working_set_limit = hw.available;
+            auto_decode = depth && !lookup;
+            if (auto_decode && !draft_path.empty()) draft_tree = draft_adaptive = true;
             if (!batch_set) batch = 8;
             if (!context_set) prefill_opts.context_length = hw.max_context;
             prefill_opts.gpu_pick = true;
-            std::fprintf(stderr, "Nano Auto: Metal context=%d batch=%d\n",
-                         prefill_opts.context_length, batch);
+            std::fprintf(stderr, "Nano Auto: Metal context=%d batch=%d budget_mib=%zu chat_cache=%d draft=%s depth=%d\n",
+                         prefill_opts.context_length, batch, hw.available >> 20, prefill_opts.chat_cache,
+                         !draft_path.empty() ? "dflash2-tree" : depth ? "lookup" : "off", depth);
 #else
             hw.cores = nano_cores();
             automatic::Request request;
@@ -7723,8 +7796,11 @@ static int nemochonk_main(int argc, char** argv) {
             int reused = 0;
 #ifdef STRATA_GPU_METAL
             bool try_draft = !draft_path.empty() && Sampler::greedy(sampling);
-            if (prefill_opts.chat_cache) reused = model->resume(ids.data(),int(ids.size()),try_draft);
+            // Auto can resume an interrupted turn after it stopped capturing
+            // draft rows. Keep the target state and skip stale draft rings.
+            if (prefill_opts.chat_cache) reused = model->resume(ids.data(),int(ids.size()),try_draft && !auto_decode);
             else model->reset();
+            try_draft = try_draft && model->has_draft_state();
             if (!try_draft) model->suspend_draft();
 #else
             model->reset();
@@ -7754,6 +7830,11 @@ static int nemochonk_main(int argc, char** argv) {
             const bool speculate = depth && Sampler::greedy(sampling);
             automatic::Rates rates;
             const bool tune = auto_decode && speculate;
+#ifdef STRATA_GPU_METAL
+            // The first few tokens tend to be reasoning delimiters. Sample
+            // the actual response before dropping a local tree for the turn.
+            constexpr int warmup_steps = 8, trial_rounds = 4;
+#endif
             while (!cancelled && id != Model::eos && count < limit) {
                 if (stopped()) { cancelled = true; break; }
                 int window[Model::max_depth+1] = {id};
@@ -7767,7 +7848,7 @@ static int nemochonk_main(int argc, char** argv) {
 #ifdef STRATA_GPU_METAL
                     // A rejected sparse block is expensive. Limit exploration
                     // on short answers, counting the draft and verification.
-                    mode = rates.next(match > 0, n && try_draft && !cooldown, 3, 2);
+                    mode = rates.next(match > 0, n && try_draft && !cooldown, warmup_steps, trial_rounds);
 #else
                     mode = rates.next(match > 0, n && !draft_path.empty() && !cooldown);
 #endif
@@ -7804,7 +7885,7 @@ static int nemochonk_main(int argc, char** argv) {
                 int produced = model->advance(window, n+1, pos, out, plan);
                 record(mode,produced);
 #ifdef STRATA_GPU_METAL
-                if (tune && mode == Mode::dflash && rates.next(false,true,3,2) == Mode::plain) {
+                if (tune && mode == Mode::dflash && rates.next(false,true,warmup_steps,trial_rounds) == Mode::plain) {
                     try_draft = false;
                     model->suspend_draft();
                 }
@@ -7859,7 +7940,7 @@ static int nemochonk_main(int argc, char** argv) {
                 // block. Never advertise tokens the caller did not receive.
                 if (prefill_opts.chat_cache) {
                     int committed = processed < int(prompt) ? processed : pos;
-                    model->remember(ids.data(),committed <= int(ids.size()) ? committed : 0);
+                    model->remember(ids.data(),int(ids.size()),committed);
                 }
 #endif
                 std::printf("DONE %d %zu %.1f %.1f %s %d %d %d 0 0 0 0 0.0 %d 0\n",

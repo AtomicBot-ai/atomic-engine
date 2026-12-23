@@ -18,6 +18,9 @@ struct Inputs {
     int cores = 0, max_context = 0;
     bool mx = true, iq2s = false, cpu_supported = false;
     bool tc = false, avx2 = false, vnni = false, pin_room = false;
+#ifdef STRATA_GPU_METAL
+    int staged_layers = 0;
+#endif
 };
 struct Request {
     int context = 0, batch = 0, depth = 0;

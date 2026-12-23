@@ -59,7 +59,7 @@ size_t snapshot_size(int ctx, bool dflash) {
     return SnapshotFloats + (dflash ? 2*draft::KV*slots : 0);
 }
 nano_auto::Inputs budget(const GgufModel& model, int depth, bool dflash,
-                         bool chat_cache, int requested = 0, Staged* staged = nullptr) {
+                         bool chat_cache, int requested = 0, Staged* staged = nullptr, uint64_t limit = 0) {
     nano_auto::Inputs hw;
     auto* ctx = model.meta().get("nemochonk.context_length");
     require(ctx && ctx->num() >= 2 && ctx->num() <= NemoChonk::max_context, "invalid Nano context");
@@ -93,7 +93,13 @@ nano_auto::Inputs budget(const GgufModel& model, int depth, bool dflash,
         const size_t busy = (size_t(vm.wire_count)+vm.compressor_page_count)*vm_page_size;
         require(busy < physical-physical/6,"insufficient unified memory for Nano Metal");
         hw.available = std::min<size_t>(hw.available,physical-physical/6-busy);
+        // Inspection is Auto-only. Metal's recommended set does not include
+        // pageable GGUF rows or temporary buffers during draft packing.
+        // Leave two fifths of unified memory for those pages and macOS.
+        if (!staged) hw.available = std::min<size_t>(hw.available,physical*3/5);
     }
+    // Never expand the plan between inspection and mapping the weights.
+    if (limit) hw.available = std::min<size_t>(hw.available,limit);
     // Optionally leave more room for other applications and pageable
     // expert rows. Never raise Metal's or the system's working-set limit.
     if (const char* raw = std::getenv("STRATA_NANO_METAL_WORKING_SET_MIB"); raw && *raw) {
@@ -120,12 +126,14 @@ nano_auto::Inputs budget(const GgufModel& model, int depth, bool dflash,
                     const size_t bytes = tensor_payload_bytes(*t);
                     require(bytes <= hw.fixed,"invalid Nano expert size");
                     hw.fixed -= bytes;
+                    if (name == prefix+"up_exps.weight") ++hw.staged_layers;
                     if (staged) staged->insert(name);
                 }
             }
         }
     }
-    require(hw.available >= hw.fixed+reserve+2*16384,"insufficient Metal memory for Nano state");
+    // A speculative plan can fail while a smaller plan still fits.
+    if (hw.available < hw.fixed+reserve+2*16384) return hw;
     const size_t room = hw.available-hw.fixed-reserve;
     size_t window = room/(bytes_per_token+draft_kv);
     if (window >= DraftGlobalWindow) window = (room-DraftGlobalWindow*draft_kv)/bytes_per_token;
@@ -238,11 +246,29 @@ class NanoMetal final : public NemoChonk {
     Byte* quant;
     float* last = nullptr;
     bool verifying = false;
+    bool auto_verify = false;
+    int block_start = 0;
+    int accepted[max_depth+1]{};
+
     bool draft_active = false;
     float* snapshot = nullptr;
     std::vector<int> live, prompt;
     int reused = 0;
     bool prompt_draft = false;
+
+    void select_row(int current, bool restore_state) {
+        if (restore_state) {
+            for (const auto& l : layers) if (l.state) {
+                auto restore = [&](float* dst, const float* saved, int width) {
+                    check(gpu::memcpy_async(dst,saved+current*width,width*sizeof(float),
+                                            gpu::kDeviceToDevice,mem.stream));
+                };
+                restore(l.state,l.states,Inner*Key);
+                restore(l.history,l.histories,3*Channels);
+            }
+        }
+        last = streams+current*3*D;
+    }
 
     void checkpoint(bool save) {
         // Attention keys, values and sparse index rows are append-only.
@@ -593,11 +619,14 @@ class NanoMetal final : public NemoChonk {
     }
 
 public:
-    NanoMetal(const std::string& path, int batch, int ctx, int depth, const std::string& path_df, bool chat_cache)
-        : model(gguf_split_paths(path)), file(model.meta()), context_limit(ctx), capacity(std::min(batch,Tile)), depth(depth) {
+    NanoMetal(const std::string& path, int batch, int depth, const std::string& path_df, PrefillOptions opts)
+        : model(gguf_split_paths(path)), file(model.meta()), context_limit(opts.context_length), capacity(std::min(batch,Tile)), depth(depth) {
         require(depth >= 0 && depth <= max_depth && batch > depth && batch <= max_batch,"invalid Nano batch");
         validate();
-        require(ctx >= 2 && ctx <= budget(model,depth,!path_df.empty(),chat_cache,ctx,&staged).max_context,"context exceeds Nano Metal working set");
+        const int ctx = context_limit;
+        auto_verify = opts.working_set_limit != 0;
+        auto hw = budget(model,depth,!path_df.empty(),opts.chat_cache,ctx,&staged,opts.working_set_limit);
+        require(ctx >= 2 && ctx <= hw.max_context,"context exceeds Nano Metal working set");
         gpu::metal::set_optimize(true);
         gpu::metal::set_scoped_residency(true);
         mem.map(model,staged);
@@ -637,13 +666,14 @@ public:
             index_scores = mem.alloc<float>(size_t(capacity)*ctx);
             selected = mem.alloc<int>(capacity*Context);
         }
-        if (chat_cache) snapshot = mem.alloc<float>(snapshot_size(ctx,!path_df.empty()));
+        if (opts.chat_cache) snapshot = mem.alloc<float>(snapshot_size(ctx,!path_df.empty()));
         if (!path_df.empty()) drafter = std::make_unique<draft::TensorFold>(mem,path_df,capacity,depth,ctx);
         std::fprintf(stderr,"Nano Metal: context=%d tile=%d mapped GGUF draft=%s depth=%d\n",
                      ctx,capacity,drafter ? "dflash2-q4" : depth ? "lookup" : "off",depth);
     }
 
     void suspend_draft() override { draft_active = false; }
+    bool has_draft_state() const override { return draft_active; }
     int resume(const int* ids, int count, bool need_draft) override {
         auto matches = [&](const std::vector<int>& prefix) {
             return !prefix.empty() && int(prefix.size()) <= count &&
@@ -660,8 +690,18 @@ public:
         }
         return reused;
     }
-    void remember(const int* ids, int count) override {
-        live.assign(ids,ids+count);
+    void remember(const int* ids, int delivered, int committed) override {
+        if (committed > delivered) {
+            // STOP interrupted a verified block. Its anchor was already
+            // delivered. KV and draft rows are compacted in accepted order,
+            // but recurrence snapshots still use the original tree indices.
+            int index = delivered-block_start-1;
+            require(index >= 0 && index < depth && accepted[index] < depth,
+                    "invalid Nano cancellation position");
+            select_row(accepted[index],true);
+            committed = delivered;
+        }
+        live.assign(ids,ids+committed);
     }
     void reset() override {
         live.clear();
@@ -743,7 +783,10 @@ public:
             }
             if (!tree->branches) paths = 0;
         }
-        verifying = pos+n > Context || tree;
+        // Auto interleaves prompt lookup, trees and ordinary steps. Use
+        // decode reductions even on short lookup blocks so a timing choice
+        // cannot change the greedy sequence.
+        verifying = auto_verify || pos+n > Context || tree;
         forward(ids,pos,n,true,paths);
         run("nano_read",{{streams,read_head,norm_head,x}},n);
         project(head,x,output,n);
@@ -751,7 +794,7 @@ public:
         finish();
         const auto* rows = static_cast<const float*>(gpu::host_view(output));
         int keep = 0, current = 0;
-        int accepted[max_depth+1]{};
+        block_start = pos;
         while (keep < n) {
             const float* row = rows+current*Vocab;
             int id = int(std::max_element(row,row+Vocab)-row);
@@ -785,29 +828,19 @@ public:
                 compact(drafter->features,draft::Taps*D,0);
             }
         }
-        if (current != n-1) {
-            for (const auto& l : layers) if (l.state) {
-                auto restore = [&](float* dst, const float* saved, int width) {
-                    check(gpu::memcpy_async(dst,saved+current*width,width*sizeof(float),
-                                            gpu::kDeviceToDevice,mem.stream));
-                };
-                restore(l.state,l.states,Inner*Key);
-                restore(l.history,l.histories,3*Channels);
-            }
-        }
-        last = streams+current*3*D;
+        select_row(current,current != n-1);
         if (draft_active) drafter->commit(pos,keep);
         return keep;
     }
 };
 } // namespace
 
-nano_auto::Inputs NemoChonk::inspect(const std::string& path, int depth, bool dflash, bool chat_cache) {
+nano_auto::Inputs NemoChonk::inspect(const std::string& path, int depth, bool dflash, bool chat_cache, int requested) {
     // Account for the stream before inspecting the working set, just as
     // open() does. Leave room for allocator rounding in Auto.
     Memory probe;
-    auto hw = budget(GgufModel::open(path),depth,dflash,chat_cache);
-    if (hw.max_context > 4096) {
+    auto hw = budget(GgufModel::open(path),depth,dflash,chat_cache,requested);
+    if (!requested && hw.max_context > 4096) {
         // OS counters can move between model inspection and opening.
         hw.max_context = (hw.max_context - std::min(8192,hw.max_context/4))/1024*1024;
     }
@@ -819,6 +852,6 @@ std::unique_ptr<NemoChonk> NemoChonk::open(const std::string& path, int capacity
     require(draft.empty() || depth > 0,"DFlash2 requires a positive depth");
     require(!cpu.threads && !cpu.profile && !staged && !cache && !prefill.iq2s_tc &&
             !prefill.mx_prefill && !prefill.async_load,"CUDA-specific options are not supported on Nano Metal");
-    return std::make_unique<NanoMetal>(path,capacity,prefill.context_length,depth,draft,prefill.chat_cache);
+    return std::make_unique<NanoMetal>(path,capacity,depth,draft,prefill);
 }
 } // namespace strata::poly

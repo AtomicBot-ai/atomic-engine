@@ -8,26 +8,41 @@ memory and reads only the requested embedding rows. On machines with less
 space for weights, it stages the selected experts of some layers for each
 batch. This adds copying and can reduce speed.
 
-From the repository root, set `METAL_CPP_DIR` to the directory containing
-`Metal/Metal.hpp`. The command-line helper requires Python with `regex`.
+Run the native worker from the Mac archive with its `metal/` directory
+beside the executable. No Python process is required by the worker.
+
+```sh
+./strata-poly --serve --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf --auto
+```
+
+This starts a text worker on stdin and stdout. Wait for `READY` with the
+allocated context size. Send the full token IDs on each `GEN` line as
+described [below](#keeping-the-weights-in-memory). The client supplies
+the chat template, including reasoning effort. Auto enables a single
+conversation cache and chooses between ordinary decoding, prompt lookup
+and a local TensorFold DFlash2 tree. The startup plan goes to stderr.
+
+Auto uses the GGUF context, Metal working set, wired and compressed memory.
+It budgets at most three fifths of unified memory for the Metal working
+set to leave space for macOS and pageable weights. It also accounts for
+the conversation checkpoint and draft cache. Use `--context-cap N` to
+request a smaller maximum or `--max-context 32768` for a fixed 32K window.
+The prompt and answer must fit together. Metal processes up to eight
+tokens per tile. The first request includes shader compilation and file page
+faults. Each attention layer selects 2,048 positions per query once the
+prompt exceeds that length.
+
+To build from source, set `METAL_CPP_DIR` to the directory containing
+`Metal/Metal.hpp` and run these commands from the repository root.
 
 ```sh
 cmake -S engine/metal -B build-nano-metal -DCMAKE_BUILD_TYPE=Release -DMETAL_CPP_DIR="$METAL_CPP_DIR" -DSTRATA_METAL_POLY=ON -DSTRATA_POLY_NEMOCHONK=ON
 cmake --build build-nano-metal --target strata-poly
-python3 terminal/tools/nemochonk.py --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf "What is 2 + 2? Answer with just the number."
 ```
 
-Use `--serve --nemochonk --model PATH --auto` for repeated text requests.
-Auto sizes the window from the GGUF context, Metal working set, wired
-and compressed memory. It reserves space for the system and for the selected
-draft mode. Use `--context-cap N` to request a smaller maximum or
-`--max-context 32768` for a fixed 32K window. The prompt and answer must fit
-together. Send the full prompt on every request. Metal processes up to
-eight tokens per tile. The first request includes shader compilation and
-file page faults. Each attention layer selects 2,048 positions per query
-once the prompt exceeds that length.
-
 ### Interactive chat on Metal
+
+For a terminal chat, the optional source helper requires Python with `regex`.
 
 ```sh
 python3 terminal/tools/nemochonk.py --chat --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf --effort low --max-new 2048
@@ -53,7 +68,8 @@ count per level. Reasoning can consume the whole output budget. Without
   turns keep only user text and the visible answer. Use `/reset` to forget
   the conversation and invalidate the worker cache. Use `/quit` to exit.
 
-The helper enables `--serve --chat-cache` on the Metal worker. The cache
+Auto enables caching in serve mode. Pass `--no-chat-cache` to the native
+worker to turn it off, or use `--chat-cache` in manual serve mode. The cache
 belongs to one conversation in one process. It keeps the live generation
 state and a checkpoint at the last complete prompt tile. Replaying a
 partial tile keeps the same batch boundaries as a fresh prompt. Attention
@@ -71,27 +87,30 @@ request. The chat helper uses greedy generation.
 
 ### Drafting on Metal
 
-Metal uses ordinary decoding by default. Try `--lookup 3` for repeated
-text or pass the TensorFold file from the AtomicChat repository explicitly.
+Auto looks for `dflash2/model.safetensors` beside the GGUF. For a split
+model it also checks the parent of the shard directory. It only accepts
+the pinned TensorFold file after checking its size and SHA-256. It never
+downloads weights. With no valid file, Auto can still use prompt lookup.
 
-```sh
-python3 terminal/tools/nemochonk.py --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf --dflash2 dflash2/model.safetensors --draft-tokens 3 --max-new 512 "What is 17 times 13 minus 26?"
-```
+Auto skips the local drafter if it would force extra expert layers out
+of GPU memory or prevent the requested context from fitting. Otherwise
+it packs the draft matrices as Q4_0 and verifies a tree with up to three
+candidates by default. An explicit `--dflash2 PATH` overrides discovery
+and the comparison with the lookup plan. Only pass trusted files.
+Use `--no-draft` for ordinary decoding or `--lookup 3` for manual lookup.
 
-The worker packs the draft matrices as Q4_0 at load time. With both
-`--auto` and `--dflash2`, it measures time per emitted token on each
-greedy request. After three ordinary steps, it tries up to two rounds
-per available method before comparing costs. Prompt lookup reuses text
-from the request. DFlash2 proposes new tokens. Both pay for verification
-and rejected proposals. A method needs a 3% advantage over ordinary
-decoding to keep running. If DFlash2 loses to ordinary decoding, the
-worker also stops updating its cache until the next request.
+For greedy requests, Auto measures time per emitted token including
+rejected candidates and verification. After eight ordinary steps it
+samples each available method for four rounds. A method needs a 3%
+advantage over ordinary decoding to keep running. When DFlash2 loses,
+the worker stops capturing draft rows. Continuations can still reuse
+the target state. A new prompt can restore a complete draft checkpoint.
 
 For a fixed DFlash2 comparison, omit `--auto`, set `--prefill-batch 8`
 and choose the same `--max-context` as the control. Greedy decoding
 checks a chain by default. Sampling uses ordinary decoding.
 
-Add `--draft-tree` to `--dflash2 PATH` to try alternatives on Metal.
+In manual mode, add `--draft-tree` to `--dflash2 PATH` to try alternatives.
 `--draft-tokens 3` allows up to three candidates in total, including
 siblings. The maximum is four. Following the
 [TensorFold tree walk](https://github.com/ashhart/TensorFold/blob/13d3a9e43cb13ebed10aa822d488c381b79d1172/zig/kernels/metal/nemochonk/dflash2.metal#L491-L597),
