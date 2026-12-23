@@ -1,6 +1,7 @@
 // Focused Metal parity without a model download.
 #include "test_utils.hpp"
 #include "../src/poly/nemochonk_launch.hpp"
+#include "../src/poly/nemochonk_selector.hpp"
 #include <algorithm>
 #include <numeric>
 #include <string_view>
@@ -66,29 +67,87 @@ static int draft_projection(g::Stream s) {
     return compare(out.read<float>(ref.size()),ref,"DFlash Q4 projection");
 }
 
-// Compare the parallel softmax with a serial FP64 reference. Use uneven
-// partitions and a local window that has already wrapped the KV ring.
+// A new position inside the same bidirectional draft block advances the
+// left edge by one. Both windows wrap before the first query here.
 static int draft_attention(g::Stream s) {
-    constexpr int ring = 4112, end = ring+13, width = 128;
-    auto q = values(width), keys = values(end*1024), vals = values(end*1024,.5f);
-    Buffer query(q), k(keys), v(vals), out(width*sizeof(float));
+    constexpr int width = 128, rows = 4, d = 3072;
+    auto q = values(rows*d);
+    Buffer query(q), out(rows*d*sizeof(float));
     int bad = 0;
-    for (int local : {0,1}) {
-        launch(s,"nano_dattn",{{query.ptr,k.ptr,v.ptr,out.ptr},local,end},1,1,256);
+    for (int window : {4096,16384}) {
+        int ring = window+16, end = ring+13;
+        auto keys = values(ring*1024,.2f), vals = values(ring*1024,.5f);
+        // Amplify an off-by-one error at the left edge.
+        for (int j = 13; j <= 17; ++j) std::fill_n(vals.data()+j*1024,width,float(window));
+        Buffer k(keys), v(vals);
+        launch(s,"nano_dattn",{{query.ptr,k.ptr,v.ptr,out.ptr},window,end},1,rows,256);
         ck(g::stream_synchronize(s));
-        std::vector<double> sum(width);
-        double total = 0;
-        for (int j = local ? end-ring : 0; j < end; ++j) {
-            const int off = (local ? j%ring : j)*1024;
-            double dot = std::inner_product(q.begin(),q.end(),keys.begin()+off,0.0);
-            double weight = std::exp(dot/std::sqrt(double(width)));
-            for (int i = 0; i < width; ++i) sum[i] += weight*vals[off+i];
-            total += weight;
+        auto got = out.read<float>(rows*d);
+        for (int row = 0; row < rows; ++row) {
+            std::vector<double> sum(width);
+            double total = 0;
+            const auto* x = q.data()+row*d;
+            for (int j = end-16+row+1-window; j < end; ++j) {
+                const int off = (j%ring)*1024;
+                double dot = std::inner_product(x,x+width,keys.begin()+off,0.0);
+                double weight = std::exp(dot/std::sqrt(double(width)));
+                for (int i = 0; i < width; ++i) sum[i] += weight*vals[off+i];
+                total += weight;
+            }
+            std::vector<float> ref(width);
+            for (int i = 0; i < width; ++i) ref[i] = float(sum[i]/total);
+            bad += compare({got.begin()+row*d,got.begin()+row*d+width},ref,
+                           window == 4096 ? "DFlash local" : "DFlash global");
         }
-        std::vector<float> ref(width);
-        for (int i = 0; i < width; ++i) ref[i] = float(sum[i]/total);
-        bad += compare(out.read<float>(width),ref,local ? "DFlash local" : "DFlash global");
     }
+    return bad;
+}
+
+static int draft_readout(g::Stream s) {
+    constexpr int rows = 2, d = 3072, taps = 5;
+    auto streams = values(rows*3*d,.6f);
+    Buffer state(streams), x(rows*d*4), features(rows*d*taps*4);
+    std::vector<float> expected(rows*d*taps);
+    for (int slot = 0; slot < taps; ++slot) {
+        std::vector<float> read{.3f,.1f*slot,.8f};
+        std::vector<float> norm(d,.5f+slot);
+        Buffer r(read), w(norm);
+        launch(s,"nano_read",{{state.ptr,r.ptr,w.ptr,x.ptr}},rows);
+        launch(s,"nano_capture",{{x.ptr,features.ptr},slot,taps},d/256,rows,256);
+        ck(g::stream_synchronize(s));
+        for (int j = 0; j < rows; ++j) {
+            float* dst = expected.data()+(j*taps+slot)*d;
+            double sum = 0;
+            for (int i = 0; i < d; ++i) {
+                for (int k = 0; k < 3; ++k) dst[i] += streams[(j*3+k)*d+i]*read[k];
+                sum += dst[i]*dst[i];
+            }
+            for (int i = 0; i < d; ++i) dst[i] *= norm[i]/std::sqrt(sum/d+1e-5);
+        }
+    }
+    return compare(features.read<float>(expected.size()),expected,"DFlash block readout");
+}
+
+static int draft_selector() {
+    using strata::poly::nano_metal::draft_pick;
+    constexpr int vocab = 33, rank = 256;
+    std::vector<uint16_t> prev(vocab*rank), next(vocab*rank);
+    std::vector<float> logits(vocab,-10.f), h(rank);
+    h[0] = 1;
+    prev[0] = 0x3f80; // 1
+    // A tie after BF16 rounding keeps the better unconditioned logit.
+    logits[1] = 11.091674f;
+    logits[2] = 11.236878f;
+    next[rank] = 0xbdd4;   // -0.103515625
+    next[2*rank] = 0xbe9c; // -0.3046875
+    int bad = draft_pick(logits.data(),vocab,h.data(),0,prev.data(),next.data()) != 2;
+    // Equal BF16 logits prefer the lower ID. Candidate 32 misses the
+    // shortlist, so its transition bonus must have no effect.
+    std::fill(logits.begin(),logits.end(),1.f);
+    logits[32] += .001f;
+    next[32*rank] = 0x4000;
+    bad += draft_pick(logits.data(),vocab,h.data(),0,prev.data(),next.data()) != 0;
+    std::printf("DFlash selector: %d mismatches\n",bad);
     return bad;
 }
 
@@ -106,11 +165,17 @@ int main(int argc, char** argv) {
         ck(g::stream_destroy(s));
         return bad != 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--draft-readout") {
+        bad = draft_readout(s) + draft_selector();
+        ck(g::stream_destroy(s));
+        return bad != 0;
+    }
     bad += selection(s);
     if (argc == 2 && std::string_view(argv[1]) == "--select") {
         ck(g::stream_destroy(s));
         return bad != 0;
     }
+    bad += draft_readout(s) + draft_selector();
     bad += draft_attention(s);
     bad += draft_projection(s);
     // Two time steps, three ordered updates, distinct keys for every head.

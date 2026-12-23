@@ -50,13 +50,22 @@ the recurrent state at the first mismatch. Sampling uses ordinary decoding.
 Metal does not support draft trees, CUDA tuning options, Q4_K_M or MXFP4_MOE.
 A window that fits memory does not guarantee accurate retrieval.
 
-In a local M4 Max 48 GiB test with IQ2_M, the worker returned the correct
+The Metal worker uses the Nano drafter's
+[`block_readout` configuration](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2/blob/58774b4a72a121a0ed1dfdb33de1504649b11a3f/config.json).
+After blocks 0, 10, 19 and 29 it takes the normalized input of the next
+block. After block 39 it takes the normalized input of the output head.
+The draft attention windows follow
+[TensorFold Metal](https://github.com/ashhart/TensorFold/blob/13d3a9e43cb13ebed10aa822d488c381b79d1172/zig/src/families/nemochonk/dflash2_config.zig).
+The first four layers use 4,096 positions and the last uses 16,384.
+These windows only affect proposals. The target still verifies them
+using its own context.
+
+In local M4 Max 48 GiB tests with IQ2_M, the worker returned the correct
 cargo code from the start of 4K and 32K conversations but added unwanted
 text. It repeated a return statement in a code edit and gave full records
-when asked for IDs. The original fixed-depth DFlash2 runs produced the
-same token IDs as ordinary Metal decoding on these four requests and
-were slower in all four single runs. Keep DFlash2 opt-in. The Metal
-results do not establish parity with CUDA.
+when asked for IDs. Matching ordinary Metal tokens checks that verification
+preserves the answer. It does not establish task accuracy or CUDA parity.
+Keep DFlash2 opt-in and measure it on the intended workload.
 
 ## CUDA
 

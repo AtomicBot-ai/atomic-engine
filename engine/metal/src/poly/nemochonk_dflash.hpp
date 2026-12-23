@@ -5,15 +5,11 @@ constexpr int Block = 16, KV = 1024, FF = 12288, Dyn = 1536, Taps = 5, Rank = 25
 constexpr int Mask = 999;
 // Keep a full draft block beyond the local window. Rejected proposals
 // must never overwrite a key needed by the next draft.
-constexpr int Window = 4096, Ring = Window + Block;
+constexpr int window(bool local) { return local ? 4096 : DraftGlobalWindow; }
 constexpr int LayersTapped[Taps] = {0, 10, 19, 29, 39};
 
-float bf16(uint16_t word) {
-    uint32_t bits = uint32_t(word) << 16;
-    float result;
-    std::memcpy(&result, &bits, sizeof(result));
-    return result;
-}
+static_assert(LayersTapped[Taps-1] == Layers-1);
+using nano_metal::bf16;
 
 struct Loader {
     Memory& gpu;
@@ -112,9 +108,10 @@ class TensorFold {
     void kv(BlockWeights& l, const float* src, int n, int pos, bool local) {
         // Only the four local layers use RoPE. Rotate with absolute
         // positions even if the storage wraps inside this batch.
+        const int ring = window(local)+Block;
         while (n > 0) {
-            int slot = local ? pos % Ring : pos;
-            int rows = local ? std::min(n, Ring-slot) : n;
+            int slot = pos % ring;
+            int rows = std::min(n, ring-slot);
             auto k = l.keys + size_t(slot)*KV;
             project4(l.k, src, k, rows);
             project4(l.v, src, l.values + size_t(slot)*KV, rows);
@@ -159,7 +156,7 @@ public:
                 l.base[side] = load.vector(name+"base_kernel", {2,4,D});
                 l.dyn[side] = load.matrix(name+"kernel_projection.weight", D, Dyn);
             }
-            const int slots = i == 4 ? span : std::min(span, Ring);
+            const int slots = std::min(span,window(i != 4)+Block);
             l.keys = gpu.alloc<float>(size_t(slots)*KV);
             l.values = gpu.alloc<float>(size_t(slots)*KV);
         }
@@ -200,7 +197,7 @@ public:
             project4(l.q,tmp,q,rows);
             run("nano_prepare",{{q,l.qnorm},i != 4 ? 24 : -24,pos},24,rows);
             kv(l,tmp,Block,pos,i != 4);
-            run("nano_dattn",{{q,l.keys,l.values,x},i != 4,pos+Block},24,rows,256);
+            run("nano_dattn",{{q,l.keys,l.values,x},window(i != 4),pos+Block},24,rows,256);
             project4(l.out,x,y,rows);
             run("nano_dconv",{{y,dynamic,l.base[0],res},1},D/256,rows,256);
             run("nano_dnorm",{{res,l.post,x}},rows);
@@ -218,37 +215,10 @@ public:
         check(gpu::stream_synchronize(stream));
         auto host_logits = static_cast<const float*>(gpu::host_view(logits));
         auto host_rank = static_cast<const float*>(gpu::host_view(rank));
-        // Each masked position has one shared shortlist. The transition
-        // score inside it depends on the token at the parent node.
-        auto shortlist = [&](int t) {
-            const float* scores = host_logits + t*Vocab;
-            std::array<int,32> top;
-            auto better = [&](int a, int b) { return scores[a] > scores[b]; };
-            std::iota(top.begin(), top.end(), 0);
-            std::make_heap(top.begin(), top.end(), better);
-            for (int j = 32; j < Vocab; ++j) {
-                if (!better(j, top[0])) continue;
-                std::pop_heap(top.begin(), top.end(), better);
-                top.back() = j;
-                std::push_heap(top.begin(), top.end(), better);
-            }
-            return top;
-        };
-        auto transition = [&](int t, int from, int j) {
-            float score = host_logits[t*Vocab+j];
-            for (int k = 0; k < Rank; ++k)
-                score += host_rank[t*Rank+k] * bf16(prev[from*Rank+k]) * bf16(next[j*Rank+k]);
-            return score;
-        };
         for (int t = 0; t < count; ++t) {
-            int pick = -1;
-            float best = -INFINITY;
-            for (int j : shortlist(t)) {
-                float score = transition(t, anchor, j);
-                if (score > best) { best = score; pick = j; }
-            }
-            require(pick >= 0 && std::isfinite(best), "non-finite TensorFold score");
-            ids[t] = anchor = pick;
+            anchor = nano_metal::draft_pick(host_logits+t*Vocab,Vocab,host_rank+t*Rank,
+                                            anchor,prev.data(),next.data());
+            ids[t] = anchor;
         }
     }
 };

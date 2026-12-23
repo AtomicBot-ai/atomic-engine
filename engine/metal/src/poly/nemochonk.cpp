@@ -3,6 +3,7 @@
 #include "nemochonk.hpp"
 #include "nemochonk_auto.hpp"
 #include "nemochonk_launch.hpp"
+#include "nemochonk_selector.hpp"
 #include "quantized.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -31,6 +32,7 @@ constexpr float IndexEps = 1e-6f, Eps = 1e-5f;
 constexpr int Groups = 24, Key = 128, Inner = 1536, Steps = 3, Channels = D + Steps*(D+Inner);
 constexpr int Experts = 512, Top = 10, Latent = 768, Wide = 4096;
 constexpr size_t EmbeddingRow = D/32*34; // Q8_0
+constexpr int DraftGlobalWindow = 16384; // TensorFold Metal, final draft layer only.
 constexpr int Tile = 8; // native_mmvq reads up to eight input columns in one pass.
 
 void check(gpu::Error status) {
@@ -79,11 +81,11 @@ nano_auto::Inputs budget(const GgufModel& model, int depth, bool dflash,
         hw.available = std::min<size_t>(hw.available,physical-physical/6-busy);
     }
     const size_t draft_kv = dflash ? 8192 : 0;
-    const size_t bytes_per_token = 8*4*(512+IndexDim)+draft_kv;
+    const size_t bytes_per_token = 8*4*(512+IndexDim);
     // Auto prefers resident experts and stages only enough layers to make
     // a 32K window practical. Explicit windows can stage additional layers.
     size_t goal = requested ? requested : std::min<size_t>(32768,ctx->num());
-    size_t required = reserve + goal*bytes_per_token;
+    size_t required = reserve + goal*bytes_per_token + std::min<size_t>(goal,DraftGlobalWindow)*draft_kv;
     if (hw.fixed+required > hw.available) {
         hw.fixed += 224*MiB; // one 8 x 10 up/down pair, shared across staged layers
         for (int i = 0; i < Layers && hw.fixed+required > hw.available; ++i) {
@@ -101,7 +103,8 @@ nano_auto::Inputs budget(const GgufModel& model, int depth, bool dflash,
     }
     require(hw.available >= hw.fixed+reserve+2*16384,"insufficient Metal memory for Nano state");
     const size_t room = hw.available-hw.fixed-reserve;
-    size_t window = room/bytes_per_token;
+    size_t window = room/(bytes_per_token+draft_kv);
+    if (window >= DraftGlobalWindow) window = (room-DraftGlobalWindow*draft_kv)/bytes_per_token;
     if (window < Context) window = std::min<size_t>(Context,room/(8*4*512+draft_kv));
     hw.max_context = int(std::min<size_t>(window,ctx->num()));
     hw.mx = false;
@@ -500,9 +503,18 @@ class NanoMetal final : public NemoChonk {
         for (int j = 0; j < n; ++j)
             std::memcpy(rows+j*EmbeddingRow,embedding+ids[j]*EmbeddingRow,EmbeddingRow);
         run("nano_start",{{input_rows,streams}},D/256,n,256);
+        auto capture = [&](int slot) {
+            run("nano_capture",{{x,drafter->features},slot,draft::Taps},D/256,n,256);
+        };
         for (const auto& l : layers) {
             const auto& a = l.attn;
             run("nano_read",{{streams,a.read,a.norm,x}},n);
+            // TensorFold block_readout is the next mixer's normalized input.
+            // Capture before the feed-forward path reuses x.
+            if (draft_active) {
+                for (int k = 0; k < draft::Taps-1; ++k)
+                    if (&l-layers == draft::LayersTapped[k]+1) capture(k);
+            }
             if (l.shortcut) run("nano_read",{{streams,l.shortcut,l.pre_norm,skip}},n);
             attend(l,pos,n,save);
             run("nano_write",{{streams,a.mix,a.write,update}},D/256,n,256);
@@ -515,13 +527,13 @@ class NanoMetal final : public NemoChonk {
                 if (l.shortcut) experts(l,n);
                 run("nano_write",{{streams,f.mix,f.write,shared,l.shortcut ? update : nullptr}},D/256,n,256);
             }
-            if (draft_active) {
-                for (int k = 0; k < draft::Taps; ++k)
-                    if (&l-layers == draft::LayersTapped[k])
-                        run("nano_capture",{{streams,read_head,drafter->features},k},D/256,n,256);
-            }
         }
-        if (draft_active && !save) drafter->commit(pos,n);
+        if (draft_active) {
+            // The final block feeds the normalized language model head.
+            run("nano_read",{{streams,read_head,norm_head,x}},n);
+            capture(draft::Taps-1);
+            if (!save) drafter->commit(pos,n);
+        }
         last = streams+(n-1)*3*D;
     }
     void finish() {

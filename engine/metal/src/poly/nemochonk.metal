@@ -204,11 +204,10 @@ KERNEL(nano_combine) {
     for (int i=t;i<Latent;i+=32) out[i]*=inv*F(2)[i];
 }
 
-// TensorFold DFlash2. Capture raw stream reads at the five trained taps.
+// Interleave normalized block readouts by token for TensorFold's FC input.
 KERNEL(nano_capture) {
     int i=g.x*256+t;
-    device float* r=F(0)+g.y*3*D+i;
-    F(2)[(g.y*5+a.n)*D+i]=r[0]*F(1)[0]+r[D]*F(1)[1]+r[2*D]*F(1)[2];
+    F(1)[(g.y*a.pos+a.n)*D+i]=F(0)[g.y*D+i];
 }
 // Q4_0 weights and Q8_1 inputs. Two SIMD groups share a tile of all
 // sixteen draft positions. Accumulate unscaled products as exact integers
@@ -302,13 +301,15 @@ KERNEL(nano_dattn) {
     threadgroup float4 sums[parts*32];
     threadgroup float2 stats[parts];
     int lane=t%32, part=t/32;
-    int start=a.n?max(0,a.pos-4112):0;
+    // A query sees the entire draft block, but its left edge advances
+    // with its own absolute position, even inside a single block.
+    int start=max(0,a.pos-16+int(g.y)+1-a.n);
     int offset=g.y*D+g.x*128;
     float4 q=((device float4*)(F(0)+offset))[lane];
     float peak=-INFINITY,total=0;
     float4 acc=0;
     for (int j=start+part;j<a.pos;j+=parts) {
-        ulong k=ulong(a.n?j%4112:j)*1024+(g.x/3)*128;
+        ulong k=ulong(j%(a.n+16))*1024+(g.x/3)*128;
         float v=simd_sum(dot(q,((device float4*)(F(1)+k))[lane]))*rsqrt(128.f);
         float mx=max(peak,v),weight=exp(v-mx),old=exp(peak-mx);
         acc=acc*old+weight*((device float4*)(F(2)+k))[lane];
