@@ -6935,7 +6935,11 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
 
 void usage() {
     std::fprintf(stderr, "Atomic options:\n"
-#ifdef STRATA_POLY_NEMOCHONK
+#if defined(STRATA_POLY_NEMOCHONK) && defined(STRATA_GPU_METAL)
+        "  --serve --nemochonk --model PATH --auto   Nano IQ2_M text worker on Metal\n"
+        "                         --context-cap N or --max-context N, --prefill-batch N\n"
+        "                         --dflash2 PATH or --lookup N, --draft-tokens 1..4\n"
+#elif defined(STRATA_POLY_NEMOCHONK)
         "  --serve --model PATH --auto    select Nano settings from GGUF, RAM, VRAM and CPU topology\n"
         "                         --context-cap N sets an upper bound for Nano Auto (tokens, minimum 2)\n"
         "                         --no-draft disables automatic speculation\n"
@@ -7459,6 +7463,7 @@ static int nano_lookup(const std::vector<int32_t>& history, int minimum, int lim
     return 0;
 }
 
+#ifndef STRATA_GPU_METAL
 static int nano_cores() {
     int cores = int(std::thread::hardware_concurrency());
 #ifdef __linux__
@@ -7493,6 +7498,8 @@ static std::string nano_local_draft(const std::string& path) {
     }
     return {};
 }
+
+#endif
 
 // GEN only. Each prompt starts at zero and the weights survive between turns.
 // STOP interrupts between prompt batches or decode rounds.
@@ -7581,9 +7588,23 @@ static int nemochonk_main(int argc, char** argv) {
             throw std::invalid_argument("--no-draft conflicts with explicit draft options");
         if (context_cap && (!auto_mode || context_set))
             throw std::invalid_argument("--context-cap requires --auto and excludes --max-context");
+#ifdef STRATA_GPU_METAL
+        if (draft_tree) throw std::invalid_argument("Nano Metal supports chain verification only");
+#endif
         if (auto_mode && !path.empty()) {
+#ifdef STRATA_GPU_METAL
+            auto hw = Model::inspect(path,depth ? depth : (lookup || !draft_path.empty() ? 3 : 0),!draft_path.empty());
+#else
             auto hw = Model::inspect(path);
+#endif
             if (context_cap) hw.max_context = std::min(hw.max_context,context_cap);
+#ifdef STRATA_GPU_METAL
+            if (!batch_set) batch = 8;
+            if (!context_set) prefill_opts.context_length = hw.max_context;
+            prefill_opts.gpu_pick = true;
+            std::fprintf(stderr, "Nano Auto: Metal context=%d batch=%d\n",
+                         prefill_opts.context_length, batch);
+#else
             hw.cores = nano_cores();
             automatic::Request request;
             request.context = context_set ? prefill_opts.context_length : 0;
@@ -7620,6 +7641,7 @@ static int nemochonk_main(int argc, char** argv) {
                 cache, plan.mx, prefill_opts.iq2s_tc, cpu.vnni, depth,
                 plan.dflash ? "dflash2" : lookup ? "lookup" : !depth ? "off" :
                 local.empty() ? "lookup/no-local-drafter" : "lookup/preserve-residency");
+#endif
         }
         std::vector<int32_t> ids;
         auto valid = [&] {

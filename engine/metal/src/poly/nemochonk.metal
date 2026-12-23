@@ -1,0 +1,328 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Nano is a single sequence. One group for each time-dependent row
+// keeps its state in registers across the entire prompt tile.
+struct Args {
+    device void* p[8];
+    int n, pos;
+    float scale;
+};
+#define KERNEL(name) kernel void name(constant Args& a [[buffer(0)]], uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]])
+#define F(i) ((device float*)a.p[i])
+#define I(i) ((device int*)a.p[i])
+constant int D=3072, Inner=1536, Channels=16896, Experts=512, Top=10, Latent=768;
+inline float sigmoid(float v) { return 1.f/(1.f+exp(-v)); }
+
+KERNEL(nano_start) {
+    int i=g.x*256+t;
+    device const char* block=(device const char*)a.p[0]+(g.y*(D/32)+i/32)*34;
+    float v=float(*(device const half*)block)*float(block[2+i%32]);
+    if (a.n) { F(1)[g.y*D+i]=v; return; }
+    device float* s=F(1)+g.y*3*D+i;
+    s[0]=s[D]=s[2*D]=v;
+}
+
+// One SIMD group per row. All lanes finish reading before any in-place write.
+KERNEL(nano_read) {
+    device float* s=F(0)+g.x*3*D;
+    device float* x=F(3)+g.x*D;
+    float sum=0;
+    for (int i=t;i<D;i+=32) {
+        float v=s[i]*F(1)[0]+s[D+i]*F(1)[1]+s[2*D+i]*F(1)[2];
+        x[i]=v;
+        sum+=v*v;
+    }
+    float inv=rsqrt(simd_sum(sum)/D+1e-5f);
+    for (int i=t;i<D;i+=32) x[i]*=inv*F(2)[i];
+}
+
+KERNEL(nano_write) {
+    int i=g.x*256+t;
+    device float* s=F(0)+g.y*3*D+i;
+    float x=s[0],y=s[D],z=s[2*D];
+    float u=F(3)[g.y*D+i]+(a.p[4]?F(4)[g.y*D+i]:0.f);
+    for (int j=0;j<3;++j) {
+        device const half* m=(device const half*)a.p[1]+3*j;
+        s[j*D]=x*float(m[0])+y*float(m[1])+z*float(m[2])+u*F(2)[j];
+    }
+}
+
+KERNEL(nano_conv) {
+    int i=g.x*256+t;
+    int start=i<D?0:i<4*D?D:4*D;
+    int width=i<D?D:i<4*D?3*D:3*Inner;
+    device float* src=F(0)+start*a.n+i-start;
+    device float* h=F(1)+3*i;
+    device float* w=F(2)+4*i;
+    float x=h[0],y=h[1],z=h[2];
+    for (int j=0;j<a.n;++j) {
+        float v=src[j*width];
+        float f=x*w[0]+y*w[1]+z*w[2]+v*w[3];
+        x=y; y=z; z=v;
+        if (a.p[4] && j+1<a.n) {
+            device float* save=F(4)+(j*Channels+i)*3;
+            save[0]=x; save[1]=y; save[2]=z;
+        }
+        F(3)[j*Channels+i]=f*sigmoid(f);
+    }
+    h[0]=x; h[1]=y; h[2]=z;
+}
+
+KERNEL(nano_keys) {
+    device float4* p=(device float4*)(F(0)+g.y*Channels+g.x*128)+t;
+    float4 v=*p;
+    *p=v*rsqrt(simd_sum(dot(v,v))+1e-6f);
+}
+
+KERNEL(nano_delta) {
+    int h=g.x/64;
+    device float4* state=(device float4*)a.p[0]+g.x*32+t;
+    float4 s=*state;
+    for (int j=0;j<a.n;++j) {
+        device float* row=F(1)+j*Channels;
+        device float4* q=(device float4*)(row+h*128)+t;
+        float z=F(2)[j*24+h]+F(5)[h];
+        // Metal has no log1p. Avoid losing a small negative-tail decay
+        // when adding the exponential to one rounds back to one.
+        float e=exp(-abs(z));
+        float softplus=max(z,0.f)+(e<0.001f?e*(1.f-0.5f*e):log(1.f+e));
+        s*=exp(F(4)[h]*softplus);
+        for (int k=0;k<3;++k) {
+            float4 key=q[(1+k)*D/4];
+            float residual=row[4*D+k*Inner+g.x]-simd_sum(dot(s,key));
+            s+=key*(residual*sigmoid(F(3)[j*72+k*24+h]));
+        }
+        if (a.p[7] && j+1<a.n) ((device float4*)a.p[7])[(j*Inner+g.x)*32+t]=s;
+        float out=simd_sum(dot(s,*q))*rsqrt(128.f);
+        if (!t) {
+            device float* gate=F(6)+j*Inner+g.x;
+            float v=*gate;
+            *gate=out*(v*sigmoid(v));
+        }
+    }
+    *state=s;
+}
+
+KERNEL(nano_groups) {
+    int i=g.x*32+t;
+    device float2* p=(device float2*)a.p[0]+g.y*(Inner/2)+i;
+    float2 v=*p;
+    *p=v*rsqrt(simd_sum(dot(v,v))/64+1e-5f)*((device float2*)a.p[1])[i];
+}
+
+KERNEL(nano_index_norm) {
+    device float* x=F(0)+g.x*a.n;
+    float sum=0;
+    for (int i=t;i<a.n;i+=32) sum+=x[i];
+    float mean=simd_sum(sum)/a.n;
+    sum=0;
+    for (int i=t;i<a.n;i+=32) { float v=x[i]-mean; sum+=v*v; }
+    float inv=rsqrt(simd_sum(sum)/a.n+1e-6f);
+    for (int i=t;i<a.n;i+=32) F(3)[g.x*a.n+i]=(x[i]-mean)*inv*F(1)[i]+F(2)[i];
+}
+
+// Shared K/V head, no rotary embedding. Sparse rows carry physical positions.
+KERNEL(nano_mqa) {
+    threadgroup float score[2048], reduce[8];
+    int count=min(2048,a.pos+int(g.y)+1), lane=t%32;
+    int base=g.y*4096+g.x*256;
+    device int* selected=a.p[4]?I(4)+g.y*2048:nullptr;
+    float peak=-INFINITY;
+    for (int j=t/32;j<count;j+=8) {
+        ulong k=ulong(selected?selected[j]:j)*256;
+        float dotq=0;
+        for (int i=lane;i<256;i+=32) dotq+=F(0)[base+i]*F(1)[k+i];
+        float v=simd_sum(dotq)/16.f;
+        if (!lane) score[j]=v;
+        peak=max(peak,v);
+    }
+    if (!lane) reduce[t/32]=peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak=simd_max(reduce[lane%8]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum=0;
+    for (int j=t;j<count;j+=256) {
+        score[j]=exp(score[j]-peak);
+        sum+=score[j];
+    }
+    sum=simd_sum(sum);
+    if (!lane) reduce[t/32]=sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float denom=simd_sum(lane<8?reduce[lane]:0.f);
+    float out=0;
+    for (int j=0;j<count;++j) out+=score[j]*F(2)[ulong(selected?selected[j]:j)*256+t];
+    F(3)[base+t]=out/denom;
+}
+
+KERNEL(nano_act) {
+    device float* p=F(0)+g.x*256+t;
+    float v=max(0.f,16.f*tanh(*p/16.f));
+    *p=v*v;
+}
+
+KERNEL(nano_route) {
+    float v=0;
+    for (int i=t;i<D;i+=32) v+=F(0)[g.y*D+i]*F(1)[g.x*D+i];
+    float p=sigmoid(simd_sum(v));
+    if (!t) F(2)[g.y*Experts+g.x]=p;
+}
+
+// Bias affects rank only. Resolve ties by the lowest expert ID.
+KERNEL(nano_top) {
+    device float* probs=F(0)+g.x*Experts;
+    float rank[16], weights[Top], sum=0;
+    for (int i=0;i<16;++i) {
+        float v=probs[32*i+t]+F(1)[32*i+t];
+        if (!isfinite(v)) atomic_store_explicit((device atomic_uint*)a.p[4],1u,memory_order_relaxed);
+        rank[i]=isfinite(v)?v:0.f;
+    }
+    for (int j=0;j<Top;++j) {
+        int id=t;
+        float best=rank[0];
+        for (int i=1;i<16;++i) if (rank[i]>best) { best=rank[i]; id=32*i+t; }
+        float mx=simd_max(best);
+        int chosen=simd_min(best==mx?id:INT_MAX);
+        if (chosen%32==int(t)) rank[chosen/32]=-INFINITY;
+        if (!t) I(2)[g.x*Top+j]=chosen;
+        weights[j]=probs[chosen];
+        sum+=weights[j];
+    }
+    if (!t) for (int j=0;j<Top;++j) F(3)[g.x*Top+j]=weights[j]*a.scale/max(sum,6.103515625e-5f);
+}
+
+KERNEL(nano_combine) {
+    device float* out=F(3)+g.x*Latent;
+    float sum=0;
+    for (int i=t;i<Latent;i+=32) {
+        float v=0;
+        for (int j=0;j<Top;++j) v+=F(1)[g.x*Top+j]*F(0)[(g.x*Top+j)*Latent+i];
+        out[i]=v;
+        sum+=v*v;
+    }
+    float inv=rsqrt(simd_sum(sum)/Latent+1e-5f);
+    for (int i=t;i<Latent;i+=32) out[i]*=inv*F(2)[i];
+}
+
+// TensorFold DFlash2. Capture raw stream reads at the five trained taps.
+KERNEL(nano_capture) {
+    int i=g.x*256+t;
+    device float* r=F(0)+g.y*3*D+i;
+    F(2)[(g.y*5+a.n)*D+i]=r[0]*F(1)[0]+r[D]*F(1)[1]+r[2*D]*F(1)[2];
+}
+KERNEL(nano_dnorm) {
+    device float* row=F(0)+g.x*D;
+    float sum=0;
+    for (int i=t;i<D;i+=32) sum+=row[i]*row[i];
+    float inv=rsqrt(simd_sum(sum)/D+1e-6f);
+    for (int i=t;i<D;i+=32) F(2)[g.x*D+i]=row[i]*inv*F(1)[i];
+}
+KERNEL(nano_dconv) {
+    int i=g.x*256+t;
+    float sum=0;
+    for (int k=0;k<4 && k<=int(g.y);++k) {
+        int f=a.n*4+k;
+        float w=F(2)[f*D+i]+F(1)[g.y*1536+f*(D/16)+i/16];
+        sum+=w*F(0)[(g.y-k)*D+i];
+    }
+    F(3)[g.y*D+i]=sum+(a.n?F(3)[g.y*D+i]:0.f);
+}
+KERNEL(nano_prepare) {
+    device float* row=F(0)+(g.y*abs(a.n)+g.x)*128;
+    float4 v=*((device float4*)row+t);
+    float inv=rsqrt(simd_sum(dot(v,v))/128+1e-6f);
+    float2 v0=*((device float2*)row+t)*inv*((device float2*)a.p[1])[t];
+    float2 v1=*((device float2*)row+t+32)*inv*((device float2*)a.p[1])[t+32];
+    if (a.n>0) {
+        float2 theta=float(a.pos+g.y)*pow(float2(10000.f),-float2(t*2,t*2+1)/64.f);
+        float2 c=cos(theta),s=sin(theta);
+        float2 old=v0;
+        v0=v0*c-v1*s;
+        v1=v1*c+old*s;
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+    ((device float2*)row)[t]=v0;
+    ((device float2*)row)[t+32]=v1;
+}
+
+// All sixteen positions see the entire proposed block. Each SIMD group
+// streams the softmax with its weighted values, avoiding context-sized scratch.
+KERNEL(nano_dattn) {
+    int start=a.n?max(0,a.pos-4112):0;
+    int offset=g.y*D+g.x*128;
+    float4 q=((device float4*)(F(0)+offset))[t];
+    float peak=-INFINITY,total=0;
+    float4 acc=0;
+    for (int j=start;j<a.pos;++j) {
+        ulong k=ulong(a.n?j%4112:j)*1024+(g.x/3)*128;
+        float v=simd_sum(dot(q,((device float4*)(F(1)+k))[t]))*rsqrt(128.f);
+        float mx=max(peak,v),weight=exp(v-mx),old=exp(peak-mx);
+        acc=acc*old+weight*((device float4*)(F(2)+k))[t];
+        total=total*old+weight;
+        peak=mx;
+    }
+    ((device float4*)(F(3)+offset))[t]=acc/total;
+}
+KERNEL(nano_swiglu) {
+    int i=g.x*256+t;
+    float v=F(0)[i];
+    F(0)[i]=v*sigmoid(v)*F(1)[i];
+}
+
+// Find the 2048th highest score by radix selection. A stable prefix scan
+// then emits the positions in causal order, keeping early indices on ties.
+inline uint nano_order(float x) {
+    uint bits=as_type<uint>(x==0.f?0.f:x);
+    return bits^(bits>>31?0xffffffffu:0x80000000u);
+}
+inline uint nano_prefix(uint bit, uint t, threadgroup uint* sums) {
+    uint base=simd_prefix_exclusive_sum(bit);
+    uint size=simd_sum(bit);
+    if (!(t%32)) sums[t/32]=size;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j=0;j<t/32;++j) base+=sums[j];
+    return base;
+}
+KERNEL(nano_select) {
+    int len=a.pos+int(g.x)+1;
+    device int* out=I(1)+g.x*2048;
+    if (len<=2048) {
+        for (int i=t;i<len;i+=256) out[i]=i;
+        return;
+    }
+    device float* scores=F(0)+ulong(g.x)*a.n;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint threshold,need,sums[2][8],used,ties;
+    if (!t) { threshold=0; need=2048; used=0; ties=0; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint mask=0;
+    for (int shift=24;shift>=0;shift-=8) {
+        atomic_store_explicit(hist+t,0u,memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int j=t;j<len;j+=256) {
+            uint word=nano_order(scores[j]);
+            if ((word&mask)==threshold)
+                atomic_fetch_add_explicit(hist+((word>>shift)&255),1u,memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!t) for (int k=255;k>=0;--k) {
+            uint n=atomic_load_explicit(hist+k,memory_order_relaxed);
+            if (n>=need) { threshold|=uint(k)<<shift; break; }
+            need-=n;
+        }
+        mask|=255u<<shift;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int first=0;first<len;first+=256) {
+        int j=first+t;
+        uint word=j<len?nano_order(scores[j]):0;
+        uint equal=j<len && word==threshold;
+        uint rank=nano_prefix(equal,t,sums[0]);
+        uint take=j<len && (word>threshold || (equal && ties+rank<need));
+        uint index=nano_prefix(take,t,sums[1]);
+        if (take) out[used+index]=j;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (t==255) { used+=index+take; ties+=rank+equal; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

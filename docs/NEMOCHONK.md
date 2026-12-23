@@ -1,4 +1,53 @@
-# NemoChonk Nano on CUDA
+# NemoChonk Nano
+
+## Apple Silicon (experimental)
+
+The Metal text worker uses the same AtomicChat IQ2_M GGUF as CUDA.
+The weights take 32.33 GiB on disk. The worker maps the file into unified
+memory and reads only the requested embedding rows. On machines with less
+space for weights, it stages the selected experts of some layers for each
+batch. This adds copying and can reduce speed.
+
+From the repository root, set `METAL_CPP_DIR` to the directory containing
+`Metal/Metal.hpp`. The command-line helper requires Python with `regex`.
+
+```sh
+cmake -S engine/metal -B build-nano-metal -DCMAKE_BUILD_TYPE=Release -DMETAL_CPP_DIR="$METAL_CPP_DIR" -DSTRATA_METAL_POLY=ON -DSTRATA_POLY_NEMOCHONK=ON
+cmake --build build-nano-metal --target strata-poly
+python3 terminal/tools/nemochonk.py --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf "What is 2 + 2? Answer with just the number."
+```
+
+Use `--serve --nemochonk --model PATH --auto` for repeated text requests.
+Auto sizes the window from the GGUF context, Metal working set, wired
+and compressed memory. It reserves space for the system and for the selected
+draft mode. Use `--context-cap N` to request a smaller maximum or
+`--max-context 32768` for a fixed 32K window. The prompt and answer must fit
+together. Each request starts from its full prompt. Metal processes up to
+eight tokens per tile. The first request includes shader compilation and
+file page faults. Each attention layer selects 2,048 positions per query
+once the prompt exceeds that length.
+
+Metal uses ordinary decoding by default. Try `--lookup 3` for repeated
+text or pass the TensorFold file from the AtomicChat repository explicitly.
+
+```sh
+python3 terminal/tools/nemochonk.py --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf --dflash2 dflash2/model.safetensors --draft-tokens 3 --max-new 512 "What is 17 times 13 minus 26?"
+```
+
+The worker packs the draft matrices as Q4_0 at load time. Greedy decoding
+checks one chain of up to four proposals against the target and restores
+the recurrent state at the first mismatch. Sampling uses ordinary decoding.
+Metal does not support draft trees, CUDA tuning options, Q4_K_M or MXFP4_MOE.
+A window that fits memory does not guarantee accurate retrieval.
+
+In a local M4 Max 48 GiB test with IQ2_M, the worker returned the correct
+cargo code from the start of 4K and 32K conversations but added unwanted
+text. It repeated a return statement in a code edit and gave full records
+when asked for IDs. DFlash2 produced the same token IDs as ordinary Metal
+decoding on these four requests. It was slower in all four single runs.
+Keep it opt-in. The Metal results do not establish parity with CUDA.
+
+## CUDA
 
 Select this experimental text path with `--auto` for Nano or pass
 `--nemochonk` first or immediately after `--serve` for manual settings. The Atomic CUDA 13 workflow builds it for Linux
@@ -23,7 +72,7 @@ same build together and pass the file ending in `-00001-of-00002.gguf` to
 The IQ2_S Tensor Core prefill and IQ2_S CPU options do not accelerate these
 two builds.
 
-## One question
+### One question on CUDA
 
 In a CUDA development shell, build from the repository root. Replace the CUDA architecture
 with the one for your GPU. The example uses an RTX 4070 Laptop. Use `120-real` for an RTX 5090 Laptop.

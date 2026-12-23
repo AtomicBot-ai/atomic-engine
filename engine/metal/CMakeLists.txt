@@ -297,6 +297,17 @@ if(STRATA_METAL_POLY)
     ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
     ${S}/core/conversation_memory.cpp ${S}/core/conversation_file.cpp ${S}/spec/draft_policy.cpp
     ${S}/spec/suffix_drafter.cpp)
+  option(STRATA_POLY_NEMOCHONK "Build the experimental Nano Metal text worker" OFF)
+  if(STRATA_POLY_NEMOCHONK)
+    add_executable(poly_nano_metal_test EXCLUDE_FROM_ALL poly_tests/nemochonk.cpp)
+    target_link_libraries(poly_nano_metal_test PRIVATE strata_gpu_metal)
+    target_compile_definitions(poly_nano_metal_test PRIVATE
+      STRATA_POLY_NANO_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/nemochonk.metal")
+    target_sources(strata-poly PRIVATE src/poly/nemochonk.cpp)
+    target_include_directories(strata-poly PRIVATE ${S}/poly)
+    target_compile_definitions(strata-poly PRIVATE STRATA_POLY_NEMOCHONK=1
+      STRATA_POLY_NANO_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/nemochonk.metal")
+  endif()
   # the CPU experts' rows and the tensor types read on the host are the Strata quant layer's: no ggml
   target_link_libraries(strata-poly PRIVATE strata_poly_metal_kernels strata_poly_xgrammar strata_quant)
   target_compile_definitions(strata-poly PRIVATE STRATA_VERSION="0.1.63-metal-poly" STRATA_POLY_HAVE_DISK_STORE=1)

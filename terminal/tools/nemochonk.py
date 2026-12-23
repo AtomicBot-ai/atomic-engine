@@ -1,4 +1,4 @@
-"""One text turn with AtomicChat NemoChonk Nano and the opt-in CUDA build of strata-poly."""
+"""One text turn with AtomicChat NemoChonk Nano and an opt-in CUDA or Metal build of strata-poly."""
 import argparse
 import codecs
 import subprocess

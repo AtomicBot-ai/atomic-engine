@@ -20,7 +20,11 @@ struct NemoChonk {
     static constexpr int vocab = 262144;
     static constexpr int eos = 2;
 
+#ifdef STRATA_GPU_METAL
+    static nano_auto::Inputs inspect(const std::string& path, int depth = 0, bool dflash = false);
+#else
     static nano_auto::Inputs inspect(const std::string& path);
+#endif
     virtual ~NemoChonk() = default;
     virtual void reset() = 0;
     virtual void report() = 0;
