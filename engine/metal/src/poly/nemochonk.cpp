@@ -12,6 +12,8 @@
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #include <array>
+#include <charconv>
+#include <cstdlib>
 #include <dispatch/dispatch.h>
 #include <set>
 #include <numeric>
@@ -79,6 +81,16 @@ nano_auto::Inputs budget(const GgufModel& model, int depth, bool dflash,
         const size_t busy = (size_t(vm.wire_count)+vm.compressor_page_count)*vm_page_size;
         require(busy < physical-physical/6,"insufficient unified memory for Nano Metal");
         hw.available = std::min<size_t>(hw.available,physical-physical/6-busy);
+    }
+    // Optionally leave more room for other applications and pageable
+    // expert rows. Never raise Metal's or the system's working-set limit.
+    if (const char* raw = std::getenv("STRATA_NANO_METAL_WORKING_SET_MIB"); raw && *raw) {
+        size_t mib = 0;
+        const auto end = raw+std::strlen(raw);
+        auto parsed = std::from_chars(raw,end,mib);
+        require(parsed.ec == std::errc{} && parsed.ptr == end && mib && mib <= SIZE_MAX/MiB,
+                "invalid STRATA_NANO_METAL_WORKING_SET_MIB");
+        hw.available = std::min(hw.available,mib*MiB);
     }
     const size_t draft_kv = dflash ? 8192 : 0;
     const size_t bytes_per_token = 8*4*(512+IndexDim);
@@ -391,7 +403,7 @@ class NanoMetal final : public NemoChonk {
         // change to an index score may replace one of the selected keys.
         // Match single-token decode during verification on sparse prefixes.
         if (verifying) {
-            if (native_mmvq_k0_rows(w.type,w.data,quant,dst,w.in,w.out,n,mem.stream)) return;
+            if (native_mmvq_decode_rows(w.type,w.data,quant,dst,w.in,w.out,n,mem.stream)) return;
             for (int j = 0; j < n; ++j)
                 native_mmvq(w.type,w.data,quant+j*native_q8_1_bytes(w.in),dst+j*w.out,w.in,w.out,1,mem.stream);
         } else {
@@ -403,7 +415,7 @@ class NanoMetal final : public NemoChonk {
         multiply(w,dst,n);
     }
 
-    void attend(const Layer& l, int pos, int n, bool save) {
+    void attend(const Layer& l, int pos, int n, bool save, uint32_t paths) {
         native_quantize_q8_1(x,quant,D,n,mem.stream);
         if (l.keys) {
             multiply(l.q,qkv,n);
@@ -418,12 +430,17 @@ class NanoMetal final : public NemoChonk {
                     multiply(l.idx_proj,index_weights,n);
                     run("nano_index_norm",{{x,l.idx_qn,l.idx_qb,shared},D},n);
                     project(l.idx_q,shared,index_query,n);
-                    idx_score(index_query,index_weights,l.idx_keys,index_scores,pos+n,IndexDim,IndexHeads,
-                              1,pos,n,mem.stream);
-                    run("nano_select",{{index_scores,selected},pos+n,pos},n,1,256);
+                    if (save) {
+                        run("nano_index",{{index_query,index_weights,l.idx_keys,index_scores},pos+n,pos,
+                            1.f/std::sqrt(float(IndexDim*IndexHeads)),paths},(pos+n+7)/8,n);
+                    } else {
+                        idx_score(index_query,index_weights,l.idx_keys,index_scores,pos+n,IndexDim,IndexHeads,
+                                  1,pos,n,mem.stream);
+                    }
+                    run("nano_select",{{index_scores,selected},pos+n,pos,0,paths},n,1,256);
                 }
             }
-            run("nano_mqa",{{qkv,l.keys,l.values,gated,sparse ? selected : nullptr},n,pos},16,n,256);
+            run("nano_mqa",{{qkv,l.keys,l.values,gated,sparse ? selected : nullptr},n,pos,0,paths},16,n,256);
         } else {
             multiply(l.q,hidden,n);
             multiply(l.k,hidden+n*D,n);
@@ -431,9 +448,9 @@ class NanoMetal final : public NemoChonk {
             multiply(l.gate,gated,n);
             multiply(l.alpha,alpha,n);
             multiply(l.beta,beta,n);
-            run("nano_conv",{{hidden,l.history,l.conv,qkv,save ? l.histories : nullptr},n},Channels/256,1,256);
+            run("nano_conv",{{hidden,l.history,l.conv,qkv,save ? l.histories : nullptr},n,0,0,paths},Channels/256,1,256);
             run("nano_keys",{{qkv}},4*Groups,n);
-            run("nano_delta",{{l.state,qkv,alpha,beta,l.decay,l.dt,gated,save ? l.states : nullptr},n},Inner);
+            run("nano_delta",{{l.state,qkv,alpha,beta,l.decay,l.dt,gated,save ? l.states : nullptr},n,0,0,paths},Inner);
             run("nano_groups",{{gated,l.scale}},Groups,n);
         }
         project(l.out,gated,update,n);
@@ -495,7 +512,7 @@ class NanoMetal final : public NemoChonk {
         project(l.expand,latent,update,n);
     }
 
-    void forward(const int* ids, int pos, int n, bool save = false) {
+    void forward(const int* ids, int pos, int n, bool save = false, uint32_t paths = 0) {
         for (int j = 0; j < n; ++j) require(ids[j] >= 0 && ids[j] < Vocab,"token out of range");
         // The embedding table is accessed once per token. Keep it pageable
         // and stage just the selected Q8_0 rows in the shared input buffer.
@@ -516,7 +533,7 @@ class NanoMetal final : public NemoChonk {
                     if (&l-layers == draft::LayersTapped[k]+1) capture(k);
             }
             if (l.shortcut) run("nano_read",{{streams,l.shortcut,l.pre_norm,skip}},n);
-            attend(l,pos,n,save);
+            attend(l,pos,n,save,paths);
             run("nano_write",{{streams,a.mix,a.write,update}},D/256,n,256);
             const auto& f = l.ffn;
             if (f.read) {
@@ -631,41 +648,84 @@ public:
     }
     void report() override {}
     void propose(int anchor, int pos, int count, int* ids, DraftTree* tree) override {
-        require(draft_active && !tree && anchor >= 0 && anchor < Vocab && pos >= 0 && pos < context_limit &&
+        require(draft_active && anchor >= 0 && anchor < Vocab && pos >= 0 && pos < context_limit &&
                 ids && count > 0 && count <= depth,"invalid Metal DFlash2 request");
-        drafter->propose(anchor,pos,embedding,head,count,ids);
+        drafter->propose(anchor,pos,embedding,head,count,ids,tree);
     }
 
     int advance(const int* ids, int n, int pos, int* emitted, DraftTree* tree) override {
-        require(ids && emitted && !tree && n > 0 && n <= depth+1 && pos >= 0 &&
+        require(ids && emitted && n > 0 && n <= depth+1 && pos >= 0 &&
                 pos <= context_limit-n,"invalid Nano verification block");
-        verifying = pos+n > Context;
-        forward(ids,pos,n,true);
+        static_assert(max_depth == 4); // five 5-bit ancestor masks in Args
+        uint32_t paths = 0;
+        bool alternate[max_depth+1]{};
+        if (tree) {
+            require(draft_active && tree->nodes == n-1,"invalid Nano tree size");
+            paths = 1;
+            int children[max_depth+1]{};
+            for (int j = 1; j < n; ++j) {
+                int parent = tree->parent[j];
+                require(parent >= 0 && parent < j,"invalid Nano tree parent");
+                alternate[j] = children[parent]++ != 0;
+                tree->branches += alternate[j];
+                uint32_t ancestors = (paths >> (5*parent)) & 31u;
+                paths |= (ancestors | (1u<<j)) << (5*j);
+            }
+            if (!tree->branches) paths = 0;
+        }
+        verifying = pos+n > Context || tree;
+        forward(ids,pos,n,true,paths);
         run("nano_read",{{streams,read_head,norm_head,x}},n);
         project(head,x,output,n);
         verifying = false;
         finish();
         const auto* rows = static_cast<const float*>(gpu::host_view(output));
-        int keep = 0;
+        int keep = 0, current = 0;
+        int accepted[max_depth+1]{};
         while (keep < n) {
-            const float* row = rows+keep*Vocab;
+            const float* row = rows+current*Vocab;
             int id = int(std::max_element(row,row+Vocab)-row);
+            accepted[keep] = current;
             emitted[keep++] = id;
-            if (id == eos || keep == n || id != ids[keep]) break;
+            int child = current+1;
+            if (tree) {
+                while (child < n && (tree->parent[child] != current || ids[child] != id)) ++child;
+                if (child == n) break;
+                tree->side_hits += alternate[child];
+                if (id == eos) { tree->matched_eos = true; break; }
+            } else if (id == eos || child == n || id != ids[child]) break;
+            current = child;
         }
-        // State after the last accepted input (including the anchor). All
-        // uncommitted MQA rows are overwritten before becoming visible.
-        if (keep < n) {
+        // finish() made the shared buffers idle. Parent rows precede children,
+        // so forward compaction never overwrites a later source. The last
+        // emitted token is the next pending anchor, not a committed input.
+        if (paths) {
+            for (int dst = 1; dst < keep; ++dst) {
+                int src = accepted[dst];
+                if (src == dst) continue;
+                auto compact = [&](float* buffer, int width, int start) {
+                    auto p = static_cast<float*>(gpu::host_view(buffer)) + size_t(start)*width;
+                    std::copy_n(p+src*width,width,p+dst*width);
+                };
+                for (const auto& l : layers) if (l.keys) {
+                    compact(l.keys,256,pos);
+                    compact(l.values,256,pos);
+                    if (l.idx_keys) compact(l.idx_keys,IndexDim,pos);
+                }
+                compact(drafter->features,draft::Taps*D,0);
+            }
+        }
+        if (current != n-1) {
             for (const auto& l : layers) if (l.state) {
                 auto restore = [&](float* dst, const float* saved, int width) {
-                    check(gpu::memcpy_async(dst,saved+(keep-1)*width,width*sizeof(float),
+                    check(gpu::memcpy_async(dst,saved+current*width,width*sizeof(float),
                                             gpu::kDeviceToDevice,mem.stream));
                 };
                 restore(l.state,l.states,Inner*Key);
                 restore(l.history,l.histories,3*Channels);
             }
         }
-        last = streams+(keep-1)*3*D;
+        last = streams+current*3*D;
         if (draft_active) drafter->commit(pos,keep);
         return keep;
     }

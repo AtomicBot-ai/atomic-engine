@@ -45,9 +45,25 @@ worker also stops updating its cache until the next request.
 
 For a fixed DFlash2 comparison, omit `--auto`, set `--prefill-batch 8`
 and choose the same `--max-context` as the control. Greedy decoding
-checks a chain of up to four proposals against the target and restores
-the recurrent state at the first mismatch. Sampling uses ordinary decoding.
-Metal does not support draft trees, CUDA tuning options, Q4_K_M or MXFP4_MOE.
+checks a chain by default. Sampling uses ordinary decoding.
+
+Add `--draft-tree` to `--dflash2 PATH` to try alternatives on Metal.
+`--draft-tokens 3` allows up to three candidates in total, including
+siblings. The maximum is four. Following the
+[TensorFold tree walk](https://github.com/ashhart/TensorFold/blob/13d3a9e43cb13ebed10aa822d488c381b79d1172/zig/kernels/metal/nemochonk/dflash2.metal#L491-L597),
+the worker expands the most probable paths and skips continuations
+below 1% cumulative probability. Each candidate sees the prompt and
+its own ancestors. Only the chosen path enters the cache.
+
+For a fixed tree run, divide `accepted` by `proposed` to count the share
+of verified proposals that matched. `branches` counts extra children and
+`side_hits` counts those accepted. Compare output tokens per second too.
+An extra branch may save a round even if most candidates are rejected.
+
+If memory is tight, set `STRATA_NANO_METAL_WORKING_SET_MIB` to a positive
+integer to lower the worker's planning budget in MiB. This may stage more
+expert layers. The operating system's memory limits still apply.
+Metal does not support CUDA tuning options, Q4_K_M or MXFP4_MOE.
 A window that fits memory does not guarantee accurate retrieval.
 
 The Metal worker uses the Nano drafter's

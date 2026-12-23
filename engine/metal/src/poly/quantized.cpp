@@ -1181,15 +1181,29 @@ void native_add_rms_norm_q8_1(float* x,const float* add,const float* w,float* y,
     poly::rms_norm(x,w,y,n,rows,eps,s);
     native_quantize_q8_1(y,q,n,rows,s);
 }
-bool native_mmvq_k0_rows(int type,const void* w,const void* x,float* y,int ni,int no,int rows,void* s) {
-    // poly_mulr and the 32-lane K0 kernel both accumulate 16 elements
-    // per lane and use dot_q8_0 followed by simd_sum. Exclude K0's L8
-    // variant and other decode kernels with different reduction trees.
-    if(type!=8 || rows<2 || rows>8 || ni%512 || uint64_t(no)<nr4_min() || !k09_active(type)) return false;
+bool native_mmvq_decode_rows(int type,const void* w,const void* x,float* y,int ni,int no,int rows,void* s) {
+    if(type!=8 || rows<2 || rows>8 || !gpu::metal::optimize()) return false;
+    const bool k0=uint64_t(no)>=nr4_min() && k09_active(type);
+    if(k0 && ni%512) return false; // K0 L8 uses a different reduction.
+    if(!k0 && is_apple10()) return false; // Apple10 can use split K.
     if(poly::metal_planar_q8_registry_active() && poly::metal_planar_q8_is_registered(w)) return false;
     QArgs a;
     a.p[0]=w; a.p[1]=x; a.p[2]=y; a.ni=ni; a.no=no; a.rows=rows;
     a.xstride=native_q8_1_bytes(ni); a.ystride=no;
+    if(!k0) {
+        // Match poly_mul_q8_0_fast: 16 integer products per lane, FP32
+        // scale and FMA, then simd_sum. Avoid MMA or split-K reassociation.
+        const char* kernel=rows==2?"poly_mulr2_q8_0_fast_r2":rows==3?"poly_mulr2_q8_0_fast_r3":
+                           rows==4?"poly_mulr2_q8_0_fast_r4":"poly_mulr2_q8_0_fast_r8";
+        const uint32_t nr=rows==2?4:2;
+        static const auto source=quant_source();
+        const gpu::metal::Access modes[]={gpu::metal::Access::R,gpu::metal::Access::R,gpu::metal::Access::W};
+        const size_t sizes[]={native_mmvq_weight_bytes(type,ni,no),size_t(rows)*a.xstride,4ULL*no*rows};
+        dispatch("poly_quantized",source,kernel,a,s,{fast_grid_x(a,nr,2),1,1},64,
+                 {a.p,3,true,nullptr,modes,sizes,true},0,poly::metal_fast_math_enabled());
+        return true;
+    }
+    // poly_mulr and 32-lane K0 both use dot_q8_0 followed by simd_sum.
     qrun("poly_mulr_q8_0",a,s,{uint32_t((no+3)/4),1,1},native_mmvq_weight_bytes(type,ni,no));
     return true;
 }

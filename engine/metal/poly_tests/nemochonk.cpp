@@ -151,6 +151,91 @@ static int draft_selector() {
     return bad;
 }
 
+// The root has two alternatives. The second branch has the more likely
+// continuation, even though its first token was not the greedy draft.
+static int tree_plan() {
+    using namespace strata::poly::nano_metal;
+    int ids[4]{}, parents[5]{};
+    auto scores = [](int depth, int token) {
+        Shortlist top{};
+        for (int i=0;i<32;++i) top[i]={-100.f,i+10};
+        if (!depth) {
+            top[0].logit=std::log(.6f);
+            top[1].logit=std::log(.4f);
+        } else if (token==10) {
+            for (auto& c:top) c.logit=0;
+        } else top[2].logit=0;
+        return top;
+    };
+    int count=expand_tree<4>(1,2,3,ids,parents,scores);
+    int bad=count!=3 || ids[0]!=10 || ids[1]!=11 || ids[2]!=12 ||
+            parents[1]!=0 || parents[2]!=0 || parents[3]!=2;
+    count=expand_tree<4>(1,2,4,ids,parents,[](int,int) {
+        Shortlist top{};
+        for (int i=0;i<32;++i) top[i]={i ? -100.f : 0.f,i+2};
+        return top;
+    });
+    bad+=count!=1 || ids[0]!=2;
+    std::printf("Nano tree plan: %d mismatches\n",bad);
+    return bad;
+}
+
+static int tree_verification(g::Stream s) {
+    // Paths 0, 0-1, 0-2, 0-2-3, 0-1-4. Row four jumps back over two
+    // siblings. Compare its state to a standalone chain with rows 0,1,4.
+    constexpr uint32_t paths=1u|(3u<<5)|(5u<<10)|(13u<<15)|(19u<<20);
+    constexpr int inner=1536,channels=16896,n=5;
+    auto input=values(channels*n,.12f);
+    auto run=[&](int count, uint32_t mask) {
+        std::vector<float> packed;
+        // nano_conv consumes separate Q, K, V matrices in that order.
+        int offset=0;
+        for (int width:{3072,9216,4608}) {
+            for (int j=0;j<count;++j) {
+                int row=mask?j:(j==2?4:j);
+                auto first=input.begin()+offset+row*width;
+                packed.insert(packed.end(),first,first+width);
+            }
+            offset+=n*width;
+        }
+        Buffer src(packed), history(values(3*channels)), conv(values(4*channels));
+        Buffer qkv(count*channels*4), histories((count-1)*3*channels*4);
+        Buffer state(values(inner*128,.02f)), states((count-1)*inner*128*4);
+        Buffer alpha(std::vector<float>(count*24,.3f)),beta(std::vector<float>(count*72,.2f));
+        Buffer dt(values(24)), decay(std::vector<float>(24,-.2f)), gate(values(count*inner));
+        launch(s,"nano_conv",{{src.ptr,history.ptr,conv.ptr,qkv.ptr,histories.ptr},count,0,0,mask},channels/256,1,256);
+        launch(s,"nano_delta",{{state.ptr,qkv.ptr,alpha.ptr,beta.ptr,decay.ptr,dt.ptr,gate.ptr,states.ptr},count,0,0,mask},inner);
+        ck(g::stream_synchronize(s));
+        auto result=state.read<float>(inner*128), h=history.read<float>(3*channels);
+        result.insert(result.end(),h.begin(),h.end());
+        return result;
+    };
+    int bad=compare(run(n,paths),run(3,0),"Nano tree recurrence and history",0);
+    // Cross 2048 inside the tree. Rank the newest keys first. The last
+    // row must include its parent and exclude both rows on the other path.
+    constexpr int pos=2046, stride=pos+n;
+    std::vector<float> keys(stride*128),vals(stride*256);
+    for (int j=0;j<stride;++j) keys[j*128]=float(j);
+    for (int j=0;j<n;++j) std::fill_n(vals.data()+(pos+j)*256,256,2048.f*(1<<j));
+    Buffer k(keys), q(std::vector<float>(n*512,1.f)), w(std::vector<float>(n*4,1.f));
+    Buffer scores(n*stride*4), ids(n*2048*4), values_buf(vals);
+    Buffer queries(std::vector<float>(n*4096)), kv(std::vector<float>(stride*256)), out(n*4096*4);
+    launch(s,"nano_index",{{q.ptr,w.ptr,k.ptr,scores.ptr},stride,pos,.25f,paths},(stride+7)/8,n);
+    launch(s,"nano_select",{{scores.ptr,ids.ptr},stride,pos,0,paths},n,1,256);
+    launch(s,"nano_mqa",{{queries.ptr,kv.ptr,values_buf.ptr,out.ptr,ids.ptr},n,pos,0,paths},16,n,256);
+    ck(g::stream_synchronize(s));
+    auto selected=ids.read<int>(n*2048);
+    bad+=selected[4*2048]!=1 || selected[5*2048-3]!=pos ||
+         selected[5*2048-2]!=pos+1 || selected[5*2048-1]!=pos+4;
+    std::vector<float> ref(n*4096);
+    for (int j=0;j<n;++j) {
+        uint32_t path=(paths>>(5*j))&31;
+        std::fill_n(ref.begin()+j*4096,4096,float(path)*2048/(j?2048:2047));
+    }
+    bad+=compare(out.read<float>(ref.size()),ref,"Nano tree sparse MQA");
+    return bad;
+}
+
 int main(int argc, char** argv) {
     int bad = 0;
     g::Stream s;
@@ -170,8 +255,13 @@ int main(int argc, char** argv) {
         ck(g::stream_destroy(s));
         return bad != 0;
     }
-    bad += selection(s);
+    if (argc != 2 || std::string_view(argv[1]) != "--draft-tree") bad += selection(s);
     if (argc == 2 && std::string_view(argv[1]) == "--select") {
+        ck(g::stream_destroy(s));
+        return bad != 0;
+    }
+    bad += tree_plan() + tree_verification(s);
+    if (argc == 2 && std::string_view(argv[1]) == "--draft-tree") {
         ck(g::stream_destroy(s));
         return bad != 0;
     }

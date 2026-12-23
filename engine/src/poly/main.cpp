@@ -7588,9 +7588,6 @@ static int nemochonk_main(int argc, char** argv) {
             throw std::invalid_argument("--no-draft conflicts with explicit draft options");
         if (context_cap && (!auto_mode || context_set))
             throw std::invalid_argument("--context-cap requires --auto and excludes --max-context");
-#ifdef STRATA_GPU_METAL
-        if (draft_tree) throw std::invalid_argument("Nano Metal supports chain verification only");
-#endif
         if (auto_mode && !path.empty()) {
 #ifdef STRATA_GPU_METAL
             auto hw = Model::inspect(path,depth ? depth : (lookup || !draft_path.empty() ? 3 : 0),!draft_path.empty());
@@ -7768,6 +7765,9 @@ static int nemochonk_main(int argc, char** argv) {
                 else if (n) {
                     n = std::min(n,budget);
                     model->propose(id, pos, n, window+1, plan);
+#ifdef STRATA_GPU_METAL
+                    if (plan) n = plan->nodes;
+#endif
                 }
                 auto record = [&](Mode sampled, int produced) {
                     if (tune) rates.add(sampled,std::chrono::duration<double,std::milli>(Clock::now()-tick).count(),produced);

@@ -181,7 +181,7 @@ public:
         for (int i = 0; i < 5; ++i) kv(layers[i], x, n, pos, i != 4);
     }
 
-    void propose(int anchor, int pos, const Byte* embedding, const Matrix& head, int count, int* ids) {
+    void propose(int anchor, int pos, const Byte* embedding, const Matrix& head, int count, int* ids, NemoChonk::DraftTree* tree) {
         auto rows = static_cast<Byte*>(gpu::host_view(input_rows));
         for (int i = 0; i < Block; ++i)
             std::memcpy(rows+i*EmbeddingRow,embedding+(i ? Mask : anchor)*EmbeddingRow,EmbeddingRow);
@@ -215,6 +215,17 @@ public:
         check(gpu::stream_synchronize(stream));
         auto host_logits = static_cast<const float*>(gpu::host_view(logits));
         auto host_rank = static_cast<const float*>(gpu::host_view(rank));
+        if (tree) {
+            std::array<nano_metal::Shortlist,NemoChonk::max_depth> cache;
+            int computed = 0;
+            auto scores = [&](int t, int from) {
+                if (t == computed) cache[computed++] = nano_metal::shortlist(host_logits+t*Vocab,Vocab);
+                return nano_metal::transitions(cache[t],host_rank+t*Rank,from,prev.data(),next.data());
+            };
+            tree->nodes = nano_metal::expand_tree<NemoChonk::max_depth>(
+                anchor,NemoChonk::eos,count,ids,tree->parent,scores);
+            return;
+        }
         for (int t = 0; t < count; ++t) {
             anchor = nano_metal::draft_pick(host_logits+t*Vocab,Vocab,host_rank+t*Rank,
                                             anchor,prev.data(),next.data());

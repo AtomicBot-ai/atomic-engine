@@ -7,6 +7,7 @@ struct Args {
     device void* p[8];
     int n, pos;
     float scale;
+    uint paths;
 };
 #define KERNEL(name) kernel void name(constant Args& a [[buffer(0)]], uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]])
 #define F(i) ((device float*)a.p[i])
@@ -48,6 +49,20 @@ KERNEL(nano_write) {
     }
 }
 
+// A zero path table is a linear batch. Tree bits name physical rows in
+// ancestor order. The prompt before pos is shared by every branch.
+inline uint nano_path(uint paths, uint row) {
+    return paths ? (paths >> (5u*row)) & 31u : 0u;
+}
+inline int nano_parent(uint paths, uint row) {
+    return 31-int(clz(nano_path(paths,row) ^ (1u<<row)));
+}
+inline int nano_slot(int j, int pos, uint path) {
+    if (!path || j<pos) return j;
+    for (int i=pos;i<j;++i) path&=path-1;
+    return pos+int(ctz(path));
+}
+
 KERNEL(nano_conv) {
     int i=g.x*256+t;
     int start=i<D?0:i<4*D?D:4*D;
@@ -57,6 +72,13 @@ KERNEL(nano_conv) {
     device float* w=F(2)+4*i;
     float x=h[0],y=h[1],z=h[2];
     for (int j=0;j<a.n;++j) {
+        if (a.paths && j>1) {
+            int parent=nano_parent(a.paths,j);
+            if (parent!=j-1) {
+                device float* saved=F(4)+(parent*Channels+i)*3;
+                x=saved[0]; y=saved[1]; z=saved[2];
+            }
+        }
         float v=src[j*width];
         float f=x*w[0]+y*w[1]+z*w[2]+v*w[3];
         x=y; y=z; z=v;
@@ -80,6 +102,10 @@ KERNEL(nano_delta) {
     device float4* state=(device float4*)a.p[0]+g.x*32+t;
     float4 s=*state;
     for (int j=0;j<a.n;++j) {
+        if (a.paths && j>1) {
+            int parent=nano_parent(a.paths,j);
+            if (parent!=j-1) s=((device float4*)a.p[7])[(parent*Inner+g.x)*32+t];
+        }
         device float* row=F(1)+j*Channels;
         device float4* q=(device float4*)(row+h*128)+t;
         float z=F(2)[j*24+h]+F(5)[h];
@@ -125,12 +151,13 @@ KERNEL(nano_index_norm) {
 // Shared K/V head, no rotary embedding. Sparse rows carry physical positions.
 KERNEL(nano_mqa) {
     threadgroup float score[2048], reduce[8];
-    int count=min(2048,a.pos+int(g.y)+1), lane=t%32;
+    uint path=nano_path(a.paths,g.y);
+    int count=min(2048,a.pos+(path ? int(popcount(path)) : int(g.y)+1)), lane=t%32;
     int base=g.y*4096+g.x*256;
     device int* selected=a.p[4]?I(4)+g.y*2048:nullptr;
     float peak=-INFINITY;
     for (int j=t/32;j<count;j+=8) {
-        ulong k=ulong(selected?selected[j]:j)*256;
+        ulong k=ulong(selected?selected[j]:nano_slot(j,a.pos,path))*256;
         float dotq=0;
         for (int i=lane;i<256;i+=32) dotq+=F(0)[base+i]*F(1)[k+i];
         float v=simd_sum(dotq)/16.f;
@@ -151,7 +178,7 @@ KERNEL(nano_mqa) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float denom=simd_sum(lane<8?reduce[lane]:0.f);
     float out=0;
-    for (int j=0;j<count;++j) out+=score[j]*F(2)[ulong(selected?selected[j]:j)*256+t];
+    for (int j=0;j<count;++j) out+=score[j]*F(2)[ulong(selected?selected[j]:nano_slot(j,a.pos,path))*256+t];
     F(3)[base+t]=out/denom;
 }
 
@@ -336,6 +363,29 @@ KERNEL(nano_swiglu) {
     F(0)[i]=v*sigmoid(v)*F(1)[i];
 }
 
+// Four index heads per position. Pack eight positions in a SIMD group
+// while keeping each head's serial 128-element FMA order.
+KERNEL(nano_index) {
+    uint path=nano_path(a.paths,g.y);
+    int len=a.pos+(path ? int(popcount(path)) : int(g.y)+1);
+    int j=g.x*8+t/4, head=t%4;
+    int slot=nano_slot(min(j,len-1),a.pos,path);
+    device float4* q=(device float4*)F(0)+(g.y*4+head)*32;
+    device float4* k=(device float4*)F(2)+ulong(slot)*32;
+    float sum=0;
+    for (int i=0;i<32;++i) {
+        float4 x=q[i],y=k[i];
+        sum=fma(x.x,y.x,sum);
+        sum=fma(x.y,y.y,sum);
+        sum=fma(x.z,y.z,sum);
+        sum=fma(x.w,y.w,sum);
+    }
+    float v=max(sum,0.f)*F(1)[g.y*4+head]*a.scale;
+    v+=simd_shuffle_xor(v,1);
+    v+=simd_shuffle_xor(v,2);
+    if (!head && j<len) F(3)[ulong(g.y)*a.n+j]=v;
+}
+
 // Find the 2048th highest score by radix selection. A stable prefix scan
 // then emits the positions in causal order, keeping early indices on ties.
 inline uint nano_order(float x) {
@@ -351,10 +401,11 @@ inline uint nano_prefix(uint bit, uint t, threadgroup uint* sums) {
     return base;
 }
 KERNEL(nano_select) {
-    int len=a.pos+int(g.x)+1;
+    uint path=nano_path(a.paths,g.x);
+    int len=a.pos+(path ? int(popcount(path)) : int(g.x)+1);
     device int* out=I(1)+g.x*2048;
     if (len<=2048) {
-        for (int i=t;i<len;i+=256) out[i]=i;
+        for (int i=t;i<len;i+=256) out[i]=nano_slot(i,a.pos,path);
         return;
     }
     device float* scores=F(0)+ulong(g.x)*a.n;
@@ -372,10 +423,14 @@ KERNEL(nano_select) {
                 atomic_fetch_add_explicit(hist+((word>>shift)&255),1u,memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (!t) for (int k=255;k>=0;--k) {
-            uint n=atomic_load_explicit(hist+k,memory_order_relaxed);
-            if (n>=need) { threshold|=uint(k)<<shift; break; }
-            need-=n;
+        // Find the bin containing the remaining rank in parallel.
+        uint size=atomic_load_explicit(hist+255-t,memory_order_relaxed);
+        uint before=nano_prefix(size,t,sums[0]);
+        uint target=need;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (before<target && target<=before+size) {
+            threshold|=(255u-t)<<shift;
+            need=target-before;
         }
         mask|=255u<<shift;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -387,7 +442,7 @@ KERNEL(nano_select) {
         uint rank=nano_prefix(equal,t,sums[0]);
         uint take=j<len && (word>threshold || (equal && ties+rank<need));
         uint index=nano_prefix(take,t,sums[1]);
-        if (take) out[used+index]=j;
+        if (take) out[used+index]=nano_slot(j,a.pos,path);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (t==255) { used+=index+take; ties+=rank+equal; }
         threadgroup_barrier(mem_flags::mem_threadgroup);

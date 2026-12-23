@@ -41,6 +41,9 @@ struct NemoChonk {
     // Row zero is the pending anchor. Each proposal names an earlier row.
     struct DraftTree {
         int parent[max_depth+1]{};
+#ifdef STRATA_GPU_METAL
+        int nodes = 0; // probability pruning can exhaust the frontier early
+#endif
         int branches = 0;
         int side_hits = 0;
         bool matched_eos = false;

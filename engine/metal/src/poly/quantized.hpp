@@ -4,8 +4,8 @@
 #include <string>
 namespace strata::kernels {
 struct MmvqIds;
-// Batch Q8_0 projections only if each row uses the same reduction as single-row K0.
-bool native_mmvq_k0_rows(int type, const void* w, const void* x, float* y, int ni, int no, int rows, void* stream);
+// Batch Q8_0 projections only if each row uses the same reduction as single-row decode.
+bool native_mmvq_decode_rows(int type, const void* w, const void* x, float* y, int ni, int no, int rows, void* stream);
 // Run all picks, but choose the K1 reduction width for one independent sequence.
 bool native_mmvq_ids(int type, const MmvqIds& a, int count, int ni, int no, void* stream, int picks_per_seq);
 }
