@@ -108,15 +108,15 @@ struct Rates {
         int tokens = 0, rounds = 0;
         double cost() const { return ms/std::max(1,tokens); }
     } samples[3];
-    Mode next(bool has_match, bool has_draft) const {
+    Mode next(bool has_match, bool has_draft, int warmup = 6, int trials = 4) const {
         const auto& base = samples[0];
-        if (base.tokens < 6) return Mode::plain;
+        if (base.tokens < warmup) return Mode::plain;
         Mode best = Mode::plain;
         double limit = base.cost()*0.97;
         for (Mode m : {Mode::lookup, Mode::dflash}) {
             if (m == Mode::lookup ? !has_match : !has_draft) continue;
             const auto& sample = samples[int(m)];
-            if (sample.rounds < 4) return m;
+            if (sample.rounds < trials) return m;
             if (sample.cost() < limit) {
                 best = m;
                 limit = sample.cost();

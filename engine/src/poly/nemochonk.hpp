@@ -20,7 +20,17 @@ struct NemoChonk {
     static constexpr int vocab = 262144;
     static constexpr int eos = 2;
 
+#ifdef STRATA_GPU_METAL
+    // Stop updating draft features and KV until the next reset.
+    virtual void suspend_draft() = 0;
+    // Only committed inputs may be reused. A pending output is not an input yet.
+    virtual int resume(const int* ids, int count, bool need_draft) = 0;
+    virtual void remember(const int* ids, int count) = 0;
+    static nano_auto::Inputs inspect(const std::string& path, int depth = 0, bool dflash = false,
+                                     bool chat_cache = false);
+#else
     static nano_auto::Inputs inspect(const std::string& path);
+#endif
     virtual ~NemoChonk() = default;
     virtual void reset() = 0;
     virtual void report() = 0;
@@ -35,6 +45,9 @@ struct NemoChonk {
     // Row zero is the pending anchor. Each proposal names an earlier row.
     struct DraftTree {
         int parent[max_depth+1]{};
+#ifdef STRATA_GPU_METAL
+        int nodes = 0; // probability pruning can exhaust the frontier early
+#endif
         int branches = 0;
         int side_hits = 0;
         bool matched_eos = false;
@@ -44,6 +57,9 @@ struct NemoChonk {
     virtual int advance(const int* tokens, int n, int pos, int* emitted, DraftTree* tree) = 0;
     struct PrefillOptions {
         int context_length = context;
+#ifdef STRATA_GPU_METAL
+        bool chat_cache = false;
+#endif
         bool iq2s_tc = false, async_load = false, gpu_pick = false, mx_prefill = false;
     };
     struct CpuOptions {

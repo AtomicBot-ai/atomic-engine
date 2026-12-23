@@ -59,12 +59,14 @@ export STRATA_COMMIT=${STRATA_COMMIT:-$BUILD_ID}
 export CMAKE_BUILD_PARALLEL_LEVEL=$JOBS
 
 poly=OFF
+nano=OFF
 entry=strata
 reader_args=()
 vision=metal
 targets=(strata)
 if [ "${STRATA_POLY_ONLY:-0}" = 1 ]; then
   poly=ON
+  nano=ON
   entry=strata-poly
   targets=("$entry")
   reader_args=(--no-picture-reader)
@@ -78,7 +80,7 @@ if has engine; then
   rm -rf "$BUILD"
   # shellcheck disable=SC2086
   nice -n 19 "$CMAKE" -S engine/metal -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_MAKE_PROGRAM="$NINJA" -DMETAL_CPP_DIR="$METAL_CPP_DIR" $GGML \
-      -DSTRATA_METAL_POLY="$poly" -DSTRATA_BUILD_ID="$BUILD_ID" > "$WORK/metal-cfg.log" 2>&1 || { tail -30 "$WORK/metal-cfg.log"; exit 1; }
+      -DSTRATA_METAL_POLY="$poly" -DSTRATA_POLY_NEMOCHONK="$nano" -DSTRATA_BUILD_ID="$BUILD_ID" > "$WORK/metal-cfg.log" 2>&1 || { tail -30 "$WORK/metal-cfg.log"; exit 1; }
   nice -n 19 "$NINJA" -j"$JOBS" -C "$BUILD" "${targets[@]}" > "$WORK/metal-build.log" 2>&1 || { tail -30 "$WORK/metal-build.log"; exit 1; }
   tail -3 "$WORK/metal-build.log"
 fi
@@ -118,5 +120,15 @@ if has pkg; then
     cmp "$PKG/metal/$n" "$QUANT" || { echo "metal/$n in the package is not the header text"; exit 1; }
   done
   if [ "$entry" = strata ]; then "$PKG/strata" --version; fi
+  if [ "$nano" = ON ]; then
+    # Exercise the packaged Metal worker's argument parser without a model or GPU.
+    status=0
+    probe=$("$PKG/$entry" --nemochonk --chat-cache 2>&1) || status=$?
+    if [ "$status" != 1 ] || ! grep -Fxq 'NemoChonk: --chat-cache requires --serve' <<< "$probe"; then
+      echo "Packaged Nano Metal worker failed its chat-cache probe: $probe" >&2
+      exit 1
+    fi
+    cmp "$PKG/metal/nemochonk.metal" engine/metal/src/poly/nemochonk.metal
+  fi
   echo "== done: $PKG (unsigned)"
 fi

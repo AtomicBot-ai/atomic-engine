@@ -1,4 +1,133 @@
-# NemoChonk Nano on CUDA
+# NemoChonk Nano
+
+## Apple Silicon (experimental)
+
+The Metal text worker uses the same AtomicChat IQ2_M GGUF as CUDA.
+The weights take 32.33 GiB on disk. The worker maps the file into unified
+memory and reads only the requested embedding rows. On machines with less
+space for weights, it stages the selected experts of some layers for each
+batch. This adds copying and can reduce speed.
+
+From the repository root, set `METAL_CPP_DIR` to the directory containing
+`Metal/Metal.hpp`. The command-line helper requires Python with `regex`.
+
+```sh
+cmake -S engine/metal -B build-nano-metal -DCMAKE_BUILD_TYPE=Release -DMETAL_CPP_DIR="$METAL_CPP_DIR" -DSTRATA_METAL_POLY=ON -DSTRATA_POLY_NEMOCHONK=ON
+cmake --build build-nano-metal --target strata-poly
+python3 terminal/tools/nemochonk.py --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf "What is 2 + 2? Answer with just the number."
+```
+
+Use `--serve --nemochonk --model PATH --auto` for repeated text requests.
+Auto sizes the window from the GGUF context, Metal working set, wired
+and compressed memory. It reserves space for the system and for the selected
+draft mode. Use `--context-cap N` to request a smaller maximum or
+`--max-context 32768` for a fixed 32K window. The prompt and answer must fit
+together. Send the full prompt on every request. Metal processes up to
+eight tokens per tile. The first request includes shader compilation and
+file page faults. Each attention layer selects 2,048 positions per query
+once the prompt exceeds that length.
+
+### Interactive chat on Metal
+
+```sh
+python3 terminal/tools/nemochonk.py --chat --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf --effort low --max-new 2048
+```
+
+Enter one message per line. The helper sends the model's native
+`reasoning_effort` setting and streams only the answer to stdout. Use
+`/effort low`, `/effort high` or `/effort max` to change it for the next
+request. The setting controls the model's behavior, with no fixed token
+count per level. Reasoning can consume the whole output budget. Without
+`--max-new`, interactive chat allows the remaining context per request.
+
+* Press Ctrl-C during generation or prompt processing to stop. The helper
+  reads through the final `DONE` before accepting another line. A few tokens
+  from an in-flight draft block can still arrive. They count toward the
+  continuation. Leave room in the context for the rest of the answer.
+* Use `/continue` after a stop or a length cutoff. This resends the original
+  prompt and all generated token IDs, including unfinished reasoning.
+  If reasoning is still open, `/answer` explicitly closes it before decoding.
+  Cutting reasoning short can affect the answer. When the context is full,
+  the helper discards the incomplete turn.
+* A new message or effort change discards the interrupted turn. Completed
+  turns keep only user text and the visible answer. Use `/reset` to forget
+  the conversation and invalidate the worker cache. Use `/quit` to exit.
+
+The helper enables `--serve --chat-cache` on the Metal worker. The cache
+belongs to one conversation in one process. It keeps the live generation
+state and a checkpoint at the last complete prompt tile. Replaying a
+partial tile keeps the same batch boundaries as a fresh prompt. Attention
+and sparse index rows remain in place. The checkpoint copies recurrent
+state, convolution history, the last readout and any active draft rings.
+The memory planner reserves space for these copies. No files are saved.
+
+The protocol still takes full prompts. The worker compares token IDs
+before reuse. A miss starts a fresh prompt. `RESUME` reports the number
+of reused tokens. In `DONE`, fields 8 and 14 (counting `DONE` as 0) give
+reused and newly processed prompt tokens. Send `CLEAR` between requests
+and wait for `CLEARED` to invalidate both saved positions. Use separate
+workers for independent clients. Sampling starts a new random stream per
+request. The chat helper uses greedy generation.
+
+### Drafting on Metal
+
+Metal uses ordinary decoding by default. Try `--lookup 3` for repeated
+text or pass the TensorFold file from the AtomicChat repository explicitly.
+
+```sh
+python3 terminal/tools/nemochonk.py --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf --dflash2 dflash2/model.safetensors --draft-tokens 3 --max-new 512 "What is 17 times 13 minus 26?"
+```
+
+The worker packs the draft matrices as Q4_0 at load time. With both
+`--auto` and `--dflash2`, it measures time per emitted token on each
+greedy request. After three ordinary steps, it tries up to two rounds
+per available method before comparing costs. Prompt lookup reuses text
+from the request. DFlash2 proposes new tokens. Both pay for verification
+and rejected proposals. A method needs a 3% advantage over ordinary
+decoding to keep running. If DFlash2 loses to ordinary decoding, the
+worker also stops updating its cache until the next request.
+
+For a fixed DFlash2 comparison, omit `--auto`, set `--prefill-batch 8`
+and choose the same `--max-context` as the control. Greedy decoding
+checks a chain by default. Sampling uses ordinary decoding.
+
+Add `--draft-tree` to `--dflash2 PATH` to try alternatives on Metal.
+`--draft-tokens 3` allows up to three candidates in total, including
+siblings. The maximum is four. Following the
+[TensorFold tree walk](https://github.com/ashhart/TensorFold/blob/13d3a9e43cb13ebed10aa822d488c381b79d1172/zig/kernels/metal/nemochonk/dflash2.metal#L491-L597),
+the worker expands the most probable paths and skips continuations
+below 1% cumulative probability. Each candidate sees the prompt and
+its own ancestors. Only the chosen path enters the cache.
+
+For a fixed tree run, divide `accepted` by `proposed` to count the share
+of verified proposals that matched. `branches` counts extra children and
+`side_hits` counts those accepted. Compare output tokens per second too.
+An extra branch may save a round even if most candidates are rejected.
+
+If memory is tight, set `STRATA_NANO_METAL_WORKING_SET_MIB` to a positive
+integer to lower the worker's planning budget in MiB. This may stage more
+expert layers. The operating system's memory limits still apply.
+Metal does not support CUDA tuning options, Q4_K_M or MXFP4_MOE.
+A window that fits memory does not guarantee accurate retrieval.
+
+The Metal worker uses the Nano drafter's
+[`block_readout` configuration](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2/blob/58774b4a72a121a0ed1dfdb33de1504649b11a3f/config.json).
+After blocks 0, 10, 19 and 29 it takes the normalized input of the next
+block. After block 39 it takes the normalized input of the output head.
+The draft attention windows follow
+[TensorFold Metal](https://github.com/ashhart/TensorFold/blob/13d3a9e43cb13ebed10aa822d488c381b79d1172/zig/src/families/nemochonk/dflash2_config.zig).
+The first four layers use 4,096 positions and the last uses 16,384.
+These windows only affect proposals. The target still verifies them
+using its own context.
+
+In local M4 Max 48 GiB tests with IQ2_M, the worker returned the correct
+cargo code from the start of 4K and 32K conversations but added unwanted
+text. It repeated a return statement in a code edit and gave full records
+when asked for IDs. Matching ordinary Metal tokens checks that verification
+preserves the answer. It does not establish task accuracy or CUDA parity.
+Keep DFlash2 opt-in and measure it on the intended workload.
+
+## CUDA
 
 Select this experimental text path with `--auto` for Nano or pass
 `--nemochonk` first or immediately after `--serve` for manual settings. The Atomic CUDA 13 workflow builds it for Linux
@@ -23,7 +152,7 @@ same build together and pass the file ending in `-00001-of-00002.gguf` to
 The IQ2_S Tensor Core prefill and IQ2_S CPU options do not accelerate these
 two builds.
 
-## One question
+### One question on CUDA
 
 In a CUDA development shell, build from the repository root. Replace the CUDA architecture
 with the one for your GPU. The example uses an RTX 4070 Laptop. Use `120-real` for an RTX 5090 Laptop.
@@ -181,12 +310,13 @@ first token. Starting a new process leaves the OS file cache intact.
 Use `strata-poly --serve --nemochonk --model PATH --prefill-batch 256` for the text line protocol. Wait for
 `READY 2048 stop` (or the configured context length), send `GEN 256 temperature=0 ID,ID,...` with the full prompt, and read
 `T` token IDs up to `DONE`. The raw IDs include reasoning. Send `QUIT` to exit.
-Only one request runs at a time. Each new prompt resets the recurrent state and overwrites
-the attention cache. To cancel, send `STOP` on a line of its own. The worker
-checks between prompt batches and decode rounds. Wait for `DONE` with finish
+Only one request runs at a time. By default each new prompt resets the
+recurrent state and overwrites the attention cache. To cancel, send `STOP`
+on a line of its own. The worker checks between prompt batches and decode
+rounds. Wait for `DONE` with finish
 reason `cancel` before starting the next turn. Cancellation during prefill can
-produce zero tokens. There is no prefix reuse, grammar, vision or automatic
-setup registration.
+produce zero tokens. Prefix reuse requires the Metal chat cache described
+above. There is no grammar, vision or automatic setup registration.
 
 ## Optional decoding modes
 
