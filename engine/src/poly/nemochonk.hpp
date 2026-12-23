@@ -23,7 +23,11 @@ struct NemoChonk {
 #ifdef STRATA_GPU_METAL
     // Stop updating draft features and KV until the next reset.
     virtual void suspend_draft() = 0;
-    static nano_auto::Inputs inspect(const std::string& path, int depth = 0, bool dflash = false);
+    // Only committed inputs may be reused. A pending output is not an input yet.
+    virtual int resume(const int* ids, int count, bool need_draft) = 0;
+    virtual void remember(const int* ids, int count) = 0;
+    static nano_auto::Inputs inspect(const std::string& path, int depth = 0, bool dflash = false,
+                                     bool chat_cache = false);
 #else
     static nano_auto::Inputs inspect(const std::string& path);
 #endif
@@ -53,6 +57,9 @@ struct NemoChonk {
     virtual int advance(const int* tokens, int n, int pos, int* emitted, DraftTree* tree) = 0;
     struct PrefillOptions {
         int context_length = context;
+#ifdef STRATA_GPU_METAL
+        bool chat_cache = false;
+#endif
         bool iq2s_tc = false, async_load = false, gpu_pick = false, mx_prefill = false;
     };
     struct CpuOptions {

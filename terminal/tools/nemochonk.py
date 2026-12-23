@@ -1,6 +1,7 @@
-"""One text turn with AtomicChat NemoChonk Nano and an opt-in CUDA or Metal build of strata-poly."""
+"""Text generation and Metal chat with AtomicChat NemoChonk Nano and an opt-in CUDA or Metal build of strata-poly."""
 import argparse
 import codecs
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -10,21 +11,190 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from strata_tokenizer import Tokenizer  # noqa: E402
 
 
-def prompt_ids(tokenizer, prompt, effort="low"):
-    if tokenizer.pre != "tekken-num3" or effort not in ("low", "high", "max"):
+EFFORTS = ("low", "high", "max")
+
+
+def prompt_ids(tokenizer, prompt, effort="low", history=()):
+    if tokenizer.pre != "tekken-num3" or effort not in EFFORTS:
         raise ValueError("expected NemoChonk's tekken-num3 tokenizer and low, high or max effort")
     # Keep user text separate from the model's control tokens even if it contains [/INST].
-    settings = '<s>[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS][INST]'
-    return (tokenizer.encode(settings, parse_special=True) + tokenizer.encode(prompt)
-            + [tokenizer.ids["[/INST]"]])
+    settings = '<s>[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]'
+    ids = tokenizer.encode(settings, parse_special=True)
+
+    def instruction(text):
+        ids.append(tokenizer.ids["[INST]"])
+        ids.extend(tokenizer.encode(text))
+        ids.append(tokenizer.ids["[/INST]"])
+
+    for user, answer in history:
+        instruction(user)
+        ids.extend(tokenizer.encode(answer))
+        ids.append(tokenizer.ids["</s>"])
+    instruction(prompt)
+    return ids
+
+
+class Reply:
+    """Keep the raw continuation separate from the text used in the next turn."""
+
+    def __init__(self, tokenizer):
+        self.tok = tokenizer
+        self.raw = []
+        self.visible = []
+        self.thinking = False
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+    def push(self, token):
+        self.raw.append(token)
+        if token == self.tok.ids["[THINK]"]:
+            self.thinking = True
+        elif token == self.tok.ids["[/THINK]"]:
+            self.thinking = False
+        elif token == self.tok.ids["</s>"]:
+            return self.decoder.decode(b"", final=True)
+        elif not self.thinking:
+            self.visible.append(token)
+            return self.decoder.decode(self.tok.token_bytes(token))
+        return ""
+
+
+def stream_turn(proc, ids, limit, reply):
+    # The worker is in a separate session. Keep reading until DONE even if
+    # Ctrl-C arrives halfway through a token, before accepting another GEN.
+    sent = stopping = stopped = False
+
+    def stop(signum, frame):
+        nonlocal stopping, stopped
+        stopping = True
+        if sent and not stopped:
+            stopped = True
+            proc.stdin.write("STOP\n")
+            proc.stdin.flush()
+
+    previous = signal.signal(signal.SIGINT, stop)
+    try:
+        proc.stdin.write(f"GEN {limit} temperature=0 " + ",".join(map(str, ids)) + "\n")
+        proc.stdin.flush()
+        sent = True
+        if stopping:
+            stop(None, None)
+        for line in proc.stdout:
+            if line.startswith("T "):
+                chunk = reply.push(int(line[2:]))
+                if reply.thinking and (len(reply.raw) == 1 or len(reply.raw) % 512 == 0):
+                    print(f"Thinking… {len(reply.raw)} tokens generated. "
+                          "Press Ctrl-C to pause.", file=sys.stderr)
+                if chunk:
+                    print(chunk, end="", flush=True)
+            elif line.startswith("DONE "):
+                fields = line.split()
+                print()
+                generated, ms = int(fields[1]), float(fields[4])
+                speed = f" decode={1000*(generated-1)/ms:.2f} tok/s" if generated > 1 and ms > 0 else ""
+                print(f"finish={fields[5]} reused={fields[8]} read={fields[14]} "
+                      f"generated={generated}{speed}", file=sys.stderr)
+                return fields[5]
+            elif line.startswith("ERR "):
+                raise RuntimeError(line.strip())
+        raise RuntimeError("Nano worker stopped before DONE")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def chat(cmd, tok, effort, limit):
+    history = []
+    pending = None
+    with subprocess.Popen(cmd + ["--chat-cache"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, encoding="ascii", start_new_session=True) as proc:
+        try:
+            ready = proc.stdout.readline().split()
+            if len(ready) < 3 or ready[0] != "READY" or "stop" not in ready:
+                raise RuntimeError("Expected a Metal Nano worker with STOP support")
+            context = int(ready[1])
+            print(f"NemoChonk context={context} effort={effort}. Ctrl-C to stop. "
+                  "/continue, /answer, /effort low|high|max, /reset, /quit", file=sys.stderr)
+            while True:
+                try:
+                    line = input("> " if sys.stdin.isatty() else "")
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not line.strip():
+                    continue
+                if line == "/quit":
+                    break
+                if line == "/reset":
+                    proc.stdin.write("CLEAR\n")
+                    proc.stdin.flush()
+                    if proc.stdout.readline().strip() != "CLEARED":
+                        raise RuntimeError("Nano cache reset failed")
+                    history.clear()
+                    pending = None
+                    continue
+                if line.split()[0] == "/effort":
+                    parts = line.split()
+                    if len(parts) != 2 or parts[1] not in EFFORTS:
+                        print("Use /effort low|high|max", file=sys.stderr)
+                    elif effort != parts[1]:
+                        effort = parts[1]
+                        pending = None
+                        print(f"effort={effort}", file=sys.stderr)
+                    continue
+                if line in ("/continue", "/answer"):
+                    if pending is None:
+                        print("No interrupted turn.", file=sys.stderr)
+                        continue
+                    user, prompt, reply = pending
+                    if line == "/answer":
+                        if not reply.thinking:
+                            print("No open reasoning block. Use /continue.", file=sys.stderr)
+                            continue
+                        if len(prompt) + len(reply.raw) + 1 >= context:
+                            print("No room left for an answer.", file=sys.stderr)
+                            continue
+                        reply.push(tok.ids["[/THINK]"])
+                else:
+                    user, prompt, reply = line, prompt_ids(tok, line, effort, history), Reply(tok)
+                ids = prompt + reply.raw
+                available = context - len(ids)
+                if available <= 0:
+                    print("Context full. Use /reset or start with a larger window.", file=sys.stderr)
+                    continue
+                reason = stream_turn(proc, ids, min(limit, available) if limit else available, reply)
+                if reason in ("length", "cancel"):
+                    if len(prompt) + len(reply.raw) >= context:
+                        pending = None
+                        print("Context full. Turn discarded. Use /reset or a larger window.", file=sys.stderr)
+                        continue
+                    pending = user, prompt, reply
+                    can_close = reply.thinking and len(prompt) + len(reply.raw) + 1 < context
+                    hint = " or /answer to end reasoning" if can_close else ""
+                    print("Use /continue to resume" + hint + ".", file=sys.stderr)
+                else:
+                    pending = None
+                    answer = tok.decode(reply.visible)
+                    if answer.strip() and not reply.thinking:
+                        history.append((user, answer))
+                    else:
+                        print("No final answer. Turn discarded.", file=sys.stderr)
+        except (RuntimeError, BrokenPipeError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    pass
+    return proc.returncode
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", required=True, type=Path)
     parser.add_argument("--model", required=True, type=Path)
-    parser.add_argument("--effort", choices=["low", "high", "max"], default="low")
-    parser.add_argument("--max-new", type=int, default=256)
+    parser.add_argument("--effort", choices=EFFORTS, default="low")
+    parser.add_argument("--max-new", type=int, help="output per request (default 256, remaining context in chat)")
     parser.add_argument("--auto", action="store_true", help="plan Nano settings from model and hardware")
     window = parser.add_mutually_exclusive_group()
     window.add_argument("--max-context", type=int, help="fixed combined prompt and output limit (minimum 2)")
@@ -54,7 +224,8 @@ def main():
     parser.add_argument("--profile-nano", action="store_true", help="time fused CPU work and router waits")
     parser.add_argument("--expert-cache", action="store_true", help="cache frequently selected expert weights")
     parser.add_argument("--stage-decode", action="store_true", help="group expert uploads during single-token decode")
-    parser.add_argument("prompt")
+    parser.add_argument("--chat", action="store_true", help="interactive Metal chat with a resident prefix cache")
+    parser.add_argument("prompt", nargs="?")
     args = parser.parse_args()
     if args.prefill_batch is not None and not 1 <= args.prefill_batch <= (2048 if args.auto or args.mx_prefill else 256):
         parser.error("--prefill-batch accepts 1 to 256, or up to 2048 with --mx-prefill")
@@ -65,9 +236,15 @@ def main():
     limit = args.context_cap if args.context_cap is not None else args.max_context
     if limit is not None and limit < 2:
         parser.error("context must be at least 2 tokens")
+    if args.chat != (args.prompt is None):
+        parser.error("provide a prompt or use --chat")
+    if not args.chat and args.max_new is None:
+        args.max_new = 256
+    if args.max_new is not None and args.max_new < 1:
+        parser.error("--max-new must be positive")
     tokenizer = Tokenizer.from_gguf(args.model)
-    ids = prompt_ids(tokenizer, args.prompt, args.effort)
-    if args.max_new < 1 or (limit is not None and len(ids) + args.max_new > limit):
+    ids = [] if args.chat else prompt_ids(tokenizer, args.prompt, args.effort)
+    if not args.chat and limit is not None and len(ids) + args.max_new > limit:
         parser.error("keep the prompt and requested output within the context limit")
     cmd = [str(args.engine.resolve()), "--nemochonk", "--model", str(args.model)]
     if args.auto:
@@ -80,7 +257,7 @@ def main():
         cmd.extend(["--prefill-batch", str(args.prefill_batch)])
     tokens = ",".join(map(str, ids))
     # Long ID lists can exceed the OS limit for a single argument.
-    use_pipe = len(ids) > 2048
+    use_pipe = args.chat or len(ids) > 2048
     if args.max_context is not None and (args.auto or args.max_context != 2048):
         cmd.extend(["--max-context", str(args.max_context)])
     if use_pipe:
@@ -135,8 +312,9 @@ def main():
         cmd.append("--expert-cache")
     if args.stage_decode:
         cmd.append("--stage-decode")
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-    thinking = False
+    if args.chat:
+        return chat(cmd, tokenizer, args.effort, args.max_new)
+    reply = Reply(tokenizer)
     answered = False
     with subprocess.Popen(cmd, stdin=subprocess.PIPE if use_pipe else None,
                           stdout=subprocess.PIPE, text=True, encoding="ascii") as proc:
@@ -157,16 +335,11 @@ def main():
                 print(line.strip(), file=sys.stderr)
                 return 1
             if line.startswith("T "):
-                token = int(line[2:])
-                if token == tokenizer.ids["[THINK]"]:
-                    thinking = True
-                elif token == tokenizer.ids["[/THINK]"]:
-                    thinking = False
-                elif token != tokenizer.ids["</s>"] and not thinking:
-                    chunk = decoder.decode(tokenizer.token_bytes(token))
-                    answered |= bool(chunk.strip())
+                chunk = reply.push(int(line[2:]))
+                answered |= bool(chunk.strip())
+                if chunk:
                     print(chunk, end="", flush=True)
-        print(decoder.decode(b"", final=True))
+        print(reply.decoder.decode(b"", final=True))
         status = proc.wait()
         if not status and not answered:
             print("No final answer. Check the generation budget.", file=sys.stderr)

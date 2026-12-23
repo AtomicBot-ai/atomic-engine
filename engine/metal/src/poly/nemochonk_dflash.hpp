@@ -1,11 +1,8 @@
 // TensorFold Nano DFlash2, same weights, selector and chain as the CUDA
 // worker in src/poly/nemochonk_dflash.cuh. Private to nemochonk.cpp.
 namespace draft {
-constexpr int Block = 16, KV = 1024, FF = 12288, Dyn = 1536, Taps = 5, Rank = 256;
+constexpr int FF = 12288, Dyn = 1536, Taps = 5, Rank = 256;
 constexpr int Mask = 999;
-// Keep a full draft block beyond the local window. Rejected proposals
-// must never overwrite a key needed by the next draft.
-constexpr int window(bool local) { return local ? 4096 : DraftGlobalWindow; }
 constexpr int LayersTapped[Taps] = {0, 10, 19, 29, 39};
 
 static_assert(LayersTapped[Taps-1] == Layers-1);
@@ -108,6 +105,7 @@ class TensorFold {
     void kv(BlockWeights& l, const float* src, int n, int pos, bool local) {
         // Only the four local layers use RoPE. Rotate with absolute
         // positions even if the storage wraps inside this batch.
+        // Leave a block of slack so rejected candidates cannot evict required keys.
         const int ring = window(local)+Block;
         while (n > 0) {
             int slot = pos % ring;
@@ -173,6 +171,17 @@ public:
         up = gpu.alloc<float>(Block*FF);
         logits = gpu.alloc<float>(depth*Vocab);
         rank = gpu.alloc<float>(depth*Rank);
+    }
+
+    // Draft proposals overwrite ring slots even on a rejected branch.
+    // Save physical slots so restoring the prompt also restores wraparound.
+    template<class Copy>
+    void checkpoint(int count, Copy copy) {
+        for (int i = 0; i < 5; ++i) {
+            size_t elements = size_t(std::min(count,window(i != 4)+Block))*KV;
+            copy(layers[i].keys,elements);
+            copy(layers[i].values,elements);
+        }
     }
 
     void commit(int pos, int n) {

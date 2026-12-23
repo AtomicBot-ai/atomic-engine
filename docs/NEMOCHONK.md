@@ -22,10 +22,54 @@ Auto sizes the window from the GGUF context, Metal working set, wired
 and compressed memory. It reserves space for the system and for the selected
 draft mode. Use `--context-cap N` to request a smaller maximum or
 `--max-context 32768` for a fixed 32K window. The prompt and answer must fit
-together. Each request starts from its full prompt. Metal processes up to
+together. Send the full prompt on every request. Metal processes up to
 eight tokens per tile. The first request includes shader compilation and
 file page faults. Each attention layer selects 2,048 positions per query
 once the prompt exceeds that length.
+
+### Interactive chat on Metal
+
+```sh
+python3 terminal/tools/nemochonk.py --chat --auto --engine build-nano-metal/strata-poly --model NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf --effort low --max-new 2048
+```
+
+Enter one message per line. The helper sends the model's native
+`reasoning_effort` setting and streams only the answer to stdout. Use
+`/effort low`, `/effort high` or `/effort max` to change it for the next
+request. The setting controls the model's behavior, with no fixed token
+count per level. Reasoning can consume the whole output budget. Without
+`--max-new`, interactive chat allows the remaining context per request.
+
+* Press Ctrl-C during generation or prompt processing to stop. The helper
+  reads through the final `DONE` before accepting another line. A few tokens
+  from an in-flight draft block can still arrive. They count toward the
+  continuation. Leave room in the context for the rest of the answer.
+* Use `/continue` after a stop or a length cutoff. This resends the original
+  prompt and all generated token IDs, including unfinished reasoning.
+  If reasoning is still open, `/answer` explicitly closes it before decoding.
+  Cutting reasoning short can affect the answer. When the context is full,
+  the helper discards the incomplete turn.
+* A new message or effort change discards the interrupted turn. Completed
+  turns keep only user text and the visible answer. Use `/reset` to forget
+  the conversation and invalidate the worker cache. Use `/quit` to exit.
+
+The helper enables `--serve --chat-cache` on the Metal worker. The cache
+belongs to one conversation in one process. It keeps the live generation
+state and a checkpoint at the last complete prompt tile. Replaying a
+partial tile keeps the same batch boundaries as a fresh prompt. Attention
+and sparse index rows remain in place. The checkpoint copies recurrent
+state, convolution history, the last readout and any active draft rings.
+The memory planner reserves space for these copies. No files are saved.
+
+The protocol still takes full prompts. The worker compares token IDs
+before reuse. A miss starts a fresh prompt. `RESUME` reports the number
+of reused tokens. In `DONE`, fields 8 and 14 (counting `DONE` as 0) give
+reused and newly processed prompt tokens. Send `CLEAR` between requests
+and wait for `CLEARED` to invalidate both saved positions. Use separate
+workers for independent clients. Sampling starts a new random stream per
+request. The chat helper uses greedy generation.
+
+### Drafting on Metal
 
 Metal uses ordinary decoding by default. Try `--lookup 3` for repeated
 text or pass the TensorFold file from the AtomicChat repository explicitly.
@@ -266,12 +310,13 @@ first token. Starting a new process leaves the OS file cache intact.
 Use `strata-poly --serve --nemochonk --model PATH --prefill-batch 256` for the text line protocol. Wait for
 `READY 2048 stop` (or the configured context length), send `GEN 256 temperature=0 ID,ID,...` with the full prompt, and read
 `T` token IDs up to `DONE`. The raw IDs include reasoning. Send `QUIT` to exit.
-Only one request runs at a time. Each new prompt resets the recurrent state and overwrites
-the attention cache. To cancel, send `STOP` on a line of its own. The worker
-checks between prompt batches and decode rounds. Wait for `DONE` with finish
+Only one request runs at a time. By default each new prompt resets the
+recurrent state and overwrites the attention cache. To cancel, send `STOP`
+on a line of its own. The worker checks between prompt batches and decode
+rounds. Wait for `DONE` with finish
 reason `cancel` before starting the next turn. Cancellation during prefill can
-produce zero tokens. There is no prefix reuse, grammar, vision or automatic
-setup registration.
+produce zero tokens. Prefix reuse requires the Metal chat cache described
+above. There is no grammar, vision or automatic setup registration.
 
 ## Optional decoding modes
 

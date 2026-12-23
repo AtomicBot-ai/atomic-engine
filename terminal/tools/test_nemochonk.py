@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nemochonk import Tokenizer, main, prompt_ids  # noqa: E402
+from nemochonk import Tokenizer, chat, main, prompt_ids  # noqa: E402
 from strata_tokenizer import BYTE_TO_UNICODE  # noqa: E402
 
 ENGINE = os.environ.get("NEMOCHONK_ENGINE")
@@ -43,6 +43,55 @@ class NanoText(unittest.TestCase):
                     cmd = launch.call_args.args[0]
                     self.assertEqual(cmd[cmd.index(flag)+1], "2097152")
                     proc.stdin.write.assert_called_once_with("QUIT\n")
+
+    def test_chat_effort_and_resume(self):
+        controls = ["<s>", "[INST]", "[/INST]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+                    "[THINK]", "[/THINK]", "</s>"]
+        tok = Tokenizer(controls + list(BYTE_TO_UNICODE.values()), [], [3]*len(controls) + [1]*256,
+                        pre="tekken-num3")
+        with self.assertRaises(ValueError):
+            prompt_ids(tok, "hello", "medium")
+        start, end, eos = [tok.ids[t] for t in controls[-3:]]
+        a, b = tok.encode("é")
+        hidden = tok.encode("secret")
+        output = io.StringIO()
+        transcript = io.StringIO("READY 2048 stop\n")
+
+        def turn(tokens, finish):
+            transcript.write("RESUME 0\n")
+            for t in tokens:
+                transcript.write(f"T {t}\n")
+            transcript.write(f"DONE {len(tokens)} 12 1 1 {finish} 0 0 0 0 0 0 0 0.0 12 0\n")
+
+        transcript.seek(0, 2)
+        turn([start, *hidden], "cancel")
+        turn([end, a], "length")
+        turn([b, eos], "stop")
+        turn([start], "length")
+        turn([*tok.encode("42"), eos], "stop")
+        transcript.write("CLEARED\n")
+        turn([*tok.encode("4"), eos], "stop")
+        transcript.seek(0)
+        lines = ["one", "/continue", "/continue", "/effort high", "two", "/answer", "/reset",
+                 "/effort max", "three", "/quit"]
+        with patch("nemochonk.subprocess.Popen") as launch, patch("builtins.input", side_effect=lines), \
+             contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            proc = launch.return_value.__enter__.return_value
+            proc.stdout, proc.stdin, proc.returncode = transcript, io.StringIO(), 0
+            proc.poll.return_value = None
+            self.assertEqual(chat(["worker", "--serve"], tok, "low", 32), 0)
+            self.assertIn("--chat-cache", launch.call_args.args[0])
+        sent = proc.stdin.getvalue().splitlines()
+        self.assertIn("CLEAR", sent)
+        ids = [[int(t) for t in line.split()[-1].split(",")] for line in sent if line.startswith("GEN ")]
+        self.assertEqual(ids[0], prompt_ids(tok, "one"))
+        self.assertEqual(ids[1], ids[0] + [start, *hidden])
+        self.assertEqual(ids[2], ids[1] + [end, a])
+        self.assertEqual(tok.decode(ids[3]), '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}'
+                         '[/MODEL_SETTINGS][INST]one[/INST]é</s>[INST]two[/INST]')
+        self.assertEqual(ids[4], ids[3] + [start, end])
+        self.assertEqual(ids[5], prompt_ids(tok, "three", "max"))
+        self.assertEqual(output.getvalue().split(), ["é", "42", "4"])
 
     def test_instruction_boundary(self):
         controls = ["<s>", "[INST]", "[/INST]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
@@ -119,6 +168,65 @@ class NanoText(unittest.TestCase):
         self.assertEqual(done[1][5], "length")
         self.assertEqual(sum(line.startswith("T ") for line in frames), 8)
         self.assertFalse(any(line.startswith("ERR ") for line in frames))
+
+    @unittest.skipUnless(ENGINE and MODEL and sys.platform == "darwin", "requires Nano weights and Metal")
+    def test_metal_chat_cache(self):
+        tok = Tokenizer.from_gguf(MODEL)
+        question = ("A shop has 17 boxes of 13 pencils each. It sells 26 pencils. "
+                    "How many pencils remain? Reply with only the integer.")
+        ids = prompt_ids(tok, question)
+        follow = prompt_ids(tok, "Now sell 5 more. How many remain? Reply with only the integer.",
+                            history=[(question, "195")])
+        cmd = [ENGINE, "--serve", "--nemochonk", "--model", MODEL, "--chat-cache",
+               "--prefill-batch", "8", "--max-context", "8192"]
+        if DRAFT:
+            cmd.extend(["--dflash2", DRAFT, "--draft-tree", "--draft-tokens", "3"])
+        with subprocess.Popen(cmd, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            def send(line):
+                print(line, file=proc.stdin, flush=True)
+
+            def generate(prompt, stop_at=None):
+                send("GEN 512 temperature=0 " + ",".join(map(str, prompt)))
+                resume = proc.stdout.readline().split()
+                self.assertEqual(resume[0], "RESUME")
+                tokens = []
+                for line in proc.stdout:
+                    if line.startswith("DONE "):
+                        fields = line.split()
+                        print(line.strip(), file=sys.stderr)
+                        self.assertEqual(fields[5], "cancel" if stop_at else "stop")
+                        self.assertEqual(fields[8], resume[1])
+                        self.assertEqual(int(fields[8]) + int(fields[14]), len(prompt))
+                        self.assertEqual(int(fields[1]), len(tokens))
+                        return tokens, int(fields[8])
+                    self.assertTrue(line.startswith("T "))
+                    tokens.append(int(line[2:]))
+                    if len(tokens) == stop_at:
+                        send("STOP")
+                self.fail("worker exited without DONE")
+
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "READY 8192 stop")
+                reference, reused = generate(ids)
+                self.assertEqual(reused, 0)
+                self.assertEqual(tok.decode(reference[:-1]).rsplit("[/THINK]", 1)[-1].strip(), "195")
+                partial, reused = generate(ids, stop_at=8)
+                self.assertEqual(reused, len(ids)//8*8)
+                tail, reused = generate(ids + partial)
+                self.assertGreater(reused, 0)
+                self.assertTrue(reference == partial + tail, "continuation changed the greedy output")
+                warm, reused = generate(follow)
+                self.assertEqual(reused, len(ids)//8*8)
+                send("CLEAR")
+                self.assertEqual(proc.stdout.readline().strip(), "CLEARED")
+                cold, reused = generate(follow)
+                self.assertEqual(reused, 0)
+                self.assertTrue(warm == cold, "cached turn changed the greedy output")
+                self.assertEqual(tok.decode(warm[:-1]).rsplit("[/THINK]", 1)[-1].strip(), "190")
+            finally:
+                if proc.poll() is None:
+                    send("QUIT")
+        self.assertEqual(proc.returncode, 0)
 
     def _parity(self, baseline, *variants):
         tok = Tokenizer.from_gguf(MODEL)

@@ -35,6 +35,10 @@ constexpr int Groups = 24, Key = 128, Inner = 1536, Steps = 3, Channels = D + St
 constexpr int Experts = 512, Top = 10, Latent = 768, Wide = 4096;
 constexpr size_t EmbeddingRow = D/32*34; // Q8_0
 constexpr int DraftGlobalWindow = 16384; // TensorFold Metal, final draft layer only.
+namespace draft {
+constexpr int Block = 16, KV = 1024;
+constexpr int window(bool local) { return local ? 4096 : DraftGlobalWindow; }
+} // namespace draft
 constexpr int Tile = 8; // native_mmvq reads up to eight input columns in one pass.
 
 void check(gpu::Error status) {
@@ -47,8 +51,15 @@ void require(bool ok, const std::string& message) {
 // Eight MQA layers, FP32 keys and values plus the index keys for sparse
 // attention. Leave room for recurrent state, the tile, Metal and compilation.
 using Staged = std::set<std::string>;
+constexpr size_t SnapshotFloats = (Layers-8)*(Inner*Key+3*Channels)+3*D;
+size_t snapshot_size(int ctx, bool dflash) {
+    // At most one extra copy of each physical draft ring.
+    const size_t slots = 4*std::min(ctx,draft::window(true)+draft::Block) +
+                         std::min(ctx,draft::window(false)+draft::Block);
+    return SnapshotFloats + (dflash ? 2*draft::KV*slots : 0);
+}
 nano_auto::Inputs budget(const GgufModel& model, int depth, bool dflash,
-                         int requested = 0, Staged* staged = nullptr) {
+                         bool chat_cache, int requested = 0, Staged* staged = nullptr) {
     nano_auto::Inputs hw;
     auto* ctx = model.meta().get("nemochonk.context_length");
     require(ctx && ctx->num() >= 2 && ctx->num() <= NemoChonk::max_context, "invalid Nano context");
@@ -69,7 +80,8 @@ nano_auto::Inputs budget(const GgufModel& model, int depth, bool dflash,
     }
     // Each speculative position snapshots the recurrent state. DFlash
     // also holds Q4_0 weights, BF16 selector tables and four local rings.
-    const size_t reserve = (1536 + depth*32 + (dflash ? 896 : 0))*MiB;
+    const size_t reserve = (1536 + depth*32 + (dflash ? 896 : 0))*MiB +
+        (chat_cache ? sizeof(float)*snapshot_size(requested ? requested : DraftGlobalWindow+draft::Block,dflash) : 0);
     // Keep room for active applications in addition to the Metal limit.
     vm_statistics64_data_t vm{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -224,9 +236,31 @@ class NanoMetal final : public NemoChonk {
     float *hidden, *latent, *scores, *weights, *expert_out, *output;
     float *index_weights = nullptr, *index_query = nullptr, *index_scores = nullptr;
     Byte* quant;
-    const float* last = nullptr;
+    float* last = nullptr;
     bool verifying = false;
     bool draft_active = false;
+    float* snapshot = nullptr;
+    std::vector<int> live, prompt;
+    int reused = 0;
+    bool prompt_draft = false;
+
+    void checkpoint(bool save) {
+        // Attention keys, values and sparse index rows are append-only.
+        // Recurrence, the final readout and draft rings change in place.
+        float* cursor = snapshot;
+        auto transfer = [&](float* buffer, size_t elements) {
+            check(gpu::memcpy_async(save ? cursor : buffer,save ? buffer : cursor,
+                                    elements*sizeof(float),gpu::kDeviceToDevice,mem.stream));
+            cursor += elements;
+        };
+        for (const auto& l : layers) if (l.state) {
+            transfer(l.state,Inner*Key);
+            transfer(l.history,3*Channels);
+        }
+        if (!save) last = streams;
+        transfer(last,3*D);
+        if (prompt_draft) drafter->checkpoint(int(prompt.size()),transfer);
+    }
 
     const strata::MetaValue& meta(const std::string& key) const {
         auto p = file.get("nemochonk." + key);
@@ -559,11 +593,11 @@ class NanoMetal final : public NemoChonk {
     }
 
 public:
-    NanoMetal(const std::string& path, int batch, int ctx, int depth, const std::string& path_df)
+    NanoMetal(const std::string& path, int batch, int ctx, int depth, const std::string& path_df, bool chat_cache)
         : model(gguf_split_paths(path)), file(model.meta()), context_limit(ctx), capacity(std::min(batch,Tile)), depth(depth) {
         require(depth >= 0 && depth <= max_depth && batch > depth && batch <= max_batch,"invalid Nano batch");
         validate();
-        require(ctx >= 2 && ctx <= budget(model,depth,!path_df.empty(),ctx,&staged).max_context,"context exceeds Nano Metal working set");
+        require(ctx >= 2 && ctx <= budget(model,depth,!path_df.empty(),chat_cache,ctx,&staged).max_context,"context exceeds Nano Metal working set");
         gpu::metal::set_optimize(true);
         gpu::metal::set_scoped_residency(true);
         mem.map(model,staged);
@@ -603,13 +637,36 @@ public:
             index_scores = mem.alloc<float>(size_t(capacity)*ctx);
             selected = mem.alloc<int>(capacity*Context);
         }
+        if (chat_cache) snapshot = mem.alloc<float>(snapshot_size(ctx,!path_df.empty()));
         if (!path_df.empty()) drafter = std::make_unique<draft::TensorFold>(mem,path_df,capacity,depth,ctx);
         std::fprintf(stderr,"Nano Metal: context=%d tile=%d mapped GGUF draft=%s depth=%d\n",
                      ctx,capacity,drafter ? "dflash2-q4" : depth ? "lookup" : "off",depth);
     }
 
     void suspend_draft() override { draft_active = false; }
+    int resume(const int* ids, int count, bool need_draft) override {
+        auto matches = [&](const std::vector<int>& prefix) {
+            return !prefix.empty() && int(prefix.size()) <= count &&
+                   std::equal(prefix.begin(),prefix.end(),ids);
+        };
+        if (matches(live) && (!need_draft || draft_active)) {
+            reused = int(live.size());
+        } else if (matches(prompt) && (!need_draft || prompt_draft)) {
+            draft_active = prompt_draft;
+            checkpoint(false);
+            reused = int(prompt.size());
+        } else {
+            reset();
+        }
+        return reused;
+    }
+    void remember(const int* ids, int count) override {
+        live.assign(ids,ids+count);
+    }
     void reset() override {
+        live.clear();
+        prompt.clear();
+        reused = 0;
         draft_active = bool(drafter);
         last = nullptr;
         check(gpu::memset_async(invalid,0,sizeof(int),mem.stream));
@@ -620,11 +677,24 @@ public:
     }
     int prefill(const int* ids, int count, int batch, const std::atomic<uint64_t>* stops, uint64_t epoch) override {
         require(ids && count > 0 && count <= context_limit && batch > 0,"invalid Nano prefill");
-        for (int pos = 0; pos < count;) {
+        // The last partial tile can use a different reduction order when
+        // extended. Replay it in the same batch as a cold prefill, especially
+        // for sparse attention where small differences can change top-k.
+        const int tile = std::min(batch,capacity);
+        const int boundary = count-count%tile;
+        // A continuation adds at most the pending anchor and a closing
+        // reasoning token. Keep the clean checkpoint for the next turn.
+        const bool save = snapshot && (prompt.empty() || count-reused > 2);
+        for (int pos = reused; pos < count;) {
             if (stops && stops->load() != epoch) return pos;
-            int n = std::min({batch,capacity,count-pos});
+            int n = std::min(tile,count-pos);
             forward(ids+pos,pos,n);
             pos += n;
+            if (save && pos == boundary) {
+                prompt.assign(ids,ids+pos);
+                prompt_draft = draft_active;
+                checkpoint(true);
+            }
             // A STOP may skip logits(), so the token buffer must be safe to
             // overwrite even after the last tile of a cancelled request.
             finish();
@@ -732,11 +802,11 @@ public:
 };
 } // namespace
 
-nano_auto::Inputs NemoChonk::inspect(const std::string& path, int depth, bool dflash) {
+nano_auto::Inputs NemoChonk::inspect(const std::string& path, int depth, bool dflash, bool chat_cache) {
     // Account for the stream before inspecting the working set, just as
     // open() does. Leave room for allocator rounding in Auto.
     Memory probe;
-    auto hw = budget(GgufModel::open(path),depth,dflash);
+    auto hw = budget(GgufModel::open(path),depth,dflash,chat_cache);
     if (hw.max_context > 4096) {
         // OS counters can move between model inspection and opening.
         hw.max_context = (hw.max_context - std::min(8192,hw.max_context/4))/1024*1024;
@@ -749,6 +819,6 @@ std::unique_ptr<NemoChonk> NemoChonk::open(const std::string& path, int capacity
     require(draft.empty() || depth > 0,"DFlash2 requires a positive depth");
     require(!cpu.threads && !cpu.profile && !staged && !cache && !prefill.iq2s_tc &&
             !prefill.mx_prefill && !prefill.async_load,"CUDA-specific options are not supported on Nano Metal");
-    return std::make_unique<NanoMetal>(path,capacity,prefill.context_length,depth,draft);
+    return std::make_unique<NanoMetal>(path,capacity,prefill.context_length,depth,draft,prefill.chat_cache);
 }
 } // namespace strata::poly
