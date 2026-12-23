@@ -30896,6 +30896,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NANO_METAL_WORKING_SET_MIB",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/nemochonk.cpp",
+     "line": 99,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/NEMOCHONK.md:107"
+   ],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Lower the Nano Metal working set budget in MiB to leave room for other applications.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "f74c0e4eab",
+   "last_commit": "f74c0e4eab",
+   "first_date": "2026-12-23",
+   "last_date": "2026-12-23",
+   "since": "atomic-v0.1.66-r13"
+  },
+  {
    "name": "STRATA_NAN_GUARD",
    "backends": [
     "cuda-hip"
