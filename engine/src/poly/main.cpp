@@ -13,6 +13,13 @@
 #include "batch_df2_buckets.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
+#ifdef STRATA_DS41_RUNTIME
+#include "dsv41_groups.hpp"
+#include "dsv41_memory_plan.hpp"
+#include "dsv41_schedule.hpp"
+#include "deepseek4.hpp"
+#include "dsv41_prefill_batch.hpp"
+#endif
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
@@ -783,6 +790,109 @@ struct CacheFlags {
 };
 
 struct Session {
+#ifdef STRATA_DS41_RUNTIME
+    // Opt in per process and per request. A plain GEN is always a new
+    // conversation in these modes. No client identifiers reach the engine.
+    static int rd12_mode() {
+        static const int mode = []() {
+            const char* s = std::getenv("STRATA_POLY_DS41_RD12_REUSE");
+            if (!s || !*s) return -1;
+            if (s[1] || *s < '0' || *s > '2') throw std::invalid_argument("RD12 reuse mode");
+            return int(*s - '0');
+        }();
+        return mode;
+    }
+    static bool rd12_last() {
+        static const bool enabled = strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_RD12_LAST");
+        return enabled;
+    }
+    bool rd12_continue = false, rd12_valid = false;
+    struct Turn {
+        int64_t common = 0, mark = 0;
+        size_t bytes = 0;
+        double save_ms = 0, load_ms = 0;
+        const char* source = "reset";
+        const char* saved = "off";
+    } turn12;
+    static int64_t match12(const std::vector<int32_t>& a, const std::vector<int32_t>& b) {
+        size_t i = 0;
+        while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+        return int64_t(i);
+    }
+    struct Branch12 {
+        std::vector<int32_t> ids;
+        std::vector<uint8_t> state, rows;
+        strata::poly::Ds41TurnTape tape;
+        size_t bytes() const { return state.size()+rows.size()+tape.data.size()+ids.size()*sizeof(int32_t); }
+    } branch12, tail12;
+    void discard12() {
+        rd12_valid = false;
+        branch12 = {};
+        tail12 = {};
+    }
+    void capture12(const std::vector<int32_t>& ids, int64_t at, Branch12& target) {
+        const auto start = Clock::now();
+        turn12.saved = "boundary";
+        const size_t history = 128 * 3 * 5120 * sizeof(float);
+        const size_t bytes = engine.state_bytes() + history + size_t(at)*(engine.row_bytes()+sizeof(int32_t));
+        const auto avail = engine.effective_host_avail_bytes();
+        const size_t other = &target == &tail12 ? branch12.bytes() : tail12.bytes();
+        if (!avail || *avail < strata::poly::ds41_budget::active.checkpoint() + 2*bytes ||
+            bytes + other > (128u<<20))
+            turn12.saved = "pressure";
+        else if (at == engine.pos() && match12(ids, kept.seq()) == at && engine.row_bytes()) {
+            try {
+                Branch12 b;
+                b.ids.assign(ids.begin(), ids.begin()+at);
+                b.state.resize(engine.state_bytes());
+                b.rows.resize(at*engine.row_bytes());
+                b.tape.data.resize(history);
+                strata::poly::Ds41TurnTape::Scope scope(b.tape, false);
+                engine.save_state(b.state.data());
+                // The native row serializer visits owners with allocated rows
+                // only. Index keys and mapped KV are copied exactly once.
+                engine.save_rows(0, at, b.rows.data());
+                turn12.saved = "tape";
+                if (b.tape.pos == at && b.tape.owner && b.bytes() == bytes) {
+                    target = std::move(b);
+                    turn12.saved = "ok";
+                }
+            } catch (const std::bad_alloc&) { turn12.saved = "alloc"; }
+        }
+        turn12.save_ms = ms_since(start);
+    }
+    int64_t restore12(const std::vector<int32_t>& ids) {
+        // An edited or extended prompt may still use the aligned checkpoint.
+        // Never start a fresh 64-row tile at an old, unaligned boundary.
+        const bool tail = rd12_last() && !tail12.ids.empty() && tail12.ids.size()+1 == ids.size() &&
+                          std::equal(tail12.ids.begin(), tail12.ids.end(), ids.begin());
+        auto& b = tail ? tail12 : branch12;
+        const int64_t at = int64_t(b.ids.size());
+        const auto equal = match12(ids, b.ids);
+        turn12.common = std::max(turn12.common, equal);
+        if (!at || at >= int64_t(ids.size()) || equal != at) return 0;
+        // A partial prompt tile is reusable before the final token. Extending
+        // it as a new tile could change grouped IQ reductions and MICRO masks.
+        if (rd12_last() && at % 64 && at != int64_t(ids.size()) - 1) return 0;
+        turn12.source = "invalid";
+        if (at != b.tape.pos || !b.tape.owner || b.state.size() != engine.state_bytes() ||
+            b.rows.size() != engine.row_bytes()*at) return 0;
+        auto avail = engine.effective_host_avail_bytes();
+        if (!avail || *avail < strata::poly::ds41_budget::active.checkpoint()) { turn12.source = "pressure"; return 0; }
+        try {
+            strata::poly::Ds41TurnTape::Scope scope(b.tape, true);
+            engine.load_rows(b.rows.data(), 0, at, 0, at);
+            engine.load_state(b.state.data(), at);
+            if (engine.pos() != at) return 0;
+            kept.drop();
+            kept.adopt(b.ids);
+            turn12.source = "snapshot";
+            return at;
+        } catch (const std::bad_alloc&) { turn12.source = "alloc"; }
+          catch (const std::logic_error&) { turn12.source = "invalid"; }
+        return 0;  // full reset before any output. Fatal device errors propagate.
+    }
+#endif
     strata::poly::Qwen4Taps* external_probe = nullptr;
     strata::poly::Qwen4* auto_target = nullptr;
     strata::poly::DFlash2Auto df2_policy;
@@ -1422,6 +1532,13 @@ struct Session {
                     const std::vector<int64_t>* extra_marks = nullptr,
                     PolyGrammarState* grammar = nullptr) {
         Result r;
+#ifdef STRATA_DS41_RUNTIME
+        auto* const memory41 = strata::poly::Dsv41Memory::active;
+        if (memory41) {
+            memory41->change(0);
+            if (memory41->select_history) memory41->predict(ids);
+        }
+#endif
         const int64_t n = (int64_t) ids.size();
         const auto ple_start = calibration && calibration->auto_kv ? auto_target->auto_ple_us() : 0;
         Clock::time_point t0 = Clock::now(), shown = t0;   // bringing a parked conversation back is prompt time
@@ -1431,7 +1548,54 @@ struct Session {
         const bool greedy = Sampler::greedy(s);
         bool learn = calibration && !follow && !grammar && !prefill_only;
         bool target_only = !calibration && auto_target && !select_dflash2(n, false);
+#ifdef STRATA_DS41_RUNTIME
+        const int use12 = rd12_mode();
+        if (strata::poly::Ds41Schedule::enabled() && use12 != 2)
+            throw std::invalid_argument("adaptive dispatch requires R2");
+        if (use12 < 0) r.resume = kept.resume(ids, prefill_only);
+        else {
+            if (!greedy || prefill_only || grammar || !pictures.at.empty() || !co_read.empty() ||
+                calibration || engine.max_context() != 8192 || !engine.has_own_blocks() ||
+                engine.meta_u("deepseek41.block_count", 0) != 40 || engine.max_window() != 6 ||
+                engine.sequences() != 1 || flags.o.radix_prefix ||
+                !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_LONG") ||
+                !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_EXPERT_RAM_TRACE") ||
+                !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_RD11_INPUT_GUARD"))
+                throw std::invalid_argument("RD12 requires single-stream LONG X_final");
+            turn12 = {};
+            const bool same = use12 && rd12_continue && rd12_valid;
+            rd12_valid = false;  // any exception or interrupted turn breaks continuity
+            if (same) {
+                // read() was called for actual inputs and keep(right+1) only.
+                // Neither the last sampled output nor rejected proposals are KV.
+                const auto live = kept.seq();
+                turn12.common = match12(ids, live);
+                turn12.source = "mismatch";
+                // Verified decode rows may have different MICRO masks from the
+                // same tokens inside a 64-row prefill tile. Preserve alignment
+                // by resuming before the assistant's text even for an exact match.
+                const bool replay = use12 == 2 &&
+                    strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_RD12_REPLAY");
+                if (!replay && engine.pos() > 0 && engine.pos() < n &&
+                    int64_t(live.size()) == engine.pos() && turn12.common == engine.pos()) {
+                    r.resume = engine.pos();
+                    turn12.source = "live";
+                }
+            }
+            if (same && use12 == 2 && !r.resume) r.resume = restore12(ids);
+            if (!r.resume) {
+                discard12();
+                kept.drop();
+                engine.reset(); // including the identical prompt with no usable tail
+            }
+            if (strata::poly::ds41_sched.compact && engine.max_rows()==engine.max_window() &&
+                n-r.resume>engine.max_rows())
+                dynamic_cast<strata::poly::DeepSeek4&>(engine).spark_workspace(true,true);
+            turn12.load_ms = ms_since(t0);
+        }
+#else
         r.resume = kept.resume(ids, prefill_only);
+#endif
         const int band = learn && calibration->auto3 && greedy && pictures.at.empty() && !policy.fixed()
                          ? SpecAuto::text_band(ids) : -1;
         if (calibration) target_only = !select_spec(choice, n, max_new, greedy, r.resume, learn,
@@ -1489,6 +1653,15 @@ struct Session {
         Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
         engine.begin_swap_prompt(!pictures_any && co_read.empty() && !prefill_only && n - r.resume >= engine.max_rows());
         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
+#ifdef STRATA_DS41_RUNTIME
+        // The last input is already evaluated alone to obtain fresh logits.
+        // On an exact replay keep the existing snapshot instead of copying it.
+        const bool last12 = use12 == 2 && rd12_last();
+        const int64_t aligned12 = use12 == 2 && n > 64 ? ((n-1)/64)*64 : 0;
+        const int64_t at12 = (!r.resume || last12) && aligned12 > r.resume ? aligned12 : 0;
+        const int64_t end12 = last12 && r.resume < n-1 && aligned12 != n-1 ? n-1 : 0;
+        if (last12 && r.resume < n-1) tail12 = {};
+#endif
         for (int64_t i = r.resume; i < n;) {
             // Commit a completed tiled read even if cancellation arrived
             // after its last layer. Only the pool has all of those rows.
@@ -1529,6 +1702,9 @@ struct Session {
             const bool text = !pictures_any || text_run >= engine.max_rows();
             int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
                                               text ? engine.max_read() : engine.max_rows(), most});
+#ifdef STRATA_DS41_RUNTIME
+            if (i < at12) room = std::min(room, at12-i);
+#endif
             if (auto_target && text && room > engine.max_rows())
                 room = std::min<int64_t>(room, auto_target->dflash2_read_limit());
             if (calibration && calibration->cut > i) {
@@ -1580,6 +1756,10 @@ struct Session {
             kept.read(ids.data() + i, m);
             i += m;
             r.read += m;
+#ifdef STRATA_DS41_RUNTIME
+            if (i == at12 && !stop.load()) capture12(ids, i, branch12);
+            if (i == end12 && !stop.load()) capture12(ids, i, tail12);
+#endif
             if (ms_since(shown) >= 500.0 || last) {
                 on_progress(i, n, ms_since(t0), false);
                 shown = Clock::now();
@@ -1603,6 +1783,9 @@ struct Session {
         const auto ple_read = calibration && calibration->auto_kv ? auto_target->auto_ple_us() : 0;
         kept.prompt_was(n);
         r.prompt_ms = ms_since(t0);
+#ifdef STRATA_DS41_RUNTIME
+        if (memory41) memory41->change(1);
+#endif
         if (std::strcmp(r.finish, "cancel") == 0) return r;
         // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above)
         if (on_prefill_done && *on_prefill_done) (*on_prefill_done)();
@@ -1890,6 +2073,34 @@ struct Session {
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
+#ifdef STRATA_DS41_RUNTIME
+            const bool dspark41 = engine.has_own_blocks() && engine.meta_u("deepseek41.block_count", 0) == 40;
+            if (dspark41 && (!card_picks || grammar || engine.max_window() != 6 || target_only))
+                throw std::runtime_error("DSpark 1214 requires plain greedy text and a six-row window");
+            // Zero reproduces the full-block experiment. The confidence head
+            // only shortens the proposal, acceptance always uses target tokens.
+            float dspark_min = 0.5f;
+            bool hybrid_verify = true;
+            bool gu_verify = false;
+            if (dspark41) {
+                using Group = strata::poly::Dsv41Groups;
+                Group::probe = -1;
+                Group::cpu_probe = -1;
+                gu_verify = Group::enabled("STRATA_POLY_DS41_HYBRID_GU");
+                if (!gu_verify && Group::enabled("STRATA_POLY_DS41_HYBRID_GU_HOT"))
+                    throw std::runtime_error("DS41 resident gate/up requires HYBRID_GU");
+                if (gu_verify && (!Group::enabled("STRATA_POLY_DS41_HYBRID") ||
+                                  !Group::enabled("STRATA_POLY_DS41_HYBRID_DOWN")))
+                    throw std::runtime_error("DS41 gate/up requires hybrid Q8_K down");
+                if (const char* value = std::getenv("STRATA_POLY_DS41_P_MIN")) {
+                    char* end = nullptr;
+                    dspark_min = std::strtof(value, &end);
+                    if (end == value || *end || !(dspark_min >= 0.f && dspark_min <= 1.f))
+                        throw std::runtime_error("STRATA_POLY_DS41_P_MIN must be in [0,1]");
+                }
+            }
+            auto rd11_end=Clock::now();
+#endif
             int32_t t = pick(engine.logits());   // picked, and not shown yet
             int64_t next_ram_check = 32;
             while (show(t)) {
@@ -1907,6 +2118,97 @@ struct Session {
                     t = card_picks ? pick_picked_eval() : pick(engine.logits());
                     continue;
                 }
+#ifdef STRATA_DS41_RUNTIME
+                if (dspark41) {
+                    // One anchor and at most five proposals, verified together. Each
+                    // committed input produces one output, including the first mismatch.
+                    int width = int(std::min<int64_t>({6, max_new - r.produced, engine.max_context() - engine.pos()}));
+                    const int offered = std::max(width - 1, 0);
+                    if (width <= 0) break;
+                    const auto started = Clock::now();
+                    const double rd11_gap=std::chrono::duration<double,std::milli>(started-rd11_end).count();
+                    w[0] = t;
+                    if (width > 1) {
+                        float prob;
+                        engine.draft(t, 0, &prob);
+                        if (engine.block_drafts() != 5) throw std::logic_error("incomplete DSpark block");
+                        for (int j = 1; j < width; ++j) {
+                            if (!(engine.block_prob(j - 1) >= dspark_min)) {
+                                width = j;
+                                break;
+                            }
+                            w[j] = engine.block_token(j - 1);
+                        }
+                    }
+                    const int requested_width=width;
+                    if (strata::poly::Ds41Schedule::enabled())
+                        width=strata::poly::ds41_sched.width(width);
+                    const double draft_ms = ms_since(started);
+                    engine.eval_picks(false);
+                    strata::poly::Dsv41Groups groups;
+                    groups.allow_hybrid = hybrid_verify;
+                    groups.allow_gu = gu_verify;
+                    engine.window(w, width);
+                    int right = 0;
+                    bool more = true;
+                    t = engine.picked(0);
+                    while (right + 1 < width && t == w[right + 1] && (more = show(t, false)))
+                        t = engine.picked(++right);
+                    engine.keep(right + 1);
+                    kept.read(w, right + 1);
+                    flush_tokens();
+                    r.guessed += width - 1;
+                    r.guessed_right += right + int(!more);
+                    std::fprintf(stderr,
+                        "strata-poly: DS41_ROUND width=%d accepted=%d calls=%d routes=%d groups=%d offered=%d draft_ms=%.3f verify_ms=%.3f gap_ms=%.3f policy=%d\n",
+                        width, right + int(!more), groups.calls, groups.routes, groups.groups, offered, draft_ms,
+                        ms_since(started) - draft_ms,rd11_gap,0);
+                    if (strata::poly::Ds41Schedule::enabled())
+                        strata::poly::ds41_sched.observe(width,right+int(!more),requested_width,draft_ms,
+                            ms_since(started)-draft_ms,groups.routes,groups.hybrid_stats);
+                    rd11_end=Clock::now();
+                    if (groups.trace && groups.attention_bytes)
+                        std::fprintf(stderr, "strata-poly: DS41_ATTN_TRANSFER bytes=%llu\n",
+                                     (unsigned long long) groups.attention_bytes);
+                    if (groups.trace)
+                        std::fprintf(stderr,
+                            "strata-poly: DS41_EXPERT cpu_ms=%.3f iq1_ms=%.3f matrices=%d fast=%d checks=%d "
+                            "xxs_ms=%.3f xs_ms=%.3f xxs=%d xs=%d xxs_fast=%d xs_fast=%d iq2_checks=%d "
+                            "gpu_layers=%d gpu_rows=%d gpu_mm=%d\n",
+                            groups.cpu_ms, groups.iq1_ms, groups.iq1_layers, groups.iq1_fast, groups.iq1_checks,
+                            groups.xxs_ms, groups.xs_ms, groups.xxs_matrices, groups.xs_matrices,
+                            groups.xxs_fast, groups.xs_fast, groups.iq2_checks,
+                            groups.gpu_layers, groups.gpu_rows, groups.gpu_mm);
+                    if (groups.trace && groups.hybrid) {
+                        const auto& h = groups.hybrid_stats;
+                        std::fprintf(stderr,
+                            "strata-poly: DS41_HYBRID calls=%d split=%d gpu_groups=%d gpu_routes=%d hits=%d hit_routes=%d "
+                            "upload_bytes=%llu host_ms=%.3f worker_ms=%.3f stage_ms=%.3f h2d_ms=%.3f "
+                            "kernel_ms=%.3f wait_ms=%.3f merge_ms=%.3f\n",
+                            h.calls, h.split, h.groups, h.routes, h.hits, h.hit_routes, (unsigned long long) h.bytes,
+                            h.cpu_ms, h.worker_ms, h.stage_ms, h.h2d_ms, h.gpu_ms, h.wait_ms, h.merge_ms);
+                        if (gu_verify)
+                            std::fprintf(stderr,
+                                "strata-poly: DS41_GU groups=%d routes=%d bytes=%llu stage_ms=%.3f copy_ms=%.3f "
+                                "kernel_ms=%.3f activation_ms=%.3f\n",
+                                h.gu_groups, h.gu_routes, (unsigned long long) h.gu_bytes, h.gu_stage_ms, h.gu_copy_ms,
+                                h.gu_kernel_ms, h.gu_activation_ms);
+                        if (gu_verify && h.gu_slots)
+                            std::fprintf(stderr,
+                                "strata-poly: DS41_GU_CACHE slots=%d occupied=%d hits=%d hit_routes=%d fills=%d "
+                                "evictions=%d saved_bytes=%llu joint_hits=%d joint_routes=%d\n",
+                                h.gu_slots, h.gu_occupied, h.gu_hits, h.gu_hit_routes, h.gu_groups - h.gu_hits,
+                                h.gu_evictions, (unsigned long long) h.gu_saved, h.joint_hits, h.joint_routes);
+                    }
+                    if (groups.trace && (groups.cpu_probe >= 0 || groups.tiles || std::getenv("STRATA_POLY_DS41_EXPERT_THREADS")))
+                        std::fprintf(stderr,
+                            "strata-poly: DS41_CPU threads=%d tiles=%d jobs=%d gate_up_ms=%.3f down_ms=%.3f mark=%llu\n",
+                            groups.worker_count, groups.tile_layers, groups.tile_jobs, groups.gate_up_ms,
+                            groups.down_ms, (unsigned long long) groups.output_mark);
+                    if (!more) break;
+                    continue;
+                }
+#endif
                 if (external_probe) {
                     if (external_probe->positions() != engine.pos()) throw std::logic_error("DFlash2 tap position mismatch");
                     // Do not let a rejected row wrap around the four raw QSA keys.
@@ -2837,6 +3139,12 @@ struct Session {
         }
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
+#ifdef STRATA_DS41_RUNTIME
+        if (memory41) {
+            memory41->change(2);
+            if (memory41->select_history && std::strcmp(r.finish, "cancel") != 0) memory41->record();
+        }
+#endif
         for (const auto& row : draft_trace) {
             std::fprintf(stderr, "DF2TAIL %lld %d", (long long) row.anchor, row.selected);
             for (int i = 0; i < row.count; ++i)
@@ -5429,10 +5737,20 @@ int serve(Session& ss) {
         return true;
     };
     bool cvec_cached = true;   // the cvec state the conversation in the engine was computed with
+#ifdef STRATA_DS41_RUNTIME
+    auto* idle_seed = (strata::poly::Ds41Schedule::idle_only() || strata::poly::Ds41Schedule::adapt())
+        ? dynamic_cast<strata::poly::DeepSeek4*>(&engine) : nullptr;
+    bool idle_window=false;
+#endif
 
     for (;;) {
         std::string line;
         if (!writing()) {
+#ifdef STRATA_DS41_RUNTIME
+            // Only a completed single request opens this window. Check
+            // for a new command before every bounded, synchronous slice.
+            if (idle_window && !lines.has_waiting() && idle_seed->service_idle_seed(false)) continue;
+#endif
             if (!lines.pop_for(line, 250.0)) {
                 ss.maybe_shrink_host_ram(false);
                 continue;
@@ -5443,6 +5761,13 @@ int serve(Session& ss) {
             ss.maybe_shrink_host_ram(false);
             continue;
         }
+#ifdef STRATA_DS41_RUNTIME
+        if (idle_window) {
+            idle_seed->service_idle_seed(true);
+            // PINS is a read-only status query. It does not start a turn.
+            if (line!="PINS") idle_window=false;
+        }
+#endif
         // a command can read a prompt or wait: the batch steps' trace window ends before it
         if (ss.trace_events && !line.empty()) {
             flush_batch_decode_window(true);
@@ -6045,6 +6370,13 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+#ifdef STRATA_DS41_RUNTIME
+        ss.rd12_continue = false;
+        if (Session::rd12_mode() > 0 && line.rfind("GEN keep=1 ", 0) == 0) {
+            line.erase(4, 7);
+            ss.rd12_continue = true;
+        }
+#endif
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
             std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> image_pad=<id> <file> <id,id,...>\n");
             std::fflush(stdout);
@@ -6408,11 +6740,34 @@ int serve(Session& ss) {
         // the cache's share of the experts looked up while answering: a prompt batch's go through VRAM either way
         const long long hits = now.gpu_experts - before.gpu_experts;
         const long long misses = now.cpu_experts - before.cpu_experts;
+#ifdef STRATA_DS41_RUNTIME
+        if (Session::rd12_mode() >= 0) {
+            auto& t = ss.turn12;
+            // The protocol reports the point actually restored for this turn.
+            t.mark = Session::rd12_last() && r.resume ? r.resume :
+                int64_t(std::max(ss.branch12.ids.size(), ss.tail12.ids.size()));
+            t.bytes = ss.branch12.bytes() + ss.tail12.bytes();
+            const auto pos = engine.pos();
+            ss.rd12_valid = Session::rd12_mode() > 0 && std::strcmp(r.finish, "cancel") &&
+                r.resume + r.read == n && pos == int64_t(ss.kept.seq().size()) &&
+                pos >= n && pos <= n + r.produced;
+            if (!ss.rd12_valid) ss.discard12();
+            std::printf("RD12 %lld %lld %lld %lld %lld %s %.4f %.4f %zu %s %d\n",
+                (long long)t.common, (long long)r.resume, (long long)r.read, (long long)pos,
+                (long long)t.mark, t.source, t.save_ms, t.load_ms, t.bytes, t.saved, int(ss.rd12_valid));
+        }
+#endif
         std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld 0 0 0.0 %lld 0\n", (long long) r.produced, n,
                     r.prompt_ms, r.decode_ms, r.finish, (long long) r.guessed_right, (long long) r.guessed,
                     (long long) r.resume, hits, hits + misses, (long long) r.read);
         std::fflush(stdout);
         engine.trim();
+#ifdef STRATA_DS41_RUNTIME
+        idle_window = idle_seed && admit<0 && std::strcmp(r.finish,"cancel")!=0 &&
+                      (!strata::poly::Ds41Schedule::adapt() || ss.rd12_valid);
+        // Keep the post-answer phase active across the idle pressure checks.
+        // The next generate() finalizes it before it starts a new prompt.
+#endif
         maybe_emit_cache();
         ss.kept.release();
         if (admit >= 0) {
@@ -7959,7 +8314,19 @@ static int nemochonk_main(int argc, char** argv) {
 }
 #endif
 
+#ifdef STRATA_DS41_RUNTIME
+#include "dsv41_runtime.hpp"
+#endif
 int main(int argc, char** argv) {
+#ifdef STRATA_DS41_RUNTIME
+    strata::poly::Runtime1214 runtime;
+    try {
+        if (!runtime.start(argc, argv)) return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "1214: %s\n", e.what());
+        return 2;
+    }
+#endif
 #ifdef STRATA_POLY_NEMOCHONK
     if (std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; }) ||
         (argc > 1 && std::strcmp(argv[1], "--nemochonk") == 0) ||
@@ -7998,6 +8365,9 @@ int main(int argc, char** argv) {
 #endif
     Sampling s;
     bool want_serve = false;
+#ifdef STRATA_DS41_RUNTIME
+    bool explicit_expert_ram = false;
+#endif
     bool explicit_kv = false;
     bool df2_auto = false, df2_limits = false, df2_cap_set = false, df2_floor_set = false, explicit_basin = false;
     std::string spec_dir;
@@ -8408,7 +8778,11 @@ int main(int argc, char** argv) {
             }
             o.host_budget_bytes = mib << 20;
         }
+#ifdef STRATA_DS41_RUNTIME
+        else if (a == "--ram-experts-mib") { explicit_expert_ram = true; o.ram_experts_mib = std::atoll(val()); }
+#else
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
+#endif
         else if (a == "--pool-uncached") o.pool_uncached = true;
         else if (a == "--no-pool-uncached") o.pool_uncached = false;
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
@@ -8905,6 +9279,42 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+#ifdef STRATA_DS41_RUNTIME
+    if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_IDLE") &&
+        (!strata::poly::Ds41Schedule::idle_only() ||
+         !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_DEMAND") || o.batch))
+        throw std::invalid_argument("idle seed requires single-stream scheduled demand fill");
+    if (strata::poly::Ds41Schedule::enabled() &&
+        (!strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_AUTO_MEMORY") ||
+         o.max_context!=8192 || o.window!=6 || o.prompt_batch!=64 ||
+         strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_DECODE_FORECAST") ||
+         strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_TRIPLES") ||
+         strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_PREFILL_RELEASE")))
+        throw std::invalid_argument("adaptive R2 requires auto memory, 8K, 64/6 and no forecast");
+    if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_AUTO_MEMORY")) {
+        namespace budget = strata::poly::ds41_budget;
+        using Groups = strata::poly::Dsv41Groups;
+        if (!want_serve || o.graphs || !Groups::enabled("STRATA_POLY_DS41") ||
+            !Groups::enabled("STRATA_POLY_DS41_HYBRID") || !std::getenv("STRATA_POLY_DS41_DSPARK")) {
+            std::fprintf(stderr, "DS41 auto memory needs hybrid DSpark --serve --no-graphs\n");
+            return 2;
+        }
+        auto available = strata::core::available_host_bytes().value_or(0);
+        if (o.host_budget_bytes) available = std::min<uint64_t>(available, o.host_budget_bytes);
+        auto plan = budget::plan(available, uint64_t(cache.min_free_mib) << 20);
+        if (!plan) {
+            std::fprintf(stderr, "DS41 auto memory: insufficient free RAM for the reserve (%llu MiB available)\n",
+                         (unsigned long long)(available >> 20));
+            return 2;
+        }
+        cache.min_free_mib = plan.reserve >> 20;
+        if (!explicit_expert_ram) o.ram_experts_mib = int64_t(plan.experts >> 20);
+        budget::active = plan;
+        std::fprintf(stderr, "DS41_AUTO_RAM free=%llu floor=%lld guard=%llu experts=%lld MiB\n",
+                     (unsigned long long)(available >> 20), (long long)cache.min_free_mib,
+                     (unsigned long long)(plan.checkpoint() >> 20), (long long)o.ram_experts_mib);
+    }
+#endif
     const bool auto3 = o.spec_auto && o.auto_kv && o.window == 0;
     o.auto_window = auto3;
     bool enlarged_prompt = false;
@@ -9204,6 +9614,13 @@ int main(int argc, char** argv) {
         if (want_lookup_aimd && ss.look && engine.can_burst_window() && engine.max_burst_window() > engine.max_window())
             std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
                          std::min(64, engine.max_burst_window()));
+#ifdef STRATA_DS41_RUNTIME
+        // On Windows retain the previous server-only diagnostic scope.
+        const bool memory41 = want_serve;
+        strata::poly::Dsv41Memory mapped(&engine, memory41 &&
+            engine.has_own_blocks() &&
+            engine.meta_u("deepseek41.block_count", 0) == 40 && engine.sequences() == 1);
+#endif
         int rc = 0;
         if (want_serve) {
             rc = serve(ss);
@@ -9261,6 +9678,9 @@ int main(int argc, char** argv) {
             }
             rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, cli_grammar.get());
         }
+#ifdef STRATA_DS41_RUNTIME
+        if (strata::poly::Dsv41Memory::active == &mapped) mapped.change(-1);
+#endif
         engine.save_profile();
         // with the catch below and on_terminate(), every way out the engine takes itself leaves a last line: a log
         // that stops without one is of a process that crashed or that something else ended (#195)

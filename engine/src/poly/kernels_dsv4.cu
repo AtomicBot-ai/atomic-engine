@@ -2,6 +2,9 @@
 // deepseek4 graph (src/models/deepseek4.cpp) and its compressed caches (src/llama-kv-cache-dsv4.cpp).  Where a kernel
 // takes several tokens, blockIdx.y is the token unless it says otherwise.
 #include "strata/poly/kernels.hpp"
+#ifdef STRATA_DS41_RUNTIME
+#include "dsv41_kernels.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -145,7 +148,12 @@ __global__ void state_kernel(const float* __restrict__ kv, const float* __restri
     const long long p = position(at, pos, 1, blockIdx.y);
     const size_t src = size_t(blockIdx.y) * width + i, dst = size_t(p % ring) * width + i;
     ring_kv[dst] = kv[src];
+#ifdef STRATA_DS41_RUNTIME
+    // V4.1 has no per-position bias. Its 1:1 sources need no score projection either.
+    ring_score[dst] = (score ? score[src] : 0.f) + (ape ? ape[size_t(p % ratio) * width + i] : 0.f);
+#else
     ring_score[dst] = score[src] + ape[size_t(p % ratio) * width + i];
+#endif
 }
 
 // A block a token, a thread a value: nothing unless the token ends a block of ratio positions, else the block's
@@ -155,7 +163,12 @@ __global__ void state_kernel(const float* __restrict__ kv, const float* __restri
 // last n_rot values, and stored as fp16 at the block's index.
 __global__ void squeeze_kernel(const float* __restrict__ ring_kv, const float* __restrict__ ring_score, int ring,
                                int dim, int ratio, bool overlap, const float* __restrict__ norm, float eps, Rope r,
+#ifdef STRATA_DS41_RUNTIME
+                               int n_rot, long long pos, const long long* at, uint16_t* __restrict__ cache,
+                               float* __restrict__ latent) {
+#else
                                int n_rot, long long pos, const long long* at, uint16_t* __restrict__ cache) {
+#endif
     __shared__ float part[32], vals[1024];
     const long long p = position(at, pos, 1, blockIdx.x);
     if ((p + 1) % ratio != 0) return;
@@ -198,6 +211,9 @@ __global__ void squeeze_kernel(const float* __restrict__ ring_kv, const float* _
     vals[d] = acc * scale * norm[d];
     __syncthreads();
     const int off = dim - n_rot;
+#ifdef STRATA_DS41_RUNTIME
+    if (latent) latent[size_t(start / ratio - pos / ratio) * dim + d] = vals[d];
+#endif
     float v = vals[d];
     if (d >= off) {
         const int iw = (d - off) & ~1;
@@ -796,8 +812,158 @@ __global__ void permute_kernel(const float* __restrict__ x, float* __restrict__ 
     else y[b] = x[a];
 }
 
+#ifdef STRATA_DS41_RUNTIME
+__global__ void tap41_kernel(const float* r, float* features, int dim, int layer,
+                             long long pos, const long long* at) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    const int t = blockIdx.y;
+    const size_t p = (size_t) position(at, pos, 1, t);
+    r += size_t(t) * 4 * dim + i;
+    features[(p * 3 + layer) * dim + i] = 0.25f * (r[0] + r[dim] + r[2 * dim] + r[3 * dim]);
+}
+
+// Read the residual after the final FFN using that FFN's pre-mix.
+__global__ void read41_kernel(const float* r, const float* pre, float* y, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float sum = 0;
+    for (int h = 0; h < 4; ++h) {
+        const size_t j = size_t(blockIdx.y) * 4 + h;
+        sum += r[j * dim + i] * pre[j];
+    }
+    y[size_t(blockIdx.y) * dim + i] = sum;
+}
+
+// Each stream gets a separate gate. The value is shared by all four streams.
+__global__ void engram41_kernel(float* r, const float* kv, const float* gate, int dim, float eps) {
+    __shared__ float partial[32];
+    const int h = blockIdx.x;
+    r += (size_t(blockIdx.y) * 4 + h) * dim;
+    const float* k = kv + (size_t(blockIdx.y) * 5 + h) * dim;
+    const float* v = kv + (size_t(blockIdx.y) * 5 + 4) * dim;
+    gate += (size_t) h * dim;
+    float x2 = 0, k2 = 0, dot = 0;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        x2 += r[i] * r[i];
+        k2 += k[i] * k[i];
+        dot += r[i] * k[i] * gate[i];
+    }
+    const float xn = rsqrtf(block_sum(x2, partial) / dim + eps);
+    const float kn = rsqrtf(block_sum(k2, partial) / dim + eps);
+    const float z = block_sum(dot, partial) * xn * kn * rsqrtf(float(dim));
+    const float a = sqrtf(fmaxf(fabsf(z), 1e-6f));
+    const float g = 1.f / (1.f + expf(z < 0.f ? a : -a));
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) r[i] += g * v[i];
+}
+
+#if !defined(__HIPCC__)
+// E2M1, nearest even. Each warp has its own power-of-two E8M0 scale.
+// Keep reconstructed queries in F32 and cached keys in half for idx_score.
+__global__ void index_fp4_kernel(float* x, uint16_t* keys, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;  // count is a multiple of the warp size
+    const float a = x[i];
+    float mx = fmaxf(fabsf(a), 6.f * 0x1p-126f);
+    for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, d));
+    const unsigned int u = __float_as_uint(mx * (1.f / 6.f));
+    const float scale = __uint_as_float((u + 0x7fffffu) & 0x7f800000u);
+    const float v = fabsf(a) / scale;
+    const float q = v <= .25f ? 0.f : v < .75f ? .5f : v <= 1.25f ? 1.f : v < 1.75f ? 1.5f :
+                    v <= 2.5f ? 2.f : v < 3.5f ? 3.f : v <= 5.f ? 4.f : 6.f;
+    const float y = copysignf(q * scale, a);
+    if (keys) keys[i] = __half_as_ushort(__float2half(y));
+    else x[i] = y;
+}
+
+// Scores outside each query's causal prefix are uninitialized. Never read
+// those, including the tail of the last block, which the model always keeps.
+__global__ void candidate_max_kernel(const float* score, int stride, float* maxima, int pos) {
+    const int t = blockIdx.y, b = blockIdx.x * blockDim.x + threadIdx.x;
+    const int end = pos + t + 1;
+    if (8 * b >= end) return;
+    float m = -INFINITY;
+    if (8 * (b + 1) >= end) m = INFINITY;
+    else for (int i = 0; i < 8; ++i) m = fmaxf(m, score[size_t(t) * stride + 8 * b + i]);
+    maxima[size_t(t) * ((stride + 7) / 8) + b] = m;
+}
+
+__global__ void candidate_keys_kernel(const uint4* keys, const int32_t* picks, uint4* compact, int pos) {
+    const int t = blockIdx.y, b = blockIdx.x;
+    const int end = pos + t + 1;
+    if (end <= 16384) return;   // may cross the boundary inside a batch
+    const int src = picks[t * 2048 + b] * 8;
+    const int i = threadIdx.x;  // 8 rows of 128 halves
+    if (src + i / 16 < end) compact[(t * 2048 + b) * 128 + i] = keys[src * 16 + i];
+}
+
+__global__ void stage41_kernel(const uint4* src, const int32_t* sel, const int32_t* picks, uint4* dst,
+                               int32_t* slots, int ratio, int pos) {
+    const int t = blockIdx.y, i = blockIdx.x, visible = (pos + t + 1) / ratio;
+    if (i >= visible) return;
+    const int slot = t * 512 + i;
+    const int k = sel[slot];
+    const int row = picks && visible > 16384 ? picks[t * 2048 + k / 8] * 8 + k % 8 : k;
+    dst[size_t(slot) * 64 + threadIdx.x] = src[size_t(row) * 64 + threadIdx.x];
+    if (!threadIdx.x) slots[slot] = slot;
+}
+#endif
+
+#endif
 }  // namespace
 
+#ifdef STRATA_DS41_RUNTIME
+#if !defined(__HIPCC__)
+void dsv41_compress(const float* kv, const float* score, int ring, int ratio, const float* norm, float eps,
+                    const Rope& r, int64_t pos, int n, uint16_t* cache, float* latent, void* stream) {
+    squeeze_kernel<<<n, 512, 0, cs(stream)>>>(kv, score, ring, 512, ratio, false, norm, eps, r, 64,
+                                              (long long) pos, nullptr, cache, latent);
+    ck("dsv41_compress");
+}
+
+void dsv41_fp4(float* values, uint16_t* keys, int count, void* stream) {
+    if (count < 1 || count % 32) throw std::invalid_argument("1214 index group");
+    index_fp4_kernel<<<grid(count, 256), 256, 0, cs(stream)>>>(values, keys, count);
+    ck("dsv41_fp4");
+}
+
+void dsv41_candidates(const float* scores, int stride, float* maxima, int32_t* picks, const uint16_t* keys,
+                      uint16_t* compact, int pos, int n, void* stream) {
+    const int pitch = (stride + 7) / 8;
+    candidate_max_kernel<<<dim3(grid((pos + n + 7) / 8, 256), n), 256, 0, cs(stream)>>>(scores, stride, maxima, pos);
+    ck("1214 block scores");
+    // floor((p + 7 + 1) / 8) is the ceiling of the length in blocks.
+    dsv4_select(maxima, pitch, picks, 2048, 2048, 8, pos + 7, n, stream, nullptr);
+    candidate_keys_kernel<<<dim3(2048, n), 128, 0, cs(stream)>>>(
+        (const uint4*) keys, picks, (uint4*) compact, pos);
+    ck("1214 candidate keys");
+}
+
+void dsv41_stage(const uint16_t* cache, const int32_t* sel, const int32_t* picks, uint16_t* stage,
+                 int32_t* slots, int ratio, int pos, int n, void* stream) {
+    stage41_kernel<<<dim3(512, n), 64, 0, cs(stream)>>>(
+        (const uint4*) cache, sel, picks, (uint4*) stage, slots, ratio, pos);
+    ck("1214 stage selected rows");
+}
+#endif
+
+void dsv41_tap(const float* r, float* features, int dim, int layer, long long pos, int n,
+               const long long* at, void* stream) {
+    tap41_kernel<<<dim3(grid(dim, 256), n), 256, 0, cs(stream)>>>(r, features, dim, layer, pos, at);
+    ck("dsv41_tap");
+}
+
+void dsv41_read(const float* r, const float* pre, float* y, int dim, int rows, void* stream) {
+    read41_kernel<<<dim3(grid(dim, 256), rows), 256, 0, cs(stream)>>>(r, pre, y, dim);
+    ck("dsv41_read");
+}
+
+void dsv41_engram(float* r, const float* kv, const float* gate, int dim, int rows, float eps, void* stream) {
+    engram41_kernel<<<dim3(4, rows), 512, 0, cs(stream)>>>(r, kv, gate, dim, eps);
+    ck("dsv41_engram");
+}
+
+#endif
 void dsv4_rope(const float* x, float* y, int dim, int heads, int off, int n_rot, const Rope& r, int64_t pos,
                int step, int rows, bool norm, float eps, bool back, void* stream, const long long* at) {
     if (rows <= 0) return;
@@ -824,7 +990,11 @@ void dsv4_squeeze(const float* ring_kv, const float* ring_score, int ring, int d
     if (dim % WARP || dim > 1024 || n_rot % 2 || n_rot > dim)
         throw std::invalid_argument("dsv4_squeeze: a row of 32 to 1024 values, in 32s");
     squeeze_kernel<<<rows, dim, 0, cs(stream)>>>(ring_kv, ring_score, ring, dim, ratio, overlap, norm, eps, r, n_rot,
+#ifdef STRATA_DS41_RUNTIME
+                                                 (long long) pos, at, cache, nullptr);
+#else
                                                  (long long) pos, at, cache);
+#endif
     ck("dsv4_squeeze");
 }
 

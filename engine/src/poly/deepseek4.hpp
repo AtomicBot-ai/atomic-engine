@@ -14,8 +14,17 @@
 
 namespace strata::poly {
 
+#ifdef STRATA_DS41_RUNTIME
+struct Dsv41Hybrid;
+struct Dsv41Attention;
+
+#endif
 class DeepSeek4 final : public Engine {
 public:
+#ifdef STRATA_DS41_RUNTIME
+    void spark_workspace(bool direct,bool grow);
+    bool service_idle_seed(bool resume);
+#endif
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
@@ -24,6 +33,10 @@ protected:
     void load_geometry() override;
     void load_layer(int il) override;
     void begin_pass() override;
+#ifdef STRATA_DS41_RUNTIME
+    void begin_step(const int32_t* tokens, int n) override;
+    bool reads_by_layer() const override { return !v41_; }
+#endif
     size_t recurrent_floats() const override { return 0; }
     size_t extra_bytes() const override;
     void load_extra(const uint8_t* src, int64_t pos) override;
@@ -33,6 +46,13 @@ protected:
     int widest() const override;
     int streams() const override;
     void layer_head(Layer& L, int il, int n) override;
+#ifdef STRATA_DS41_RUNTIME
+    void dense_head(Layer& L, int il, int n, int stride, int row);
+    bool grouped_verify(int n) const {
+        return v41_ && block_guess_ && windowed_ && n > 1;
+    }
+    void router_scores(const Layer& L, int n) override;
+#endif
     void layer_tail(Layer& L, int il, int n) override;
     void shift_rows(ptrdiff_t by) override;
     void output_rows(int first, int rows, float* h) override;
@@ -51,11 +71,22 @@ private:
     };
     /// A layer's weights beside the ones every architecture has (Layer), and its caches.
     struct Block {
+#ifdef STRATA_DS41_RUNTIME
+        int ratio = 0;   ///< V4: 0 (none), 4 or 128. V4.1: 0, 1 or 2.
+        int source = -1; ///< V4.1: layer whose compressed rows this layer reads
+        int engram = -1;
+        Dev eg_kv, eg_gate;
+#else
         int ratio = 0;   ///< positions to a compressed row: 0 (none), 4 or 128
+#endif
         Dev hc_attn_fn, hc_attn_scale, hc_attn_base, hc_ffn_fn, hc_ffn_scale, hc_ffn_base;
         Dev q_a, q_a_norm, q_b, wkv, kv_norm, wo_a, wo_b, sinks;
         Squeeze comp, idx;   ///< the attention's compressor; the indexer's (4 to one only)
         Dev idx_q_b, idx_proj;
+#ifdef STRATA_DS41_RUNTIME
+        Dev idx_k, idx_k_norm;
+        int index_layer = -1;  ///< 1214: this layer publishes a new selection, -1 reuses the last one
+#endif
         uint16_t* raw = nullptr;    ///< raw_ring_ rows of the last positions, fp16
         uint16_t* rows = nullptr;   ///< a compressed row a block of ratio positions, fp16
         uint16_t* keys = nullptr;   ///< the indexer's key of each 4-to-1 row, fp16
@@ -66,10 +97,85 @@ private:
         std::vector<int32_t> by_token;   ///< a hash layer's experts, n_used_ a token; empty in the others
     };
 
+#ifdef STRATA_DS41_RUNTIME
+    bool batch_heads() const override { return !v41_; }
+    std::shared_ptr<Dsv41Attention> attn_stage_;
+    void prefetch_layer(int il, int n) override;
+    Dev attention_weight(int il, const char* name, int in, int out, int part);
+    struct SparkLayer {
+        Block block;
+        Dev attn_norm, ffn_norm, router, shared_gate, shared_up, shared_down;
+        const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
+    };
+    struct Spark {
+        std::shared_ptr<Shards> file;
+        bool mre = false;
+        int expert_type = 39;  // MXFP4 in the original companion.
+        bool plan_hybrid = false;
+        std::shared_ptr<Dsv41Hybrid> hybrid;
+        SparkLayer layers[3];
+        Dev fc, encoder_norm, norm, w1, w2;
+        // Packed CPU matrices own the bytes that their Dev views point into.
+        std::vector<std::unique_ptr<uint8_t[]>> packed;
+        void* fc_q8 = nullptr;
+        size_t stage_bytes = 0, transferred = 0;
+        // A Dev may have a persistent copy of its packed host bytes. The
+        // source pointer stays valid for the lifetime of the owning packed buffer.
+        struct Copy { const void* src; void* gpu; };
+        std::vector<Copy> copies;
+        bool plan_cache = false, profile = false, use_cache = false;
+        size_t saved = 0;
+        int staged = 0, hits = 0;
+        double copy_ms = 0, sync_ms = 0, experts_ms = 0, embed_ms = 0;
+        std::vector<float> confidence;
+        float *features = nullptr, *hidden = nullptr, *router = nullptr, *cpu = nullptr;
+        float *h_router = nullptr, *h_x = nullptr, *h_cpu = nullptr;
+        void* stage = nullptr;
+        int captured = 0, injected = 0;
+        int stride = 0;
+        float eps = 0;
+    } spark_;
+    void on_loaded() override;
+    void load_block_drafter() override;
+    bool own_blocks() const override { return !!spark_.file; }
+    int draft_block_cap() const override { return own_blocks() ? 5 : Engine::draft_block_cap(); }
+    void guess_block(int32_t token) override;
+    void spark_cache();
+    void spark_hybrid();
+    void spark_sync(const char* label);
+    Dev spark_stage(Dev w);
+    void spark_ffn(SparkLayer& b);
+    void geometry41();
+    // Only one sequence. The selected rows and shortlist span several layers,
+    // so they cannot alias the attention/MLP scratch reused between layers.
+    bool long41_ = false;
+    int32_t *shortlist_ = nullptr, *slots_ = nullptr;
+    uint16_t *stage41_ = nullptr, *short_keys_ = nullptr;
+    float *latent41_ = nullptr, *ik41_ = nullptr, *max41_ = nullptr;
+    void index41(Block& B, int64_t pos, int n);
+    void collapse(Block& B, int il, bool attention, int n);
+    bool v41_ = false;
+    std::vector<int> sources_, eg_index_;
+    // PLE layout in 1214: 3 orders x 8 heads x 256 columns, one table shared by both layers.
+    static constexpr int kOrders = 3, kHeads = 8, kCols = 256, kWidth = kOrders * kHeads * kCols;
+    const uint8_t* eg_table_ = nullptr;
+    size_t eg_stride_ = 0;
+    uint32_t eg_type_ = 0;
+    int32_t eg_pad_ = 0;
+    std::vector<int32_t> eg_map_, eg_history_;
+    std::vector<uint64_t> eg_mul_, eg_offset_, eg_mod_;
+    float *eg_host_ = nullptr, *eg_input_ = nullptr, *eg_kv_ = nullptr;
+    float *attn_pre_ = nullptr, *ffn_pre_ = nullptr;
+#else
     bool batch_heads() const override { return true; }
+#endif
     void attention(Block& B, int64_t pos, int n);
     void squeeze(Block& B, Squeeze& S, int64_t pos, int n);
+#ifdef STRATA_DS41_RUNTIME
+    const float* project_groups(const Dev& wa, int n);
+#else
     void out_proj(Block& B, int n);
+#endif
     void pair(const Dev& a, const Dev& b, float* ya, float* yb, int n);
     size_t layer_extra(const Block& B) const;
     int keep_rows(const Block& B) const;
