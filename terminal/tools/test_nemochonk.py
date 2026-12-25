@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from nemochonk_schema import integer_array_schema  # noqa: E402
 from nemochonk import Tokenizer, chat, main, prompt_ids  # noqa: E402
 from strata_tokenizer import BYTE_TO_UNICODE  # noqa: E402
 
@@ -26,6 +27,18 @@ CPU_THREADS = os.environ.get("NEMOCHONK_CPU_THREADS")
 
 
 class NanoText(unittest.TestCase):
+    def test_integer_array_schema(self):
+        schema = integer_array_schema(19, {2: -4, 3: -3})
+        self.assertEqual(schema["prefixItems"], [
+            {"type": "integer"}, {"type": "integer"}, {"const": -4}, {"const": -3}])
+        self.assertEqual(schema["items"], {"type": "integer"})
+        self.assertEqual((schema["minItems"], schema["maxItems"]), (19, 19))
+        self.assertNotIn("prefixItems", integer_array_schema(19))
+        for count, fixed in [(-1, {}), (2, {2: 1}), (2, {-1: 5}), (3, {0: True}),
+                             (3, {False: 1}), (10**9, {10**8: 8})]:
+            with self.assertRaises(ValueError):
+                integer_array_schema(count, fixed)
+
     def test_auto_context(self):
         base = ["nemochonk", "--engine", "worker", "--model", "model", "hello"]
         with patch.object(Tokenizer, "from_gguf") as load, contextlib.redirect_stderr(io.StringIO()):

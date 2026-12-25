@@ -23,6 +23,7 @@
 #endif
 #include "nemochonk.hpp"
 #include "nemochonk_auto.hpp"
+#include "nemochonk_echo.hpp"
 #include "cpu_experts.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
 #endif
@@ -6974,6 +6975,7 @@ void usage() {
         "                         optional --dflash2 PATH to TensorFold Nano model.safetensors\n"
 #endif
 #ifdef STRATA_POLY_NEMOCHONK
+        "  --no-echo-guard        Nano: allow verbatim repetitions when resuming text\n"
         "  --answer-reserve N     Nano: override the Auto answer reserve (0 disables)\n"
 #endif
         "  --host-budget-mib N    Windows CUDA host memory budget (experts, scratch and conversations)\n"
@@ -7580,6 +7582,7 @@ static int nemochonk_main(int argc, char** argv) {
         bool no_chat_cache = false;
 #endif
         bool draft_tree = false, draft_adaptive = false;
+        bool echo_guard = true;
         bool auto_mode = false, no_draft = false, auto_decode = false;
         bool batch_set = false, context_set = false;
         int context_cap = 0;
@@ -7589,6 +7592,7 @@ static int nemochonk_main(int argc, char** argv) {
             std::string flag = argv[i];
             if (flag == "--nemochonk") continue;
             if (flag == "--auto") { auto_mode = true; continue; }
+            if (flag == "--no-echo-guard") { echo_guard = false; continue; }
             if (flag == "--no-draft") { no_draft = true; continue; }
             if (flag == "--serve") { serve = true; continue; }
 #ifdef STRATA_GPU_METAL
@@ -7875,14 +7879,21 @@ static int nemochonk_main(int argc, char** argv) {
             int branches = 0, side_hits = 0, skipped = 0, verified = 0;
             const int reserve = automatic::AnswerBudget::reserve_for(int(limit), auto_mode, answer_reserve);
             automatic::AnswerBudget answer(int(limit), reserve, ids.data(), prompt);
+            automatic::ContinuationEcho echo(ids, auto_mode && echo_guard && !constraint && Sampler::greedy(sampling));
+            size_t sent = prompt;
+            auto deliver = [&](size_t until) {
+                if (sent == until) return;
+                while (sent < until) std::printf("T %d\n", ids[sent++]);
+                std::fflush(stdout);
+            };
             auto emit = [&](int token) {
                 if (constraint && !constraint->accept(token))
                     throw std::runtime_error("Nano grammar rejected a sampled token");
                 answer.observe(token);
-                std::printf("T %d\n", token);
-                std::fflush(stdout);
                 ids.push_back(token);
                 ++count;
+                const size_t held = echo.observe(ids);
+                deliver(ids.size()-held);
             };
             cancelled = cancelled || stopped();
             if (!cancelled) emit(id);
@@ -7895,7 +7906,7 @@ static int nemochonk_main(int argc, char** argv) {
             // the actual response before dropping a local tree for the turn.
             constexpr int warmup_steps = 8, trial_rounds = 4;
 #endif
-            while (!cancelled && id != Model::eos && count < limit) {
+            while (!cancelled && !echo.matched && id != Model::eos && count < limit) {
                 if (stopped()) { cancelled = true; break; }
                 if (answer.force_close(count) && (!constraint ||
                     (constraint->in_thinking() && constraint->trigger_end_id() == automatic::AnswerBudget::close))) {
@@ -7987,8 +7998,13 @@ static int nemochonk_main(int argc, char** argv) {
                 for (int j = 0; j < produced; ++j) {
                     if (stopped()) { cancelled = true; break; }
                     emit(out[j]);
+                    if (echo.matched) break;
                 }
             }
+            if (!echo.matched && !cancelled) deliver(ids.size());
+            if (echo.matched) std::fprintf(stderr, "Nano Auto: stopped before repeated text (%zu tokens held)\n",
+                                         ids.size()-sent);
+            count = int(sent-prompt);
             using Ms = std::chrono::duration<double, std::milli>;
             double ttft = Ms(first-start).count(), decode = Ms(Clock::now()-first).count();
             if (cpu.threads) model->report();
@@ -8003,14 +8019,17 @@ static int nemochonk_main(int argc, char** argv) {
             if (depth) std::fprintf(stderr,
                 "Nano speculation: mode=%s rounds=%d proposed=%d accepted=%d\n",
                 !speculate ? "fallback" : tune ? "auto" : lookup ? "lookup" : "dflash2", rounds, proposed, accepted);
-            const char* finish = cancelled ? "cancel" : id == Model::eos ? "stop" : "length";
+            const char* finish = cancelled ? "cancel" : (echo.matched || id == Model::eos) ? "stop" : "length";
             if (serve) {
 #ifdef STRATA_GPU_METAL
                 // STOP can land between verification and delivery of a draft
                 // block. Never advertise tokens the caller did not receive.
                 if (prefill_opts.chat_cache) {
                     int committed = processed < int(prompt) ? processed : pos;
-                    model->remember(ids.data(),int(ids.size()),committed);
+                    // A withheld sentence can span several verified blocks,
+                    // beyond the single-block cancellation checkpoint.
+                    if (sent != ids.size()) model->reset();
+                    else model->remember(ids.data(),int(ids.size()),committed);
                 }
 #endif
                 std::printf("DONE %d %zu %.1f %.1f %s %d %d %d 0 0 0 0 0.0 %d 0\n",

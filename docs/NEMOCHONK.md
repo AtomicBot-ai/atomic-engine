@@ -367,6 +367,24 @@ disable the reserve. It is also off by default without `--auto`. A forced
 close can affect accuracy. The reserve cannot guarantee a complete or
 correct answer.
 
+## Continuing an answer
+
+To resume, send the original prompt and every token already received,
+including the complete reasoning block. Replacing it with a summary changes
+what the model sees. Save the raw tokens separately from the visible answer.
+
+When a greedy Auto request resumes text after `[/THINK]`, the worker checks
+for short repeated sentences and echoes of the last instruction sentence.
+It can hold up to 16 tokens at a sentence boundary. On a match, it stops
+before the copy, logs the number of held tokens and reports `stop` without
+adding an EOS token. `DONE` counts only streamed tokens. If part of the
+lookahead is discarded, Metal clears its conversation cache for safety.
+
+This heuristic can stop early, especially when quoting. Pass
+`--no-echo-guard` to the native worker for exact repetitions. Schema
+requests, non-greedy decoding and new turns bypass the check. It cannot
+detect every paraphrase or guarantee a particular number of sentences.
+
 ## JSON output with the Nano worker
 
 The native text worker accepts the same XGrammar frames as the other
@@ -402,6 +420,30 @@ is checked against the schema. They can be slower than Auto. A schema
 controls the form of the answer. Check the values separately, and check
 the finish reason before parsing a response cut short by a limit or STOP.
 Set `STRATA_POLY_GRAMMAR=0` to disable schema compilation.
+
+### Known fields in long arrays
+
+A length and an item type still allow duplicates and skipped values.
+If the application knows some positions, send standard JSON Schema
+`prefixItems` with `const` for those positions. Leave every value that must
+be extracted as an integer slot. No new worker flag is needed.
+
+For example, to extract two integers and then list 40 through 69, the
+client can specify just the start of the sequence. With `terminal/tools`
+on the Python path, use this payload in the same `GCOMP` frame.
+
+```python
+import json
+from nemochonk_schema import integer_array_schema
+
+schema = json.dumps(integer_array_schema(32, {2: 40, 3: 41})).encode()
+```
+
+Indices start at zero. This constrains only two values. Validate the
+remaining sequence after decoding. If every value in the range is mandatory,
+use `{i + 2: value for i, value in enumerate(range(40, 70))}` instead.
+The client supplies these constraints. The worker does not infer a range
+from prose. Keep the serialized payload within the 512 KiB frame limit.
 
 ## Optional decoding modes
 

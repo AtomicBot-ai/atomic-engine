@@ -2,11 +2,58 @@
 #undef NDEBUG
 #endif
 #include "nemochonk_auto.hpp"
+#include "nemochonk_echo.hpp"
 #include <cassert>
 
 using strata::poly::nano_auto::AnswerBudget;
 
+using strata::poly::nano_auto::ContinuationEcho;
+
+static void check_echo() {
+    using IDs = ContinuationEcho::IDs;
+    IDs prompt{1,3,2000,1046,2001,2002,2003,2004,2005,2006,2007,1046,4,34,2140,35,3040};
+    const IDs tail{4040,2002,2003,2004,2005,2006,2007};
+    const IDs sentence{3000,3001,3002,3003,3004,3005,3006,1046};
+    auto trial = [&](IDs ids, bool enabled, const IDs& suffix, bool expected) {
+        ContinuationEcho guard(ids, enabled);
+        size_t sent = ids.size();
+        auto push = [&](int32_t id) {
+            ids.push_back(id);
+            auto until = ids.size() - guard.observe(ids);
+            assert(until >= sent && ids.size()-until <= guard.lookahead);
+            sent = until;
+        };
+        for (int i = 0; i < 24; ++i) push(5000+i);
+        push(1046);
+        for (auto id : sentence) push(id);
+        const size_t boundary = ids.size();
+        assert(!guard.matched && sent == boundary);
+        for (auto id : suffix) push(id);
+        assert(guard.matched == expected);
+        if (expected) assert(sent == boundary);
+        else assert(sent == ids.size());
+    };
+    trial(prompt, true, tail, true);
+    trial(prompt, true, {4050,2003,2004,2005,2006,2007,1046}, true);
+    trial(prompt, true, {4050,2003,2004,2005,2006,2007,2070}, false);
+    trial(prompt, true, sentence, true);
+    auto changed = tail;
+    changed.back()++;
+    trial(prompt, true, changed, false);
+    changed = sentence;
+    changed[5]++;
+    trial(prompt, true, changed, false);
+    trial(prompt, false, tail, false);
+    auto multiline = prompt;
+    multiline.push_back(1010);
+    trial(multiline, true, tail, false);
+    trial({1,3,2000,4,34,35}, true, sentence, false);
+    trial({1,3,2000,4,34,35,3020,2,3,2001,4,34,2048}, true, sentence, false);
+    trial({1,3,2000,4}, true, sentence, false);
+}
+
 int main() {
+    check_echo();
     const int32_t prompt[] = {1, 3, 500, 4};
     auto reserve = [](int limit) { return AnswerBudget::reserve_for(limit, true, std::nullopt); };
     assert(reserve(512) == 127 && reserve(256) == 63 && reserve(1536) == 383);
