@@ -12,9 +12,15 @@ python terminal\tools\ds41_r2_speed.py --fetch
 python terminal\tools\ds41_r2_speed.py
 ```
 
-The first Python command asks the HF client for the exact revision in the script. It verifies all three lengths and SHA-256 digests in a temporary directory before installing the files. The second command checks the local copy offline. The default destination is `.local/ds1214/weights`. Use `--dir PATH` for another location. Keep local training work in `.local/ds1214/training`. Git ignores both folders.
+The first Python command asks the HF client for the exact revision in the script. It verifies lengths and SHA-256 digests for the three runtime files and the accompanying notice in a temporary directory before installation. The second command checks the local copy offline. The default destination is `.local/ds1214/weights`. Use `--dir PATH` for another location. Keep training data and checkpoints in a separate research workspace. The engine needs only the runtime files.
 
 The download contains the MICRO head, the initial expert frequencies and the optional TurnNet pilot, totaling 768,384 bytes. Obtain the seven matching 1214 GSQ-RCO IQ2_XXS GGUF shards and the 1214 DSpark GGUF separately. The worker does not download any files.
+
+### Source of the startup counts
+
+The table is an unchanged copy of [Project Maya’s 60 KiB expert profile](https://github.com/mw00/project-maya/blob/58ad9406b09306780e809c23f8ec70463f398b73/data/expert-profile-ds4.bin). Maya [shipped it in a 1017 update](https://github.com/mw00/project-maya/commit/7a15afc8bd3dba54cd7f39af9961179f6585b33d). It contains a little-endian uint32 counter for each of the 384 experts in each of 40 layers. The exact calibration inputs are unknown. R2 uses the counts for cache placement on 1214. The table contains no model weights.
+
+Keep `EXPERT-PROFILE-NOTICE.md` alongside `expert-profile-ds4.bin` when copying or distributing it. The notice includes the original MIT notices for Project Maya, Strata and DeepSeek. The separate networks and GGUF files have their own terms.
 
 ## Build and start
 
