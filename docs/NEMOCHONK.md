@@ -335,7 +335,66 @@ on a line of its own. The worker checks between prompt batches and decode
 rounds. Wait for `DONE` with finish
 reason `cancel` before starting the next turn. Cancellation during prefill can
 produce zero tokens. Prefix reuse requires the Metal chat cache described
-above. There is no grammar, vision or automatic setup registration.
+above. There is no vision or automatic setup registration.
+
+## Reserving space for the answer
+
+A short generation can end while Nano is still thinking. On CUDA and Metal,
+the native worker and the Python helper accept an optional
+`--answer-reserve N`. For example, start the worker with
+
+```sh
+strata-poly --serve --model /path/to/first-shard.gguf --auto --answer-reserve 127
+```
+
+With a 512-token generation, the model can generate 384 tokens normally.
+If reasoning is still open, the worker emits the Nano closing token
+`[/THINK]` in slot 385. The final 127 slots include any end-of-sequence token.
+The worker counts the marker in the streamed tokens and in `DONE`. The client
+should keep it when resuming the same answer. The worker never adds a second
+marker to a block the model already closed.
+
+The reserve applies separately to each request, including continuations.
+It shrinks to leave room for one generated token and the marker. Requests
+under three tokens and the default reserve of zero leave decoding unchanged.
+A forced close can hurt accuracy. Reserving space cannot guarantee a complete
+or correct answer. Leave it off when exact unconstrained decoding is required.
+
+## JSON output with the Nano worker
+
+The native text worker accepts the same XGrammar frames as the other
+strata-poly workers. The vocabulary and compiler load on the first
+`GCOMP`. Each constrained request uses its own matcher. Ordinary requests
+continue to use the configured decoder. To constrain just the answer,
+use the Nano thinking markers with `gtrig=34:35`.
+
+For example, after `READY`, a Python client with binary pipes can request
+an array of three integers. Here `ids` contains the complete chat prompt
+up to and including `[/INST]`.
+
+```python
+schema = b'{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3}'
+worker.stdin.write(f"GCOMP numbers json_schema 1 {len(schema)}\n".encode() + schema)
+worker.stdin.flush()
+status = worker.stdout.readline()
+if not status.startswith(b"GCOMP_OK numbers "):
+    raise RuntimeError(status)
+prompt = ",".join(map(str, ids))
+worker.stdin.write(f"GEN 512 temperature=0 grammar=numbers gtrig=34:35 {prompt}\n".encode())
+worker.stdin.flush()
+```
+
+Read token frames through `DONE` as usual. If the prompt already ends in
+the first token of the answer, for example an opening bracket, use
+`grammar=numbers greplay=1` instead. Replay counts token IDs, not bytes.
+Keep the full prompt and pass only the length of the existing answer suffix.
+A replay that conflicts with the schema returns an error before generation.
+
+Constrained requests use one target token at a time so that every token
+is checked against the schema. They can be slower than Auto. A schema
+controls the form of the answer. Check the values separately, and check
+the finish reason before parsing a response cut short by a limit or STOP.
+Set `STRATA_POLY_GRAMMAR=0` to disable schema compilation.
 
 ## Optional decoding modes
 

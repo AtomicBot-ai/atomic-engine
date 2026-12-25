@@ -6,6 +6,7 @@ Set NEMOCHONK_CPU_THREADS for the split CPU/CUDA test on a partial offload.
 """
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -93,6 +94,52 @@ class NanoText(unittest.TestCase):
         self.assertEqual(ids[4], ids[3] + [start, end])
         self.assertEqual(ids[5], prompt_ids(tok, "three", "max"))
         self.assertEqual(output.getvalue().split(), ["é", "42", "4"])
+
+    def test_answer_reserve_option(self):
+        base = ["nemochonk", "--chat", "--engine", "worker", "--model", "model", "--auto"]
+        with patch.object(Tokenizer, "from_gguf") as load, patch("nemochonk.chat", return_value=0) as chat_fn, \
+             contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(sys, "argv", base + ["--answer-reserve", "-1"]), self.assertRaises(SystemExit):
+                main()
+            load.assert_not_called()
+            for flags in ([], ["--answer-reserve", "127"]):
+                with patch.object(sys, "argv", base + flags):
+                    self.assertEqual(main(), 0)
+                    cmd = chat_fn.call_args.args[0]
+                    if flags:
+                        self.assertEqual(cmd[cmd.index("--answer-reserve")+1], "127")
+                    else:
+                        self.assertNotIn("--answer-reserve", cmd)
+
+    @unittest.skipUnless(ENGINE and MODEL, "requires a Nano worker and weights")
+    def test_nano_schema_and_answer_boundary(self):
+        tok = Tokenizer.from_gguf(MODEL)
+        ids = prompt_ids(tok, "Return the single number 7 as a JSON array.")
+        # Continue an open reasoning block and reserve all but two slots.
+        ids.append(tok.ids["[THINK]"])
+        prompt = ",".join(map(str, ids))
+        schema = '{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":1}'
+        lines = (f"GCOMP one json_schema 1 {len(schema)}\n{schema}"
+                 "GEN 8 grammar=one greplay=1 1,4\n"
+                 f"GEN 32 temperature=0 grammar=one gtrig=35 {prompt}\nQUIT\n")
+        result = subprocess.run([ENGINE, "--serve", "--nemochonk", "--model", MODEL,
+                                 "--auto", "--context-cap", "4096", "--answer-reserve", "30"],
+                                input=lines, capture_output=True, text=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        frames = result.stdout.splitlines()
+        self.assertTrue(frames[1].startswith("GCOMP_OK one "), frames[:3])
+        self.assertEqual(frames[2], "ERR grammar_replay_failed")
+        tokens = [int(x[2:]) for x in frames if x.startswith("T ")]
+        end = tok.ids["[/THINK]"]
+        self.assertEqual(tokens.count(end), 1)
+        self.assertLessEqual(tokens.index(end), 1)
+        self.assertLessEqual(len(tokens), 32)
+        self.assertEqual(int(frames[-1].split()[1]), len(tokens))
+        self.assertEqual(frames[-1].split()[5], "stop")
+        answer = json.loads(tok.decode(tokens[tokens.index(end)+1:-1]))
+        self.assertIsInstance(answer, list)
+        self.assertEqual(len(answer), 1)
+        self.assertIs(type(answer[0]), int)
 
     def test_instruction_boundary(self):
         controls = ["<s>", "[INST]", "[/INST]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]

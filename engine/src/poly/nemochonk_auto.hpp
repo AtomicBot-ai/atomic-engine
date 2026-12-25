@@ -8,6 +8,38 @@
 
 namespace strata::poly::nano_auto {
 
+// Tekken control IDs for Nano. A forced close consumes one normal output
+// slot, then the model gets up to reserve tokens for the answer (including EOS).
+struct AnswerBudget {
+    static constexpr int open = 34, close = 35, end_inst = 4;
+    int boundary = -1;
+    bool thinking = false;
+
+    AnswerBudget(int limit, int reserve, const int32_t* prompt, size_t size) {
+        if (!reserve || limit < 3) return;
+        boundary = std::max(1, limit - reserve - 1);
+        // A resumed turn may already be inside reasoning. Never inherit
+        // the state of an older turn across an instruction or EOS.
+        while (size) {
+            const int id = prompt[--size];
+            if (id == end_inst || id == NemoChonk::eos || id == close) break;
+            if (id == open) { thinking = true; break; }
+        }
+    }
+
+    void observe(int token) {
+        if (token == open) thinking = true;
+        if (token == close) thinking = false;
+    }
+
+    bool force_close(int count) const { return thinking && count == boundary; }
+
+    int proposals(int count, int n) const {
+        // Verification commits up to n proposals plus one bonus token.
+        return count < boundary ? std::min(n, boundary - count - 1) : n;
+    }
+};
+
 constexpr size_t MiB = size_t(1) << 20;
 constexpr size_t GiB = 1024*MiB;
 

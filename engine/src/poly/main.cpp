@@ -763,6 +763,87 @@ private:
     std::thread th_;
 };
 
+bool grammar_enabled() {
+    bool want_grammar = true;
+    if (const char* v = std::getenv("STRATA_POLY_GRAMMAR"); v && *v) {
+        std::string g(v);
+        for (char& c : g) c = (char) std::tolower((unsigned char) c);
+        if (g == "0" || g == "false" || g == "off" || g == "no") want_grammar = false;
+    }
+    return want_grammar;
+}
+
+void compile_frame(Lines& lines, PolyGrammarEngine* compiler) {
+    const GrammarFrame frame = lines.take_last_grammar();
+    const char* gid = frame.gid.empty() ? "-" : frame.gid.c_str();
+    double compile_ms = 0.0;
+    std::string gerr;
+    if (!frame.valid) {
+        std::printf("GCOMP_ERR %s expected: GCOMP <gid> <kind> <0|1> <byte_len>\n", gid);
+    } else if (frame.length > GrammarFrame::kMaxPayload) {
+        std::printf("GCOMP_ERR %s payload exceeds 512 KiB\n", gid);
+    } else if (!compiler) {
+        std::printf("GCOMP_ERR %s grammar is disabled\n", gid);
+    } else if (lines.stop_seq.load() != frame.stop_seq) {
+        std::printf("GCOMP_ERR %s cancelled\n", gid);
+    } else if (!compiler->compile(frame.gid, frame.kind, frame.strict, frame.payload, compile_ms, gerr)) {
+        std::printf("GCOMP_ERR %s %s\n", gid, sanitize_proto_err(gerr).c_str());
+    } else {
+        std::printf("GCOMP_OK %s %.2f\n", gid, compile_ms);
+    }
+    std::fflush(stdout);
+}
+
+bool prepare_grammar(PolyGrammarEngine* compiler, int vocab, const GenGrammarReq& gen_gram,
+                     const std::vector<int32_t>& ids, std::unique_ptr<PolyGrammarState>& req_grammar) {
+    if (!gen_gram.enabled()) return true;
+    if (!compiler) {
+        std::printf("ERR grammar is disabled\n");
+        std::fflush(stdout);
+        return false;
+    }
+    const bool bad_trig =
+        gen_gram.trig.open_id >= vocab || gen_gram.trig.end_id >= vocab ||
+        gen_gram.trig.tool_open_id >= vocab || gen_gram.trig.tool_close_id >= vocab ||
+        ((gen_gram.trig.tool_open_id >= 0) != (gen_gram.trig.tool_close_id >= 0)) ||
+        (gen_gram.trig.tool_open_id >= 0 && gen_gram.trig.tool_open_id == gen_gram.trig.tool_close_id);
+    const bool bad_ban = std::any_of(gen_gram.trig.ban_while_thinking.begin(),
+                                     gen_gram.trig.ban_while_thinking.end(),
+                                     [&](int32_t t) { return t < 0 || t >= vocab; });
+    if (bad_trig || bad_ban) {
+        std::printf("ERR grammar trigger or ban token id is outside the vocabulary\n");
+        std::fflush(stdout);
+        return false;
+    }
+    if (gen_gram.replay_tokens < 0 || gen_gram.replay_tokens > int64_t(ids.size())) {
+        std::printf("ERR grammar replay count exceeds prompt length\n");
+        std::fflush(stdout);
+        return false;
+    }
+    req_grammar = compiler->create_state(gen_gram.gid, gen_gram.trig);
+    if (!req_grammar) {
+        std::printf("ERR grammar_miss %s\n", gen_gram.gid.c_str());
+        std::fflush(stdout);
+        return false;
+    }
+    if (gen_gram.replay_tokens > 0) {
+        const size_t replay_start = ids.size() - static_cast<size_t>(gen_gram.replay_tokens);
+        bool replay_ok = true;
+        for (size_t ri = replay_start; ri < ids.size(); ++ri) {
+            if (!req_grammar->accept(ids[ri])) {
+                replay_ok = false;
+                break;
+            }
+        }
+        if (!replay_ok) {
+            std::printf("ERR grammar_replay_failed\n");
+            std::fflush(stdout);
+            return false;
+        }
+    }
+    return true;
+}
+
 struct Session;
 uint64_t session_binds(const Engine& engine);
 std::filesystem::path session_path(const std::string& name);
@@ -5478,24 +5559,7 @@ int serve(Session& ss) {
         }
         // GCOMP <gid> <kind> <strict> <byte_len> + raw payload bytes : compile and cache a grammar.
         if (line == "GCOMP" || line.rfind("GCOMP ", 0) == 0) {
-            const GrammarFrame frame = lines.take_last_grammar();
-            const char* gid = frame.gid.empty() ? "-" : frame.gid.c_str();
-            double compile_ms = 0.0;
-            std::string gerr;
-            if (!frame.valid) {
-                std::printf("GCOMP_ERR %s expected: GCOMP <gid> <kind> <0|1> <byte_len>\n", gid);
-            } else if (frame.length > GrammarFrame::kMaxPayload) {
-                std::printf("GCOMP_ERR %s payload exceeds 512 KiB\n", gid);
-            } else if (!ss.grammar_engine) {
-                std::printf("GCOMP_ERR %s grammar is disabled\n", gid);
-            } else if (lines.stop_seq.load() != frame.stop_seq) {
-                std::printf("GCOMP_ERR %s cancelled\n", gid);
-            } else if (!ss.grammar_engine->compile(frame.gid, frame.kind, frame.strict, frame.payload, compile_ms, gerr)) {
-                std::printf("GCOMP_ERR %s %s\n", gid, sanitize_proto_err(gerr).c_str());
-            } else {
-                std::printf("GCOMP_OK %s %.2f\n", gid, compile_ms);
-            }
-            std::fflush(stdout);
+            compile_frame(lines, ss.grammar_engine.get());
             continue;
         }
         // BSTOP <slot>: the slot ends with its next token.  BYIELD: a long read gives way to a shorter one in the
@@ -6081,52 +6145,7 @@ int serve(Session& ss) {
             continue;
         }
         std::unique_ptr<PolyGrammarState> req_grammar;
-        if (gen_gram.enabled()) {
-            if (!ss.grammar_engine) {
-                std::printf("ERR grammar is disabled\n");
-                std::fflush(stdout);
-                continue;
-            }
-            const bool bad_trig =
-                gen_gram.trig.open_id >= engine.n_vocab() || gen_gram.trig.end_id >= engine.n_vocab() ||
-                gen_gram.trig.tool_open_id >= engine.n_vocab() || gen_gram.trig.tool_close_id >= engine.n_vocab() ||
-                ((gen_gram.trig.tool_open_id >= 0) != (gen_gram.trig.tool_close_id >= 0)) ||
-                (gen_gram.trig.tool_open_id >= 0 && gen_gram.trig.tool_open_id == gen_gram.trig.tool_close_id);
-            const bool bad_ban = std::any_of(gen_gram.trig.ban_while_thinking.begin(),
-                                             gen_gram.trig.ban_while_thinking.end(),
-                                             [&](int32_t t) { return t < 0 || t >= engine.n_vocab(); });
-            if (bad_trig || bad_ban) {
-                std::printf("ERR grammar trigger or ban token id is outside the vocabulary\n");
-                std::fflush(stdout);
-                continue;
-            }
-            if (gen_gram.replay_tokens < 0 || gen_gram.replay_tokens > n) {
-                std::printf("ERR grammar replay count exceeds prompt length\n");
-                std::fflush(stdout);
-                continue;
-            }
-            req_grammar = ss.grammar_engine->create_state(gen_gram.gid, gen_gram.trig);
-            if (!req_grammar) {
-                std::printf("ERR grammar_miss %s\n", gen_gram.gid.c_str());
-                std::fflush(stdout);
-                continue;
-            }
-            if (gen_gram.replay_tokens > 0) {
-                const size_t replay_start = ids.size() - static_cast<size_t>(gen_gram.replay_tokens);
-                bool replay_ok = true;
-                for (size_t ri = replay_start; ri < ids.size(); ++ri) {
-                    if (!req_grammar->accept(ids[ri])) {
-                        replay_ok = false;
-                        break;
-                    }
-                }
-                if (!replay_ok) {
-                    std::printf("ERR grammar_replay_failed\n");
-                    std::fflush(stdout);
-                    continue;
-                }
-            }
-        }
+        if (!prepare_grammar(ss.grammar_engine.get(), engine.n_vocab(), gen_gram, ids, req_grammar)) continue;
         if (auto budget = engine.host_budget()) {
             if (!writing() && budget->view().admission_error()) ss.maybe_shrink_host_ram(true);
             const auto v = budget->view();
@@ -6954,6 +6973,9 @@ void usage() {
         "                         --max-context N (up to GGUF context), --prefill-batch 1..256 (2048 with --mx-prefill)\n"
         "                         optional --dflash2 PATH to TensorFold Nano model.safetensors\n"
 #endif
+#ifdef STRATA_POLY_NEMOCHONK
+        "  --answer-reserve N     Nano: close open reasoning to leave N output tokens (default 0)\n"
+#endif
         "  --host-budget-mib N    Windows CUDA host memory budget (experts, scratch and conversations)\n"
         "  --adaptive-vram / --no-adaptive-vram   allow or stop expert cache growth between requests\n"
         "  --ple-io MODE          auto, mmap, ram (require lock) or direct\n"
@@ -7550,7 +7572,7 @@ static int nemochonk_main(int argc, char** argv) {
         bool serve = false;
         std::string path, tokens;
         long long limit = 128;
-        int batch = 1, lookup = 0, depth = 0;
+        int batch = 1, lookup = 0, depth = 0, answer_reserve = 0;
         Model::CpuOptions cpu;
         Model::PrefillOptions prefill_opts;
 #ifdef STRATA_GPU_METAL
@@ -7589,6 +7611,12 @@ static int nemochonk_main(int argc, char** argv) {
             if (flag == "--model") path = argv[i];
             else if (flag == "--tokens") tokens = argv[i];
             else if (flag == "--dflash2") draft_path = argv[i];
+            else if (flag == "--answer-reserve") {
+                const char* end = argv[i] + std::strlen(argv[i]);
+                auto r = std::from_chars(argv[i], end, answer_reserve);
+                if (r.ec != std::errc{} || r.ptr != end || answer_reserve < 0)
+                    throw std::invalid_argument("expected nonnegative --answer-reserve");
+            }
             else if (flag == "--cpu-limit") {
                 size_t used = 0;
                 cpu.limit = std::stoi(argv[i], &used);
@@ -7758,8 +7786,11 @@ static int nemochonk_main(int argc, char** argv) {
             std::printf("READY %d stop\n", prefill_opts.context_length);
             std::fflush(stdout);
         }
+        // Only pay the vocabulary and compiler costs on the first GCOMP.
+        std::unique_ptr<PolyGrammarEngine> compiler;
         Sampler sampler;
         do {
+            std::unique_ptr<PolyGrammarState> constraint;
             Sampling sampling;
             uint64_t epoch = 0;
             if (serve) {
@@ -7773,6 +7804,22 @@ static int nemochonk_main(int argc, char** argv) {
                 }
 #endif
                 if (line == "QUIT") break;
+                if (line == "GCOMP" || line.rfind("GCOMP ", 0) == 0) {
+                    if (!compiler && grammar_enabled()) {
+                        strata::poly::PolyVocabData vocab;
+                        std::string err;
+                        try {
+                            if (strata::poly::read_gguf_vocab_file(path, vocab, &err) && vocab.valid())
+                                compiler = std::make_unique<PolyGrammarEngine>(
+                                    std::move(vocab), Model::vocab, std::vector<int32_t>{Model::eos});
+                        } catch (const std::exception& e) {
+                            err = e.what();
+                        }
+                        if (!compiler) std::fprintf(stderr, "Nano grammar unavailable: %s\n", err.c_str());
+                    }
+                    compile_frame(*input, compiler.get());
+                    continue;
+                }
                 int32_t pad;
                 int64_t turn, prefix;
                 int cvec;
@@ -7783,21 +7830,23 @@ static int nemochonk_main(int argc, char** argv) {
                 if (line.rfind("GEN ", 0) != 0 ||
                     !parse_gen(line, limit, sampling, pad, turn, prefix, pictures, ids, prefill,
                                images, cvec, marks, grammar) ||
-                    prefill || grammar.enabled() || !valid()) {
+                    prefill || !valid()) {
                     std::puts("ERR expected text GEN with prompt plus generation within --max-context (default 2048)");
                     std::fflush(stdout);
                     continue;
                 }
+                if (!prepare_grammar(compiler.get(), Model::vocab, grammar, ids, constraint)) continue;
             }
             std::mt19937_64 rng(sampling.seed);
             auto pick = [&] {
-                if (prefill_opts.gpu_pick && Sampler::greedy(sampling)) return model->greedy_pick();
-                return sampler.pick(model->logits(), Model::vocab, sampling, ids, rng);
+                if (!constraint && prefill_opts.gpu_pick && Sampler::greedy(sampling)) return model->greedy_pick();
+                const auto* mask = constraint ? constraint->next_bitmask() : nullptr;
+                return sampler.pick(model->logits(), Model::vocab, sampling, ids, rng, mask);
             };
             auto start = Clock::now();
             int reused = 0;
 #ifdef STRATA_GPU_METAL
-            bool try_draft = !draft_path.empty() && Sampler::greedy(sampling);
+            bool try_draft = !constraint && !draft_path.empty() && Sampler::greedy(sampling);
             // Auto can resume an interrupted turn after it stopped capturing
             // draft rows. Keep the target state and skip stale draft rings.
             if (prefill_opts.chat_cache) reused = model->resume(ids.data(),int(ids.size()),try_draft && !auto_decode);
@@ -7821,7 +7870,11 @@ static int nemochonk_main(int argc, char** argv) {
             int count = 0, proposed = 0, accepted = 0, rounds = 0;
             int budget = depth, misses = 0, cooldown = 0;
             int branches = 0, side_hits = 0, skipped = 0, verified = 0;
+            automatic::AnswerBudget answer(int(limit), answer_reserve, ids.data(), prompt);
             auto emit = [&](int token) {
+                if (constraint && !constraint->accept(token))
+                    throw std::runtime_error("Nano grammar rejected a sampled token");
+                answer.observe(token);
                 std::printf("T %d\n", token);
                 std::fflush(stdout);
                 ids.push_back(token);
@@ -7829,7 +7882,8 @@ static int nemochonk_main(int argc, char** argv) {
             };
             cancelled = cancelled || stopped();
             if (!cancelled) emit(id);
-            const bool speculate = depth && Sampler::greedy(sampling);
+            // advance() commits a whole block without per-token grammar masks.
+            const bool speculate = !constraint && depth && Sampler::greedy(sampling);
             automatic::Rates rates;
             const bool tune = auto_decode && speculate;
 #ifdef STRATA_GPU_METAL
@@ -7839,11 +7893,21 @@ static int nemochonk_main(int argc, char** argv) {
 #endif
             while (!cancelled && id != Model::eos && count < limit) {
                 if (stopped()) { cancelled = true; break; }
+                if (answer.force_close(count) && (!constraint ||
+                    (constraint->in_thinking() && constraint->trigger_end_id() == automatic::AnswerBudget::close))) {
+                    // Commit the pending anchor exactly once. The closing
+                    // marker becomes the next anchor, also for cached turns.
+                    model->step(id, pos++);
+                    if (stopped()) { cancelled = true; break; }
+                    id = automatic::AnswerBudget::close;
+                    emit(id);
+                    continue;
+                }
                 int window[Model::max_depth+1] = {id};
                 int out[Model::max_depth+1];
                 Model::DraftTree tree{};
                 const auto tick = tune ? Clock::now() : Clock::time_point{};
-                int n = speculate ? std::min<int>(depth, int(limit-count-1)) : 0;
+                int n = speculate ? answer.proposals(count, std::min(depth, int(limit-count-1))) : 0;
                 const int match = n && (lookup || tune) ? nano_lookup(ids, lookup ? lookup : 3, n, window+1) : 0;
                 Mode mode = lookup ? Mode::lookup : Mode::dflash;
                 if (tune) {
@@ -8004,12 +8068,7 @@ int main(int argc, char** argv) {
     bool df2_auto = false, df2_limits = false, df2_cap_set = false, df2_floor_set = false, explicit_basin = false;
     std::string spec_dir;
     strata::poly::DFlash2Auto df2_policy;
-    bool want_grammar = true;
-    if (const char* v = std::getenv("STRATA_POLY_GRAMMAR"); v && *v) {
-        std::string g(v);
-        for (char& c : g) c = (char) std::tolower((unsigned char) c);
-        if (g == "0" || g == "false" || g == "off" || g == "no") want_grammar = false;
-    }
+    bool want_grammar = grammar_enabled();
     std::string cli_json_schema;
     bool cli_json_object = false;
     std::string cli_grammar_trigger;
