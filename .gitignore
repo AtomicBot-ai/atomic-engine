@@ -134,3 +134,11 @@ node_modules/
 /build-vision-spark/
 /terminal/.venv-build/
 /.venv-build/
+
+# Local 1214 runtime assets, training runs and exported checkpoints
+/.local/ds1214/
+/build-1214/
+/engine/build-1214/
+micro1214-*.bin
+expert-profile-ds4.bin
+turnnet.bin

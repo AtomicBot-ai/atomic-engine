@@ -1496,7 +1496,11 @@ protected:
     /// and on that card, the ones of its call of n tokens from row `from` of what the card before handed on.
     void carry_out(float* h, int n);
     void carry_in(int64_t from, int n);
+#ifdef STRATA_DS41_RUNTIME
+    /// kGuessMat: quantized again to guess_type_ (Q4_0, Q5_0, Q3_K, Q4_K, Q5_K, Q6_K or IQ4_NL), for a matrix only guesses
+#else
     /// kGuessMat: quantized again to guess_type_ (Q4_0, Q5_0, Q4_K, Q5_K, Q6_K or IQ4_NL), for a matrix only guesses
+#endif
     /// are made with (or opt-in --attn-requant / --dense-requant).  Never upsizes a tensor that is already the same
     /// size or smaller.
     /// kExactBF16: an F32 tensor all of whose values are BF16 ones (exact_bf16()) goes to VRAM as BF16, the same
@@ -1534,6 +1538,10 @@ protected:
     /// The tensor is F32 and every value of it is a BF16 one (its low 16 bits are zero).
     bool exact_bf16(const TensorInfo* t) const;
     uint32_t guess_type_ = 2;   ///< kTypeQ4_0
+#ifdef STRATA_DS41_RUNTIME
+    bool ds41_requant_ = false;  ///< 1214 CUDA experiment, only Q5_K matrices uploaded by the target
+    bool ds41_attention_only_ = false;  ///< Preserve shared experts, Engram and the head shared with DSpark.
+#endif
     int requant_tensors_ = 0;
     size_t requant_saved_bytes_ = 0;
     Dev upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
@@ -1797,7 +1805,11 @@ protected:
     void hfree(void* p);
     void alloc_h_res(int need_rows, size_t r_bytes);
     void free_h_res() noexcept;
+#ifdef STRATA_DS41_RUNTIME
+    std::vector<uint8_t> ram_keep(const std::vector<float>* lately = nullptr, size_t limit = SIZE_MAX) const;
+#else
     std::vector<uint8_t> ram_keep(const std::vector<float>* lately = nullptr) const;
+#endif
     bool read_file(uint8_t* dst, const uint8_t* src, size_t n, bool copy = false) const;
     /// A write into VRAM, on st_.  Every one of them goes through these two or is an async call on a stream of
     /// its own: see the note on h2d() in engine.cpp.
@@ -2808,9 +2820,16 @@ protected:
     /// (ram_keep()). On Windows a soft budget lets the mapped pages outside this set go first.
     std::vector<uint8_t> kept_;
     size_t outside_bytes_ = 0;   ///< the routed experts the card does not have, after load()
+#ifdef STRATA_DS41_RUNTIME
+    bool soft_mmap_ = false;   ///< Working set budget for mapped hot experts. The cold tail can leave the working set.
+    bool mapped_expert(int il, size_t e) const;
+    void trim_mapped_experts(bool hot, uint64_t target_free, size_t limit = SIZE_MAX);
+    bool poll_mapped_budget() const;
+#else
     bool soft_mmap_ = false;   ///< Windows budget for mapped hot experts. The cold tail can leave the working set.
     bool mapped_expert(int il, size_t e) const;
     void trim_mapped_experts(bool hot, uint64_t target_free);
+#endif
     void trim_soft_budget(uint64_t target_free);
     bool bounded_pinned_ = false;   ///< --lock-experts combined with --ram-experts-mib >= 0
     std::vector<std::pair<void*, uint64_t>> pinned_host_ranges_;   ///< host buffers locked via lock_resident_ranges()
