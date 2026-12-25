@@ -52,7 +52,7 @@ Enter one message per line. The helper sends the model's native
 `reasoning_effort` setting and streams only the answer to stdout. Use
 `/effort low`, `/effort high` or `/effort max` to change it for the next
 request. The setting controls the model's behavior, with no fixed token
-count per level. Reasoning can consume the whole output budget. Without
+count per level. Auto [reserves space for the answer](#reserving-space-for-the-answer). Without
 `--max-new`, interactive chat allows the remaining context per request.
 
 * Press Ctrl-C during generation or prompt processing to stop. The helper
@@ -335,7 +335,115 @@ on a line of its own. The worker checks between prompt batches and decode
 rounds. Wait for `DONE` with finish
 reason `cancel` before starting the next turn. Cancellation during prefill can
 produce zero tokens. Prefix reuse requires the Metal chat cache described
-above. There is no grammar, vision or automatic setup registration.
+above. There is no vision or automatic setup registration.
+
+## Reserving space for the answer
+
+On CUDA and Metal, start the Nano worker with `--auto` to leave space for
+a final answer. The worker calculates the reserve from each request's output
+limit, including on continuations. The allocated context size does not set
+the reserve.
+
+```sh
+strata-poly --serve --model /path/to/first-shard.gguf --auto
+```
+
+If reasoning is still open when only a quarter of the output slots remain
+(rounded down), the worker emits `[/THINK]`. That marker uses the first of
+those slots. For example, with `GEN 512` the model can generate 384 tokens
+normally, then the worker closes open reasoning in slot 385. The final 127
+slots include any end-of-sequence token. Auto leaves requests under eight
+tokens alone because a quarter cannot hold both the marker and an answer.
+
+Keep the marker in the streamed token history when resuming the same answer.
+It counts towards the limit and the token count in `DONE`. If the model
+already closed the block, generation continues normally.
+
+Both the native worker and the Python helper accept `--answer-reserve N` to
+choose a fixed number of tokens after the marker. This overrides Auto.
+It shrinks if necessary to leave one initial token and the marker. Requests
+under three tokens cannot use a fixed reserve. Use `--answer-reserve 0` to
+disable the reserve. It is also off by default without `--auto`. A forced
+close can affect accuracy. The reserve cannot guarantee a complete or
+correct answer.
+
+## Continuing an answer
+
+To resume, send the original prompt and every token already received,
+including the complete reasoning block. Replacing it with a summary changes
+what the model sees. Save the raw tokens separately from the visible answer.
+
+When a greedy Auto request resumes text after `[/THINK]`, the worker checks
+for short repeated sentences and echoes of the last instruction sentence.
+It can hold up to 16 tokens at a sentence boundary. On a match, it stops
+before the copy, logs the number of held tokens and reports `stop` without
+adding an EOS token. `DONE` counts only streamed tokens. If part of the
+lookahead is discarded, Metal clears its conversation cache for safety.
+
+This heuristic can stop early, especially when quoting. Pass
+`--no-echo-guard` to the native worker for exact repetitions. Schema
+requests, non-greedy decoding and new turns bypass the check. It cannot
+detect every paraphrase or guarantee a particular number of sentences.
+
+## JSON output with the Nano worker
+
+The native text worker accepts the same XGrammar frames as the other
+strata-poly workers. The vocabulary and compiler load on the first
+`GCOMP`. Each constrained request uses its own matcher. Ordinary requests
+continue to use the configured decoder. To constrain just the answer,
+use the Nano thinking markers with `gtrig=34:35`.
+
+For example, after `READY`, a Python client with binary pipes can request
+an array of three integers. Here `ids` contains the complete chat prompt
+up to and including `[/INST]`.
+
+```python
+schema = b'{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3}'
+worker.stdin.write(f"GCOMP numbers json_schema 1 {len(schema)}\n".encode() + schema)
+worker.stdin.flush()
+status = worker.stdout.readline()
+if not status.startswith(b"GCOMP_OK numbers "):
+    raise RuntimeError(status)
+prompt = ",".join(map(str, ids))
+worker.stdin.write(f"GEN 512 temperature=0 grammar=numbers gtrig=34:35 {prompt}\n".encode())
+worker.stdin.flush()
+```
+
+Read token frames through `DONE` as usual. If the prompt already ends in
+the first token of the answer, for example an opening bracket, use
+`grammar=numbers greplay=1` instead. Replay counts token IDs, not bytes.
+Keep the full prompt and pass only the length of the existing answer suffix.
+A replay that conflicts with the schema returns an error before generation.
+
+Constrained requests use one target token at a time so that every token
+is checked against the schema. They can be slower than Auto. A schema
+controls the form of the answer. Check the values separately, and check
+the finish reason before parsing a response cut short by a limit or STOP.
+Set `STRATA_POLY_GRAMMAR=0` to disable schema compilation.
+
+### Known fields in long arrays
+
+A length and an item type still allow duplicates and skipped values.
+If the application knows some positions, send standard JSON Schema
+`prefixItems` with `const` for those positions. Leave every value that must
+be extracted as an integer slot. No new worker flag is needed.
+
+For example, to extract two integers and then list 40 through 69, the
+client can specify just the start of the sequence. With `terminal/tools`
+on the Python path, use this payload in the same `GCOMP` frame.
+
+```python
+import json
+from nemochonk_schema import integer_array_schema
+
+schema = json.dumps(integer_array_schema(32, {2: 40, 3: 41})).encode()
+```
+
+Indices start at zero. This constrains only two values. Validate the
+remaining sequence after decoding. If every value in the range is mandatory,
+use `{i + 2: value for i, value in enumerate(range(40, 70))}` instead.
+The client supplies these constraints. The worker does not infer a range
+from prose. Keep the serialized payload within the 512 KiB frame limit.
 
 ## Optional decoding modes
 

@@ -6,6 +6,7 @@ Set NEMOCHONK_CPU_THREADS for the split CPU/CUDA test on a partial offload.
 """
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from nemochonk_schema import integer_array_schema  # noqa: E402
 from nemochonk import Tokenizer, chat, main, prompt_ids  # noqa: E402
 from strata_tokenizer import BYTE_TO_UNICODE  # noqa: E402
 
@@ -25,6 +27,18 @@ CPU_THREADS = os.environ.get("NEMOCHONK_CPU_THREADS")
 
 
 class NanoText(unittest.TestCase):
+    def test_integer_array_schema(self):
+        schema = integer_array_schema(19, {2: -4, 3: -3})
+        self.assertEqual(schema["prefixItems"], [
+            {"type": "integer"}, {"type": "integer"}, {"const": -4}, {"const": -3}])
+        self.assertEqual(schema["items"], {"type": "integer"})
+        self.assertEqual((schema["minItems"], schema["maxItems"]), (19, 19))
+        self.assertNotIn("prefixItems", integer_array_schema(19))
+        for count, fixed in [(-1, {}), (2, {2: 1}), (2, {-1: 5}), (3, {0: True}),
+                             (3, {False: 1}), (10**9, {10**8: 8})]:
+            with self.assertRaises(ValueError):
+                integer_array_schema(count, fixed)
+
     def test_auto_context(self):
         base = ["nemochonk", "--engine", "worker", "--model", "model", "hello"]
         with patch.object(Tokenizer, "from_gguf") as load, contextlib.redirect_stderr(io.StringIO()):
@@ -94,6 +108,58 @@ class NanoText(unittest.TestCase):
         self.assertEqual(ids[5], prompt_ids(tok, "three", "max"))
         self.assertEqual(output.getvalue().split(), ["é", "42", "4"])
 
+    def test_answer_reserve_option(self):
+        base = ["nemochonk", "--chat", "--engine", "worker", "--model", "model", "--auto"]
+        with patch.object(Tokenizer, "from_gguf") as load, patch("nemochonk.chat", return_value=0) as chat_fn, \
+             contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(sys, "argv", base + ["--answer-reserve", "-1"]), self.assertRaises(SystemExit):
+                main()
+            load.assert_not_called()
+            for flags in ([], ["--answer-reserve", "0"], ["--answer-reserve", "127"]):
+                with patch.object(sys, "argv", base + flags):
+                    self.assertEqual(main(), 0)
+                    cmd = chat_fn.call_args.args[0]
+                    if flags:
+                        self.assertEqual(cmd[cmd.index("--answer-reserve")+1], flags[1])
+                    else:
+                        self.assertNotIn("--answer-reserve", cmd)
+
+    @unittest.skipUnless(ENGINE and MODEL, "requires a Nano worker and weights")
+    def test_nano_schema_and_answer_boundary(self):
+        self._schema_with_reserve(["--answer-reserve", "30"], 32, 1)
+
+    @unittest.skipUnless(ENGINE and MODEL, "requires a Nano worker and weights")
+    def test_nano_auto_answer_boundary(self):
+        self._schema_with_reserve([], 64, 48)
+
+    def _schema_with_reserve(self, flags, limit, last_close):
+        tok = Tokenizer.from_gguf(MODEL)
+        ids = prompt_ids(tok, "Return the single number 7 as a JSON array.")
+        # Resume a prompt with an open reasoning block.
+        ids.append(tok.ids["[THINK]"])
+        prompt = ",".join(map(str, ids))
+        schema = '{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":1}'
+        lines = (f"GCOMP one json_schema 1 {len(schema)}\n{schema}"
+                 "GEN 8 grammar=one greplay=1 1,4\n"
+                 f"GEN {limit} temperature=0 grammar=one gtrig=35 {prompt}\nQUIT\n")
+        result = subprocess.run([ENGINE, "--serve", "--model", MODEL, "--auto", *flags],
+                                input=lines, capture_output=True, text=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        frames = result.stdout.splitlines()
+        self.assertTrue(frames[1].startswith("GCOMP_OK one "), frames[:3])
+        self.assertEqual(frames[2], "ERR grammar_replay_failed")
+        tokens = [int(x[2:]) for x in frames if x.startswith("T ")]
+        end = tok.ids["[/THINK]"]
+        self.assertEqual(tokens.count(end), 1)
+        self.assertLessEqual(tokens.index(end), last_close)
+        self.assertLessEqual(len(tokens), limit)
+        self.assertEqual(int(frames[-1].split()[1]), len(tokens))
+        self.assertEqual(frames[-1].split()[5], "stop")
+        answer = json.loads(tok.decode(tokens[tokens.index(end)+1:-1]))
+        self.assertIsInstance(answer, list)
+        self.assertEqual(len(answer), 1)
+        self.assertIs(type(answer[0]), int)
+
     def test_instruction_boundary(self):
         controls = ["<s>", "[INST]", "[/INST]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
         tokens = controls + list(BYTE_TO_UNICODE.values()) + ["123", "456"]
@@ -145,6 +211,21 @@ class NanoText(unittest.TestCase):
         answer = tok.decode(turns[0][:-1]).rsplit("[/THINK]", 1)[-1].strip()
         self.assertEqual(answer, "4")
         self.assertEqual(sum(line.startswith("DONE ") for line in output), 2)
+
+    @unittest.skipUnless(ENGINE and MODEL, "requires a Nano worker and weights")
+    def test_quit_with_open_stdin(self):
+        # A client may wait for process exit before closing its end of the pipe.
+        with subprocess.Popen([ENGINE, "--serve", "--model", MODEL, "--auto", "--max-context", "4096"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "READY 4096 stop")
+                proc.stdin.write("GEN 1 temperature=0 1\nQUIT\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.wait(timeout=30), 0)
+                self.assertEqual(sum(line.startswith("DONE 1 ") for line in proc.stdout), 1)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     @unittest.skipUnless(ENGINE and MODEL, "requires Nano weights and CUDA")
     def test_stop_then_queued_gen(self):
