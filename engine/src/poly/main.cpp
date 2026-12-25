@@ -663,9 +663,13 @@ private:
 
     void read() {
         std::string l;
-        bool quit = false;
         while (read_line(l)) {
-            quit = quit || l == "QUIT";
+            // QUIT is a terminal frame. Reading again can hold stdin's lock
+            // during process exit if the caller waits before closing its pipe.
+            if (l == "QUIT") {
+                push(Item{"QUIT", {}, {}});
+                return;
+            }
             if (l == "STOP") {
                 std::lock_guard<std::mutex> lk(m_);
                 stop.store(true);
@@ -732,11 +736,9 @@ private:
             }
             push(Item{std::move(l), std::move(ids), std::move(grammar)});
         }
-        // The server closes the input after its QUIT; without one, the server is gone (#195: the engine then
-        // ended with nothing in its log)
-        if (!quit)
-            std::fprintf(stderr, "strata-poly: the engine's input closed without a QUIT (the server ended, or was "
-                                 "ended); the engine ends\n");
+        // EOF without QUIT means the server is gone (#195).
+        std::fprintf(stderr, "strata-poly: the engine's input closed without a QUIT (the server ended, or was "
+                             "ended); the engine ends\n");
         push(Item{"QUIT", {}, {}});
     }
     void push(Item it) {

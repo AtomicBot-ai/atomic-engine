@@ -146,6 +146,21 @@ class NanoText(unittest.TestCase):
         self.assertEqual(answer, "4")
         self.assertEqual(sum(line.startswith("DONE ") for line in output), 2)
 
+    @unittest.skipUnless(ENGINE and MODEL, "requires a Nano worker and weights")
+    def test_quit_with_open_stdin(self):
+        # A client may wait for process exit before closing its end of the pipe.
+        with subprocess.Popen([ENGINE, "--serve", "--model", MODEL, "--auto", "--max-context", "4096"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "READY 4096 stop")
+                proc.stdin.write("GEN 1 temperature=0 1\nQUIT\n")
+                proc.stdin.flush()
+                self.assertEqual(proc.wait(timeout=30), 0)
+                self.assertEqual(sum(line.startswith("DONE 1 ") for line in proc.stdout), 1)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
     @unittest.skipUnless(ENGINE and MODEL, "requires Nano weights and CUDA")
     def test_stop_then_queued_gen(self):
         tok = Tokenizer.from_gguf(MODEL)
