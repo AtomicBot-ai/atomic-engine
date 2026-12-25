@@ -52,7 +52,7 @@ Enter one message per line. The helper sends the model's native
 `reasoning_effort` setting and streams only the answer to stdout. Use
 `/effort low`, `/effort high` or `/effort max` to change it for the next
 request. The setting controls the model's behavior, with no fixed token
-count per level. Reasoning can consume the whole output budget. Without
+count per level. Auto [reserves space for the answer](#reserving-space-for-the-answer). Without
 `--max-new`, interactive chat allows the remaining context per request.
 
 * Press Ctrl-C during generation or prompt processing to stop. The helper
@@ -339,26 +339,33 @@ above. There is no vision or automatic setup registration.
 
 ## Reserving space for the answer
 
-A short generation can end while Nano is still thinking. On CUDA and Metal,
-the native worker and the Python helper accept an optional
-`--answer-reserve N`. For example, start the worker with
+On CUDA and Metal, start the Nano worker with `--auto` to leave space for
+a final answer. The worker calculates the reserve from each request's output
+limit, including on continuations. The allocated context size does not set
+the reserve.
 
 ```sh
-strata-poly --serve --model /path/to/first-shard.gguf --auto --answer-reserve 127
+strata-poly --serve --model /path/to/first-shard.gguf --auto
 ```
 
-With a 512-token generation, the model can generate 384 tokens normally.
-If reasoning is still open, the worker emits the Nano closing token
-`[/THINK]` in slot 385. The final 127 slots include any end-of-sequence token.
-The worker counts the marker in the streamed tokens and in `DONE`. The client
-should keep it when resuming the same answer. The worker never adds a second
-marker to a block the model already closed.
+If reasoning is still open when only a quarter of the output slots remain
+(rounded down), the worker emits `[/THINK]`. That marker uses the first of
+those slots. For example, with `GEN 512` the model can generate 384 tokens
+normally, then the worker closes open reasoning in slot 385. The final 127
+slots include any end-of-sequence token. Auto leaves requests under eight
+tokens alone because a quarter cannot hold both the marker and an answer.
 
-The reserve applies separately to each request, including continuations.
-It shrinks to leave room for one generated token and the marker. Requests
-under three tokens and the default reserve of zero leave decoding unchanged.
-A forced close can hurt accuracy. Reserving space cannot guarantee a complete
-or correct answer. Leave it off when exact unconstrained decoding is required.
+Keep the marker in the streamed token history when resuming the same answer.
+It counts towards the limit and the token count in `DONE`. If the model
+already closed the block, generation continues normally.
+
+Both the native worker and the Python helper accept `--answer-reserve N` to
+choose a fixed number of tokens after the marker. This overrides Auto.
+It shrinks if necessary to leave one initial token and the marker. Requests
+under three tokens cannot use a fixed reserve. Use `--answer-reserve 0` to
+disable the reserve. It is also off by default without `--auto`. A forced
+close can affect accuracy. The reserve cannot guarantee a complete or
+correct answer.
 
 ## JSON output with the Nano worker
 

@@ -6974,7 +6974,7 @@ void usage() {
         "                         optional --dflash2 PATH to TensorFold Nano model.safetensors\n"
 #endif
 #ifdef STRATA_POLY_NEMOCHONK
-        "  --answer-reserve N     Nano: close open reasoning to leave N output tokens (default 0)\n"
+        "  --answer-reserve N     Nano: override the Auto answer reserve (0 disables)\n"
 #endif
         "  --host-budget-mib N    Windows CUDA host memory budget (experts, scratch and conversations)\n"
         "  --adaptive-vram / --no-adaptive-vram   allow or stop expert cache growth between requests\n"
@@ -7572,7 +7572,8 @@ static int nemochonk_main(int argc, char** argv) {
         bool serve = false;
         std::string path, tokens;
         long long limit = 128;
-        int batch = 1, lookup = 0, depth = 0, answer_reserve = 0;
+        int batch = 1, lookup = 0, depth = 0;
+        std::optional<int> answer_reserve;
         Model::CpuOptions cpu;
         Model::PrefillOptions prefill_opts;
 #ifdef STRATA_GPU_METAL
@@ -7613,9 +7614,11 @@ static int nemochonk_main(int argc, char** argv) {
             else if (flag == "--dflash2") draft_path = argv[i];
             else if (flag == "--answer-reserve") {
                 const char* end = argv[i] + std::strlen(argv[i]);
-                auto r = std::from_chars(argv[i], end, answer_reserve);
-                if (r.ec != std::errc{} || r.ptr != end || answer_reserve < 0)
+                int value = 0;
+                auto r = std::from_chars(argv[i], end, value);
+                if (r.ec != std::errc{} || r.ptr != end || value < 0)
                     throw std::invalid_argument("expected nonnegative --answer-reserve");
+                answer_reserve = value;
             }
             else if (flag == "--cpu-limit") {
                 size_t used = 0;
@@ -7870,7 +7873,8 @@ static int nemochonk_main(int argc, char** argv) {
             int count = 0, proposed = 0, accepted = 0, rounds = 0;
             int budget = depth, misses = 0, cooldown = 0;
             int branches = 0, side_hits = 0, skipped = 0, verified = 0;
-            automatic::AnswerBudget answer(int(limit), answer_reserve, ids.data(), prompt);
+            const int reserve = automatic::AnswerBudget::reserve_for(int(limit), auto_mode, answer_reserve);
+            automatic::AnswerBudget answer(int(limit), reserve, ids.data(), prompt);
             auto emit = [&](int token) {
                 if (constraint && !constraint->accept(token))
                     throw std::runtime_error("Nano grammar rejected a sampled token");

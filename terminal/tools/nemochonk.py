@@ -195,8 +195,8 @@ def main():
     parser.add_argument("--model", required=True, type=Path)
     parser.add_argument("--effort", choices=EFFORTS, default="low")
     parser.add_argument("--max-new", type=int, help="output per request (default 256, remaining context in chat)")
-    parser.add_argument("--answer-reserve", type=int, default=0,
-                        help="leave up to N output tokens after an open reasoning block (default 0)")
+    parser.add_argument("--answer-reserve", type=int,
+                        help="override the Auto answer reserve in tokens (0 disables)")
     parser.add_argument("--auto", action="store_true", help="plan Nano settings from model and hardware")
     window = parser.add_mutually_exclusive_group()
     window.add_argument("--max-context", type=int, help="fixed combined prompt and output limit (minimum 2)")
@@ -244,7 +244,7 @@ def main():
         args.max_new = 256
     if args.max_new is not None and args.max_new < 1:
         parser.error("--max-new must be positive")
-    if not 0 <= args.answer_reserve <= 2147483647:
+    if args.answer_reserve is not None and not 0 <= args.answer_reserve <= 2147483647:
         parser.error("--answer-reserve must be a nonnegative 32-bit integer")
     tokenizer = Tokenizer.from_gguf(args.model)
     ids = [] if args.chat else prompt_ids(tokenizer, args.prompt, args.effort)
@@ -255,7 +255,7 @@ def main():
         cmd.append("--auto")
         if args.context_cap is not None:
             cmd.extend(["--context-cap", str(args.context_cap)])
-    if args.answer_reserve:
+    if args.answer_reserve is not None:
         cmd.extend(["--answer-reserve", str(args.answer_reserve)])
     if args.no_draft:
         cmd.append("--no-draft")

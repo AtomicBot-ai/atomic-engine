@@ -102,28 +102,34 @@ class NanoText(unittest.TestCase):
             with patch.object(sys, "argv", base + ["--answer-reserve", "-1"]), self.assertRaises(SystemExit):
                 main()
             load.assert_not_called()
-            for flags in ([], ["--answer-reserve", "127"]):
+            for flags in ([], ["--answer-reserve", "0"], ["--answer-reserve", "127"]):
                 with patch.object(sys, "argv", base + flags):
                     self.assertEqual(main(), 0)
                     cmd = chat_fn.call_args.args[0]
                     if flags:
-                        self.assertEqual(cmd[cmd.index("--answer-reserve")+1], "127")
+                        self.assertEqual(cmd[cmd.index("--answer-reserve")+1], flags[1])
                     else:
                         self.assertNotIn("--answer-reserve", cmd)
 
     @unittest.skipUnless(ENGINE and MODEL, "requires a Nano worker and weights")
     def test_nano_schema_and_answer_boundary(self):
+        self._schema_with_reserve(["--answer-reserve", "30"], 32, 1)
+
+    @unittest.skipUnless(ENGINE and MODEL, "requires a Nano worker and weights")
+    def test_nano_auto_answer_boundary(self):
+        self._schema_with_reserve([], 64, 48)
+
+    def _schema_with_reserve(self, flags, limit, last_close):
         tok = Tokenizer.from_gguf(MODEL)
         ids = prompt_ids(tok, "Return the single number 7 as a JSON array.")
-        # Continue an open reasoning block and reserve all but two slots.
+        # Resume a prompt with an open reasoning block.
         ids.append(tok.ids["[THINK]"])
         prompt = ",".join(map(str, ids))
         schema = '{"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":1}'
         lines = (f"GCOMP one json_schema 1 {len(schema)}\n{schema}"
                  "GEN 8 grammar=one greplay=1 1,4\n"
-                 f"GEN 32 temperature=0 grammar=one gtrig=35 {prompt}\nQUIT\n")
-        result = subprocess.run([ENGINE, "--serve", "--nemochonk", "--model", MODEL,
-                                 "--auto", "--context-cap", "4096", "--answer-reserve", "30"],
+                 f"GEN {limit} temperature=0 grammar=one gtrig=35 {prompt}\nQUIT\n")
+        result = subprocess.run([ENGINE, "--serve", "--model", MODEL, "--auto", *flags],
                                 input=lines, capture_output=True, text=True, timeout=180)
         self.assertEqual(result.returncode, 0, result.stderr)
         frames = result.stdout.splitlines()
@@ -132,8 +138,8 @@ class NanoText(unittest.TestCase):
         tokens = [int(x[2:]) for x in frames if x.startswith("T ")]
         end = tok.ids["[/THINK]"]
         self.assertEqual(tokens.count(end), 1)
-        self.assertLessEqual(tokens.index(end), 1)
-        self.assertLessEqual(len(tokens), 32)
+        self.assertLessEqual(tokens.index(end), last_close)
+        self.assertLessEqual(len(tokens), limit)
         self.assertEqual(int(frames[-1].split()[1]), len(tokens))
         self.assertEqual(frames[-1].split()[5], "stop")
         answer = json.loads(tok.decode(tokens[tokens.index(end)+1:-1]))

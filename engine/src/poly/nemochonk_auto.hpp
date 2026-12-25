@@ -15,6 +15,13 @@ struct AnswerBudget {
     int boundary = -1;
     bool thinking = false;
 
+    // Resolve for each GEN, not from the context window or the first turn.
+    // Auto keeps the last quarter for the marker and answer. A quarter
+    // smaller than two slots cannot hold both. Explicit zero opts out.
+    static int reserve_for(int limit, bool automatic, std::optional<int> requested) {
+        return requested.value_or(automatic ? std::max(0, limit / 4 - 1) : 0);
+    }
+
     AnswerBudget(int limit, int reserve, const int32_t* prompt, size_t size) {
         if (!reserve || limit < 3) return;
         boundary = std::max(1, limit - reserve - 1);
