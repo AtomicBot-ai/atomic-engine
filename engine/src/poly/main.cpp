@@ -7057,6 +7057,9 @@ void usage() {
                  "                         the recurrent state (Qwen4 35B: +126 MiB, +63 with --snap-dtype fp16)\n"
                  "                         (default 0 = off)\n"
                  "  --no-draft             do not run the block that guesses ahead\n"
+#if defined(STRATA_USE_HIP)
+                 "  --kv iq4_nl            Qwen4 HIP, single sequence, resident K and V, requires --no-draft\n"
+#endif
                  "  --draft-model PATH     external draft block (.gguf), Gemma 4 assistant (.gguf), or Qwen4 DFlash2\n"
                  "                         drafter (directory with config.json + model.safetensors, or .safetensors)\n"
                  "  --dflash2 PATH         alias for --draft-model PATH (Qwen4 DFlash2 speculative drafter)\n"
@@ -8379,12 +8382,17 @@ int main(int argc, char** argv) {
             if (o.auto_kv || fmt == "fp16") o.kv_format = KvFmt::kFp16;
             else if (fmt == "q8_0") o.kv_format = KvFmt::kQ8_0;
             else if (fmt == "q4_0") o.kv_format = KvFmt::kQ4_0;
+            else if (fmt == "iq4_nl") o.kv_format = KvFmt::kIq4Nl;
             else if (fmt == "int8") o.kv_format = KvFmt::kInt8;
             else if (fmt == "int8k") o.kv_format = KvFmt::kInt8K;
             else if (fmt == "fp8") o.kv_format = KvFmt::kFp8;
             else if (fmt == "nvfp4" || fmt == "fp4") o.kv_format = KvFmt::kNvfp4;
             else {
-                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, nvfp4, int8, int8k or fp8)\n",
+                std::fprintf(stderr, "strata-poly: --kv %s: unknown format (use fp16, q8_0, q4_0, "
+#ifdef STRATA_USE_HIP
+                                     "iq4_nl, "
+#endif
+                                     "nvfp4, int8, int8k or fp8)\n",
                              fmt.c_str());
                 std::exit(2);
             }

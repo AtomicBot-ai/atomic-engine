@@ -5,6 +5,34 @@ For Windows with 8 GB VRAM and 16 GB RAM, follow the
 The `qwen4-poly` family supports automatic MTP on single-GPU CUDA with an embedded draft block.
 See [Poly engine settings](../QWEN4_POLY.md) for CUDA and Metal.
 
+## Windows RX 6700 XT
+
+The experimental HIP path runs `strata-poly` directly on one gfx1031 card.
+The [hardware report](../bench-results/2026-12-20-rx6700xt-qwen4/README.md) covers one
+Swift Qwen4 35B A3B IQ4_XS GGUF. The packaged setup and other cards remain unverified here.
+
+In an x64 Developer PowerShell with Python, CMake and Ninja on PATH, set `ROCM_PATH` to
+the Windows ROCm SDK root. The tested ROCm 10.2.0 install includes Clang, the libraries
+and the gfx1031 device package with `.kpack/blas_lib_gfx1031.kpack`. From the repo root run
+
+```powershell
+python -B terminal/tools/hip/gfx1031.py --jobs 4
+python -B terminal/tools/hip/gfx1031.py --check
+```
+
+The first command builds, stages the runtime and checks the GPU without a model.
+The second repeats the checks. Keep `bin/rocblas` and the sibling `.kpack` directory
+when moving the build. With `$env:GGUF` set to your model file, start the stdio worker with
+
+```powershell
+$env:HIP_VISIBLE_DEVICES = "0"
+& .\build\hip-gfx1031\bin\strata-poly.exe --serve --model $env:GGUF --max-context 16384 --threads 8 --no-draft --kv iq4_nl
+```
+
+Wait for `READY` and send `QUIT` on its own line to exit. The optional `--kv iq4_nl`
+quantizes both keys and values. It requires resident KV, a single sequence and no drafting.
+Attention also keeps expanded signed codes and scales in VRAM. Omit the flag for the usual FP16 cache.
+
 ## Additional strata-poly downloads
 
 The AtomicChat catalog keeps its existing names. For the other Qwen4 files use the matching family.
