@@ -13,8 +13,16 @@
 #include "batch_df2_buckets.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
-#ifdef STRATA_GPU_METAL
+#if defined(STRATA_GPU_METAL)
 #include "muse_glimmer.hpp"
+#include "muse_preset.hpp"
+#elif defined(STRATA_MUSE_CUDA)
+#include "muse_cuda.hpp"
+#include "muse_repeat.hpp"
+#include "muse_repeat_net.hpp"
+#include "muse_auto.hpp"
+#include "mmq.hpp"
+#include "strata/quant/isa.hpp"
 #endif
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
@@ -1110,6 +1118,9 @@ struct Session {
     // of it, what followed there is the guess.  The policy learns from the windows so far, their hits and their
     // time, which of the two pays.  It and the repeats are the other engine's (strata/spec).
     int most;                             // the tokens of a window at most; 1: no guesses
+#if defined(STRATA_MUSE_CUDA)
+    std::unique_ptr<strata::poly::muse::RepeatNet> repeat_net;
+#endif
     bool look;                            // guess from repeats
     strata::spec::SuffixDrafter repeats;
     std::vector<int32_t> repeats_synced;
@@ -1237,6 +1248,14 @@ struct Session {
                                                            : (long long) strata::poly::kConvDefaultDiskMib)),
           shared_prefix_dir(f.shared_prefix_dir),
           conv_disk_stopper{conv_disk_writer} {
+#if defined(STRATA_MUSE_CUDA)
+        if (auto* muse = dynamic_cast<strata::poly::MuseGlimmer*>(&e); muse && muse->repeat_tree()) {
+            if (const char* path = std::getenv("STRATA_MUSE_REPEAT_NET"); path && *path) {
+                repeat_net = std::make_unique<strata::poly::muse::RepeatNet>(path);
+                std::fprintf(stderr, "Muse repeat net MUSERP01 enabled (1601 parameters)\n");
+            }
+        }
+#endif
         sync_policy_all_cached();
     }
 
@@ -1851,6 +1870,14 @@ struct Session {
             int32_t d[kMaxDraftArr];
             float dp[kMaxDraftArr] = {};
             strata::poly::PolyTreeSpec pruned_tree{};
+#if defined(STRATA_MUSE_CUDA)
+            auto* muse_net = dynamic_cast<strata::poly::MuseGlimmer*>(&engine);
+            const bool muse_repeat = muse_net && muse_net->repeat_tree() && card_picks && !grammar &&
+                                     !external_probe && !engine.drafts() && !look && !calibration;
+            int repeat_calls[5]{}, repeat_hits[5]{}, forks = 0, moved = 0;
+            double repeat_ms[5]{};
+            if (muse_net && !muse_net->neural_tree()) muse_net=nullptr;
+#endif
             strata::poly::PolyTreeSpec omni_tree{};
             const int block_window = engine.guesses_at_once() ? most : mtp_window;
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
@@ -1917,6 +1944,19 @@ struct Session {
             // chosen on a previous request must not override --window 4.
             const bool adaptive = smooth_windows && use_dcut && card_picks && !target_only && calibration &&
                 choice.mode == SpecAuto::Dflash && !policy.fixed() && !all_cached_now;
+            // Dense Muse pays for the same host matrices at every width. Fit the
+            // marginal row cost across observed widths instead of extrapolating
+            // from the last individual timing. Keep DFlash2 at its full width.
+            bool muse_window = false;
+#if defined(STRATA_MUSE_CUDA)
+            const char* muse_verify = std::getenv("STRATA_MUSE_VERIFY");
+            muse_window = muse_verify && std::strcmp(muse_verify, "1") == 0 &&
+                use_dcut && card_picks && !target_only && !policy.fixed() && !calibration &&
+                !look && !grammar && !wide.active() && !external_probe && !engine.tree_verify_supported() &&
+                engine.has_own_blocks() && engine.meta_u("muse-glimmer.block_count", 0) > 0;
+            if (muse_window)
+                std::fprintf(stderr, "strata-poly: Muse fitted verification window, cap %d rows\n", most);
+#endif
             const bool offload_window = adaptive && most == 4 && engine.max_window() == 4 && cache_frac_now < 0.75f;
             const bool local_window = adaptive && (calibration->auto3 || offload_window ||
                 (calibration->active == SpecAuto::Dense && cache_frac_now >= 0.75f && most == 8));
@@ -1982,7 +2022,7 @@ struct Session {
             // Keep hardware prices across requests, but never let the
             // previous answer supply confidence corrections for this one.
             Guesses::TextCalibration text_calibration;
-            const bool price_text = local_window && fit_windows && !grammar;
+            const bool price_text = muse_window || (local_window && fit_windows && !grammar);
             guesses.reset_mtp_request();
             std::array<int, strata::spec::DraftPolicy::kMaxT + 1> matches{};
             std::array<double, strata::spec::DraftPolicy::kMaxT + 1> elapsed{};
@@ -1999,6 +2039,53 @@ struct Session {
                     next_ram_check = r.produced + 32;
                     check_pressure();
                 }
+#if defined(STRATA_MUSE_CUDA)
+                if (muse_repeat) {
+                    const auto begin = Clock::now();
+                    const int room = int(std::min<int64_t>({4, max_new-r.produced, engine.max_context()-engine.pos()}));
+                    const int rows = repeat_net
+                        ? repeat_net->select(history, int(history.size()-r.produced), room, pruned_tree, w)
+                        : strata::poly::muse::repeat_tree(history, room, pruned_tree, w);
+                    engine.eval_picks();
+                    ++repeat_calls[rows];
+                    if (rows == 1) {
+                        engine.eval(&t, 1, true);
+                        kept.read(&t, 1);
+                        t = engine.picked(0);
+                        repeat_ms[1] += ms_since(begin);
+                        continue;
+                    }
+                    const bool fork = !pruned_tree.is_linear;
+                    forks += fork;
+                    engine.window(w, rows, fork ? &pruned_tree : nullptr);
+                    strata::poly::PolyCommitPath path{};
+                    int32_t accepted[4] = {w[0]};
+                    int node = 0, used = 1, hits = 0;
+                    bool more = true;
+                    while (true) {
+                        t = engine.picked(node);
+                        int next = node+1;
+                        while (next < rows && (pruned_tree.parent[next] != node || w[next] != t)) ++next;
+                        if (next == rows) break;
+                        ++hits;
+                        more = show(t, false);
+                        if (!more) break;
+                        moved += next != used;
+                        path.idx[used] = int8_t(next);
+                        accepted[used++] = t;
+                        node = next;
+                    }
+                    engine.keep(used, fork ? &path : nullptr);
+                    kept.read(accepted, used);
+                    flush_tokens();
+                    r.guessed += rows-1;
+                    r.guessed_right += hits;
+                    repeat_hits[rows] += hits;
+                    repeat_ms[rows] += ms_since(begin);
+                    if (!more) break;
+                    continue;
+                }
+#endif
                 if (target_only) {
                     if (card_picks) engine.eval_picks(grammar != nullptr);
                     engine.eval(&t, 1, true);
@@ -2304,7 +2391,7 @@ struct Session {
                             }
                         } else {
                             const Clock::time_point asked_at = Clock::now();
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
                             if (muse_net && max_d == 7 && !follow && !wide.active() && !external_probe &&
                                 s.temperature <= 0.f && !(grammar && grammar->active()) && policy.fixed() &&
                                 r.produced > 0 && r.produced <= int64_t(history.size())) {
@@ -2323,12 +2410,12 @@ struct Session {
                         int usable = avail;
                         // The target contributes the last prediction. No draft row beyond
                         // remaining - 1 can advance this response.
-                        if (verify_base || local_window)
+                        if (verify_base || local_window || muse_window)
                             usable = (int) std::min<int64_t>(avail, std::max<int64_t>(0, max_new - r.produced - 1));
                         if (pricing.confidence && !curve.confidence(priced)) pricing.confidence = 0.;
-                        if (price_text && learn && !engine.block_tree()) text_available = usable;
+                        if (price_text && (learn || muse_window) && !engine.block_tree()) text_available = usable;
                         n_d = guesses.choose_block(dp, usable, ask_ms, verify_base, extend_p,
-                                                   local_window ? &pricing : nullptr,
+                                                   (local_window || muse_window) ? &pricing : nullptr,
                                                    text_available ? &text_calibration : nullptr, full_muse_block);
                         if (trace_tail && draft_trace.size() < 256) {
                             DraftTrace row{r.produced - 1, avail, n_d, {}, {}};
@@ -2475,7 +2562,9 @@ struct Session {
                     // When MEGA_GRAPH / full graphs are active, tree_verify runs uncaptured and disables MEGA_GRAPH,
                     // so require a strong sam_match >= 5 before grafting a tree; partial-VRAM cards benefit from >= 3.
                     const int min_graft_match = engine.can_fuse_draft() ? 5 : 3;
-                    if (omni_tree_on && (all_cached_now || cache_frac_now >= 0.22f) && most > 1 && !use_leviathan &&
+                    // An extension would overwrite the first unverified Muse guess.
+                    // Keep it for the bonus observation against the target's next pick.
+                    if (omni_tree_on && !muse_window && (all_cached_now || cache_frac_now >= 0.22f) && most > 1 && !use_leviathan &&
                         s.temperature <= 0.0f && !use.lookup && !(grammar && grammar->active()) && active_tree == nullptr &&
                         sam_match >= min_graft_match && sam_k >= 2 && use.t >= 2) {
                         const int n_neu = use.t - 1;
@@ -2545,14 +2634,19 @@ struct Session {
                 } else {
                     strata::poly::dflash2_draw_context().clear();
                 }
-#ifdef STRATA_GPU_METAL
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
                 if (muse_net && ask && !use.lookup && !active_tree && use.t == 8 && !use_leviathan &&
                     !follow && !wide.active() && !external_probe && s.temperature <= 0.f &&
                     !(grammar && grammar->active()) && policy.fixed() && engine.block_drafts() == 7) {
                     if (r.produced < 1 || r.produced > int64_t(history.size()))
                         throw std::logic_error("Muse tree generation history");
+#ifdef STRATA_GPU_METAL
                     muse_net->select_tree(history.data() + history.size() - r.produced, int(r.produced),
                                           t, pruned_tree, d);
+#else
+                    muse_net->select_tree(history.data(), int(history.size()), int(r.produced),
+                                          t, pruned_tree, d);
+#endif
                     if (!pruned_tree.is_linear) active_tree = &pruned_tree;
                     dcut_sent = 0;
                 }
@@ -2762,8 +2856,8 @@ struct Session {
                         const bool is_oom = msg.find("out of memory") != std::string::npos ||
                                             msg.find("Out of memory") != std::string::npos ||
                                             msg.find("no VRAM") != std::string::npos;
-#ifdef STRATA_GPU_METAL
-                        if (muse_net && active_tree) throw; // A fork cannot be retried as a linear prefix.
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+                        if (muse_net && active_tree) throw;
 #endif
                         if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
                         active_tree = nullptr;
@@ -2955,6 +3049,13 @@ struct Session {
                              elapsed[1], elapsed[2], elapsed[3], elapsed[4],
                              elapsed[5], elapsed[6], elapsed[7], elapsed[8]);
             }
+#if defined(STRATA_MUSE_CUDA)
+            if (muse_repeat)
+                std::fprintf(stderr, "Muse repeat calls=%d,%d,%d,%d hits=%d,%d,%d forks=%d moved=%d ms=%.2f,%.2f,%.2f,%.2f\n",
+                             repeat_calls[1], repeat_calls[2], repeat_calls[3], repeat_calls[4],
+                             repeat_hits[2], repeat_hits[3], repeat_hits[4],
+                             forks, moved, repeat_ms[1], repeat_ms[2], repeat_ms[3], repeat_ms[4]);
+#endif
         }
         flush_decode_window(true);
         r.decode_ms = ms_since(t0);
@@ -6623,6 +6724,8 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     const bool timestamps = stamp && std::strcmp(stamp, "1") == 0;
     std::vector<Clock::time_point> emitted;
     if (timestamps) emitted.reserve((size_t) std::clamp<long long>(max_new, 0, 65536));
+    const bool report_muse = env_flag_truthy("STRATA_MUSE_PROGRESS") &&
+                             ss.engine.meta_u("muse-glimmer.block_count", 0) > 0;
     const Session::Result r = ss.generate(
         ids, pictures, pad, -1, max_new, s, stop,
         [&](int32_t t) {
@@ -6630,7 +6733,10 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
             if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
             out += (out.empty() ? "" : ",") + std::to_string(t);
         },
-        [](int64_t, int64_t, double, bool) {}, nullptr, false, -1, 0, nullptr, nullptr, nullptr, nullptr, grammar);
+        [report_muse](int64_t done, int64_t total, double ms, bool) {
+            if (report_muse)
+                std::fprintf(stderr, "Muse prefill %lld/%lld %.0f ms\n", (long long) done, (long long) total, ms);
+        }, nullptr, false, -1, 0, nullptr, nullptr, nullptr, nullptr, grammar);
     std::printf("%s\n", out.c_str());
     for (size_t i = 0; i < emitted.size(); ++i)
         std::fprintf(stderr, "QTIME %zu %.6f\n", i,
@@ -7022,6 +7128,14 @@ void usage() {
         "  --qwen4-mtp            enable embedded draft, default lookup 0\n"
         "  --mtp-hnorm MODE       auto, stream or pooled\n"
         "  --qwen4-dflash2 PATH   alias for --draft-model\n"
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+        "  --muse-assets DIR      optional Muse Auto selector files (default: muse-assets beside worker)\n"
+#endif
+#ifdef STRATA_GPU_METAL
+        "  --auto                 Muse 1.5 Metal: use matching local DFlash2 with IQ4_XS if it fits\n"
+#elif defined(STRATA_MUSE_CUDA)
+        "  --auto / --spec-auto   Muse 1.5 30B CUDA: place FFNs, tune CPU/GPU split, use local DFlash2 if present\n"
+#endif
         "  --spec-auto           solo Qwen4: learn native/MTP/DFlash2 and use Auto 3 on compatible CUDA\n"
         "                         add --qwen4-dflash2 DIR for DFlash2. No default input cap in this mode\n"
         "  --kv auto              with --spec-auto, choose FP16, BasinKV-QSA or hybrid by device and timings\n"
@@ -8085,9 +8199,314 @@ static int nemochonk_main(int argc, char** argv) {
 }
 #endif
 
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+static std::unique_ptr<strata::GgufFile> muse_target(const std::string& path) {
+    try {
+        auto file = std::make_unique<strata::GgufFile>(path);
+        const auto* arch = file->get("general.architecture");
+        if (arch && arch->s == "muse-glimmer") return file;
+    } catch (const std::exception&) {
+        // Leave errors for the original loader (including non-Muse shard sets).
+    }
+    return nullptr;
+}
+
+#if defined(STRATA_GPU_METAL)
+static void configure_muse_metal(Options& o, const strata::GgufFile& file, bool batch_set,
+                                 const std::filesystem::path& assets) {
+    namespace muse = strata::poly::muse;
+    using muse::preset;
+    if (o.kv_format == KvFmt::kAuto) o.kv_format = KvFmt::kFp16;
+    if (o.batch || !o.layer_split.empty() || !o.shards.empty() || o.tree_window || o.dump ||
+        !o.dense_requant.empty() || !o.dmtp_dir.empty() || o.basinkv || o.hybrid_kv ||
+        o.kv_format != KvFmt::kFp16 || o.kv_resident || o.kv_block_cache)
+        throw std::invalid_argument("Muse Auto requires a single text sequence with FP16 KV");
+    o.spec_auto = o.auto_kv = false;
+    if (!batch_set) o.prompt_batch = 128;
+    if (o.prompt_batch < 2 || o.prompt_batch > 512)
+        throw std::invalid_argument("Muse Auto: prompt batch must be 2..512");
+    const bool explicit_draft = !o.draft_model.empty();
+    if (explicit_draft && (!o.draft || o.window == 1))
+        throw std::invalid_argument("Muse Auto: explicit drafter conflicts with --no-draft or --window 1");
+    const auto path = session_path(o.model);
+    const auto sibling = path.parent_path() / "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf";
+    const bool iq4 = file.file_size() == 15218454048ull &&
+                     path.filename() == "Muse-Glimmer-1.5-30B-IQ4_XS.gguf";
+    const auto available = strata::core::available_host_bytes();
+    const uint64_t reserve = uint64_t(std::max(4096, o.vram_reserve_mib)) << 20;
+    const uint64_t extra = uint64_t(o.max_context) * 52 * 1024;
+    std::error_code ec;
+    if (iq4 && !explicit_draft && o.draft && o.window != 1 &&
+        std::filesystem::is_regular_file(sibling, ec) && std::filesystem::file_size(sibling, ec) == 1573620736ull &&
+        available && *available >= reserve + file.file_size() + 1573620736ull + extra)
+        o.draft_model = path_utf8(sibling);
+    if (o.draft_model.empty()) {
+        o.draft = false;
+        o.window = 1;
+        std::fprintf(stderr, "strata-poly: Muse Auto Metal: target only, context %d\n", o.max_context);
+        return;
+    }
+    if (!o.window) o.window = 8;
+    const auto draft = session_path(o.draft_model);
+    if (!iq4 || o.window != 8 || draft.filename() != sibling.filename() ||
+        std::filesystem::file_size(draft) != 1573620736ull) {
+        std::fprintf(stderr, "strata-poly: Muse Auto Metal: explicit linear draft, window %d\n", o.window);
+        return;
+    }
+    preset("STRATA_SPEC_FIXED", "1");
+    preset("STRATA_POLY_DCUT_FORCE_MAX", "1");
+    preset("STRATA_AUTO_DF2_WINDOW", "0");
+    preset("STRATA_POLY_OMNI_TREE", "0");
+    preset("STRATA_DCUT", "1");
+    preset("STRATA_MUSE_MMA", "0");
+    for (const auto* flag : {"FUSE_TREE","PREFILL","PACK8","KV_SPLIT","IQ4_FRAGMENTS","QKV8","PAIR8",
+                             "POST8","DIRECT_SLOTS","DRAFT_SPLIT","TREE_REPEAT","IQ4_SPLIT","SHARED_INPUT",
+                             "ATTN_VEC4","DRAFT_FRAGMENTS"})
+        preset((std::string("STRATA_MUSE_")+flag).c_str(), "1");
+    const auto selector = assets / "selector.bin";
+    const auto ids = assets / "vocab.bin";
+    if (muse::asset(selector, 6544, 0xb72bd887eab5f575ull)) {
+        preset("STRATA_MUSE_TREE_WEIGHTS", path_utf8(selector).c_str());
+        if (muse::asset(ids, 70659 * 4, 0x39b359fdefc8f487ull))
+            preset("STRATA_MUSE_DRAFT_IDS", path_utf8(ids).c_str());
+    }
+    std::fprintf(stderr, "strata-poly: Muse Auto Metal: DFlash2, window 8, %s, %s, context %d\n",
+                 std::getenv("STRATA_MUSE_TREE_WEIGHTS") ? "tree" : "linear",
+                 std::getenv("STRATA_MUSE_DRAFT_IDS") ? "indexed draft" : "full vocabulary", o.max_context);
+}
+#endif
+#endif
+
+#ifdef STRATA_MUSE_CUDA
+#ifdef _WIN32
+// On WDDM the CUDA allocation budget and the physical free space can
+// differ by hundreds of MiB. Query the *same* device by PCI address and
+// decline the resident policy if either reading is unavailable.
+static uint64_t muse_physical_free(int device) {
+    char pci[32]{};
+    if (cudaDeviceGetPCIBusId(pci, sizeof(pci), device) != cudaSuccess) return 0;
+    HMODULE dll = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dll) return 0;
+    struct Memory { uint64_t total, free, used; } mem{};
+    auto init = reinterpret_cast<int(*)()>(GetProcAddress(dll, "nvmlInit_v2"));
+    auto done = reinterpret_cast<int(*)()>(GetProcAddress(dll, "nvmlShutdown"));
+    auto find = reinterpret_cast<int(*)(const char*, void**)>(
+        GetProcAddress(dll, "nvmlDeviceGetHandleByPciBusId_v2"));
+    auto info = reinterpret_cast<int(*)(void*, Memory*)>(GetProcAddress(dll, "nvmlDeviceGetMemoryInfo"));
+    uint64_t bytes = 0;
+    if (init && done && find && info && init() == 0) {
+        void* handle = nullptr;
+        if (find(pci, &handle) == 0 && info(handle, &mem) == 0 && mem.free <= mem.total) bytes = mem.free;
+        done();
+    }
+    FreeLibrary(dll);
+    return bytes;
+}
+#endif
+
+static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool batch_set, size_t prompt_tokens,
+                                const std::filesystem::path& assets, bool automatic) {
+    namespace muse = strata::poly::muse;
+    if (!batch_set) o.prompt_batch = 128;
+    if (o.batch || !o.layer_split.empty() || !o.shards.empty() || o.tree_window || o.dump ||
+        !o.dense_requant.empty() || !o.dmtp_dir.empty() || o.basinkv || o.hybrid_kv ||
+        o.kv_format != KvFmt::kFp16 || o.kv_resident || o.kv_block_cache ||
+        o.prompt_batch < 2 || o.prompt_batch > 512)
+        throw std::invalid_argument("Muse Auto requires one CUDA device, one sequence, full FP16 KV "
+                                    "and prompt batch 2..512");
+    // The Qwen calibration and adaptive KV paths are not Muse policies.
+    o.spec_auto = o.auto_kv = false;
+    // A file found beside the target is optional. An explicit drafter or
+    // speculative window must keep the original validation and placement.
+    const bool allow_target_only = o.draft_model.empty() && o.window <= 1 &&
+                                   !std::getenv("STRATA_MUSE_TREE_WEIGHTS");
+    const bool allow_repeat = automatic && o.draft && o.window == 0 &&
+                              !std::getenv("STRATA_MUSE_PI256") && !std::getenv("STRATA_MUSE_VERIFY");
+    if (o.draft && o.window != 1 && o.draft_model.empty()) {
+        auto sibling = session_path(o.model).parent_path() / "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf";
+        if (std::filesystem::is_regular_file(sibling)) o.draft_model = path_utf8(sibling);
+    }
+    if (!o.draft_model.empty() && (!o.draft || o.window == 1))
+        throw std::invalid_argument("Muse Auto: explicit drafter conflicts with --no-draft or --window 1");
+    if (o.draft_model.empty()) {
+        o.draft = false;
+        o.window = 1;
+    } else if (!o.window) {
+        o.window = 8;
+    }
+
+    auto enabled = [](const char* name, bool fallback) {
+        const char* v = std::getenv(name);
+        if (v && std::strcmp(v, "1") && std::strcmp(v, "0"))
+            throw std::invalid_argument(std::string("Muse Auto: expected 0 or 1 for ") + name);
+        return v ? *v == '1' : fallback;
+    };
+    bool cpu = false;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    cpu = strata::quant::isa_ok(strata::quant::Isa::AvxVnni);
+#endif
+    if (enabled("STRATA_MUSE_CPU_FFN", false) && !cpu)
+        throw std::invalid_argument("Muse Auto: forced CPU FFN needs AVX-VNNI");
+    cpu = cpu && enabled("STRATA_MUSE_CPU_FFN", true);
+    int requested = -1;
+    if (const char* v = std::getenv("STRATA_MUSE_GPU_FFN_LAYERS")) {
+        const auto end = v + std::strlen(v);
+        const auto r = std::from_chars(v, end, requested);
+        if (r.ec != std::errc{} || r.ptr != end || requested < 0 || requested > 52)
+            throw std::invalid_argument("Muse Auto: invalid GPU FFN layer count");
+    }
+    if (!enabled("STRATA_MUSE_HOST_FFN", true)) {
+        if (requested >= 0 && requested < 52)
+            throw std::invalid_argument("Muse Auto: GPU layer limit requires host FFN");
+        requested = 52;
+    }
+    size_t free = 0, total = 0;
+    if (cudaMemGetInfo(&free, &total) != cudaSuccess)
+        throw std::runtime_error("Muse Auto cannot read free CUDA memory");
+    int device = 0;
+    cudaDeviceProp prop{};
+    const bool known_gpu = cudaGetDevice(&device) == cudaSuccess &&
+                           cudaGetDeviceProperties(&prop, device) == cudaSuccess;
+    const bool supported = cpu && known_gpu && std::strstr(prop.name, "RTX 4070 Laptop") &&
+        muse::supports_prefill(file, [](uint32_t type, int cols) {
+            return strata::poly::Mmq::int8(int(type), cols);
+        });
+    muse::ResidentTarget resident;
+    bool tested_gpu = false;
+#if defined(__linux__)
+    tested_gpu = known_gpu && !std::strcmp(prop.name, "NVIDIA GeForce RTX 3070");
+#elif defined(_WIN32)
+    tested_gpu = automatic && known_gpu && !std::strcmp(prop.name, "NVIDIA GeForce RTX 4070 Laptop GPU");
+#endif
+    if (allow_target_only && tested_gpu &&
+        o.max_context <= 4096 && !o.all_logits && (requested < 0 || requested == 52) &&
+        !enabled("STRATA_MUSE_HOST_FFN", false) && !enabled("STRATA_MUSE_CPU_FFN", false) &&
+        enabled("STRATA_MUSE_PREFILL_MMQ", true) && enabled("STRATA_MUSE_GPU_MMVQ", true)) {
+        using Type = strata::quant::Type;
+        const auto* head = file.find("output.weight");
+        if (head && head->elements() == 6656ull * 202048 &&
+            (head->type == int(Type::IQ2_XXS) || head->type == int(Type::IQ2_XS)) &&
+            muse::supports_prefill(file, [](uint32_t type, int cols) {
+                return (type == int(Type::IQ2_XXS) || type == int(Type::IQ2_XS) || type == int(Type::IQ2_S)) &&
+                       strata::poly::Mmq::int8(int(type), cols);
+            })) {
+            const auto weights = muse::target_bytes(file);
+            const int fixed = batch_set ? o.prompt_batch : 0;
+#ifdef _WIN32
+            const auto physical = muse_physical_free(device);
+            std::fprintf(stderr, "strata-poly: Muse Auto: WDDM %zu MiB physical free, %zu MiB CUDA free, "
+                                 "%zu MiB target\n", size_t(physical >> 20), free >> 20, size_t(weights >> 20));
+            resident = muse::wddm_target(physical, free, weights, o.vram_reserve_mib, fixed, o.max_context);
+#else
+            resident = muse::resident_target(free, weights, o.vram_reserve_mib, fixed);
+#endif
+        }
+    }
+    if (resident.rows) {
+        std::fprintf(stderr, "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve %d MiB\n",
+                     std::max(768, o.vram_reserve_mib));
+        o.draft_model.clear();
+        o.draft = false;
+        // Auto-enable the repacked kernels only on the measured layouts.
+        // An explicitly disabled drafter or a single-row request stays scalar.
+        const bool measured = file.file_size() == 7459970848ull &&
+            session_path(o.model).filename() == "Muse-Glimmer-1.5-30B-GSQ-RCO-7460M-IQ2_XXS_XS.gguf";
+        const bool packed = enabled("STRATA_MUSE_IQ2_DECODE", automatic && measured);
+        const bool tree = enabled("STRATA_MUSE_REPEAT_TREE", allow_repeat && measured && packed);
+        if (tree && !packed) throw std::invalid_argument("Muse Auto: repeat tree requires IQ2 decode");
+        if (packed) muse::preset("STRATA_MUSE_IQ2_DECODE", "1");
+        if (tree) {
+            muse::preset("STRATA_MUSE_REPEAT_TREE", "1");
+            const auto net = assets / "muse-rep.bin";
+            if (automatic && measured && muse::asset(net, 6412, 0x96aebfa30f9dfcd8ull))
+                muse::preset("STRATA_MUSE_REPEAT_NET", path_utf8(net).c_str());
+            std::fprintf(stderr, "strata-poly: Muse Auto: repeat tree, %s\n",
+                         std::getenv("STRATA_MUSE_REPEAT_NET") ? "learned selector" : "longest match");
+        }
+        o.window = tree ? 4 : 1;
+        o.prompt_batch = resident.rows;
+        requested = 52;
+    }
+    bool mmq = enabled("STRATA_MUSE_PREFILL_MMQ", supported || resident.rows) && o.prompt_batch >= 32 &&
+                     strata::poly::Mmq::int8(16, 6656);
+    const auto context = muse::context_extra(file, o.max_context);
+    const auto ram = strata::core::available_host_bytes().value_or(0);
+    auto budget_for = [&](int rows) {
+        if (resident.rows) return resident.budget;
+        return muse::weight_budget(free, total, o.vram_reserve_mib, context + muse::prompt_extra(rows, mmq));
+    };
+    muse::AutoPlan plan;
+    try {
+        plan = muse::place(file, budget_for(o.prompt_batch), ram, cpu, requested);
+    } catch (const std::runtime_error&) {
+        // A formerly valid placement may have less than 10 MiB to spare.
+        if (!mmq || std::getenv("STRATA_MUSE_PREFILL_MMQ")) throw;
+        mmq = false;
+        plan = muse::place(file, budget_for(o.prompt_batch), ram, cpu, requested);
+    }
+    // Try smaller tiles when the larger one displaces too many weights or
+    // would evict the CPU cache. Never shorten the request to fit a tile.
+    if (mmq && !batch_set && requested < 0 && prompt_tokens >= muse::wide_threshold && plan.pinned) {
+        for (int rows : {512, 256}) {
+            try {
+                const auto wide = muse::place(file, budget_for(rows), ram, cpu);
+                if (plan.cache && !wide.cache) continue;
+                o.prompt_batch = rows;
+                plan = wide;
+                break;
+            } catch (const std::runtime_error&) {
+                // The initial placement above already fits.
+            }
+        }
+    }
+    const auto budget = budget_for(o.prompt_batch);
+    std::fprintf(stderr, "strata-poly: Muse Auto: %d context, %zu MiB above 4K for KV and scratch, "
+                         "%zu MiB weight budget, prompt batch %d, MMQ %d\n", o.max_context,
+                 size_t((context + muse::prompt_extra(o.prompt_batch, mmq)) >> 20), size_t(budget >> 20),
+                 o.prompt_batch, int(mmq));
+    if (!plan.cache && plan.tiles && (enabled("STRATA_MUSE_IQ_TILE", false) ||
+                                     enabled("STRATA_MUSE_IQ3S_TILE", false)))
+        throw std::runtime_error("Muse Auto: not enough available RAM for forced IQ caches");
+
+    // Worker process only. Keep explicit overrides, including zero.
+    using muse::preset;
+    if (mmq) preset("STRATA_MUSE_PREFILL_MMQ", "1");
+    preset("STRATA_MUSE_GPU_MMVQ", "1");
+    preset("STRATA_MUSE_GPU_FFN_LAYERS", std::to_string(plan.resident).c_str());
+    if (plan.pinned) {
+        preset("STRATA_MUSE_HOST_FFN", "1");
+        if (cpu) {
+            preset("STRATA_MUSE_CPU_FFN", "1");
+            // PI256 has its own row placement. Do not activate dense overlap on top of it.
+            const char* predictor = std::getenv("STRATA_MUSE_PI256");
+            if (!predictor || !*predictor) preset("STRATA_MUSE_OVERLAP_PCT", "auto");
+            if (plan.cache) {
+                preset("STRATA_MUSE_IQ_TILE", "1");
+                preset("STRATA_MUSE_IQ3S_TILE", "1");
+            }
+        }
+    }
+    if (o.draft && !enabled("STRATA_MUSE_VERIFY", false) &&
+        !std::getenv("STRATA_SPEC_FIXED") && !std::getenv("STRATA_POLY_DCUT_FORCE_MAX")) {
+        preset("STRATA_SPEC_FIXED", "1");
+        preset("STRATA_POLY_DCUT_FORCE_MAX", "1");
+    }
+    std::fprintf(stderr, "strata-poly: Muse Auto: %zu MiB free, %zu MiB weight budget, %d/52 GPU FFN, "
+                         "%s, window %d, context %d\n", free >> 20, size_t(budget >> 20), plan.resident,
+                 !plan.pinned ? "GPU only" : cpu ? "AVX-VNNI" : "CUDA streaming", o.window, o.max_context);
+}
+#endif
+
 int main(int argc, char** argv) {
 #ifdef STRATA_POLY_NEMOCHONK
-    if (std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; }) ||
+    bool nano_auto = std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; });
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+    if (nano_auto) {
+        for (int i = 1; i + 1 < argc; ++i)
+            if (std::strcmp(argv[i], "--model") == 0 && muse_target(argv[i+1])) nano_auto = false;
+    }
+#endif
+    if (nano_auto ||
         (argc > 1 && std::strcmp(argv[1], "--nemochonk") == 0) ||
         (argc > 2 && std::strcmp(argv[1], "--serve") == 0 && std::strcmp(argv[2], "--nemochonk") == 0))
         return nemochonk_main(argc, argv);
@@ -8124,6 +8543,10 @@ int main(int argc, char** argv) {
 #endif
     Sampling s;
     bool want_serve = false;
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+    bool muse_auto = false, context_set = false;
+    std::string muse_assets;
+#endif
     bool explicit_kv = false;
     bool df2_auto = false, df2_limits = false, df2_cap_set = false, df2_floor_set = false, explicit_basin = false;
     std::string spec_dir;
@@ -8291,7 +8714,16 @@ int main(int argc, char** argv) {
             o.metal_balanced = policy == "balanced";
         }
 #endif
-        else if (a == "--max-context") o.max_context = std::atoi(val());
+        else if (a == "--max-context") {
+            o.max_context = std::atoi(val());
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+            context_set = true;
+#endif
+        }
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+        else if (a == "--auto") muse_auto = true;
+        else if (a == "--muse-assets") muse_assets = val();
+#endif
         else if (a == "--threads") { o.threads = std::atoi(val()); workers_set = true; }
         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
         else if (a == "--vram-pool") o.vram_pool = true;
@@ -8826,6 +9258,38 @@ int main(int argc, char** argv) {
         }
         return 2;
     }
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+    if (!muse_assets.empty() && !muse_auto) {
+        std::fprintf(stderr, "--muse-assets requires --auto\n");
+        return 2;
+    }
+    if (muse_auto || o.spec_auto) {
+        try {
+            if (auto target = muse_target(o.model)) {
+                if (df2_auto || df2_limits || !spec_dir.empty() || probe || check || (lookup_set && lookup != 0))
+                    throw std::invalid_argument("Muse Auto needs lookup 0 and no Qwen calibration or probe options");
+                if (context_set && o.max_context < 2)
+                    throw std::invalid_argument("Muse Auto: --max-context must be at least 2");
+                const uint64_t required = want_serve ? 0 : ids.size() + uint64_t(max_new);
+                o.max_context = strata::poly::muse::context_size(*target, context_set ? o.max_context : 0, required);
+                const auto assets = !muse_assets.empty() ? session_path(muse_assets) :
+                    session_path(argv[0]).parent_path() / "muse-assets";
+#ifdef STRATA_GPU_METAL
+                configure_muse_metal(o, *target, batch_set, assets);
+#else
+                configure_muse_auto(o, *target, batch_set,
+                    strata::poly::muse::prompt_capacity(want_serve, o.max_context, ids.size()), assets, muse_auto);
+#endif
+                lookup = 0;
+            } else if (muse_auto) {
+                throw std::invalid_argument("--auto requires a Muse Glimmer GGUF in this worker");
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "strata-poly: %s\n", e.what());
+            return 2;
+        }
+    }
+#endif
     const char* taps_path = std::getenv("STRATA_POLY_QWEN4_TAPS");
     if (probe || (taps_path && *taps_path)) {
         if (!taps_path || !*taps_path || want_serve || check || o.batch || !images.empty() || !follow.empty() ||

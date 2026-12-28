@@ -16,6 +16,8 @@
 #include "gemma4.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "muse_glimmer.hpp"
+#elif defined(STRATA_MUSE_CUDA)
+#include "muse_cuda.hpp"
 #endif
 #include "glm5next.hpp"
 #include "kolibri1.hpp"
@@ -4947,7 +4949,7 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (qwen35) return std::make_unique<Qwen35>();
         if (name == "gemma4") return std::make_unique<Gemma4>();
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_MUSE_CUDA)
         if (name == "muse-glimmer") return std::make_unique<MuseGlimmer>();
 #endif
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
@@ -9353,7 +9355,7 @@ void Engine::load(const Options& o) {
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");
     bool token_matrix = te && te->shape.size() == 2;
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_MUSE_CUDA)
     // AtomicChat Muse GGUFs retain singleton GGML dimensions after the vocabulary.
     if (te && te->shape.size() > 2 && gg_->get("general.architecture") &&
         gg_->get("general.architecture")->s == "muse-glimmer")

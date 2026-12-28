@@ -122,14 +122,21 @@ target_link_libraries(strata_gpu_metal PUBLIC "-framework Metal" "-framework Fou
 # Native strata-poly port, opt-in for the smaller families. This library uses
 # the same stream and graph runtime as strata. Full-model validation is pending.
 option(STRATA_METAL_POLY "Build the strata-poly Metal kernel port and checks" OFF)
+option(STRATA_POLY_BUNDLED_SHADERS "Load poly shaders only from metal/ next to the executable" OFF)
 if(STRATA_METAL_POLY)
+  set(_poly_shaders "${CMAKE_CURRENT_SOURCE_DIR}/src/poly")
+  set(_poly_quant_header "${GGML_COMMON}")
+  if(STRATA_POLY_BUNDLED_SHADERS)
+    set(_poly_shaders "@executable_path/metal")
+    set(_poly_quant_header "${_poly_shaders}/strata-quant-common.h")
+  endif()
   add_library(strata_poly_metal_kernels STATIC src/poly/hw_topo.cpp src/poly/online_tune.cpp src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/advanced.cpp)
   target_compile_definitions(strata_poly_metal_kernels PRIVATE
-    STRATA_POLY_BASIC_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basic.metal"
-    STRATA_POLY_ATTENTION_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/attention.metal"
-    STRATA_POLY_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/flash.metal"
-    STRATA_POLY_RECURRENT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/recurrent.metal"
-    STRATA_POLY_ADVANCED_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/advanced.metal")
+    STRATA_POLY_BASIC_SOURCE="${_poly_shaders}/basic.metal"
+    STRATA_POLY_ATTENTION_SOURCE="${_poly_shaders}/attention.metal"
+    STRATA_POLY_FLASH_SOURCE="${_poly_shaders}/flash.metal"
+    STRATA_POLY_RECURRENT_SOURCE="${_poly_shaders}/recurrent.metal"
+    STRATA_POLY_ADVANCED_SOURCE="${_poly_shaders}/advanced.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_gpu_metal "-framework IOKit" "-framework CoreFoundation")
   add_executable(poly_basic_parity poly_tests/basic_parity.cpp)
   target_link_libraries(poly_basic_parity PRIVATE strata_poly_metal_kernels)
@@ -274,22 +281,22 @@ if(STRATA_METAL_POLY)
   endif()
   target_include_directories(strata_poly_metal_kernels PRIVATE ${S}/poly)
   target_compile_definitions(strata_poly_metal_kernels PRIVATE
-    STRATA_POLY_QUANT_COMMON="${GGML_COMMON}"
-    STRATA_POLY_DEQUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dequant.metal"
-    STRATA_POLY_MUSE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/muse.metal"
-    STRATA_POLY_QUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/quantized.metal"
-    STRATA_POLY_REPACK_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/repack.metal"
-    STRATA_POLY_EPILOGUE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/epilogue_fused.metal"
-    STRATA_POLY_MOE_MPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_mpp.metal"
-    STRATA_POLY_MOE_I8_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/moe_i8.metal"
-    STRATA_POLY_MM_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/mm.metal"
-    STRATA_POLY_INKLING_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling.metal"
-    STRATA_POLY_INKLING_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/inkling_flash.metal"
-    STRATA_POLY_QWEN4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal"
-    STRATA_POLY_QWEN4_PLE_MTP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4_ple_mtp.metal"
-    STRATA_POLY_DFLASH2_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dflash2.metal"
-    STRATA_POLY_DMTP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dmtp.metal"
-    STRATA_POLY_BASINKV_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basinkv.metal")
+    STRATA_POLY_QUANT_COMMON="${_poly_quant_header}"
+    STRATA_POLY_DEQUANT_SOURCE="${_poly_shaders}/dequant.metal"
+    STRATA_POLY_MUSE_SOURCE="${_poly_shaders}/muse.metal"
+    STRATA_POLY_QUANT_SOURCE="${_poly_shaders}/quantized.metal"
+    STRATA_POLY_REPACK_SOURCE="${_poly_shaders}/repack.metal"
+    STRATA_POLY_EPILOGUE_SOURCE="${_poly_shaders}/epilogue_fused.metal"
+    STRATA_POLY_MOE_MPP_SOURCE="${_poly_shaders}/moe_mpp.metal"
+    STRATA_POLY_MOE_I8_SOURCE="${_poly_shaders}/moe_i8.metal"
+    STRATA_POLY_MM_SOURCE="${_poly_shaders}/mm.metal"
+    STRATA_POLY_INKLING_SOURCE="${_poly_shaders}/inkling.metal"
+    STRATA_POLY_INKLING_FLASH_SOURCE="${_poly_shaders}/inkling_flash.metal"
+    STRATA_POLY_QWEN4_SOURCE="${_poly_shaders}/qwen4.metal"
+    STRATA_POLY_QWEN4_PLE_MTP_SOURCE="${_poly_shaders}/qwen4_ple_mtp.metal"
+    STRATA_POLY_DFLASH2_SOURCE="${_poly_shaders}/dflash2.metal"
+    STRATA_POLY_DMTP_SOURCE="${_poly_shaders}/dmtp.metal"
+    STRATA_POLY_BASINKV_SOURCE="${_poly_shaders}/basinkv.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_quant)
   add_executable(strata-poly ${S}/poly/cold_lut_cache.cpp ${S}/poly/main.cpp ${S}/poly/grammar.cpp ${S}/poly/engine.cpp ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp
     ${S}/poly/gemma4.cpp ${S}/poly/muse_glimmer.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
@@ -303,11 +310,11 @@ if(STRATA_METAL_POLY)
     add_executable(poly_nano_metal_test EXCLUDE_FROM_ALL poly_tests/nemochonk.cpp)
     target_link_libraries(poly_nano_metal_test PRIVATE strata_gpu_metal)
     target_compile_definitions(poly_nano_metal_test PRIVATE
-      STRATA_POLY_NANO_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/nemochonk.metal")
+      STRATA_POLY_NANO_SOURCE="${_poly_shaders}/nemochonk.metal")
     target_sources(strata-poly PRIVATE src/poly/nemochonk.cpp)
     target_include_directories(strata-poly PRIVATE ${S}/poly)
     target_compile_definitions(strata-poly PRIVATE STRATA_POLY_NEMOCHONK=1
-      STRATA_POLY_NANO_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/nemochonk.metal")
+      STRATA_POLY_NANO_SOURCE="${_poly_shaders}/nemochonk.metal")
   endif()
   # the CPU experts' rows and the tensor types read on the host are the Strata quant layer's: no ggml
   target_link_libraries(strata-poly PRIVATE strata_poly_metal_kernels strata_poly_xgrammar strata_quant)
@@ -369,9 +376,9 @@ if(STRATA_METAL_POLY)
   target_include_directories(poly_mv_bench PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_mv_bench PRIVATE strata_poly_metal_kernels ggml-base)
   target_compile_definitions(poly_mv_bench PRIVATE   # (its tiles' kernels from the same sources as quantized.cpp's)
-    STRATA_POLY_QUANT_COMMON="${GGML_COMMON}"
-    STRATA_POLY_DEQUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dequant.metal"
-    STRATA_POLY_QUANT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/quantized.metal")
+    STRATA_POLY_QUANT_COMMON="${_poly_quant_header}"
+    STRATA_POLY_DEQUANT_SOURCE="${_poly_shaders}/dequant.metal"
+    STRATA_POLY_QUANT_SOURCE="${_poly_shaders}/quantized.metal")
   foreach(t attention quantized recurrent operations nvfp4 mv inkling qwen4)
     add_executable(poly_${t}_parity poly_tests/${t}_parity.cpp)
     target_include_directories(poly_${t}_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)

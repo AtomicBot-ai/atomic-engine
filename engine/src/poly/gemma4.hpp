@@ -16,7 +16,7 @@
 
 namespace strata::poly {
 
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_MUSE_CUDA)
 class Gemma4 : public Engine {
 #else
 class Gemma4 final : public Engine {
@@ -60,7 +60,7 @@ protected:
     bool batch_heads() const override { return true; }
 
 private:
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_MUSE_CUDA)
     // Muse uses the same sliding rings, full KV rows and state snapshots.
     friend class MuseGlimmer;
 #endif

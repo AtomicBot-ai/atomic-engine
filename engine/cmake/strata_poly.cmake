@@ -320,7 +320,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/dflash2_poly.cu src/poly/kernels.cu src/poly/kernels_dsv4.cu
                                          src/poly/wide_mmvq.cu)
   if(STRATA_ENABLE_CUDA)
-    target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj> src/poly/iq_bell.cu)
+    target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj> src/poly/iq_bell.cu
+                                               src/poly/muse_glimmer.cu)
   else()
     target_sources(strata_poly_kernels PRIVATE src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
   endif()
@@ -421,6 +422,24 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                             src/poly/spill.cpp src/core/conversation_memory.cpp)
+  if(STRATA_ENABLE_CUDA)
+    target_sources(strata-poly PRIVATE src/poly/muse_cuda.cpp)
+    target_compile_definitions(strata-poly PRIVATE STRATA_MUSE_CUDA=1)
+    if(STRATA_CPU_X86 AND (MSVC OR STRATA_POLY_HAS_MAVXVNNI))
+      get_source_file_property(_muse_vnni_flags src/poly/cpu_iq_avxvnni_8row.cpp COMPILE_OPTIONS)
+      set_source_files_properties(src/poly/muse_cpu.cpp PROPERTIES COMPILE_OPTIONS "${_muse_vnni_flags}")
+      target_sources(strata-poly PRIVATE src/poly/muse_cpu.cpp)
+      add_executable(poly_muse_iq4_test EXCLUDE_FROM_ALL src/poly/muse_cpu_test.cpp src/poly/muse_cpu.cpp)
+      target_include_directories(poly_muse_iq4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+      target_link_libraries(poly_muse_iq4_test PRIVATE strata_poly_kernels strata_poly_cpu_iq8 strata_quant ${_strata_gpu_runtime_target})
+      add_executable(poly_muse_gpu_test EXCLUDE_FROM_ALL src/poly/muse_gpu_test.cpp)
+      target_include_directories(poly_muse_gpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+      target_link_libraries(poly_muse_gpu_test PRIVATE strata_poly_kernels strata_quant ${_strata_gpu_runtime_target})
+      add_executable(poly_muse_native_test EXCLUDE_FROM_ALL src/poly/muse_native_test.cpp src/poly/muse_cpu.cpp)
+      target_include_directories(poly_muse_native_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+      target_link_libraries(poly_muse_native_test PRIVATE strata_poly_kernels strata_poly_cpu_iq8 strata_quant ${_strata_gpu_runtime_target})
+    endif()
+  endif()
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
   # memory management calls, which the HIP runtime itself provides (hip_compat/cuda.h)

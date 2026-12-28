@@ -1,14 +1,103 @@
-# Muse Glimmer 1.5 on Apple Silicon
+# Muse Glimmer 1.5 Auto on Metal and CUDA
 
-The Metal build of `strata-poly` runs one text request on Metal. Use the
-[AtomicChat Muse Glimmer 1.5 GGUF release](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF/tree/be525b363f07782fd30093f0cae6fe6dae9cee9d).
-The two files take 15.64 GiB on disk. Keep room for the system and the engine's working memory.
+This release candidate runs one text request at a time. The package includes
+the worker and the small selectors. Get the model files separately from the
+[AtomicChat GGUF release](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF/tree/be525b363f07782fd30093f0cae6fe6dae9cee9d).
+Keep the original file names. Put the files in a folder named `models`
+beside the executable or use `--models PATH`. No model is downloaded at startup.
 
-* The main file is `Muse-Glimmer-1.5-30B-IQ4_XS.gguf`.
-* The optional assistant is `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf`.
-  It needs the matching 1.5 model. The first release of Muse had a different assistant.
+| Package | Model | Tested hardware and runtime |
+| --- | --- | --- |
+| macOS arm64 | `Muse-Glimmer-1.5-30B-IQ4_XS.gguf`, optional `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf` | M4 Max, 48 GiB. Built for macOS 15 or newer |
+| Windows x64 | `Muse-Glimmer-1.5-30B-GSQ-RCO-7460M-IQ2_XXS_XS.gguf` | RTX 4070 Laptop 8 GiB, SM 89, CUDA 13.1, Microsoft Visual C++ x64 runtime |
+| Linux x64 | Same GSQ-RCO file as Windows | RTX 3070 8 GiB, SM 86, Ubuntu 22.04, CUDA 12.8 |
 
-## Run one prompt
+The CUDA archives require the NVIDIA driver and matching CUDA runtime and
+cuBLAS libraries on the library search path. Windows also needs cuBLAS in
+PATH. The packages are local candidates without installer signatures.
+The Metal worker needs the entire adjacent `metal` directory.
+
+## Quick start
+
+Extract the directory. Use Python 3.11 or 3.12 in a virtual environment.
+Run these commands from that directory. Use `python3` if required.
+
+```sh
+python -m pip install -r terminal/requirements.txt
+python tools/muse_auto.py --models ./models --check-models --show
+python tools/muse_auto.py --models ./models --prompt "What is 23 times 17?"
+python tools/muse_auto.py --models ./models --api 8080
+```
+
+The API listens on 127.0.0.1. Use `POST /v1/chat/completions` with model
+`muse-glimmer-1.5` and temperature 0. Stop it with Ctrl+C. The API extracts
+the tokenizer into a temporary directory for this session. Tools and JSON
+schemas are rejected. Images and parallel generation are outside this release.
+Keep the same history when switching modes. Restart with `--no-draft` for
+ordinary single-token decoding. To stop using this package, exit it and
+start the previous worker. No global installation is replaced.
+
+Without Python, start a worker that reads token IDs on stdin with
+`strata-poly --serve --auto --model FILE --eos-ids 200008,200001`.
+Use the full path to the executable. Select another asset directory with
+`--muse-assets DIR`. On Windows the executable is `strata-poly.exe`.
+The launcher accepts `--context N`, the native worker `--max-context N`.
+The default server context is 4096 including prompt and reply.
+
+## How Auto chooses
+
+* Metal looks for the matching DFlash2 file beside IQ4_XS. If available
+  memory allows, it uses window 8, split IQ4 kernels, shared input,
+  vectorized attention and the draft fragment kernels. The selector picks
+  seven nodes. A list of 70,659 draft IDs is augmented with recent history.
+  Muse verifies against the full vocabulary. Without the vocabulary file
+  the draft head uses the full vocabulary. Without the selector it uses
+  linear draft verification. Without the assistant it uses the target alone.
+* CUDA enables the packed, fully resident GSQ-RCO profile on the two
+  tested devices when both geometry and free memory permit. The CPU
+  scores repeated continuations with the 1,601-parameter selector. Muse
+  verifies up to three proposals. If the selector is unavailable the worker
+  uses the longest match. Greedy requests without grammar or full-logit
+  consumers can use this tree. Other decoding settings have no speed claim.
+* Windows checks physical VRAM on the same PCI device and the CUDA process
+  budget separately. At 4K the Legion used a prompt batch of 8 and had a
+  minimum sample of 770 MiB free, only 2 MiB above the physical floor.
+  CUDA reported 128 MiB available at exit. Other GPU workloads can prevent
+  this placement. At 1280 the planner can instead use 32 rows. A different
+  batch can change both prompt latency and generated tokens.
+* When the resident profile is unavailable, CUDA uses the existing memory
+  planner. It can place feed-forward layers on the host, which costs speed.
+  Explicit placement requirements can prevent startup. Auto does not truncate
+  requests to make a profile fit. It does not retry a partially generated
+  response after an allocation failure.
+
+## Scope of the measurements
+
+The Auto checks used two prompts per backend. On the M4 Max, all 195
+generated IDs and both stop reasons matched the previous fixed Metal preset.
+The packaged local API returned 391 for 23 times 17 and rejected JSON mode.
+On RTX 3070 the 256 IDs matched the earlier scalar reference at batch 32.
+On the Legion the 256 IDs and two stop reasons matched a fresh single-token
+control at batch 8. Both outputs differed from the earlier batch 32 run.
+Both CUDA workers also processed a 1,490-token input at the 4K setting.
+This does not establish parity up to the last context position.
+
+Earlier Metal research with a shared prefix measured 101.35 tokens/s on
+repeated short tasks and 96.68 over the last two rounds. This is not a
+sustained rate or a measurement of this package. Neither a full quality run
+nor a long stability test was performed on this release candidate.
+
+## Rebuild and advanced Metal options
+
+For a portable Metal build pass `-DSTRATA_POLY_BUNDLED_SHADERS=ON` and
+ship the Metal sources beside the executable. For development the default
+continues to use the checkout. For CUDA build `strata-poly` with
+`STRATA_ENABLE_CUDA=ON`, `STRATA_BUILD_POLY=ON` and the intended SM.
+Keep experimental assets outside source control. Use the packaging helper
+`tools/packaging/muse_candidate.py` with the built worker and the separate
+asset directory. The following commands describe the source checkout.
+
+### Run one prompt on Apple Silicon
 
 Use the Metal build prerequisites in [the Mac guide](MAC.md). Set `METAL_CPP_DIR`
 to the directory containing `Metal/Metal.hpp` and `MODELS` to the directory containing the files.
@@ -28,7 +117,7 @@ The helper renders the GGUF chat template and prints the final message to the us
 It uses greedy decoding, low reasoning effort, a 4,096-token context and up to 256
 new tokens. Increase `--max-new` if the model runs out of space before it answers.
 
-## What the engine does
+### What the Metal engine does
 
 The text model has a dense feed-forward network. It uses local attention with
 rotary positions and global attention without rotation. Both share the engine's
@@ -42,11 +131,11 @@ This limits `--window` to 2 through 8, including the known first token. The assi
 file describes a full block of 16. Passing a smaller window can change its guesses.
 
 This path covers single-sequence text. Images, tools, structured output, concurrent
-requests, restored sessions and other GPU backends are outside its validation scope.
+requests, restored sessions and other Metal devices are outside its validation scope.
 Treat the 1M context in the model metadata as a training limit. It does not describe
 the amount of memory available on a Mac.
 
-## Start the fixed Metal worker
+### Start the fixed Metal worker
 
 The IQ4_XS preset uses a 4,096-token context, FP16 KV, one sequence, an
 eight-position window and greedy decoding. Use it with the two GGUFs listed

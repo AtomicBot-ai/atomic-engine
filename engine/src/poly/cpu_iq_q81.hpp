@@ -30,6 +30,9 @@ void nano_k_avx2(int type, int n, int rows, float* out, int pitch, const void* w
 void nano_mxfp4_avx2(int n, int rows, float* out, int pitch, const void* weights, const void* const* a);
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
 NanoIq2sDot nano_iq2s_vnni;
+// Dense IQ matrices in GGUF order. Write count output channels for up to eight tokens.
+void dense_iq_q81_vnni(int type, int width, int rows, float* out, int pitch, int count,
+                       const uint8_t* weights, const IqQ81Block* x);
 #endif
 
 void quantize_iq_q81(const float* x, void* dst, int64_t n);
