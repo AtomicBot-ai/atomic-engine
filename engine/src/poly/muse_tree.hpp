@@ -12,7 +12,7 @@ void muse_graph_step(MuseGraphStep* dst, const MuseGraphStep& step, void* stream
 void muse_graph_norm(const float* x, const float* w, float* y, int heads, int rot, float theta,
                      float eps, const MuseGraphStep* step, void* stream);
 void muse_graph_attend(const float* q, const uint16_t* keys, const uint16_t* vals, float* score,
-                       float* out, int window, int ring, const MuseGraphStep* step, void* stream);
+                       float* out, int window, int ring, const MuseGraphStep* step, void* stream, bool pair_values);
 
 struct MuseTreePicks {
     int32_t tokens[8];

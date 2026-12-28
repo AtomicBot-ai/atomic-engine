@@ -396,11 +396,56 @@ __global__ void tree_scores(const float* q,const half* keys,float* scores,int po
     const float inv=sum>0 ? 1.f/sum : 0.f;
     for(int j=threadIdx.x;j<len;j+=256) row[j]*=inv;
 }
-template<class Args>
-__global__ void tree_values(const float* scores,const half* values,float* out,int pos,int stride,
+template<class Args, bool PairValues = false>
+__global__ void __launch_bounds__(1024) tree_values(const float* scores,const half* values,float* out,int pos,int stride,
                             int window,int ring,Args args) {
     const auto& tree=graph_tree(args,pos,stride,window);
     __shared__ float share[8][32][32];
+    if constexpr (PairValues) {
+        // A graph captured on a short warmup may replay at any position.
+        // Keep 32 partial sums in logical order. Each score now feeds two
+        // adjacent FP32 accumulators, with four heads per 64-column tile.
+        if (pos>=8192) {
+            const int node=blockIdx.y, h=(blockIdx.x/2)*4;
+            const int lane=threadIdx.x%32, s=threadIdx.x/32;
+            const int d=(blockIdx.x%2)*64+2*lane;
+            const int depth=tree.depth[node];
+            const int prefix=window ? window-1-depth : pos;
+            const int start=window ? args->local_start+depth : 0;
+            const half2* v=reinterpret_cast<const half2*>(values)+(h/16)*64+d/2;
+            const float* row=scores+(node*32+h)*stride;
+            float2 acc[4]={};
+            for (int j=s;j<prefix+depth+1;j+=32) {
+                // Root-relative ring start, shifted by this path's dropped
+                // tokens. Only the last depth+1 positions use DFS slots.
+                int slot=start+j;
+                if (j>=prefix) slot=pos+tree.anc[node][j-prefix];
+                if (window) {
+                    if (j>=prefix) slot%=2560;
+                    else if (slot>=2560) slot-=2560;
+                }
+                const float2 x=__half22float2(v[slot*128]);
+                #pragma unroll
+                for (int i=0;i<4;++i) {
+                    const float w=row[i*stride+j];
+                    acc[i].x+=w*x.x;
+                    acc[i].y+=w*x.y;
+                }
+            }
+            #pragma unroll
+            for (int i=0;i<4;++i) {
+                share[2*i][s][lane]=acc[i].x;
+                share[2*i+1][s][lane]=acc[i].y;
+            }
+            __syncthreads();
+            if (s<8) {
+                float sum=share[s][0][lane];
+                for (int j=1;j<32;++j) sum+=share[s][j][lane];
+                out[(node*32+h+s/2)*128+d+s%2]=sum;
+            }
+            return;
+        }
+    }
     const int node=blockIdx.y,h=blockIdx.x/4*8,end=pos+tree.depth[node]+1;
     const int lane=threadIdx.x%32,s=threadIdx.x/32,d=(blockIdx.x%4)*32+lane;
     const int first=window ? max(0,end-window) : 0;
@@ -476,7 +521,7 @@ void muse_graph_norm(const float* x,const float* w,float* y,int heads,int rot,fl
     launched("Muse graph RoPE");
 }
 void muse_graph_attend(const float* q,const uint16_t* keys,const uint16_t* vals,float* score,
-                       float* out,int window,int ring,const MuseGraphStep* step,void* stream) {
+                       float* out,int window,int ring,const MuseGraphStep* step,void* stream,bool pair_values) {
     auto st=static_cast<cudaStream_t>(stream);
     const half* k=reinterpret_cast<const half*>(keys);
     const float scale=1.f/sqrtf(128.f);
@@ -488,7 +533,11 @@ void muse_graph_attend(const float* q,const uint16_t* keys,const uint16_t* vals,
     else
         tree_prefix4<false,true><<<grid,256,0,st>>>(q,k,score,0,0,scale,0,0,0,step);
     tree_scores<true><<<dim3(32,8),256,0,st>>>(q,k,score,0,0,window,ring,step,scale);
-    tree_values<<<dim3(16,8),1024,0,st>>>(score,reinterpret_cast<const half*>(vals),out,0,0,window,ring,step);
+    if (pair_values)
+        tree_values<const MuseGraphStep*,true><<<dim3(16,8),1024,0,st>>>(
+            score,reinterpret_cast<const half*>(vals),out,0,0,window,ring,step);
+    else
+        tree_values<<<dim3(16,8),1024,0,st>>>(score,reinterpret_cast<const half*>(vals),out,0,0,window,ring,step);
     launched("Muse graph attention");
 }
 void muse_tree_commit(uint16_t* keys,uint16_t* vals,int64_t pos,int ring,float* features,int width,int n,

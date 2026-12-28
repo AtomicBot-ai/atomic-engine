@@ -819,7 +819,10 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     const float scale = 1.f / std::sqrt(float(B.dim));
 #if defined(STRATA_MUSE_CUDA)
     if (graph_recording_) {
-        muse_graph_attend(q_,B.keys,B.vals,score_,att_,window,ring,graph_step_,st_);
+        // pair_attention_ is restricted to the RTX 5060 Ti verification graph.
+        const bool pair_values = pair_attention_ && opt_.max_context == 16384 &&
+                                 window_ == 2048 && ring_ == 2560;
+        muse_graph_attend(q_,B.keys,B.vals,score_,att_,window,ring,graph_step_,st_,pair_values);
     } else if (tree_verify_) {
         const bool share = (share_short_prefix_ && pos_ <= 1024) ||
                            (share_long_prefix_ && pos_ >= 3584);

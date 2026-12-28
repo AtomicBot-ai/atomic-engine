@@ -124,6 +124,9 @@ The default server context is 4096 including prompt and reply.
   step and requires eight available positions, packed weights, shared
   prefix keys and 128 MiB free above the reserve before capture.
   The 5060 Ti also pairs IQ2_XXS attention projections inside the graph.
+  With a 16,384-token context, a 2,048-token sliding window and a
+  2,560-slot ring, it reads pairs of cached values starting at position
+  8,192. Each component keeps its own 32-bit floating-point sum.
   Look for `Muse full graph captures=1` and the replay count in the log.
   Set `STRATA_MUSE_FULL_GRAPH=0` to disable replay. Setting it to `1`
   also allows the long path outside the Auto ranges on these five GPUs
