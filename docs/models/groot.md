@@ -145,7 +145,7 @@ The model card describes thinking by default, API/template-controlled non-thinki
 It does not support `/think` or `/nothink` conversation switches. Verify reasoning separation, streamed tool
 arguments and tool-result continuation with your client before relying on them.
 The card recommends different sampling settings for general thinking, coding and non-thinking requests;
-consult it rather than changing PolyStrata's global defaults.
+consult it rather than changing atomic-engine's global defaults.
 
 The GGUF contains one MTP draft block. Like Tiel Coder and Qwen3.6, setup leaves detection and speculative decoding
 to the shared engine rather than forcing `--no-draft`. To compare ordinary decoding, add `--no-draft` to the

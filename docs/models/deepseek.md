@@ -9,7 +9,7 @@ The sizes and measurements below apply to V4 Flash.
 
 ## How fast is it?
 
-Measured for PolyStrata on the same workstation as [GLM 5.3 Flash](glm.md), with a short chat and a 30K-token prompt.
+Measured for atomic-engine on the same workstation as [GLM 5.3 Flash](glm.md), with a short chat and a 30K-token prompt.
 
 <table>
 <tr><th>NVIDIA: RTX 5090 (32 GB), Xeon Platinum 8470Q (25 vCPU), 120 GB RAM</th></tr>

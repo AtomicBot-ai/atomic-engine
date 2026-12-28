@@ -1,5 +1,5 @@
 {
-  "header.github": "GitHub の PolyStrata",
+  "header.github": "GitHub の atomic-engine",
   "model.alreadyUnloaded": "すでに解放済みです",
   "model.busy": "モデルは使用中です",
   "model.confirmUnload": "モデルを解放して GPU を空けますか？「読み込む」または次のメッセージで元に戻ります。",

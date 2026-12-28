@@ -1,24 +1,26 @@
-# PolyStrata reference for AI tools and automated readers
+# atomic-engine reference for AI tools and automated readers
 
-Last reviewed: 20 November 2026 against this checkout (PolyStrata on the Strata project's 0.2.20, engine 0.1.66). This page holds the
-technical context behind the short [README](../README.md). Use [AI_SETUP.md](AI_SETUP.md) to install PolyStrata for a
+Upstream release 0.2.20, engine 0.1.66.
+
+atomic-engine is a fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata). This page holds the
+technical context behind the short [README](../README.md). Use [AI_SETUP.md](AI_SETUP.md) to install atomic-engine for a
 user, [AGENTS.md](../AGENTS.md) for repository work, and [MEDIA_KIT.md](MEDIA_KIT.md) for articles or videos.
 
 ## Product facts and sources
 
-- PolyStrata runs large mixture-of-experts language models locally, on two engines: Qwen3.8-Flash-Next on the
-  Strata project's engine (`strata`), unchanged, and the other models on PolyStrata's own engine (`strata-poly`).
+- The [quick start](../README.md#quick-start) runs Qwen4-35B-A3B with `qwen4-poly`. The `strata` and
+  `strata-poly` executables keep their original names. For the native worker, see [QWEN4_NATIVE.md](QWEN4_NATIVE.md).
   See [how it works](HOW_IT_WORKS.md), [the backends](BACKENDS.md) and [engine details](DETAILS.md).
 - It is installed from a copy of this repository: `START-HERE.bat` on Windows, `./setup.sh` on Linux and on a Mac
   ([INSTALL.md](INSTALL.md), [MAC.md](MAC.md)). Setup downloads the model and a ready-made engine, or compiles the
   engine on the PC. This repository publishes no app installer and no Terminal archive. The
   `terminal/strata.py` source is the Strata project's Terminal; its install routes
-  (`strata launch`, the one-line installers) set up the Strata project's engine, not PolyStrata's models.
-- PolyStrata's code is MIT licensed. Model weights and third-party components have separate licenses.
+  (`strata launch`, the one-line installers) set up the Strata project's engine, not atomic-engine's models.
+- atomic-engine's code is MIT licensed. Model weights and third-party components have separate licenses.
   See [LICENSE](../LICENSE) and [component/model licensing](HOW_IT_WORKS.md#license).
 - Local inference does not mean every feature is offline. Downloads, updates, remote tools and user-enabled
   network access have separate behavior. Use [SAFETY.md](SAFETY.md) for privacy and network claims.
-- Verify the current version on the [repository's releases](https://github.com/simplexai-labs/PolyStrata/releases).
+- Verify the current version on the [repository's releases](https://github.com/AtomicBot-ai/atomic-engine/releases).
   A screenshot, translated README or historical benchmark is not a version source.
 
 ## Model families
@@ -117,7 +119,7 @@ agent uses are in [AI_SETUP.md](AI_SETUP.md#4-run-setup-without-questions). Four
 | `--build` | Compile the engine on this PC instead of using the ready-made one. On AMD under Windows this needs Visual Studio 2022 Build Tools with the C++ workload. |
 | `--max-compatibility` | With `--build` on Windows: compile for other PCs too (AVX2 baseline, static MSVC runtime, the release build). Without it the build uses this PC's own CPU instructions. |
 | `--custom-gguf PATH` | A `.gguf` file, or a folder of shards, you already have. Setup inspects it, matches it to a family and size, and installs without downloading the model. |
-| `--inspect SOURCE [VARIANT]` | What a GGUF is and whether PolyStrata runs it, read from its headers only (no download). SOURCE is a file, a folder, a URL, `ms:owner/repo` or `hf:owner/repo`. |
+| `--inspect SOURCE [VARIANT]` | What a GGUF is and whether atomic-engine runs it, read from its headers only (no download). SOURCE is a file, a folder, a URL, `ms:owner/repo` or `hf:owner/repo`. |
 
 ## APIs and coding tools
 

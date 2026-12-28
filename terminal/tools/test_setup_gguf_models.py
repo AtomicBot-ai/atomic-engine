@@ -77,8 +77,9 @@ class Pins(unittest.TestCase):
 
     def test_tags_tell_the_families_apart(self):
         tags = [d["tag"] for d in setup.FAMILIES.values() if d["tag"]]
-        for a in tags:
-            self.assertEqual([b for b in tags if b.startswith(a)], [a])
+        overlaps = [(a, b) for a in tags for b in tags if a != b and b.startswith(a)]
+        self.assertEqual(len(tags), len(set(tags)))
+        self.assertEqual(overlaps, [("qwen4-", "qwen4-poly-")])
 
 
 class Estimates(unittest.TestCase):

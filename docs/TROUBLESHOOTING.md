@@ -1,7 +1,7 @@
 # Troubleshooting
 
 This page is for anyone whose install or startup fails, or whose answers go wrong. Find your symptom below. Each entry gives one fix.
-PolyStrata installs with `START-HERE.bat` (Windows) or `./setup.sh` (Linux, Mac): [INSTALL.md](INSTALL.md). The first section
+atomic-engine installs with `START-HERE.bat` (Windows) or `./setup.sh` (Linux, Mac): [INSTALL.md](INSTALL.md). The first section
 is about the Strata project's Terminal (the `strata` command), which this repository does not publish.
 Detailed engine errors are in the [engine reference](DETAILS.md#troubleshooting).
 
@@ -14,22 +14,22 @@ START-HERE.bat --check       # Linux and Mac: ./setup.sh --check
 ## The Terminal
 
 **I cannot find `START-HERE.bat` or `SETUP.bat`.**
-`START-HERE.bat` (Windows) and `setup.sh` (Linux, Mac) are at the top of the PolyStrata folder you downloaded or cloned.
+`START-HERE.bat` (Windows) and `setup.sh` (Linux, Mac) are at the top of the atomic-engine folder you downloaded or cloned.
 `SETUP.bat` is gone since the 0.2.16 layout: `START-HERE.bat --setup` does what it did.
 
 **`strata` is not found.**
 On Windows, open a new PowerShell window after installing. On Linux or Mac, use the full path the installer printed,
 normally `~/.local/bin/strata`, and add `~/.local/bin` to PATH if needed. Check `strata --version`.
 
-**A warning says PolyStrata "couldn't find an engine for this computer".**
-The engine is the part that talks to your graphics card. PolyStrata only warns and still downloads the model, and the model
+**A warning says atomic-engine "couldn't find an engine for this computer".**
+The engine is the part that talks to your graphics card. atomic-engine only warns and still downloads the model, and the model
 files stay on your computer, but the model may not run until the right engine is installed. The usual reasons are that
 no engine is installed yet and the update source has none for your card, that the engine found is for another make of
 card, or that the graphics driver is too old. The message names
 the next step: run `strata update` and start again. Run `strata doctor --live` and `strata update --check` to see the
 selected GPU and driver, and check the [backend guide](INSTALL.md#what-you-need). Supported paths include Apple Silicon and
 Intel Arc on Linux, so do not assume every machine without an NVIDIA or AMD discrete card is unsupported. If the computer
-has no graphics card PolyStrata can use (only an Intel UHD or Iris chip, a virtual machine, or Windows on ARM), PolyStrata says so
+has no graphics card atomic-engine can use (only an Intel UHD or Iris chip, a virtual machine, or Windows on ARM), atomic-engine says so
 and there is nothing to install. Verify `strata launch --status` and `/health` before calling the installation successful.
 
 **"This model needs a newer engine."**
@@ -43,7 +43,7 @@ missing combination.
 **An update says it succeeded but `strata --version` is still old.**
 The Terminal switches to the updated Control on the next command, so run `strata --version` again. If it is still old,
 run the one-line installer once more; it keeps models and settings. Control and the engine have separate version
-numbers. A PolyStrata copy is updated as in [updating](INSTALL.md#updating).
+numbers. A atomic-engine copy is updated as in [updating](INSTALL.md#updating).
 
 **A new engine misbehaves after an update.**
 Stop the model, then run `strata components rollback`. An update keeps the engine it
@@ -58,8 +58,8 @@ them with the cards the model is set to use; `--output json` prints the same as 
 
 ## While installing or starting
 
-**My PC froze, or got very slow, the first time PolyStrata started.**
-That is normal while it starts, most of all the first time. PolyStrata loads 35-55 GB into your RAM, locks part of it for the
+**My PC froze, or got very slow, the first time atomic-engine started.**
+That is normal while it starts, most of all the first time. atomic-engine loads 35-55 GB into your RAM, locks part of it for the
 graphics card, and works out how much of the model fits on your GPU. The mouse can freeze for a few minutes. **Wait, and
 don't close the window.** The next starts are much faster. Still frozen after 10 minutes? Restart the PC, close other
 programs (browsers use a lot of RAM) and try again. If it keeps happening, pick a smaller size (Q2_0 or IQ2_XS).
@@ -102,7 +102,7 @@ Use the driver required by the engine package. CUDA 13 needs driver 580 or newer
 PC if needed, then rerun `strata launch`.
 
 **Port 8080 is already in use, or I changed a running model's settings.**
-PolyStrata may already be running: check `strata launch --status`. To replace your existing launch, rerun the intended command
+atomic-engine may already be running: check `strata launch --status`. To replace your existing launch, rerun the intended command
 with `--restart`; it stops current answers. To run beside it, choose another port, for example `--port 8081`, if memory
 permits (source checkout: `START-HERE.bat --port 8081`). Only an address that is really taken says "already in use". Any
 other reason (Windows keeps the port reserved, or the config's `"host"` is not an address of this PC) is printed as what
@@ -147,10 +147,10 @@ pictures are read on the CPU" and goes on with the CPU reader. On a Mac the read
 about 50 s per picture there. On Intel Arc the CPU reader is the default. The model, backend and installed engine package
 must include a compatible picture reader; inspect the startup error and the model guide.
 
-**"Windows blocked the PolyStrata engine (or the image encoder) ... Smart App Control".**
-On a clean Windows 11, Smart App Control refuses programs that are not signed, and PolyStrata's `strata.exe` and
+**"Windows blocked atomic-engine (or the image encoder) ... Smart App Control".**
+On a clean Windows 11, Smart App Control refuses programs that are not signed, and atomic-engine's `strata.exe` and
 `strata-vision.exe` are not signed yet (#735). Verify that the file is from the official release and that the message names
-a PolyStrata component. The choices are to turn Smart App Control off (Windows Security > App & browser control > Smart App
+an atomic-engine component. The choices are to turn Smart App Control off (Windows Security > App & browser control > Smart App
 Control settings; it cannot be turned back on without a reset of Windows) or, if only the image encoder is blocked, to run
 without pictures: `strata launch --vision off` (source checkout: `START-HERE.bat --setup --vision no`), which lets text
 requests run. Do not disable system-wide protection as a routine fix, and include the blocked file and the exact message in
@@ -161,7 +161,7 @@ This is for a source checkout. The repository's history was cleaned up on 2026-1
 be updated with `git pull`. The scripts from 0.1.40.2 handle it: when no tracked file is edited they keep your old commits
 in the branch `pre-cleanup-backup` and move the clone to the new history; otherwise they print the two commands for you.
 Your models, settings and engine are untracked files and are never touched. An older UPDATE.bat / update.sh (before
-0.1.40.2) cannot do this itself: back up local work, run these once in the PolyStrata folder, then use UPDATE.bat as usual
+0.1.40.2) cannot do this itself: back up local work, run these once in the atomic-engine folder, then use UPDATE.bat as usual
 (add `git stash` first if `git status` lists edited files):
 
     git fetch origin
@@ -189,19 +189,19 @@ programs, check memory in the monitor, and pick a smaller model or size (Q2_0 or
 only with the same hardware and workload.
 
 **An answer stopped with "the engine stopped unexpectedly".**
-Usually not enough RAM (on Linux the system then stops the engine). Just send your message again: PolyStrata starts the
+Usually not enough RAM (on Linux the system then stops the engine). Just send your message again: atomic-engine starts the
 engine by itself. If it keeps happening, close other programs or pick a smaller size.
 
 **On Linux the engine stops with "exit code -9", but nothing ran out of RAM.**
 Check system logs for an out-of-memory kill first. Then check `ulimit -R`. If it prints 0 (or any number), the desktop
 session sets a real-time CPU limit: the audio system (PipeWire) does that when rtkit is not installed, and every program
 started from the desktop inherits it. The kernel can then end a program with signal 9 and no message. Install `rtkit`, or
-start PolyStrata outside the session's limits, for example `systemd-run --user --collect -p LimitRTTIME=infinity -- strata serve ...`.
-PolyStrata prints a warning at start when it sees this limit.
+start atomic-engine outside the session's limits, for example `systemd-run --user --collect -p LimitRTTIME=infinity -- strata serve ...`.
+atomic-engine prints a warning at start when it sees this limit.
 
 **The prompt exceeds the context.**
 The conversation is longer than the context you chose. Start a new chat or shorten the input. A larger context needs more memory. In the Terminal, restart your chosen model with an explicit
-`--context`, such as `64k`; keep its family, model and other choices. In a PolyStrata copy, run `START-HERE.bat --setup`
+`--context`, such as `64k`; keep its family, model and other choices. In an atomic-engine copy, run `START-HERE.bat --setup`
 (Linux: `./setup.sh --setup`) and pick more context.
 
 **It is slower than the tables.**
@@ -243,7 +243,7 @@ page-locked"): the answers are the same, only the copies of the pageable part to
 `STRATA_RESIDENT_HEADROOM_GIB`, 4 GiB).
 
 **The Windows display driver resets, then the PC blue-screens (0x141, then 0x116 in `nvlddmkm`) during an answer (#961).**
-This is the NVIDIA driver, not PolyStrata: the report shows the same wedge with other CUDA programs on that driver (610.88,
+This is the NVIDIA driver, not atomic-engine: the report shows the same wedge with other CUDA programs on that driver (610.88,
 RTX 4080 SUPER). Try another driver (a Studio one, or an older one) and a lower power limit; if it only happens with
 `--spec 4`, `--spec 0` avoids the verify window while you wait for a driver fix (a native (IQ) pack needs `--spec` 2 or
 more and cannot turn speculation off).
@@ -258,10 +258,10 @@ setup warns when it finds 13.2.0 or 13.2.1 for such a card, and takes an older 1
 
 **"No AMD GPU found (the amdgpu driver's KFD topology is empty)" on Linux.**
 The kernel's amdgpu driver is not loaded for the card. Integrated Radeon GPUs are listed as not supported; setup
-lists every card it found and whether PolyStrata can use it.
+lists every card it found and whether atomic-engine can use it.
 
 **The engine stops at start with the card's name, its architecture and the build's list.**
-The engine was compiled for another card (for example after moving the PolyStrata folder to another PC). Update the engine
+The engine was compiled for another card (for example after moving the atomic-engine folder to another PC). Update the engine
 (`strata update`), or in a source checkout run `./setup.sh --setup --backend hip`: it compiles the engine for this card's
 architecture.
 
@@ -278,8 +278,8 @@ flickers, the engine dies, and the Event Viewer shows `VIDEO_ENGINE_TIMEOUT_DETE
 Linux). PolyStrata 0.1.39 and newer say "the GPU stopped responding" in the log. It was seen with KV streaming on
 (`--kv-resident 32768`, which setup turns on from 64K context) while reading a long prompt on a gfx1201 card. Try these
 in order, one at a time, and tell us what changed:
-1. **Send us the evidence.** The last ~80 lines of the engine log (`strata-<model>.log` in the `terminal` folder of PolyStrata; the server window
-   shows the same lines), your AMD driver version (AMD Software > System), your card and Windows version, the PolyStrata
+1. **Send us the evidence.** The last ~80 lines of the engine log (`strata-<model>.log` in the `terminal` folder of atomic-engine; the server window
+   shows the same lines), your AMD driver version (AMD Software > System), your card and Windows version, the atomic-engine
    version, and the exact steps (context size, how long the prompt was, which app sent it). If Windows wrote a
    dump, the newest `.dmp` in `C:\Windows\LiveKernelReports\WATCHDOG` (or `C:\Windows\Minidump`) helps; it holds no
    chats, only the driver state.
@@ -296,7 +296,7 @@ in order, one at a time, and tell us what changed:
 6. **Optional, your decision: give Windows more time (`TdrDelay`).** The default is 2 seconds. In the registry,
    `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`, a DWORD `TdrDelay` of `10` (seconds)
    lets a long GPU job finish before Windows resets the driver; restart the PC. It hides the symptom and does not fix
-   a GPU that has really hung, and a hung GPU then freezes the screen for those 10 seconds. PolyStrata changes no Windows
+   a GPU that has really hung, and a hung GPU then freezes the screen for those 10 seconds. atomic-engine changes no Windows
    setting itself; to undo it, delete the value.
 7. **Driver:** use the newest AMD Software release for your card (Adrenalin, not a Windows Update driver) and restart
    after installing. If it started after a driver update, tell us both versions; going back one version is a fair
@@ -321,10 +321,10 @@ overwrite local branches or edits just to make `git pull` succeed.
 
 **Sending logs for a bug report.**
 - **Terminal:** include `strata --version`, `strata doctor --live`, `strata launch --status`, and the relevant log excerpt.
-- **PolyStrata (START-HERE.bat or setup.sh):** `strata-<model>.log` from the `terminal` folder.
+- **atomic-engine (START-HERE.bat or setup.sh):** `strata-<model>.log` from the `terminal` folder.
 
 Look through a log before you send it, and never send an API key. Include model and quantization, OS, GPU/VRAM, RAM,
-driver, install route (Terminal or setup), PolyStrata and engine versions, exact command, expected result and
-actual error. Open an [issue](https://github.com/simplexai-labs/PolyStrata/issues) and attach the log. Follow
+driver, install route (Terminal or setup), atomic-engine and engine versions, exact command, expected result and
+actual error. Open an [issue](https://github.com/AtomicBot-ai/Atomic-Chat/issues) and attach the log. Follow
 [CONTRIBUTING.md](../.github/CONTRIBUTING.md). The full table of error messages, with the older engine fixes, is in the
 [details](DETAILS.md#troubleshooting).

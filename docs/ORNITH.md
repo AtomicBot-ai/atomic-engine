@@ -1,12 +1,12 @@
 # Ornith 1.5 (`strata-poly`)
 
-`strata-poly`, PolyStrata's multi-architecture GGUF engine, runs Ornith 1.5: both the compact `Ornith 1.5 35B-A3B`
+`strata-poly`, atomic-engine's multi-architecture GGUF engine, runs Ornith 1.5: both the compact `Ornith 1.5 35B-A3B`
 and the larger `Ornith 1.5 122B` (`qwen35moe` architecture), read directly from their GGUF files. The server, the web app
 and the OpenAI- and Anthropic-compatible APIs are the ones the README describes.
 
 ## The models
 
-Ornith 1.5 is a hybrid mixture-of-experts model created by Ornith AI. PolyStrata runs two sizes:
+Ornith 1.5 is a hybrid mixture-of-experts model created by Ornith AI. atomic-engine runs two sizes:
 
 - **Ornith 1.5 35B-A3B**: 35 billion total parameters, about 3 billion active per token across 40 trunk layers and
   256 routed experts (8 active per token) plus 1 shared expert. Quantized by mudler into single-file APEX GGUFs of
@@ -135,9 +135,9 @@ To install using files you already downloaded:
 python setup.py --family ornith122 --gguf-dir /path/to/gguf/folder
 ```
 
-### Running with PolyStrata
+### Running with atomic-engine
 
-Once setup completes, start the model using the PolyStrata launcher:
+Once setup completes, start the model using the atomic-engine launcher:
 
 ```bash
 python polystrata.py --model ornith122-ud-q3_k_xl

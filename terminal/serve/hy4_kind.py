@@ -47,7 +47,7 @@ def is_hy4_model_path(path) -> bool:
 
 NO_DRAFTER_NOTE = "Hy4-Flash: this engine has no drafter (DFly2) yet, so it starts without it"
 NO_IMAGES_NOTE = "Hy4-Flash: this engine does not read images yet, so it starts without the image reader"
-NO_IMAGES_REPLY = ("this Hy4-Flash engine does not read images yet; send the text of the picture, or update PolyStrata (an engine that reads images says images=1 at its start)")
+NO_IMAGES_REPLY = ("this Hy4-Flash engine does not read images yet; send the text of the picture, or update atomic-engine (an engine that reads images says images=1 at its start)")
 _PROBES: dict = {}
 
 

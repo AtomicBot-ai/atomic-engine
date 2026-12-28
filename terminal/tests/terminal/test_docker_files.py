@@ -239,7 +239,7 @@ class Document(unittest.TestCase):
         doc = (ROOT.parent / "docs" / "DOCKER.md").read_text(encoding="utf-8")
         self.assertNotIn("TODO(owner)", doc)
         self.assertNotIn("not available yet", doc)
-        self.assertIn("PolyStrata does not publish ready-made images", doc)
+        self.assertIn("atomic-engine does not publish ready-made images", doc)
         self.assertNotIn("docker pull ghcr.io/niko1221", doc)
 
 

@@ -514,7 +514,7 @@ See [deferred compression](BASINKV_DEFERRED.md) for the experimental option
 to preserve FP16 through the last prompt row. The description below covers
 the original path with that option unset.
 
-The reference is PolyStrata c297bf19c, especially Qwen4::attn, q4_qsa_topk_kernel
+The reference is atomic-engine c297bf19c, especially Qwen4::attn, q4_qsa_topk_kernel
 and the sigmoid GDN prefill path. Its ordinary BasinKV branch bypasses the
 learned index. This experiment combines the learned index with the BasinKV
 INT8 archive. It does not promise token parity with native FP16 QSA.
@@ -660,7 +660,7 @@ batch sizes and performance on other devices are unproven.
 
 ### Experimental grouped attention for Horizon
 
-Selective staging uses the CUDA prefill kernel adapted from PolyStrata
+Selective staging uses the CUDA prefill kernel adapted from atomic-engine
 c297bf19c by default. It processes
 eight query heads per KV head in one block. Each query keeps its own
 causal list. The kernel reads only those FP16 rows from the staging buffer.
@@ -753,7 +753,7 @@ selected IDs byte for byte, including tied scores and partial tiles.
 ### Tiled QSA scores on CUDA
 
 Set `STRATA_QSA_TILED=1` to try the tiled scorer and selector from
-PolyStrata #563 with Qwen4 BasinKV QSA. It takes precedence over
+atomic-engine #563 with Qwen4 BasinKV QSA. It takes precedence over
 `STRATA_BASINKV_GROUPED_SCORES` during selective prefill of more than
 16 queries. Leave it unset for the usual grouped scorer. Decode, graph
 replay and deferred compression keep their usual paths.

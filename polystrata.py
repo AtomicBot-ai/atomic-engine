@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PolyStrata from a terminal.  The program is terminal/polystrata.py; this file keeps `python polystrata.py`
+"""atomic-engine from a terminal.  The program is terminal/polystrata.py; this file keeps `python polystrata.py`
 working from the checkout's root."""
 import runpy
 from pathlib import Path

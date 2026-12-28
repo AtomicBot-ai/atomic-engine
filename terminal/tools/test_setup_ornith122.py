@@ -70,8 +70,9 @@ class PinsAndManifest(unittest.TestCase):
     def test_tag_isolation(self):
         fam = setup.FAMILIES[FAMILY]
         tags = [d["tag"] for d in setup.FAMILIES.values() if d["tag"]]
-        for a in tags:
-            self.assertEqual([b for b in tags if b.startswith(a)], [a])
+        overlaps = [(a, b) for a in tags for b in tags if a != b and b.startswith(a)]
+        self.assertEqual(len(tags), len(set(tags)))
+        self.assertEqual(overlaps, [("qwen4-", "qwen4-poly-")])
         self.assertFalse(fam["tag"].startswith(setup.FAMILIES["ornith"]["tag"]))
 
     def test_models_manifest(self):

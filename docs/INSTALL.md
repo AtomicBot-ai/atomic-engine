@@ -1,7 +1,7 @@
-# Installing PolyStrata
+# Installing atomic-engine
 
-Everything about installing, starting, updating and configuring PolyStrata, on Windows and Linux, with an NVIDIA or an
-AMD graphics card. The short version is in the [README](../README.md#install); an AI coding assistant can do all of
+Everything about installing, starting, updating and configuring atomic-engine, on Windows and Linux, with an NVIDIA or an
+AMD graphics card. The short version is in the [README](../README.md#quick-start); an AI coding assistant can do all of
 this for you with [AI_SETUP.md](AI_SETUP.md). A Mac: [MAC.md](MAC.md).
 
 > **On this page:** [What you need](#what-you-need) · [Windows](#windows) · [Linux](#linux) ·
@@ -9,10 +9,13 @@ this for you with [AI_SETUP.md](AI_SETUP.md). A Mac: [MAC.md](MAC.md).
 > [The terminal](#the-terminal) · [Updating](#updating) · [Where things are stored](#where-things-are-stored) ·
 > [Setup's questions](#setups-questions) · [Tuning](#tuning-for-your-pc) · [All options](#options-without-questions)
 
+For Qwen4-35B-A3B, follow the [quick start](../README.md#quick-start). It selects `qwen4-poly` explicitly.
+Keep your existing `PolyStrata-data` folder. Setup reuses it, and existing clients can still launch `strata` and `strata-poly`.
+
 ## What you need
 
 This is for Qwen3.8-Flash-Next. GLM 5.3 Flash needs Linux, one NVIDIA card and far more RAM:
-[GLM.md](GLM.md#what-you-need). The smaller models of PolyStrata's own engine (Qwen3.6-35B-A3B, Ornith 1.5, Gemma 4
+[GLM.md](GLM.md#what-you-need). The smaller models of atomic-engine's own engine (Qwen3.6-35B-A3B, Ornith 1.5, Gemma 4
 26B-A4B and the others) need Linux or Windows, one NVIDIA card and less of everything: [BACKENDS.md](BACKENDS.md#install).
 
 | | |
@@ -33,7 +36,7 @@ the engine for your GPU (asks first; 20-40 minutes once). More: [details](DETAIL
 
 ## Windows
 
-1. [Download this project](https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip) and unzip it (or
+1. [Download this project](https://github.com/AtomicBot-ai/atomic-engine/archive/refs/heads/main.zip) and unzip it (or
    `git clone` it).
 2. Double-click **`START-HERE.bat`**.
 3. Answer a few questions - or just press Enter each time for the recommended choice ([the questions](#setups-questions)).
@@ -43,13 +46,13 @@ where it left off) and **starts the model**. When it is ready, its API is at `ht
 app to chat with it, we recommend [Linger](https://github.com/simplexai-labs/linger); any app that speaks the OpenAI or
 Anthropic API works too.
 
-> **While the model starts, your PC can be slow or stop responding for 1-3 minutes** (longest the first time): PolyStrata
+> **While the model starts, your PC can be slow or stop responding for 1-3 minutes** (longest the first time): atomic-engine
 > loads 35-55 GB into your RAM and locks part of it for the graphics card. That's normal - wait, and don't close the
 > window. The window tells you what it is doing.
 
 **Next time**, just double-click `START-HERE.bat` again: it starts right away (30-90 s to load the model), nothing is
 downloaded twice. Close its window to stop the model. `START-HERE.bat --setup` installs another model or changes the
-settings. Starting PolyStrata from Task Scheduler at logon needs two task settings, or the start is 24x slower:
+settings. Starting atomic-engine from Task Scheduler at logon needs two task settings, or the start is 24x slower:
 [Running it at startup](DETAILS.md#running-it-at-startup-task-scheduler).
 
 ## Linux
@@ -66,7 +69,7 @@ settings. Other distributions, WSL and compiling: [details](DETAILS.md#linux). N
 ## AMD cards
 
 The steps are the same as with NVIDIA: `START-HERE.bat` on Windows, `./setup.sh` on Linux. Setup finds the Radeon
-card and chooses the AMD (HIP) engine by itself on a PC with no NVIDIA card PolyStrata can use; `--backend hip` chooses
+card and chooses the AMD (HIP) engine by itself on a PC with no NVIDIA card atomic-engine can use; `--backend hip` chooses
 it on a PC that has both. Supported cards: RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX 9060 XT
 (gfx1200), RX 9070 / 9070 XT and Radeon AI PRO R9700 (gfx1201), and the RX 6800 / 6900 series (gfx1030). Integrated
 Radeon GPUs are listed as not supported, except the Ryzen AI Max ([STRIX_HALO.md](STRIX_HALO.md)).
@@ -82,10 +85,10 @@ Measurements per card, the build by hand and the tuning tables: [AMD_HIP.md](AMD
 
 ## Two or three cards
 
-**Two or three NVIDIA cards?** Just run `START-HERE.bat`: it lists your cards, says which ones PolyStrata can use, and
+**Two or three NVIDIA cards?** Just run `START-HERE.bat`: it lists your cards, says which ones atomic-engine can use, and
 asks whether to share the model across them (recommended when two can). An install made on one card asks once at
 its next start. Or choose yourself: `START-HERE.bat --gpus 0,2` (both, remembered), `--gpus all`, or `--gpu 0` (one
-card, this start only). PolyStrata puts the faster card last, and the last card is the Main one. Each card keeps the
+card, this start only). atomic-engine puts the faster card last, and the last card is the Main one. Each card keeps the
 experts of its own layers, and prompts flow through the cards in a pipeline: on an RTX 5080 + RTX 3090 prompts were
 read 18-20% faster than on the 5080 alone, decoding on par. Every card must be an RTX 20 series or newer with 8 GB or
 more. See [MULTI_GPU.md](MULTI_GPU.md).
@@ -95,7 +98,7 @@ the model's experts ([AMD_HIP.md](AMD_HIP.md#rdna4-gfx1201)).
 
 ## Older CPUs (experimental)
 
-PolyStrata's ready-made engine needs AVX2 (Intel Haswell 2013, AMD Zen 2017 or newer). Since 0.1.39 an older CPU - AVX
+atomic-engine's ready-made engine needs AVX2 (Intel Haswell 2013, AMD Zen 2017 or newer). Since 0.1.39 an older CPU - AVX
 only (Sandy Bridge / Ivy Bridge, Xeon E5 v1/v2, AMD Bulldozer) or SSE4.2 only (Nehalem / Westmere, Xeon X5600) - runs
 as an **experimental** build that setup compiles on that PC. Run setup as usual: it says the CPU has no AVX2, warns
 that this is experimental and slow, and compiles the engine (10-20 minutes, once; Windows needs the Visual Studio Build
@@ -104,7 +107,7 @@ a CPU, and says so.
 
 What differs in that build (`STRATA_ISA_FLOOR=avx` or `none`, chosen from the CPU; an option of `engine/CMakeLists.txt`):
 
-- The CPU's share of the experts runs on code compiled for AVX or SSE4.2 instead of AVX2. PolyStrata's own AVX2 /
+- The CPU's share of the experts runs on code compiled for AVX or SSE4.2 instead of AVX2. atomic-engine's own AVX2 /
   AVX-512 kernels stay in the program but are used only on a CPU that has them.
 - Speed: the GPU part is unchanged and the CPU part is slower, so a GPU with more VRAM (more experts cached there)
   helps most. With the older paths forced on a Ryzen 5 7600 + RTX 5070 and the expert cache held at 1500 slots, greedy
@@ -122,7 +125,7 @@ any PC (to try it). Problems and results on real hardware are welcome as GitHub 
 
 ## The terminal
 
-The same models and the same server, from a terminal in the PolyStrata folder:
+The same models and the same server, from a terminal in the atomic-engine folder:
 
 ```
 python polystrata.py --list-models                 the installed models, and which one is in memory
@@ -135,7 +138,7 @@ stopped again when the chat ends. More: [BACKENDS.md](BACKENDS.md#changing-the-m
 
 ## Updating
 
-**`UPDATE.bat`** (Linux: `./setup.sh --update`; on Windows also `START-HERE.bat --update`) updates PolyStrata without
+**`UPDATE.bat`** (Linux: `./setup.sh --update`; on Windows also `START-HERE.bat --update`) updates atomic-engine without
 starting the model - for when the GPU is busy with something else, or you just want the new version ready. In a
 `git clone` it runs `git pull`, then does what `START-HERE.bat` does before a start: the engine (a new ready-made one
 when the new version needs it; on Linux a compiled engine is compiled again when its source changed), the Python
@@ -145,24 +148,24 @@ with `START-HERE.bat` as usual. In a copy that was downloaded as a zip it says t
 cannot fetch new files itself. `START-HERE.bat --rollback-engine` puts back the engine an update replaced.
 
 Or by hand: download the new version and unzip it anywhere (or `git pull`), then run `START-HERE.bat` (Linux:
-`./setup.sh`) in it. The model files are kept in a `PolyStrata-data` folder next to your PolyStrata folder, so a new copy
+`./setup.sh`) in it. The model files are kept in a `PolyStrata-data` folder next to your atomic-engine folder, so a new copy
 finds them and sets itself up the same way - nothing big is downloaded again. On Linux after a `git pull`, setup
 compiles the engine again when its source changed (a minute or two for the changed files); if that compile fails, it
 says so and starts the engine you had.
 
 ### Coming from 0.1.45-poly.10 or older
 
-Since 0.2.19-poly.1 PolyStrata has a folder for each part (`engine/`, `terminal/`, `docs/`, `tools/`).
+Since 0.2.19-poly.1 atomic-engine has a folder for each part (`engine/`, `terminal/`, `docs/`, `tools/`).
 `START-HERE.bat`, `UPDATE.bat` and `setup.sh` stay at the top and work as before. What was at the top besides them
 is now in `terminal/`:
 
 - setup (`setup.py`), the server (`serve/`), `strata.py` and the Python environment (`.venv`)
 - what setup wrote for each model: `strata-<model>.json`, `run-<model>.bat` / `run-<model>.sh` and the log
 - the engines setup installed (`engine/` is now `terminal/engine/`, `engine-poly/` is now `terminal/engine-poly/`), and
-  `models/`, `packs/` and `mtp/` if they were inside the PolyStrata folder
+  `models/`, `packs/` and `mtp/` if they were inside the atomic-engine folder
 
 The first start or `UPDATE.bat` after the update moves these files once and changes the paths inside the run configs
-and run scripts. Files outside the PolyStrata folder (a llama-swap config, a service unit, your own scripts) are not
+and run scripts. Files outside the atomic-engine folder (a llama-swap config, a service unit, your own scripts) are not
 changed. If one of them calls these files, change the path:
 
 - setup: `python setup.py ...` becomes `terminal\.venv\Scripts\python terminal\setup.py ...` (Linux:
@@ -184,19 +187,19 @@ To go back to 0.1.45-poly.10 or older:
 
 ## Where things are stored
 
-- **How the model starts:** `strata-<model>.json` in the `terminal` folder of PolyStrata (context, GPUs, host, API key,
+- **How the model starts:** `strata-<model>.json` in the `terminal` folder of atomic-engine (context, GPUs, host, API key,
   ...), written by setup; next to it `run-<model>.bat` / `.sh`, the log `strata-<model>.log` and, when shared settings
   were saved (`POST /settings`), `strata-<model>.shared-settings.json`. Running setup again for the same model (another context, say)
   rewrites the keys setup writes (`exe`, `args`, `port`, `gpu`, `host`, `api_key`, `vision`, ...) and keeps the
   ones you added (`sampling`, `mcp_servers`, `mcp`, `cors_origins`, ...); the earlier file is kept as
   `strata-<model>.json.bak`. Engine options you added to `"args"` by hand are not carried over: setup names them, and
   you add them again.
-- **The model files** (`models/`, `packs/`, `mtp/`, 70-120 GB): in **`PolyStrata-data` next to the PolyStrata folder**, or
+- **The model files** (`models/`, `packs/`, `mtp/`, 70-120 GB): in **`PolyStrata-data` next to the atomic-engine folder**, or
   wherever `--data-dir` put them.
 - **Where that data folder is remembered:** `%APPDATA%\PolyStrata\settings.json` on Windows,
   `~/.config/polystrata/settings.json` on Linux ([details](DETAILS.md#windows)).
 - **The program itself:** in the `terminal` folder: `.venv/`, the engines setup installed (`engine/`, and
-  `engine-poly/` for PolyStrata's own models) and `third_party/`. The `engine` folder at the top of PolyStrata is the
+  `engine-poly/` for atomic-engine's own models) and `third_party/`. The `engine` folder at the top of atomic-engine is the
   engine's source.
 
 ## Setup's questions
@@ -222,7 +225,7 @@ It keeps a setting only when it is more than 3% faster, and the result is rememb
 keep it. Measuring the CPU worker count needs a fresh engine, so the model is loaded more than once: the PC is
 busy, and can stop responding for a minute or two, once per restart. When it finishes it **starts the model**,
 so the server is already running when it returns - do not start it a second time.
-It tunes Qwen3.8-Flash-Next's engine: PolyStrata's own models have none of these settings, and setup says so. An AMD
+It tunes Qwen3.8-Flash-Next's engine: atomic-engine's own models have none of these settings, and setup says so. An AMD
 card under Windows keeps the default settings. [What it measures](DETAILS.md#tuning-for-your-pc---calibrate).
 
 ## Options without questions
@@ -233,7 +236,7 @@ START-HERE.bat --model IQ2_XS --context 32768 --vision yes --yes     no question
 START-HERE.bat --setup --family qwen36          another model (every family: START-HERE.bat --help)
 START-HERE.bat --gguf-dir D:\models\IQ2_XS      use GGUF files you already have
 START-HERE.bat --custom-gguf D:\models          install one custom GGUF: a file, or a folder of its shards
-START-HERE.bat --inspect D:\models\some.gguf    what a GGUF really holds and whether PolyStrata runs it (no download)
+START-HERE.bat --inspect D:\models\some.gguf    what a GGUF really holds and whether atomic-engine runs it (no download)
 START-HERE.bat --data-dir E:\PolyStrata-data    keep the model files somewhere else
 START-HERE.bat --port 8081                      another port
 START-HERE.bat --gpu 1                          another GPU, numbered as nvidia-smi does (asked when several can be used)
@@ -248,7 +251,7 @@ START-HERE.bat --check                          only check this PC
 START-HERE.bat --update                         update without starting (what UPDATE.bat runs)
 ```
 
-**Leaving VRAM for other programs (#493):** PolyStrata fills the graphics card's free VRAM with experts (the expert cache)
+**Leaving VRAM for other programs (#493):** atomic-engine fills the graphics card's free VRAM with experts (the expert cache)
 and leaves `--vram-reserve-mib` MiB free: 700 by default. For a game, a 3D program or another model beside it, leave
 more: `START-HERE.bat --vram-reserve-mib 2048` (Linux: `./setup.sh --vram-reserve-mib 2048`) writes it into the
 model's `strata-<model>.json` and starts it; at setup (`--setup --vram-reserve-mib 2048`) it goes into the new config.
@@ -271,8 +274,8 @@ expert cache", that log line says how much is short; an 8K context and `--draft-
 point setup at them with `--gguf-dir`. To see what a file really holds before using or downloading it, `--inspect`
 reads only its headers (a few MB, also over the network: a file, a folder, a URL, `ms:owner/repo` for ModelScope or
 `hf:owner/repo`): every weight group's real bits per weight and storage types, and whether it is one of the files setup
-installs (under any name), stored like one of them, or not one PolyStrata runs (another architecture, or experts in a
-format no PolyStrata kernel reads). A name says little: Unsloth's `UD-IQ3_XXS` stores its routed experts at 3.22 bits per
+installs (under any name), stored like one of them, or not one atomic-engine runs (another architecture, or experts in a
+format no atomic-engine kernel reads). A name says little: Unsloth's `UD-IQ3_XXS` stores its routed experts at 3.22 bits per
 weight, `UD-Q4_K_XL` at 5.10, the original `Q2_0` at 2.25 and `IQ3_S` at 3.33. To let setup download from a Hugging Face
 mirror itself, set `HF_ENDPOINT` first (Windows: `set HF_ENDPOINT=https://hf-mirror.com`, Linux:
 `export HF_ENDPOINT=https://hf-mirror.com`): the same pinned revisions and checks apply, and the MTP draft layer comes
@@ -288,7 +291,7 @@ pinned checkpoint's own hashes, as from Hugging Face; setup says so when you cho
 China on 2026-10-05: 11-14 MB/s; the Q2_0 and IQ3_S files matched their published SHA-256, and Q2_0's shard 1 matched
 the copy from hf-mirror.com.
 
-**Where the ready-made engines come from:** the Windows engine of PolyStrata's own models from
+**Where the ready-made engines come from:** the Windows engine of atomic-engine's own models from
 [PolyStrata's releases](https://github.com/simplexai-labs/PolyStrata/releases) (`STRATA_POLY_PREBUILT_URL` names another
 folder). Qwen3.8-Flash-Next runs on the Strata project's engine, unchanged, so its ready-made engine comes from
 [the Strata project's releases](https://github.com/Niko1221/Strata/releases) (`--prebuilt` names another folder).

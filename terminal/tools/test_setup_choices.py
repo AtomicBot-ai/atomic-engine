@@ -197,7 +197,7 @@ class GgufDirUnsupported(unittest.TestCase):
         self.assertIn("has no IQ3_XXS model file", out)
         self.assertIn("choose one of: UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0, UD-IQ1_M, UD-Q2_0, UD-IQ2_XS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, "
                       "UD-IQ4_XS-v31 (or IQ3_XXS: --family qwen --model IQ3_XXS, --family swift --model IQ3_XXS)", out)
-        self.assertIn("PolyStrata runs ISTA-DASLab's GSQ-RCO files", out)
+        self.assertIn("atomic-engine runs ISTA-DASLab's GSQ-RCO files", out)
 
 
 class ReadOnlyGgufDir(unittest.TestCase):
@@ -835,7 +835,7 @@ class CalibrateWithModel(unittest.TestCase):
         cases = (
             (("qwen4-ud-q4_k_xl",), ("--calibrate", "--yes", "--no-start"), "UD-Q4_K_XL"),
             (("qwen4-ud-q4_k_xl",), ("--calibrate", "--model", "UD-Q4_K_XL", "--yes", "--no-start"), "UD-Q4_K_XL"),
-            (("qwen4-ud-q4_k_xl",), ("--calibrate", "--family", "qwen4", "--yes", "--no-start"), "UD-Q4_K_XL"),
+            (("qwen4-ud-q4_k_xl",), ("--calibrate", "--family", "qwen4-unsloth", "--yes", "--no-start"), "UD-Q4_K_XL"),
             (("qwen36s-ud-q6_k_xl",), ("--calibrate", "--yes", "--no-start"), "UD-Q6_K_XL"),
         )
         for installed, argv, expected_name in cases:

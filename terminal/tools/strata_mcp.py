@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""tools/strata_mcp.py - an MCP server that lets an AI assistant install, start, check and stop PolyStrata.
+"""tools/strata_mcp.py - an MCP server that lets an AI assistant install, start, check and stop atomic-engine.
 
     claude mcp add strata -- python /path/to/PolyStrata/tools/strata_mcp.py
 
 Add it to Claude Code, Claude Desktop, Cursor, VS Code, Codex ... (docs/MCP_SERVER.md has every client's snippet) and
-ask your AI "install PolyStrata for this PC", "start PolyStrata", "is PolyStrata running?".  It speaks MCP (JSON-RPC 2.0, one
+ask your AI "install atomic-engine for this PC", "start atomic-engine", "is atomic-engine running?".  It speaks MCP (JSON-RPC 2.0, one
 message per line) over stdin/stdout, uses the Python standard library only (it runs before setup made .venv; Python
 3.10 or newer), and offers a fixed set of tools: strata_status, strata_models, strata_install, strata_start,
 strata_stop, strata_logs, strata_benchmark, strata_connect_info.
 
 Safety: no tool takes a shell command or a free path.  Every argument is checked against setup.py's own choices
-(models, families, contexts ...); the only path argument (install's data_dir) must be the PolyStrata data folder, a folder
+(models, families, contexts ...); the only path argument (install's data_dir) must be the atomic-engine data folder, a folder
 inside the PolyStrata folder, or a new folder named PolyStrata* outside the system folders.  Setup and the model run as
 background processes this server starts itself; it keeps their process id and start time in .strata-mcp/ and only
-ever stops a process it started (a PolyStrata started elsewhere, e.g. from its own window, is only asked over its API to
+ever stops a process it started (an atomic-engine started elsewhere, e.g. from its own window, is only asked over its API to
 unload the model).
 
-Not to be confused with serve/mcp.py: that is PolyStrata's MCP *client* (the model calling your tools, for a request that asks).
+Not to be confused with serve/mcp.py: that is atomic-engine's MCP *client* (the model calling your tools, for a request that asks).
 This file is an MCP *server* for the AI assistant you already use.
 """
 from __future__ import annotations
@@ -49,11 +49,11 @@ PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")   # the revisions this se
 VERSION = "0.1.0"
 WIN = os.name == "nt"
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
-# The desktop app runs this under PolyStrata Control's Python (STRATA_CONTROL_INSTALL=1): the install runs on that Python, makes no
+# The desktop app runs this under atomic-engine Control's Python (STRATA_CONTROL_INSTALL=1): the install runs on that Python, makes no
 # .venv and installs no package (setup.py's own CONTROL mode).
 CONTROL = os.environ.get("STRATA_CONTROL_INSTALL") == "1"
 DEFAULT_PORT = 8080
-STATE_DIR = ".strata-mcp"                             # in the PolyStrata folder (git-ignored)
+STATE_DIR = ".strata-mcp"                             # in the atomic-engine folder (git-ignored)
 
 # What setup.py offers, used only when setup.py cannot be imported (the numbers are setup's MODELS / FAMILIES /
 # CONTEXTS; tools/test_strata_mcp.py checks they still match).
@@ -121,8 +121,24 @@ FALLBACK_MODELS = {
                               "and speed as NVFP4", "download_gb": 128.0, "ram_gb": 80, "arena_gb": 68.0,
                      "families": ("nvfp4",), "vision": True},
     "NVFP4-QAD": {"about": "NVIDIA's FP4, trained for FP4 - slightly faster on short prompts; a 102 GB download "
-                           "that this PC turns into a PolyStrata pack once; it reads pictures",
+                           "that this PC turns into an atomic-engine pack once; it reads pictures",
                   "download_gb": 102.2, "ram_gb": 80, "arena_gb": 68.0, "families": ("nvfp4",), "vision": True},
+    "AD-IQ2_XS": {"about": "AtomicChat AD-IQ2_XS (experimental, text only)", "download_gb": 24.23,
+                  "ram_gb": 32, "arena_gb": 10.0, "families": ("qwen4",), "vision": False},
+    "AD-IQ3_S": {"about": "AtomicChat AD-IQ3_S (experimental, text only)", "download_gb": 31.09,
+                  "ram_gb": 40, "arena_gb": 15.6, "families": ("qwen4",), "vision": False},
+    "AD-IQ4_XS": {"about": "AtomicChat AD-IQ4_XS (experimental, text only)", "download_gb": 35.43,
+                  "ram_gb": 48, "arena_gb": 18.6, "families": ("qwen4",), "vision": False},
+    "AD-Q4_K_M-Compact": {"about": "AtomicChat AD-Q4_K_M-Compact (experimental, text only)", "download_gb": 36.02,
+                  "ram_gb": 48, "arena_gb": 20.5, "families": ("qwen4",), "vision": False},
+    "AD-Q4_K_M": {"about": "AtomicChat AD-Q4_K_M (experimental, text only)", "download_gb": 38.58,
+                  "ram_gb": 48, "arena_gb": 20.5, "families": ("qwen4",), "vision": False},
+    "AD-Q5_K_M": {"about": "AtomicChat AD-Q5_K_M (experimental, text only)", "download_gb": 43.65,
+                  "ram_gb": 56, "arena_gb": 24.3, "families": ("qwen4",), "vision": False},
+    "AD-Q6_K": {"about": "AtomicChat AD-Q6_K (experimental, text only)", "download_gb": 54.14,
+                  "ram_gb": 64, "arena_gb": 28.4, "families": ("qwen4",), "vision": False},
+    "Q8_0-Qwen4": {"about": "AtomicChat Q8_0 (experimental, text only)", "download_gb": 59.99,
+                  "ram_gb": 72, "arena_gb": 34.3, "families": ("qwen4",), "vision": False},
 }
 FALLBACK_FAMILIES = {
     "qwen": {"title": "Qwen3.8-Flash-Next", "about": "the original model", "tag": ""},
@@ -286,6 +302,11 @@ FALLBACK_FAMILIES = {
                                             "download_gb": 79.7, "ram_gb": 66, "arena_gb": 73.0},
                              "Q8_0": {"about": "8-bit throughout: the closest to the model as trained",
                                       "download_gb": 132.6, "ram_gb": 119, "arena_gb": 125.8}}},
+    "qwen4": {"title": "Qwen4-35B-A3B", "about": "experimental, text only, source build",
+              "tag": "qwen4-", "vision": False, "experimental": True},
+    "qwen4-poly": {"title": "Qwen4-35B-A3B", "about": "Experimental text inference with embedded MTP on Metal or CUDA",
+              "tag": "qwen4-poly-", "vision": False, "experimental": True, "engine": "poly",
+              "models": {m: row for m, row in FALLBACK_MODELS.items() if row.get("families") == ("qwen4",)}},
 }
 OWN_PATH_ENGINE = (0, 1, 45)   # the first engine that runs Qwen3.6-35B-A3B with pictures and parallel requests (setup.py MIN_ENGINE note)
 MEMORY_TIERS = ((62.0, "qwen", "IQ3_S"), (46.0, "qwen", "IQ3_XXS"), (38.0, "swift", "IQ2_XS"))   # as setup.py's: RAM + VRAM floors of the owner's 64 / 48 / 40 GB tiers
@@ -720,13 +741,13 @@ def system_folders() -> list[Path]:
                               "/sys", "/usr", "/var", "/snap")]
 
 
-# ------------------------------------------------------------------------------------------------ PolyStrata
+# ------------------------------------------------------------------------------------------------ atomic-engine
 class Strata:
-    """One PolyStrata folder: what is installed there, the PC, and the processes this server started."""
+    """One atomic-engine folder: what is installed there, the PC, and the processes this server started."""
 
     def __init__(self, root: Path | str = DEFAULT_ROOT, src: Path | str | None = None):
         self.root = Path(root).resolve()
-        # where setup.py, tools/ and serve/ are (the app: inside PolyStrata Control); `root` is where the installs live
+        # where setup.py, tools/ and serve/ are (the app: inside atomic-engine Control); `root` is where the installs live
         self.src = Path(src).resolve() if src else self.root
         self.state_dir = self.root / STATE_DIR
         self.lock = threading.Lock()                    # install / start / stop one at a time
@@ -977,7 +998,7 @@ class Strata:
                 "ready": not missing and bool(cfg), "missing_files": missing[:3], "parts_missing": len(gaps),
                 "disk_gb": own_usage["gb"], "disk_bytes": own_usage["bytes"],
                 "shared_bytes": own_usage["shared_bytes"],
-                # what Delete would remove (files in PolyStrata's own folders that no other model uses); the person's own GGUF folders stay
+                # what Delete would remove (files in atomic-engine's own folders that no other model uses); the person's own GGUF folders stay
                 "removable_gb": plan["gb"], "kept_files": len(plan["keep"]),
                 "last_used": time.strftime("%Y-%m-%d %H:%M", time.localtime(path.stat().st_mtime))}
 
@@ -1049,7 +1070,7 @@ class Strata:
 
     def used_files(self, cfg: dict) -> dict:
         """Every file a model really uses, from its run config: all parts of a multi-part GGUF (the config names the first), the
-        picture reader, the packs and the draft layer folders.  {file identity: bytes}, wherever they live (the PolyStrata folders or the
+        picture reader, the packs and the draft layer folders.  {file identity: bytes}, wherever they live (the atomic-engine folders or the
         person's own)."""
         files, dirs = self.model_paths(cfg)
         paths = list(files)
@@ -1093,7 +1114,7 @@ class Strata:
 
     @staticmethod
     def made_by_strata(p: Path, is_dir: bool) -> bool:
-        """A download or pack PolyStrata wrote itself, even in a models folder the person picked or the app chose: a finished GGUF has its
+        """A download or pack atomic-engine wrote itself, even in a models folder the person picked or the app chose: a finished GGUF has its
         .done mark beside it, a prepared pack has its conversion record. The person's own GGUF files have neither (#3716)."""
         try:
             if is_dir:
@@ -1104,7 +1125,7 @@ class Strata:
 
     def removal_plan(self, config: Path) -> dict:
         """What deleting this model removes and what it keeps. A file or folder another installed model's config still names
-        (the shared MTP draft, a shared PLE shard) is kept; so is anything outside PolyStrata's own folders."""
+        (the shared MTP draft, a shared PLE shard) is kept; so is anything outside atomic-engine's own folders."""
         cfg = self.read_config(config)
         files, dirs = self.model_paths(cfg)
         files = self.with_shards(files)
@@ -1128,7 +1149,7 @@ class Strata:
             if not p.exists():
                 continue
             if not self.allowed(p) and not self.made_by_strata(p, is_dir):
-                keep.append({"path": str(p), "reason": "outside PolyStrata's folders"})
+                keep.append({"path": str(p), "reason": "outside atomic-engine's folders"})
             elif shared(p, is_dir):
                 keep.append({"path": str(p), "reason": "another installed model still uses it"})
             else:
@@ -1276,7 +1297,7 @@ class Strata:
             amd = rocm_smi_gpus()
         if not WIN and not amd:                         # no setup module, no rocm-smi (ROCm from a Python venv): the kernel's own list
             amd = kfd_gpus()
-        # A PC whose only NVIDIA cards are Pascal / Volta (two GTX 1080s) and that has no AMD card PolyStrata can use: setup runs them with the
+        # A PC whose only NVIDIA cards are Pascal / Volta (two GTX 1080s) and that has no AMD card atomic-engine can use: setup runs them with the
         # CUDA 12 engine (old_gpus_opt_in), so the app must not call it "no supported graphics card" and start both cards Off (#3655).
         # A PC with a newer card keeps recommending that one; naming an old card is still the opt-in.
         try:
@@ -1289,7 +1310,7 @@ class Strata:
         if any(g.get("usable") for g in nv):
             for g in amd:                             # a Ryzen's integrated graphics beside an NVIDIA card: the engine runs on the NVIDIA card
                 if g.get("uma") and g.get("usable"):
-                    g["usable"], g["problem"] = False, "integrated graphics: PolyStrata uses the NVIDIA card in this computer"
+                    g["usable"], g["problem"] = False, "integrated graphics: atomic-engine uses the NVIDIA card in this computer"
         try:                                            # does the card drive a display?  (the app keeps less VRAM free on one that does not, #3215)
             mark_display(nv + amd, nvidia_display_active() if nv else {}, windows_desktop_adapters() if WIN and (amd or nv) else [])
         except Exception:                               # noqa: BLE001 - unknown stays unknown: the app then keeps its safety default
@@ -1333,7 +1354,7 @@ class Strata:
 
     @staticmethod
     def _engine_code(hw: dict) -> None:
-        """An AMD card the installed engine package has no code for is not one PolyStrata can run on (the engine would stop on it, #3203): flag it
+        """An AMD card the installed engine package has no code for is not one atomic-engine can run on (the engine would stop on it, #3203): flag it
         unusable with the plain reason, so the card lists and "Automatic" leave it out.  Only a package that lists its archs speaks here."""
         amd = [g for g in hw.get("gpus", []) if g.get("vendor") == "amd" and g.get("arch")]
         if not amd:
@@ -1350,7 +1371,7 @@ class Strata:
         for g in amd:
             if g["arch"] not in built and g.get("usable") is not False:
                 g["usable"] = False
-                g["problem"] = (ec.no_package_note([g["arch"]]) or f"this PolyStrata engine has no code for {g['arch']} (it is built for {', '.join(built)})")
+                g["problem"] = (ec.no_package_note([g["arch"]]) or f"this build of atomic-engine has no code for {g['arch']} (it is built for {', '.join(built)})")
 
     @staticmethod
     def _engine_vendor(hw: dict) -> None:
@@ -1384,7 +1405,7 @@ class Strata:
     # ---- a Mac (Apple Silicon): unified memory, the Metal engine.  The rules are strata_control/mac_fit.py's (the same module
     # metal/setup_mac.py uses), so the app, the Terminal and a Mac that builds the engine itself judge a model the same way.
     def mac(self):
-        """strata_control/mac_fit.py, or None when this PolyStrata folder does not carry it."""
+        """strata_control/mac_fit.py, or None when this atomic-engine folder does not carry it."""
         try:
             if str(self.src) not in sys.path:
                 sys.path.insert(0, str(self.src))
@@ -1432,7 +1453,7 @@ class Strata:
             return {"family": None, "model": None, "why": why}
         if ram < mf.MIN_STREAM_RAM_GB:
             return {"family": None, "model": None,
-                    "why": f"{ram:.0f} GB of unified memory: PolyStrata needs {mf.MIN_STREAM_RAM_GB:.0f} GB or more on a Mac (32 GB or more is what it was tested on)"}
+                    "why": f"{ram:.0f} GB of unified memory: atomic-engine needs {mf.MIN_STREAM_RAM_GB:.0f} GB or more on a Mac (32 GB or more is what it was tested on)"}
         model, notes = mf.recommend_model(ram)
         notes = [n for n in notes if "UD-Q4_K_XL" not in n]          # the app does not offer the Unsloth files yet
         if model not in self._mac_sizes(models):
@@ -1507,7 +1528,7 @@ class Strata:
         ram = hw.get("ram_gb") or 0
         if not usable:
             why = ("no NVIDIA RTX 20-series-or-newer GPU found (nvidia-smi did not list one)"
-                   + ("; the AMD graphics in this PC is not a card PolyStrata supports (an RX 7000 or 9000 series card, or a Ryzen AI Max, is needed)" if WIN and any(
+                   + ("; the AMD graphics in this PC is not a card atomic-engine supports (an RX 7000 or 9000 series card, or a Ryzen AI Max, is needed)" if WIN and any(
                        "amd" in str(a.get("name", "")).lower() or "radeon" in str(a.get("name", "")).lower()
                        for a in hw.get("display_adapters", [])) else ""))
             return {"family": None, "model": None, "why": why}
@@ -1713,7 +1734,7 @@ class Strata:
             if explicit not in ps and explicit not in self._non_strata_ports:
                 ps.append(explicit)
         elif not ps and not self.no_default_port():
-            # #6475: only probe DEFAULT_PORT (8080) as a fallback when no PolyStrata configs/servers name other ports,
+            # #6475: only probe DEFAULT_PORT (8080) as a fallback when no atomic-engine configs/servers name other ports,
             # STRATA_NO_DEFAULT_PORT is not set, and 8080 has not already answered as a non-PolyStrata listener.
             if DEFAULT_PORT not in self._non_strata_ports:
                 ps.append(DEFAULT_PORT)
@@ -1744,7 +1765,7 @@ class Strata:
             return list(pool.map(lambda p: self.probe(p, deep), ports))
 
     def probe(self, port: int, deep=True) -> dict | None:
-        """What answers on 127.0.0.1:port: a PolyStrata server's facts, {"other": True} for something else, None for
+        """What answers on 127.0.0.1:port: an atomic-engine server's facts, {"other": True} for something else, None for
         nothing."""
         base = f"http://127.0.0.1:{port}"
         if not port_accepts(port):
@@ -1755,7 +1776,7 @@ class Strata:
             return None
         if st != 200 or not isinstance(health, dict) or health.get("service") != "strata":
             self._non_strata_ports.add(port)
-            return {"port": port, "other": True, "note": "something else answers on this port (not a PolyStrata server)"}
+            return {"port": port, "other": True, "note": "something else answers on this port (not an atomic-engine server)"}
         self._non_strata_ports.discard(port)
         info = {"port": port, "url": base, "model": health.get("model"), "context": health.get("max_context"),
                 "images": health.get("images"), "loaded": health.get("loaded"),
@@ -2085,7 +2106,7 @@ def physical_cores() -> int | None:
 
 def progress_words_for(step, lines, download):
     """(the plain sentence, its phase) for what setup is doing now (strata_control/progress_words.py, the words the Terminal uses too);
-    None when this PolyStrata folder does not carry the module."""
+    None when this atomic-engine folder does not carry the module."""
     try:
         from strata_control import progress_words
     except ImportError:
@@ -2238,7 +2259,7 @@ def kfd_gpus(sysfs: str = "/sys") -> list:
             name = f"AMD Radeon ({arch})"
         ok = arch in KFD_SUPPORTED
         out.append({"index": len(out), "name": name, "vram_gb": round(vram, 1), "arch": arch, "driver": "amdgpu", "vendor": "amd",
-                    "usable": ok, "problem": None if ok else f"not supported - PolyStrata's AMD backend does not list {arch}"})
+                    "usable": ok, "problem": None if ok else f"not supported - atomic-engine's AMD backend does not list {arch}"})
     return out
 
 
@@ -2275,8 +2296,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                                       "'coder-iq1_m', 'swift-iq3_xxs'); default: the most recently used one"}
     ro = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
     return [
-        {"name": "strata_status", "title": "PolyStrata status",
-         "description": "Is PolyStrata (the local AI model server) running, and what is installed? Reports the running "
+        {"name": "strata_status", "title": "atomic-engine status",
+         "description": "Is atomic-engine (the local AI model server) running, and what is installed? Reports the running "
                         "server (model, engine version, context, busy or idle, VRAM/RAM in use), the installed models "
                         "and data folder, an install in progress, this PC's hardware (OS, CPU, RAM, GPUs, free disk) "
                         "and the model size setup recommends for this PC. Read-only; call it first.",
@@ -2285,8 +2306,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "hardware": {"type": "boolean", "description": "include the hardware check and the recommendation "
                                                             "(default true; takes a second or two)"}}},
          "annotations": ro},
-        {"name": "strata_models", "title": "PolyStrata models",
-         "description": "The models and sizes PolyStrata's setup offers (families: qwen = Qwen3.8-Flash-Next, swift = "
+        {"name": "strata_models", "title": "atomic-engine models",
+         "description": "The models and sizes atomic-engine's setup offers (families: qwen = Qwen3.8-Flash-Next, swift = "
                         "Swift 1.5, coder = the Coder, unsloth = Unsloth's ~4-bit, glm = GLM 5.3 Flash, another "
                         "model with its own engine, deepseek = DeepSeek V4 Flash on that engine, lfm25 = LFM2.5-24B-A2B, "
                         "flint = Flint 40B-A2.5B, kolibri = Kolibri 1, qwen36 = Qwen3.6-35B-A3B, "
@@ -2305,8 +2326,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
          "inputSchema": {"type": "object", "additionalProperties": False, "required": ["model"],
                          "properties": {"model": installed_model, "confirm": {"type": "boolean"}}},
          "annotations": {"readOnlyHint": False, "destructiveHint": True}},
-        {"name": "strata_install", "title": "Install PolyStrata",
-         "description": "Install a PolyStrata model on this PC by running PolyStrata's setup non-interactively in the "
+        {"name": "strata_install", "title": "Install atomic-engine",
+         "description": "Install an atomic-engine model on this PC by running atomic-engine's setup non-interactively in the "
                         "background (Python packages, the engine, a 13-114 GB model download, preparation, start "
                         "script). Without confirm=true it only returns the plan (what would be downloaded, disk "
                         "space): show it to the user and call again with confirm=true once they agree. Returns at "
@@ -2358,7 +2379,7 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "port": {**port, "description": "the port the model will listen on (default 8080)"},
              "data_dir": {"type": "string", "maxLength": 260,
                           "description": "where the model files go (default: the PolyStrata-data folder next to the "
-                                         "PolyStrata folder). Only the current data folder, a folder inside the PolyStrata "
+                                         "atomic-engine folder). Only the current data folder, a folder inside the atomic-engine "
                                          "folder, or a new absolute path whose last folder is named PolyStrata... "
                                          "(e.g. D:\\PolyStrata-data) outside system folders"},
              "drafter": {"type": "string", "enum": ["mtp", "dflash2"],
@@ -2374,8 +2395,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "cancel": {"type": "boolean", "description": "true = stop the install in progress"}}},
          "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
                          "openWorldHint": True}},
-        {"name": "strata_start", "title": "Start PolyStrata",
-         "description": "Start an installed PolyStrata model in the background (as its start script does, without "
+        {"name": "strata_start", "title": "Start atomic-engine",
+         "description": "Start an installed atomic-engine model in the background (as its start script does, without "
                         "opening a browser) and wait until it answers. Loading takes 1-3 minutes and the PC can be "
                         "slow meanwhile; if it is not ready within wait_seconds this returns 'loading' - check again "
                         "with strata_status. The model keeps running until strata_stop.",
@@ -2388,9 +2409,9 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                                              "a tool call after 60 s)"}}},
          "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
                          "openWorldHint": False}},
-        {"name": "strata_stop", "title": "Stop PolyStrata",
-         "description": "Stop the PolyStrata model: the engine is unloaded through the server's own API (it frees its "
-                        "VRAM and RAM itself), then the server this tool started is ended. A PolyStrata started "
+        {"name": "strata_stop", "title": "Stop atomic-engine",
+         "description": "Stop the atomic-engine model: the engine is unloaded through the server's own API (it frees its "
+                        "VRAM and RAM itself), then the server this tool started is ended. A atomic-engine started "
                         "elsewhere (e.g. its own window) is only unloaded - close its window to end it. Refuses while "
                         "a request is running unless force=true.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
@@ -2398,8 +2419,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "force": {"type": "boolean", "description": "stop even while a request is running"}}},
          "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True,
                          "openWorldHint": False}},
-        {"name": "strata_logs", "title": "PolyStrata logs",
-         "description": "The last lines of a PolyStrata log: 'server' (the model server this tool started: loading, "
+        {"name": "strata_logs", "title": "atomic-engine logs",
+         "description": "The last lines of an atomic-engine log: 'server' (the model server this tool started: loading, "
                         "requests, errors), 'engine' (the engine's own log for a model), 'setup' (the install). "
                         "Default: the setup log while an install runs, else the server log. Read-only.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
@@ -2407,16 +2428,16 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "model": installed_model,
              "lines": {"type": "integer", "minimum": 1, "maximum": 500, "description": "default 80"}}},
          "annotations": ro},
-        {"name": "strata_benchmark", "title": "PolyStrata speed test",
-         "description": "A short fixed request (greedy, thinking off) through the running PolyStrata server; reports "
+        {"name": "strata_benchmark", "title": "atomic-engine speed test",
+         "description": "A short fixed request (greedy, thinking off) through the running atomic-engine server; reports "
                         "the output speed (tokens/s) and prompt speed. Takes 10-60 s. Refuses while the model is "
                         "busy.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
              "port": port,
              "max_tokens": {"type": "integer", "minimum": 16, "maximum": 512, "description": "default 200"}}},
          "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}},
-        {"name": "strata_connect_info", "title": "Connect to PolyStrata",
-         "description": "How to point other apps at the local PolyStrata server: the OpenAI and Anthropic base URLs, "
+        {"name": "strata_connect_info", "title": "Connect to atomic-engine",
+         "description": "How to point other apps at the local atomic-engine server: the OpenAI and Anthropic base URLs, "
                         "the model id, whether an API key is needed, and ready-to-paste settings for Claude Code, "
                         "Codex CLI, the OpenAI SDK, curl, Cursor/Continue/Open WebUI. Read-only.",
          "inputSchema": {"type": "object", "additionalProperties": False, "properties": {"port": port}},
@@ -2466,13 +2487,13 @@ class Tools:
             out["ports_used_by_other_programs"] = others
         if running:
             r = running[0]
-            summary = (f"PolyStrata is running on port {r['port']}: {r.get('model')}"
+            summary = (f"atomic-engine is running on port {r['port']}: {r.get('model')}"
                        + (", busy" if r.get("busy") else ", idle")
                        + ("" if r.get("loaded", True) else " (model unloaded; the next request loads it)"))
         elif "loading" in out:
-            summary = f"PolyStrata is loading {out['loading']['model']} (port {out['loading']['port']})"
+            summary = f"atomic-engine is loading {out['loading']['model']} (port {out['loading']['port']})"
         else:
-            summary = "PolyStrata is not running"
+            summary = "atomic-engine is not running"
         inst = s.installed()
         job = s.install_job()
         if job:
@@ -2631,7 +2652,7 @@ class Tools:
                                            data_dir, gguf_dir, drafter, mtp)
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended"):
-                raise ToolError("PolyStrata is running (started by strata_start): stop it first with strata_stop - setup "
+                raise ToolError("atomic-engine is running (started by strata_start): stop it first with strata_stop - setup "
                                 "may update the engine files it uses")
             if not confirm:
                 return {"summary": f"Plan: install {plan['title']} ({plan['download_gb']:.0f} GB download"
@@ -2648,7 +2669,7 @@ class Tools:
         if gpu is not None and gpus is not None:
             raise ToolError("give gpu (one card) or gpus (several), not both")
         if sys.version_info < (3, 10) or (WIN and sys.maxsize <= 2**32):
-            raise ToolError("this Python is too old or 32-bit: PolyStrata's setup needs 64-bit Python 3.10+; run "
+            raise ToolError("this Python is too old or 32-bit: atomic-engine's setup needs 64-bit Python 3.10+; run "
                             + ("START-HERE.bat" if WIN else "./setup.sh") + " once instead (it installs Python)")
         hw = s.hardware()
         rec = s.recommend(hw)
@@ -2718,7 +2739,7 @@ class Tools:
         if arc:
             from strata_control import intel_app
             if mac or not intel_app.supported_here() or not any(g.get("vendor") == "intel" for g in hw.get("gpus", [])):
-                raise ToolError("no Intel Arc card PolyStrata can use was found in this computer (the Intel Arc engine runs on Linux)")
+                raise ToolError("no Intel Arc card atomic-engine can use was found in this computer (the Intel Arc engine runs on Linux)")
             if not intel_app.can_set_up(family, families[family]):
                 raise ToolError(f"{families[family]['title']} {model} can't be set up for an Intel Arc card yet; "
                                 "the Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth and Hy4-Flash sizes can")
@@ -2850,21 +2871,21 @@ class Tools:
             tracked = s.tracked_server()
             if tracked and not tracked.get("ended"):
                 info = s.probe(tracked["port"])
-                return {"summary": f"PolyStrata is already {'running' if info else 'loading'} ({tracked.get('model')}, "
+                return {"summary": f"atomic-engine is already {'running' if info else 'loading'} ({tracked.get('model')}, "
                                    f"port {tracked['port']}, started by this MCP server)"
                                    + ("" if tracked.get("model") == desc["model"] else
                                       ": stop it first (strata_stop) to start another model"),
                         "server": info}
             info = s.probe(port, deep=False)
             if info and not info.get("other"):
-                return {"summary": f"a PolyStrata server already runs on port {port} ({info.get('model')}), started "
+                return {"summary": f"an atomic-engine server already runs on port {port} ({info.get('model')}), started "
                                    "outside this MCP server; stop it (close its window) or use another port",
                         "server": info}
             if info or not port_free(port):
                 raise ToolError(f"port {port} is used by another program; choose another port (port=...)")
             py = s.run_python()
             if not Path(py).exists():
-                raise ToolError("PolyStrata's Python environment (.venv) is missing: run the install again")
+                raise ToolError("atomic-engine's Python environment (.venv) is missing: run the install again")
             cmd = [py, str(s.root / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
                    "--port", str(port)]
             if gpu is not None:
@@ -2896,15 +2917,15 @@ class Tools:
                 tail = read_tail(log_path, 15)
                 end_group_leftovers(p.pid)
                 s.save_state("server", None)
-                raise ToolError(f"PolyStrata stopped while starting (exit code {p.poll()}). Its last output:\n"
+                raise ToolError(f"atomic-engine stopped while starting (exit code {p.poll()}). Its last output:\n"
                                 + "\n".join(tail))
             info = s.probe(port)
             if info and not info.get("other"):
-                return {"summary": f"PolyStrata is running: {info.get('model')} on http://127.0.0.1:{port}/v1 "
+                return {"summary": f"atomic-engine is running: {info.get('model')} on http://127.0.0.1:{port}/v1 "
                                    "(OpenAI and Anthropic APIs; Monitor at http://127.0.0.1:" + str(port) + "/)",
                         "server": {**info, "pid": p.pid}}
             if time.time() >= end:
-                return {"summary": f"PolyStrata is loading {desc['model']} (this takes 1-3 minutes; the PC may be slow "
+                return {"summary": f"atomic-engine is loading {desc['model']} (this takes 1-3 minutes; the PC may be slow "
                                    "meanwhile). Check with strata_status in a minute.",
                         "loading": {"pid": p.pid, "port": port,
                                     "last_log_line": (read_tail(log_path, 1) or [None])[-1]}}
@@ -2923,12 +2944,12 @@ class Tools:
                 key = s.api_key_for(port)
                 st, body = http_json(f"http://127.0.0.1:{port}/status", api_key=key, timeout=3)
                 if st == 200 and isinstance(body, dict) and body.get("busy") and not force:
-                    raise ToolError("a request is running on PolyStrata right now; wait for it, or call strata_stop "
+                    raise ToolError("a request is running on atomic-engine right now; wait for it, or call strata_stop "
                                     "with force=true to stop anyway")
                 st, body = http_json(f"http://127.0.0.1:{port}/unload", "POST", api_key=key, timeout=120)
                 unloaded = (body or {}).get("status") if isinstance(body, dict) else None
                 if st == 409 and not force:
-                    raise ToolError("PolyStrata is busy (a request is running or queued); call again with force=true "
+                    raise ToolError("atomic-engine is busy (a request is running or queued); call again with force=true "
                                     "to stop anyway")
                 proc_terminate(tracked["pid"], tracked["ident"])   # POSIX: SIGTERM = the server's own Ctrl+C path
                 clean = wait_gone(tracked["pid"], tracked["ident"], 30)
@@ -2940,7 +2961,7 @@ class Tools:
                 if gone:
                     end_group_leftovers(tracked["pid"])
                     s.save_state("server", None)
-                return {"summary": "PolyStrata stopped" + ("" if gone else " - but its process still runs; see strata_logs")
+                return {"summary": "atomic-engine stopped" + ("" if gone else " - but its process still runs; see strata_logs")
                                    + (" (the engine unloaded itself first)" if unloaded == "unloaded" else ""),
                         "model": tracked.get("model"), "port": port, "engine_unloaded": unloaded,
                         "ended_cleanly": clean}
@@ -2951,16 +2972,16 @@ class Tools:
                     st, body = http_json(f"http://127.0.0.1:{p}/unload", "POST", api_key=key, timeout=120)
                     r = body.get("status") if isinstance(body, dict) else None
                     if st == 409:
-                        raise ToolError("PolyStrata is busy (a request is running); try again when it is done")
+                        raise ToolError("atomic-engine is busy (a request is running); try again when it is done")
                     if st == 401:
-                        raise ToolError("PolyStrata (started outside this MCP server) wants an API key this folder's "
+                        raise ToolError("atomic-engine (started outside this MCP server) wants an API key this folder's "
                                         "configs do not have; close its window to stop it")
-                    return {"summary": f"PolyStrata on port {p} was started outside this MCP server (its own window or a "
+                    return {"summary": f"atomic-engine on port {p} was started outside this MCP server (its own window or a "
                                        f"service), so only its model was unloaded ({r}): its VRAM and RAM are free, "
                                        "but the server still listens and loads the model again on the next request. "
                                        "Close its window to end it completely.",
                             "port": p, "engine_unloaded": r}
-            return {"summary": "PolyStrata is not running"}
+            return {"summary": "atomic-engine is not running"}
 
     # ---- strata_logs
     def strata_logs(self, source=None, model=None, lines=80) -> dict:
@@ -2979,7 +3000,7 @@ class Tools:
                 raise ToolError(f"{cfg.name} names no engine log")
             path = Path(raw)
             if not s.allowed(path):
-                raise ToolError(f"{cfg.name}'s log {raw} is outside the PolyStrata folder and its data folder: not shown")
+                raise ToolError(f"{cfg.name}'s log {raw} is outside the atomic-engine folder and its data folder: not shown")
         if not path.exists():
             return {"summary": f"no {source} log yet ({path})", "log": str(path), "lines": []}
         tail = read_tail(path, lines)
@@ -2995,12 +3016,12 @@ class Tools:
                 target = info
                 break
         if target is None:
-            raise ToolError("PolyStrata is not running: start it first (strata_start)")
+            raise ToolError("atomic-engine is not running: start it first (strata_start)")
         p = target["port"]
         key = s.api_key_for(p)
         st, stat = http_json(f"http://127.0.0.1:{p}/status", api_key=key, timeout=3)
         if st == 200 and isinstance(stat, dict) and (stat.get("busy") or stat.get("queued")):
-            raise ToolError("PolyStrata is busy with a request; run the speed test when it is idle")
+            raise ToolError("atomic-engine is busy with a request; run the speed test when it is idle")
         body = {"model": target.get("model") or "strata", "max_tokens": max_tokens, "temperature": 0,
                 "reasoning_effort": "none", "stream": False,
                 "messages": [{"role": "user", "content": BENCH_PROMPT}]}
@@ -3046,19 +3067,19 @@ class Tools:
         key = "<your api_key from strata-<model>.json>" if key_needed else "none"
         base = f"http://127.0.0.1:{port}"
         return {
-            "summary": (f"PolyStrata {'runs' if target else 'will run'} at {base}: OpenAI base URL {base}/v1, Anthropic "
+            "summary": (f"atomic-engine {'runs' if target else 'will run'} at {base}: OpenAI base URL {base}/v1, Anthropic "
                         f"base URL {base}" + (" (an API key is required)" if key_needed else " (any API key works)")),
             "running": bool(target), "openai_base_url": f"{base}/v1", "anthropic_base_url": base,
             "anthropic_messages_endpoint": f"{base}/v1/messages", "chat_page": base + "/", "model": model,
-            "api_key": ("required: the \"api_key\" value in the PolyStrata folder's strata-<model>.json"
+            "api_key": ("required: the \"api_key\" value in the atomic-engine folder's strata-<model>.json"
                         if key_needed else "not required (send any value)"),
             "examples": {
                 "claude_code": {"env": {"ANTHROPIC_BASE_URL": base, "ANTHROPIC_AUTH_TOKEN": key,
                                         "ANTHROPIC_MODEL": "claude-sonnet-4-5"},
-                                "note": "Claude Code needs a Claude model name it knows; PolyStrata ignores the name"},
+                                "note": "Claude Code needs a Claude model name it knows; atomic-engine ignores the name"},
                 "codex_cli": {"file": "~/.codex/config.toml",
                               "toml": f'model = "{model}"\nmodel_provider = "strata"\n\n[model_providers.strata]\n'
-                                      f'name = "PolyStrata"\nbase_url = "{base}/v1"\nwire_api = "chat"'},
+                                      f'name = "atomic-engine"\nbase_url = "{base}/v1"\nwire_api = "chat"'},
                 "openai_python": (f'from openai import OpenAI\nclient = OpenAI(base_url="{base}/v1", api_key="{key}")\n'
                                   f'r = client.chat.completions.create(model="{model}", messages=[{{"role": "user", '
                                   f'"content": "Hello!"}}])\nprint(r.choices[0].message.content)'),
@@ -3075,7 +3096,7 @@ class Tools:
 
 
 # ------------------------------------------------------------------------------------------------ MCP over stdio
-INSTRUCTIONS = ("PolyStrata runs a large AI model (Qwen3.8-Flash-Next, a mixture of experts) locally on this PC's GPU and "
+INSTRUCTIONS = ("atomic-engine runs a large AI model (Qwen3.8-Flash-Next, a mixture of experts) locally on this PC's GPU and "
                 "RAM, with an OpenAI- and Anthropic-compatible server on http://127.0.0.1:8080. Call strata_status "
                 "first. To install: strata_install (it returns a plan; get the user's OK for the 58-111 GB download, "
                 "then call it with confirm=true; it runs in the background - call it again for progress). Then "
@@ -3213,7 +3234,7 @@ def install_job(spec_path: str) -> int:
                 print("strata-mcp: .venv has no pip (an earlier run stopped half-way): making it again", flush=True)
                 shutil.rmtree(venv, ignore_errors=True)
             if not py.exists():
-                print(f"strata-mcp: creating PolyStrata's Python environment in {venv} ...", flush=True)
+                print(f"strata-mcp: creating atomic-engine's Python environment in {venv} ...", flush=True)
                 r = subprocess.run([spec["base_python"], "-m", "venv", str(venv)])
                 if r.returncode or not py.exists():
                     print("\n  [X]  could not create the Python environment (.venv)", flush=True)
@@ -3244,10 +3265,10 @@ def install_job(spec_path: str) -> int:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="PolyStrata's MCP server (stdio): install, start, check and stop PolyStrata "
+    ap = argparse.ArgumentParser(description="atomic-engine's MCP server (stdio): install, start, check and stop atomic-engine "
                                              "from an AI assistant. See docs/MCP_SERVER.md.")
-    ap.add_argument("--root", help="the PolyStrata folder (default: the one this file is in)")
-    ap.add_argument("--src", help="where setup.py, tools/ and serve/ are, when that is not the PolyStrata folder (the app)")
+    ap.add_argument("--root", help="the atomic-engine folder (default: the one this file is in)")
+    ap.add_argument("--src", help="where setup.py, tools/ and serve/ are, when that is not the atomic-engine folder (the app)")
     ap.add_argument("--install-job", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if a.install_job:
@@ -3258,12 +3279,12 @@ def main(argv=None) -> int:
     root = Path(a.root).expanduser().resolve() if a.root else DEFAULT_ROOT
     src = Path(a.src).expanduser().resolve() if a.src else root
     if not (src / "setup.py").is_file() or not (src / "serve" / "server.py").is_file():
-        log(f"{src} is not a PolyStrata folder (no setup.py / serve/server.py)")
+        log(f"{src} is not an atomic-engine folder (no setup.py / serve/server.py)")
         return 2
     out = sys.stdout.buffer
     sys.stdout = sys.stderr                             # stray prints must never corrupt the protocol stream
     server = McpServer(Strata(root, src), out)
-    log(f"ready (PolyStrata folder {root})")
+    log(f"ready (atomic-engine folder {root})")
     try:
         server.serve(sys.stdin.buffer)
     except KeyboardInterrupt:

@@ -3,6 +3,10 @@
 </h1>
 
 <p align="center">
+  <a href="https://github.com/AtomicBot-ai/Atomic-Chat"><img src="docs/media/try-atomic-chat.svg" width="316" alt="Try in Atomic Chat"></a>
+</p>
+
+<p align="center">
   <a href="https://github.com/AtomicBot-ai/atomic-engine/releases/latest"><img src="docs/media/badge-releases.svg" alt="Releases" height="30"></a>
   <a href="docs/QWEN4_NATIVE.md#cuda"><img src="docs/media/badge-cuda.svg" alt="NVIDIA CUDA" height="30"></a>
   <a href="docs/QWEN4_NATIVE.md#metal"><img src="docs/media/badge-metal.svg" alt="Apple Metal" height="30"></a>
@@ -18,8 +22,6 @@
 </p>
 
 **atomic-engine** uses GPU memory, system RAM and SSD storage to run large mixture-of-experts models locally. Connect chat apps and coding agents through OpenAI- and Anthropic-compatible APIs.
-
-Prefer a desktop app? **[Try Atomic Chat →](https://github.com/AtomicBot-ai/Atomic-Chat)**
 
 <a id="qwen4-cuda-results"></a>
 <a id="qwen4-35b-a3b--nvidia-cuda"></a>
@@ -278,7 +280,7 @@ Some guides and translations use upstream names and releases. For atomic-engine,
 
 ## Contributing
 
-[Report an issue](https://github.com/AtomicBot-ai/atomic-engine/issues) with your revision, OS, GPU, VRAM, RAM, exact model file and command. For performance reports, include input and output lengths, draft settings and generation speed in TPS. Remove credentials and private prompts from logs. [Contribution guidelines](.github/CONTRIBUTING.md) · [Benchmark protocol](docs/BENCHMARK_PROTOCOL.md)
+[Report an engine issue in Atomic Chat](https://github.com/AtomicBot-ai/Atomic-Chat/issues) with your revision, OS, GPU, VRAM, RAM, exact model file and command. For performance reports, include input and output lengths, draft settings and generation speed in TPS. Remove credentials and private prompts from logs. [Contribution guidelines](.github/CONTRIBUTING.md) · [Benchmark protocol](docs/BENCHMARK_PROTOCOL.md)
 
 ## Acknowledgments
 

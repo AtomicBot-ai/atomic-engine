@@ -1,13 +1,14 @@
-# Installing PolyStrata for a user (instructions for AI agents)
+# Installing atomic-engine for a user (instructions for AI agents)
 
 This page is written for an AI coding assistant (Claude Code, Cursor, Codex, GitHub Copilot, ...) that a user asked to
-set up PolyStrata on their PC. PolyStrata runs large AI models locally (Qwen3.8-Flash-Next by default, and eleven
-others) on one NVIDIA or AMD graphics card plus system RAM, and serves an OpenAI- and Anthropic-compatible API on
+set up atomic-engine on their PC. The [quick start](../README.md#quick-start) selects Qwen4-35B-A3B with
+`--family qwen4-poly`. The unqualified setup flow below defaults to Qwen3.8-Flash-Next.
+The server provides an OpenAI- and Anthropic-compatible API on
 `http://127.0.0.1:8080`. The human-oriented version of everything below is [INSTALL.md](INSTALL.md).
 
 Work through the steps in order. Tell the user what you are doing in plain words; they may not be technical.
 
-Setup runs from the PolyStrata folder: `START-HERE.bat` on Windows, `./setup.sh` on Linux and on a Mac. For Apple
+Setup runs from the atomic-engine folder: `START-HERE.bat` on Windows, `./setup.sh` on Linux and on a Mac. For Apple
 Silicon, `./setup.sh --list-models` lists the complete catalog; read [Mac model coverage](MAC.md#model-coverage) before
 you pick a model there, since several have not run on a Mac with their real weights.
 
@@ -17,7 +18,7 @@ you pick a model there, since several have not run on a Mac with their real weig
   from other devices, use `--host 0.0.0.0` **together with** `--api-key <a long random secret>`, and give the user the
   key. Never put a tunnel or port forward in front of a server without a key.
 - Do not change the user's system beyond what setup does. Setup installs Python for the user account if needed, and
-  everything else inside the PolyStrata folder and its `PolyStrata-data` folder. Ask before installing drivers.
+  everything else inside the atomic-engine folder and its `PolyStrata-data` folder. Ask before installing drivers.
 - The model download is 70 to 120 GB, depending on the model. Confirm the user is fine with that before you start,
   especially on a metered connection.
 - Setup is long-running (an hour or more on a slow connection). Run it in the background or with a long timeout and
@@ -27,7 +28,7 @@ you pick a model there, since several have not run on a Mac with their real weig
 ## 1. Check the PC
 
 The quickest way is setup's own check, which prints the GPU or GPUs, driver, RAM, CPU, free disk and whether this PC can
-run PolyStrata. It installs nothing except Python and the `terminal/.venv` it needs to run:
+run atomic-engine. It installs nothing except Python and the `terminal/.venv` it needs to run:
 
 ```
 Windows:  START-HERE.bat --check
@@ -59,14 +60,15 @@ Requirements (details: [INSTALL.md](INSTALL.md#what-you-need)):
 
 Model support is separate from hardware support: each model's own needs are in step 3. If the PC does not meet them, say which part is missing and stop.
 
-## 2. Get PolyStrata
+## 2. Get atomic-engine
 
 ```
-git clone https://github.com/simplexai-labs/PolyStrata.git
+git clone https://github.com/AtomicBot-ai/atomic-engine.git
+cd atomic-engine
 ```
 
-Without git: download https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip and unzip it. Pick a drive with
-enough free space: the model files go to a `PolyStrata-data` folder **next to** the PolyStrata folder (or `--data-dir <path>`
+Without git: download https://github.com/AtomicBot-ai/atomic-engine/archive/refs/heads/main.zip and unzip it. Pick a drive with
+enough free space: the model files go to a `PolyStrata-data` folder **next to** the atomic-engine folder (or `--data-dir <path>`
 on another drive).
 
 ## 3. Pick the model
@@ -82,7 +84,7 @@ By the PC's RAM. Ask the user whether they mainly want it for code, because the 
 `--family swift` (Swift 1.5, a fine-tune that thinks shorter) is the alternative to `qwen`. Without `--model`, setup
 picks the recommended size for the RAM. More: [MODELS.md](MODELS.md).
 
-The other eleven models run on PolyStrata's own engine (strata-poly) and are experimental. Take one only when the user
+The other eleven models run on atomic-engine's own engine (strata-poly) and are experimental. Take one only when the user
 asks for it, and read its guide first. RAM is setup's estimate for the size it takes; leave `--model` out and setup
 takes that size, or a smaller one on a PC with too little RAM for it.
 
@@ -107,7 +109,7 @@ Strata project's own engine, UD-Q4_K_XL and up, 32 GB of RAM or more, [QWEN36.md
 
 ## 4. Run setup without questions
 
-From the PolyStrata folder (Windows: in `cmd`, or `cmd /c START-HERE.bat ...` from PowerShell):
+From the atomic-engine folder (Windows: in `cmd`, or `cmd /c START-HERE.bat ...` from PowerShell):
 
 ```
 Windows:  START-HERE.bat --yes --family qwen --model IQ2_XS --no-start
@@ -130,7 +132,7 @@ The flags (all of them: `START-HERE.bat --help`):
 | `--data-dir PATH` | where the 70 to 120 GB of model files go |
 | `--custom-gguf PATH` | install one GGUF you already have: setup reads its header and picks the family and size |
 | `--gguf-dir PATH` | use GGUF files you already have, with a folder that holds every shard |
-| `--inspect SOURCE [VARIANT]` | print what a GGUF holds and whether PolyStrata runs it, from its headers only (no download) |
+| `--inspect SOURCE [VARIANT]` | print what a GGUF holds and whether atomic-engine runs it, from its headers only (no download) |
 | `--port N` | the server port (default 8080) |
 | `--host H --api-key K` | listen beyond this PC; **only together with a key** |
 | `--no-start` | install only, do not start the server |
@@ -159,7 +161,7 @@ Notes:
 - It downloads the model from Hugging Face. How long it takes depends on their connection. It can be stopped and
   continues where it left off.
 - Then it prepares the model for their PC and, on Linux with AMD, compiles the engine.
-- **When the model starts, the PC can be slow or stop responding for a minute or more** (longest the first time): PolyStrata
+- **When the model starts, the PC can be slow or stop responding for a minute or more** (longest the first time): atomic-engine
   loads most of the model into RAM and locks part of it for the graphics card. That is normal; they should not close the
   window.
 - Nothing leaves their PC: the model runs locally.
@@ -207,14 +209,14 @@ engine log is `strata-<model>.log` in the `terminal` folder.
 - **Codex CLI and other Responses API apps:** `http://127.0.0.1:8080/v1/responses` (Codex's `config.toml`:
   [DETAILS.md](DETAILS.md#the-responses-api-and-codex-cli)).
 - **Claude Code:** `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_MODEL` set to a Claude model name it knows
-  (PolyStrata ignores the name), and any `ANTHROPIC_AUTH_TOKEN` (or the configured key). Add
+  (atomic-engine ignores the name), and any `ANTHROPIC_AUTH_TOKEN` (or the configured key). Add
   `"anthropic_thinking": "on_request"` to the model's `strata-<model>.json` (in the `terminal` folder) and restart.
   Claude Code asks for 32,000 tokens of answer in every request, and the server shortens that to the room the context
   has left (`"fit_max_tokens"`, on by default since 0.2.17) ([why](FAQ.md#can-i-use-it-with-claude-code-codex-or-other-apps)).
 - **Thinking level:** `"reasoning_effort": "none" | "low" | "medium" | "high"`.
-- PolyStrata answers one request at a time by default. `--parallel N` lets up to N requests decode together (opt-in,
+- atomic-engine answers one request at a time by default. `--parallel N` lets up to N requests decode together (opt-in,
   [BATCHING.md](BATCHING.md)). API details: [DETAILS.md](DETAILS.md#using-it).
-- The terminal is `python polystrata.py --model <name>` in the PolyStrata folder ([INSTALL.md](INSTALL.md#the-terminal)).
+- The terminal is `python polystrata.py --model <name>` in the atomic-engine folder ([INSTALL.md](INSTALL.md#the-terminal)).
 
 ## 9. When something fails
 
@@ -222,7 +224,7 @@ engine log is `strata-<model>.log` in the `terminal` folder.
 | --- | --- |
 | The NVIDIA driver is too old | The user updates the driver (nvidia.com/drivers) and restarts; rerun setup. |
 | Download or install stopped | Rerun the same setup command; it continues. |
-| `port 8080 is already in use` | PolyStrata is already running (check `/health`), or use `--port 8081`. |
+| `port 8080 is already in use` | atomic-engine is already running (check `/health`), or use `--port 8081`. |
 | Very slow, disk busy, or the engine stopped | Not enough free RAM: close programs, or set up a smaller size (`--setup --model Q2_0` or IQ2_XS). |
 | `ExpertCache: cudaMalloc(...) failed: out of memory` with free VRAM (Windows) | The page file is off or tiny. Set a fixed size (initial and maximum the same, for example 65536 MB) and restart. |
 | `prompt ... exceeds the context` | Rerun setup with `--setup --context <bigger>`. |
@@ -230,10 +232,10 @@ engine log is `strata-<model>.log` in the `terminal` folder.
 | Python or build tools could not be installed | Install what the message names, then rerun. |
 
 More: [TROUBLESHOOTING.md](TROUBLESHOOTING.md) and the [full table](DETAILS.md#troubleshooting). If it still fails,
-collect `strata-<model>.log` and the setup output, and open an issue at https://github.com/simplexai-labs/PolyStrata/issues.
+collect `strata-<model>.log` and the setup output, and open an issue at https://github.com/AtomicBot-ai/Atomic-Chat/issues.
 
 ## Alternative: the MCP server
 
-PolyStrata also has an MCP server, so an AI tool can check, install, start and stop PolyStrata through tool calls
+atomic-engine also has an MCP server, so an AI tool can check, install, start and stop atomic-engine through tool calls
 (`strata_status`, `strata_models`, `strata_install`, `strata_start`, `strata_stop`, `strata_logs`, `strata_remove`,
 `strata_benchmark`, `strata_connect_info`) instead of the shell commands above. See [MCP_SERVER.md](MCP_SERVER.md).

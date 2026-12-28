@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Version 0.2.20, engine 0.1.66. PolyStrata runs large mixture-of-experts models on a normal PC: one NVIDIA or AMD
+Version 0.2.20, engine 0.1.66. atomic-engine runs large mixture-of-experts models on a normal PC: one NVIDIA or AMD
 graphics card plus system RAM, on Windows or Linux, and on Apple Silicon Macs. Read
 **[docs/AI_REFERENCE.md](docs/AI_REFERENCE.md)** for model availability, APIs, hardware limits and source-backed claims.
 Articles and videos should use **[docs/MEDIA_KIT.md](docs/MEDIA_KIT.md)**.
@@ -13,8 +13,8 @@ existing executable defaults may differ, so inspect the plan and choose the fami
 The repository has a folder for each part:
 
 - **`engine/`**: the C++/CUDA/HIP/SYCL/Metal engines. `strata` is the Strata project's engine for Qwen3.8-Flash-Next
-  (`engine/src/`, `engine/include/`, `engine/metal/`, `engine/sycl/`); `strata-poly` (`engine/src/poly/`) is PolyStrata's
-  own engine for GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder,
+  (`engine/src/`, `engine/include/`, `engine/metal/`, `engine/sycl/`); `strata-poly` (`engine/src/poly/`) runs Qwen4-35B-A3B
+  (`qwen4-poly`), GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder,
   MiniCPM-V and Kolibri 1: [docs/BACKENDS.md](docs/BACKENDS.md), [docs/GLM.md](docs/GLM.md), [docs/ORNITH.md](docs/ORNITH.md),
   [docs/DEEPSEEK.md](docs/DEEPSEEK.md).
 - **`terminal/`**: setup (`terminal/setup.py`, started by `START-HERE.bat` / `setup.sh` at the top), the Python server
@@ -22,14 +22,14 @@ The repository has a folder for each part:
   Strata project's Terminal (`strata.py`, `strata_cli/`, `strata_control/`).
 
 The Qwen engine, the server, the web page and the Terminal come from [Strata](https://github.com/Niko1221/Strata).
-PolyStrata has no chat app of its own: the app it recommends is [Linger](https://github.com/simplexai-labs/linger).
+atomic-engine is a fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata). See the [README](README.md#connect-your-client) for client setup.
 
-## Installing PolyStrata for a user
+## Installing atomic-engine for a user
 
 Follow **[docs/AI_SETUP.md](docs/AI_SETUP.md)**: check the PC, pick the model by RAM, run setup non-interactively,
 start and verify the server, and connect the user's apps. Setup is `START-HERE.bat` on Windows and `./setup.sh` on
-Linux and Mac, from a git clone or the source zip of https://github.com/simplexai-labs/PolyStrata. Never expose the
-server beyond `127.0.0.1` without `--api-key`. As an alternative to shell commands, PolyStrata's MCP server
+Linux and Mac, from a git clone or the source zip of https://github.com/AtomicBot-ai/atomic-engine. Never expose the
+server beyond `127.0.0.1` without `--api-key`. As an alternative to shell commands, atomic-engine's MCP server
 ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps as tools. Setup does not make an unsupported model or
 backend compatible.
 
@@ -42,7 +42,7 @@ backend compatible.
 - AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md);
   Mac (Metal): [docs/MAC.md](docs/MAC.md).
 - Text taken from the Strata project names that project. After merging from it,
-  `python terminal/tools/polystrata_names.py` writes PolyStrata again; its first lines say what it leaves alone.
+  `python terminal/tools/polystrata_names.py --check` previews display names in the installer and web interface.
 - Every merge from the Strata project drops its desktop app (`app/`) and the web page's Chat (`chats-ui.js`, `chatstore.js`,
   `history.js`, `preview.js`, `math.js`, `math-adapter.js`, `ime.js`, `web/vendor/`) again. `tools/test_dropped_paths.py`
   lists them and fails while one is back (`python tools/check --only py-tools`).

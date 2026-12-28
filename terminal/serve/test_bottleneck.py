@@ -102,14 +102,14 @@ class DiagnoseBottleneckTests(unittest.TestCase):
         # Generating slow with high SSD read and low GPU util
         d_gen = diagnose_bottleneck({"state": "generating", "tok_s": 5.5},
                                     {"disk_read_mb": 220.0, "gpu_util": 40})
-        self.assertEqual((d_gen["code"], d_gen["severity"]), ("disk_read_pressure", "warn"))
+        self.assertEqual((d_gen["code"], d_gen["severity"]), ("ssd_cold_experts", "warn"))
         self.assertIn("220", d_gen["summary"])
         self.assertIn("40%", d_gen["summary"])
 
         # Reading slow with high SSD read and GPU util None
         d_read = diagnose_bottleneck({"state": "reading", "prefill_tok_s_mean": 25.0, "prompt_total": 8192, "reused": 0},
                                      {"disk_read_mb": 300.0, "gpu_util": None})
-        self.assertEqual((d_read["code"], d_read["severity"]), ("disk_read_pressure", "warn"))
+        self.assertEqual((d_read["code"], d_read["severity"]), ("ssd_cold_experts", "warn"))
 
         # High GPU util (>= 65) means not SSD-starved
         d_fast_gpu = diagnose_bottleneck({"state": "generating", "tok_s": 5.5},
@@ -246,17 +246,19 @@ class MonitorWarning(unittest.TestCase):
         start = js.index("function renderBottleneck(")
         end = js.index("function renderSwap(", start)
         scenario = """
-const banner = {dataset: {}};
-const $ = () => banner;
+const banner = {dataset: {}}, text = {};
+const $ = id => id === "bottleneck-banner" ? banner : text;
 const out = [];
 for (const reading of [null, {severity: 'warn', summary: 'Memory pressure'},
                        {severity: 'critical', summary: '<critical>'},
-                       {severity: 'ok', summary: 'Generating'}]) {
+                       {code: 'healthy', severity: 'ok', summary: 'Generating'},
+                       {code: 'idle', severity: 'ok', summary: 'Ready'}]) {
   renderBottleneck(reading);
-  out.push([banner.hidden, banner.dataset.severity, banner.textContent]);
+  out.push([banner.hidden, banner.dataset.severity, text.textContent]);
 }
 console.log(JSON.stringify(out));
 """
         output = subprocess.check_output(["node", "-e", js[start:end] + scenario], timeout=10)
-        self.assertEqual(json.loads(output), [[True, "", ""], [False, "warn", "Memory pressure"],
-                                             [False, "critical", "<critical>"], [True, "", ""]])
+        self.assertEqual(json.loads(output), [[True, "ok", ""], [False, "warn", "Memory pressure"],
+                                             [False, "critical", "<critical>"], [False, "ok", "Generating"],
+                                             [True, "ok", ""]])

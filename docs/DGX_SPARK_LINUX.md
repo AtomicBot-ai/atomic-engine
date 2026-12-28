@@ -1,10 +1,10 @@
-# PolyStrata on the NVIDIA DGX Spark (Linux, ARM64)
+# atomic-engine on the NVIDIA DGX Spark (Linux, ARM64)
 
 The DGX Spark is a small desktop box with a GB10 chip: a Blackwell GPU (compute capability 12.1, 48 SMs) and 20 Arm CPU cores that share
-128 GB of memory. The Strata project's 0.2.7.1 ran Qwen3.8-Flash-Next on it, and PolyStrata installs the same engine there. This page says
+128 GB of memory. The Strata project's 0.2.7.1 ran Qwen3.8-Flash-Next on it, and atomic-engine installs the same engine there. This page says
 what works, how to install it, what the Spark does with its memory, and how the speeds were measured. It was tested on one Spark (Ubuntu
 24.04, driver 580.173, CUDA 13.0). Nothing here is known to work on another ARM machine, and it covers the Qwen3.8-Flash-Next engine only:
-the models of the PolyStrata engine (strata-poly) are not part of it.
+the models of atomic-engine (strata-poly) are not part of it.
 
 ## What works, and what does not
 
@@ -18,7 +18,7 @@ the models of the PolyStrata engine (strata-poly) are not part of it.
 ## Install
 
 ```sh
-git clone https://github.com/simplexai-labs/PolyStrata.git && cd PolyStrata
+git clone https://github.com/AtomicBot-ai/atomic-engine.git && cd atomic-engine
 ./setup.sh --setup --family qwen --model IQ3_S --context 65536 --vision no --yes --no-start --data-dir ~/PolyStrata-data
 ./setup.sh --setup --family nvfp4 --model NVFP4 --context 65536 --vision no --yes --no-start --data-dir ~/PolyStrata-data
 ```

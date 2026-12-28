@@ -1,7 +1,7 @@
 # Qwen3.6-35B-A3B: pictures, several requests at once and speed
 
 This page is for people who run [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) (35B mixture of
-experts, 3B active, 256 experts, top-8) with PolyStrata and want to know how pictures, parallel requests and the prompt
+experts, 3B active, 256 experts, top-8) with atomic-engine and want to know how pictures, parallel requests and the prompt
 chunk behave. For sizes and memory, see [MODELS.md](MODELS.md). This is the Strata project's own engine path, picked
 in setup with `--family qwen36-strata`; `--family qwen36` runs the same model on strata-poly instead
 ([BACKENDS.md](BACKENDS.md#qwen36-on-two-engines)).
@@ -30,7 +30,7 @@ START-HERE.bat --setup --family qwen36-strata --model UD-Q4_K_XL --vision yes --
 
 The vision encoder is Unsloth's `mmproj-F16.gguf` (0.9 GB, pinned revision, SHA-256 checked by setup): a 27-layer ViT
 with a 2x2 merger, the same projector family as the Flash-Next models' (`qwen3vl_merger`; only its output width
-differs: 2048 here, 2560 there). PolyStrata runs it with the same helper (`strata-vision`), so the
+differs: 2048 here, 2560 there). atomic-engine runs it with the same helper (`strata-vision`), so the
 encoder choices are the Flash-Next ones ([Images](DETAILS.md#images-vision)).
 
 Pictures are on by default, by the same rule as for every model on NVIDIA and AMD cards:
@@ -47,7 +47,7 @@ Pictures work with several requests at once, with the MTP drafts and with the co
 sent again continues from the held state when its pictures are the same (matched by the server's key for each
 picture). A different picture starts that conversation again.
 
-> **Measured on:** RTX 3060 12 GB (CUDA) and an R9700 box (32 threads) and a 3060 box (10 threads), UD-Q4_K_XL, PolyStrata
+> **Measured on:** RTX 3060 12 GB (CUDA) and an R9700 box (32 threads) and a 3060 box (10 threads), UD-Q4_K_XL, atomic-engine
 > 0.1.45.
 
 | Encoder | Time per picture (640x400 = 260 tokens / 800x450 = 350 tokens) | VRAM |
@@ -166,7 +166,7 @@ the box's GPU lock.
 > CPU on both sides, the same prompt ids, llama.cpp's answer fed to both, logits compared step by step over 24 steps.
 > The floor is llama.cpp's CPU backend against its own HIP run.
 
-| Picture and question | Prompt tokens | First token | Mean KL, llama.cpp HIP vs PolyStrata | Floor |
+| Picture and question | Prompt tokens | First token | Mean KL, llama.cpp HIP vs atomic-engine | Floor |
 | --- | ---: | --- | ---: | ---: |
 | 640x400, text in the image | 288 | same | 0.029 | 0.056 |
 | 640x400, list the shapes | 294 | same | 0.035 | 0.039 |
@@ -183,7 +183,7 @@ tokens as without them (10 prompts x 128 greedy tokens).
 > **Measured on:** same prompts, greedy, 128 new tokens each, wall time from first request to last answer, 5
 > interleaved pairs, medians, PolyStrata 0.1.45 with `--batch 8 --mtp 0` against `llama-server -np N`.
 
-| Card | Requests | PolyStrata tok/s | llama.cpp | Ratio |
+| Card | Requests | atomic-engine tok/s | llama.cpp | Ratio |
 | --- | ---: | ---: | ---: | ---: |
 | R9700 32 GB, UD-Q4_K_XL | 1 | 83.9 | 73.8 | 1.14 |
 | | 2 | 173.5 | 107.4 | 1.61 |
@@ -193,7 +193,7 @@ tokens as without them (10 prompts x 128 greedy tokens).
 | | 2 | 85.1 | 52.5 | 1.62 |
 | | 4 | 99.3 | 63.0 | 1.58 |
 
-All pairs were faster for PolyStrata. Every slot's tokens equal the tokens of the same request alone.
+All pairs were faster for atomic-engine. Every slot's tokens equal the tokens of the same request alone.
 
 ### Several requests with the base engine, and with `--batch-mtp`
 

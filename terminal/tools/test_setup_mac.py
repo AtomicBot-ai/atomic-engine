@@ -630,8 +630,8 @@ class MacAppUnsloth(unittest.TestCase):
         with mock.patch.object(setup, "fail", fail):
             with self.assertRaises(SystemExit):
                 self.install("UD-IQ1_M", engines=[4242])
-        self.assertEqual(said[0][0], "a PolyStrata engine is running (pid 4242): preparing a model beside it can freeze this Mac")
-        self.assertEqual(said[0][1], "stop the model in PolyStrata (unload it), then install again")
+        self.assertEqual(said[0][0], "an atomic-engine process is running (pid 4242): preparing a model beside it can freeze this Mac")
+        self.assertEqual(said[0][1], "stop the model in atomic-engine (unload it), then install again")
 
     def test_the_disk_check_counts_the_repacked_file(self):
         self.shards("UD-IQ1_M")
@@ -741,13 +741,13 @@ class SmallerModelCatalog(unittest.TestCase):
 
     def test_uses_shared_family_sizes_and_filenames(self):
         catalog = M.smaller_model_catalog()
-        self.assertEqual(set(catalog), {f for f,d in setup.FAMILIES.items() if d.get("engine")=="poly"})
+        self.assertEqual(set(catalog), {f for f,d in setup.FAMILIES.items() if d.get("engine")=="poly"} | set(setup.QWEN4_FAMILIES))
         for family, entry in catalog.items():
             self.assertTrue(entry["metal_ready"])
             self.assertFalse(entry["model_validated"])
             self.assertEqual(set(entry["models"]), set(setup.family_models(family)))
             for model, spec in entry["models"].items():
-                self.assertEqual(spec["files"][0], setup.model_file(setup.FAMILIES[family], model, 1))
+                self.assertEqual(spec["files"][0], setup.model_file(setup.FAMILIES.get(family) or setup.QWEN4_FAMILIES[family], model, 1))
                 self.assertGreater(spec["download_gb"], 0)
         self.assertIn("QAD-Q4_0", catalog["lfm25"]["models"])
         self.assertIn("APEX-I-MINI", catalog["ornith"]["models"])
@@ -770,7 +770,7 @@ class SmallerModelSetup(unittest.TestCase):
         for family, model in [(f,m) for f in M.MAC_POLY_FAMILIES for m in setup.family_models(f)]:
             with self.subTest(family=family, model=model), tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
                 root = Path(tmp)
-                fam = setup.FAMILIES[family]
+                fam = setup.FAMILIES.get(family) or setup.QWEN4_FAMILIES[family]
                 spec = setup.family_models(family)[model]
                 names = [setup.model_file(fam, model, i) for i in range(1, setup.model_shards(fam, model)+1)]
                 if spec.get("draft_model"):
@@ -1150,7 +1150,7 @@ class FullCatalog(unittest.TestCase):
 
     def test_every_family_and_quant_uses_the_shared_catalog(self):
         catalog = M.model_catalog()
-        families = {**setup.FAMILIES, **setup.OWN_PATH_FAMILIES}
+        families = {**setup.FAMILIES, **setup.OWN_PATH_FAMILIES, **setup.QWEN4_FAMILIES}
         self.assertEqual(set(catalog), set(families))
         for family, fam in families.items():
             models = fam["models"] if family in setup.OWN_PATH_FAMILIES else setup.family_models(family)
@@ -1385,7 +1385,7 @@ class CustomGgufMac(unittest.TestCase):
             self.assertEqual(cfg["args"][cfg["args"].index("--model") + 1], str(gguf))
             self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "131072")
             self.assertEqual(cfg["port"], 8082)
-            self.assertFalse(cfg["mtp"])
+            self.assertFalse(cfg.get("mtp", False))
             self.assertNotIn("--draft-model", cfg["args"])
             self.assertEqual(cfg["model_name"], base.lower())
             self.assertEqual(cfg["display_name"], base)

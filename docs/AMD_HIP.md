@@ -1,6 +1,6 @@
 # AMD Radeon: the HIP backend
 
-PolyStrata runs on AMD Radeon cards through its HIP backend, the same engine as on NVIDIA compiled for AMD. This page is for
+atomic-engine runs on AMD Radeon cards through its HIP backend, the same engine as on NVIDIA compiled for AMD. This page is for
 people with an RX 6000, 7000 or 9000 card or a Radeon AI PRO R9700, and for anyone building the engine from source.
 The Ryzen AI Max "Strix Halo" APU has its own page: [STRIX_HALO.md](STRIX_HALO.md). Integrated Radeon chips in mini PCs are
 covered under [Integrated GPUs](#integrated-gpus-mini-pcs).
@@ -11,11 +11,11 @@ The same setup as on NVIDIA ([INSTALL.md](INSTALL.md#amd-cards)): double-click `
 Linux. Only the AMD graphics driver must be installed (Windows: [AMD Software: Adrenalin Edition](https://www.amd.com/en/support/download/drivers.html);
 Linux: the kernel's amdgpu driver, no ROCm install).
 
-Setup picks `--backend hip` by itself on a PC with no NVIDIA card PolyStrata can use; `--backend hip` chooses it on a PC that
+Setup picks `--backend hip` by itself on a PC with no NVIDIA card atomic-engine can use; `--backend hip` chooses it on a PC that
 has both. Other AMD architectures and mixed AMD/NVIDIA runs are not supported.
 
 - **Windows:** Qwen3.8-Flash-Next runs on the Strata project's ready-made HIP engine, which setup downloads for the card
-  ([packages](#ready-made-packages)). PolyStrata's own models run on strata-poly, which setup compiles on the PC for the card
+  ([packages](#ready-made-packages)). atomic-engine's own models run on strata-poly, which setup compiles on the PC for the card
   ([Windows](#windows)).
 - **Linux:** setup compiles the engine for the card ([Install with setup](#install-with-setup-source-checkout-linux)).
 
@@ -123,14 +123,14 @@ reused. The Monitor shows the card's load, VRAM, temperature and power from Linu
 
 ## Windows
 
-An AMD card on Windows is set up like an NVIDIA one: download PolyStrata and double-click `START-HERE.bat`. On a PC with
-no NVIDIA card PolyStrata can use, the AMD card is chosen by itself; with both, `--backend hip` chooses it. You need Windows
+An AMD card on Windows is set up like an NVIDIA one: download atomic-engine and double-click `START-HERE.bat`. On a PC with
+no NVIDIA card atomic-engine can use, the AMD card is chosen by itself; with both, `--backend hip` chooses it. You need Windows
 10 or 11 (64-bit), a supported card and a current AMD driver. No ROCm or HIP SDK and no admin rights.
 
 - **Engine for Qwen3.8-Flash-Next:** the Strata project's ready-made HIP engine for the card ([packages](#ready-made-packages)),
   into `terminal\engine\`. It carries the ROCm libraries it needs. `START-HERE.bat --backend hip --build` compiles it on the
   PC instead (below).
-- **Engine for PolyStrata's own models:** strata-poly, compiled on the PC for the card into `terminal\engine-poly\`, again only
+- **Engine for atomic-engine's own models:** strata-poly, compiled on the PC for the card into `terminal\engine-poly\`, again only
   when its source changes. It needs the Visual Studio C++ build tools (2019 or 2022, workload "Desktop development with
   C++"); setup stops and says so when they are missing. ROCm comes from AMD's TheRock wheels in `terminal\.rocm-win`.
 
@@ -165,7 +165,7 @@ no NVIDIA card PolyStrata can use, the AMD card is chosen by itself; with both, 
 - **WMMA prompt attention** is opt-in on Windows (`STRATA_HIP_WMMA=1`); it is the default on gfx12 on Linux.
 
 **Reporting a Windows AMD run.** Give your card, the driver version (AMD Software > System), the output of the two commands
-below (from the `terminal` folder of PolyStrata, after `set PATH=%CD%\engine\rocm\bin;%PATH%`), the end of `strata-<model>.log`, and the speed
+below (from the `terminal` folder of atomic-engine, after `set PATH=%CD%\engine\rocm\bin;%PATH%`), the end of `strata-<model>.log`, and the speed
 lines the server window prints for a first answer.
 
 ```bat
@@ -488,7 +488,7 @@ is not the default. A newer `linux-firmware` is the likely cure and is a host ch
 
 ## strata-poly on AMD (beta)
 
-The four smaller models of PolyStrata's own engine (Qwen3.6, Ornith 1.5, Gemma 4, Tiel Coder) and GLM 5.3 Flash
+The four smaller models of atomic-engine's own engine (Qwen3.6, Ornith 1.5, Gemma 4, Tiel Coder) and GLM 5.3 Flash
 run through `strata-poly`, which is CUDA-shaped code; since 0.1.42-poly.4 it compiles for an AMD card through the
 same `hip_compat` headers as the main engine, with the CUDA driver's virtual memory calls mapped onto HIP's
 (`hip_compat/cuda.h`). There is no ready-made AMD engine: setup compiles one for the card. On Linux with ROCm from
@@ -1101,7 +1101,7 @@ and checks the fallbacks.
 ## Session copies across HIP memory mappings
 
 For a HIP build of `strata-poly`, add `-DSTRATA_HIP_VMM_CACHE_COPY=ON`
-when configuring CMake to try the workaround from PolyStrata #554.
+when configuring CMake to try the workaround from atomic-engine #554.
 It is off by default. It affects saving and loading Qwen3.5 MoE,
 GLM and DeepSeek V4 session rows with gaps between them.
 

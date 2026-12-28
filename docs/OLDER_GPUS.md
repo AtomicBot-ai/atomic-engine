@@ -4,7 +4,7 @@ This page is for people with an NVIDIA card older than the RTX 20 series, an old
 The install is the usual one ([INSTALL.md](INSTALL.md)): `START-HERE.bat` or `./setup.sh`. Pascal and Volta use the
 experimental CUDA 12 engine. The `--cuda`, `--gpus`, `START-HERE.bat` and `UPDATE.bat` examples below are setup's options.
 
-PolyStrata's supported cards are NVIDIA RTX 20 / 30 / 40 / 50 and the AMD cards in [AMD_HIP.md](AMD_HIP.md). The cards below run
+atomic-engine's supported cards are NVIDIA RTX 20 / 30 / 40 / 50 and the AMD cards in [AMD_HIP.md](AMD_HIP.md). The cards below run
 through opt-in, experimental paths that community members wrote and measured. The maintainers own one of these cards, a Tesla
 P100, and test on it. Every other path is compile-checked and unit-tested, and the ready-made engines and their output are
 unchanged. Numbers are the reporters' own, on one machine each, unless the text says the maintainers measured them.
@@ -87,11 +87,11 @@ The choice is kept in the model's config (`"cuda": 12`). Starts and `UPDATE.bat`
 Setting the model up again chooses again (add `--cuda 12` to keep a forced choice). A Pascal or Volta card added to a model at a
 start (`--gpus`) moves that model to the CUDA 12 engine.
 
-`--cuda 12` is also the way to run PolyStrata with an NVIDIA driver older than 580. The oldest driver the CUDA 12 engine runs on is the
+`--cuda 12` is also the way to run atomic-engine with an NVIDIA driver older than 580. The oldest driver the CUDA 12 engine runs on is the
 `min_driver` of its package (575.51 or newer at the moment, as in the Docker `cuda12` image, [DOCKER.md](DOCKER.md)). Setup reads it from
 the installed package or the signed update feed and says it in the "driver too old" stop; `strata update` enforces the same number. NVIDIA's
 own table lets CUDA 12 programs start on older drivers (525 on Linux, 527 on Windows), but the packages are built with CUDA 12.9 and were
-not tested on such drivers, so PolyStrata does not promise that range.
+not tested on such drivers, so atomic-engine does not promise that range.
 
 ### Mixed cards
 

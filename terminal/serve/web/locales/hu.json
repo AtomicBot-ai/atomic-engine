@@ -1,5 +1,5 @@
 {
-  "header.github": "PolyStrata a GitHubon",
+  "header.github": "atomic-engine a GitHubon",
   "model.alreadyUnloaded": "Már ki van töltve",
   "model.busy": "A modell foglalt",
   "model.confirmUnload": "Kitöltöd a modellt és felszabadítod a GPU-t? A Betöltés, vagy a következő üzenet, visszahozza.",

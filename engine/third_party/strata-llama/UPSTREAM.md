@@ -2,7 +2,7 @@
 
 `strata-vision` (tools/vision, the Qwen picture reader) is built from llama.cpp's own CMake: `llama` (the model and vocabulary code), `mtmd` (the image
 encoder library) and the whole of `ggml` with its backend registry and the CPU, CUDA, HIP, SYCL and Metal backends. This folder holds exactly those
-sources, copied unchanged from llama.cpp, so a release build, a Docker build, CI and setup need no llama.cpp download for the picture reader.
+sources from llama.cpp, so a release build, a Docker build, CI and setup need no llama.cpp download for the picture reader.
 
 pin: 3cf03257f219afbe7334045ff7c6a06ac68c627d
 
@@ -11,8 +11,9 @@ Upstream: https://github.com/ggml-org/llama.cpp at that commit (the same pin as 
 lists are in `licenses/` and in the headers of `vendor/` (miniaudio: MIT-0 / public domain, stb: MIT / public domain, nlohmann json: MIT, sheredom
 subprocess.h: public domain, hash: see its files).
 
-**Every file is byte-identical to the pin (LF line ends): there are no Strata edits, and the CMake files are llama.cpp's own.** That is what keeps the
-strata-vision binaries identical to the ones built from the downloaded tree. The tree keeps llama.cpp's layout, so `tools/vision/CMakeLists.txt` takes it
+Three files differ from the pin. The local chat sources omit the Yandex template and keep the remaining enum values stable.
+The mtmd helper omits one TTS locale alias. Each edited entry records both the local hash and the original upstream hash.
+The tree keeps llama.cpp's layout, so `tools/vision/CMakeLists.txt` takes it
 as `LLAMA_DIR` (default `third_party/strata-llama`); `-DLLAMA_DIR=<llama.cpp checkout>` (in scripts: `STRATA_GGML_DIR`) still builds from such a checkout
 instead (an override kept for two releases, then removed).
 
@@ -651,8 +652,8 @@ upstream 0b380fbc29f7e757e24d0950f0119b464e7bd510c920a4c431d1469c829e4fe4 0b380f
 upstream cfd0adde7f878f6c1663da01aae3f0230e9ed6aabe59500db38ee285145983c1 cfd0adde7f878f6c1663da01aae3f0230e9ed6aabe59500db38ee285145983c1 src/llama-arch.h
 upstream 484607d92fb08d510727e0c4b01139e27a40137ef03e74e1dbea4aac3965e328 484607d92fb08d510727e0c4b01139e27a40137ef03e74e1dbea4aac3965e328 src/llama-batch.cpp
 upstream 7000dfd8750e06c544642dd7b84c882191702ad46ced1a4d6ad109462d1a1013 7000dfd8750e06c544642dd7b84c882191702ad46ced1a4d6ad109462d1a1013 src/llama-batch.h
-upstream 0029616465e6d641c1e75a0e0e6e132f3ea6177593735d7f16c89e7edfbbe9a8 0029616465e6d641c1e75a0e0e6e132f3ea6177593735d7f16c89e7edfbbe9a8 src/llama-chat.cpp
-upstream 15d7f3257e01e3f095d79350f969658abfb0f0305a4f9bc734ebfafb067ed80c 15d7f3257e01e3f095d79350f969658abfb0f0305a4f9bc734ebfafb067ed80c src/llama-chat.h
+edited e446307156916744832dc74debb54f3363e1399ecabb3b066c0b46f35beeda13 0029616465e6d641c1e75a0e0e6e132f3ea6177593735d7f16c89e7edfbbe9a8 src/llama-chat.cpp
+edited 1a6e0acf05fc14a9e4cd0e6f79005ad8a47144fc623fbf92dec481ec5185c947 15d7f3257e01e3f095d79350f969658abfb0f0305a4f9bc734ebfafb067ed80c src/llama-chat.h
 upstream 9f246c4f7268d1438c3e6f4a544cd497feffe777095eeaa1606a24a3d2f07008 9f246c4f7268d1438c3e6f4a544cd497feffe777095eeaa1606a24a3d2f07008 src/llama-context.cpp
 upstream bebc769dd72dcaaf8439dba7b10cc39f248b157b1093b467724b72b1dc35a5a7 bebc769dd72dcaaf8439dba7b10cc39f248b157b1093b467724b72b1dc35a5a7 src/llama-context.h
 upstream 95ab4b7b72851eb381a3d2ff2e9f18731103ba5f9f5f216882a034319e709297 95ab4b7b72851eb381a3d2ff2e9f18731103ba5f9f5f216882a034319e709297 src/llama-cparams.cpp
@@ -926,7 +927,7 @@ upstream f0bf28dabdf22251efb03552bae21a2ac5ba753715c61b7be7b0a0a89681e251 f0bf28
 upstream 0f1ee34c64a7fe3355802dd4e6456542b6939fb749d595364c17b2fd7a107f92 0f1ee34c64a7fe3355802dd4e6456542b6939fb749d595364c17b2fd7a107f92 tools/mtmd/mtmd-audio.h
 upstream 92694f41553d76165428deddc11e5100da9bce79f66fd4918b4972bb9e6959bb 92694f41553d76165428deddc11e5100da9bce79f66fd4918b4972bb9e6959bb tools/mtmd/mtmd-cli.cpp
 upstream b54b7fc3e99dcb8f9f7470ab7727513c1cd8d4e19d631a3344ea77c14598e219 b54b7fc3e99dcb8f9f7470ab7727513c1cd8d4e19d631a3344ea77c14598e219 tools/mtmd/mtmd-helper-common.h
-upstream 75f70bab0c9f00ea783aa494331d4ce11769a017e597f94e9f4609ccad9b73d1 75f70bab0c9f00ea783aa494331d4ce11769a017e597f94e9f4609ccad9b73d1 tools/mtmd/mtmd-helper-gen.cpp
+edited d711dddc16a5309913b0c6417923674454fcb201e55096cc2a135cba39aca32c 75f70bab0c9f00ea783aa494331d4ce11769a017e597f94e9f4609ccad9b73d1 tools/mtmd/mtmd-helper-gen.cpp
 upstream bf84fc80bf501e5ac00c4372293d8a318e08aa83b0ab64802799b6a982074a4b bf84fc80bf501e5ac00c4372293d8a318e08aa83b0ab64802799b6a982074a4b tools/mtmd/mtmd-helper.cpp
 upstream a4f69e73bf7a4e93fdaac8052ca315e8b8f2c16942dc26f0d2e69238f3b5eb4b a4f69e73bf7a4e93fdaac8052ca315e8b8f2c16942dc26f0d2e69238f3b5eb4b tools/mtmd/mtmd-helper.h
 upstream 7dc760e4f85e38e11d11268ae412c3b6c0a32389c6c584ca34dd7b4a679f950b 7dc760e4f85e38e11d11268ae412c3b6c0a32389c6c584ca34dd7b4a679f950b tools/mtmd/mtmd-image.cpp
