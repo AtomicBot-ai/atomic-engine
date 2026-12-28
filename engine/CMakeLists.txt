@@ -653,6 +653,14 @@ strata_ggml_resolve("${CMAKE_CURRENT_SOURCE_DIR}")
 # strata-poly (cmake/strata_poly.cmake).  Its prompt products are Strata's own kernels on CUDA and HIP; llama.cpp's MMQ
 # in their place (an override kept for two releases) needs ggml-cuda, which only a checkout given as -DSTRATA_GGML_DIR has.
 option(STRATA_BUILD_POLY "Build strata-poly" ON)
+option(STRATA_DS41_RUNTIME "Build the dedicated 1214 R2 worker for Windows CUDA" OFF)
+if(STRATA_DS41_RUNTIME)
+  if(NOT (WIN32 AND STRATA_CPU_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND STRATA_BUILD_POLY
+          AND STRATA_ENABLE_CUDA AND STRATA_NATIVE_EXPERTS AND STRATA_OWN_CPU_QUANT)
+      OR STRATA_ENABLE_HIP OR STRATA_POLY_NEMOCHONK)
+    message(FATAL_ERROR "1214 runtime needs a dedicated Windows x64 CUDA build with native experts and CPU quant")
+  endif()
+endif()
 option(STRATA_POLY_MMQ "strata-poly: llama.cpp's MMQ prompt kernels instead of Strata's own (needs -DSTRATA_GGML_DIR=<llama.cpp checkout>)" OFF)
 if(STRATA_POLY_MMQ AND NOT EXISTS "${_strata_ggml_root}/ggml/src/ggml-cuda/mmq.cuh")
   message(FATAL_ERROR "STRATA_POLY_MMQ needs llama.cpp's ggml-cuda: give a checkout with -DSTRATA_GGML_DIR (looked in ${_strata_ggml_root})")

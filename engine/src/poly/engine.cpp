@@ -7,12 +7,20 @@
 #include "basinkv.hpp"
 #include "device_pick.hpp"
 #include "q4k_quant.hpp"
+#ifdef STRATA_DS41_RUNTIME
+#include "q3k_quant.hpp"
+#endif
 #include "stage_copy.hpp"
 #include "win_direct_io.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
 
 #include "deepseek4.hpp"
+#ifdef STRATA_DS41_RUNTIME
+#include "dsv41_groups.hpp"
+#include "dsv41_memory_plan.hpp"
+#include "dsv41_prefill_batch.hpp"
+#endif
 #include "gemma4.hpp"
 #include "glm5next.hpp"
 #include "kolibri1.hpp"
@@ -114,6 +122,11 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #include <windows.h>
 #include <malloc.h>
 #include <psapi.h>
+#ifdef STRATA_DS41_RUNTIME
+#include <condition_variable>
+#define STRATA_DS41_WIN_AHEAD 1
+#include "dsv41_micro_predictor.hpp"
+#endif
 #endif
 #if defined(__APPLE__)
 #include <fcntl.h>
@@ -671,6 +684,46 @@ void touch_pages(const uint8_t* p, size_t n) {
     if (n > 0) seen = (uint8_t) (seen + p[n - 1]);   // its last page, when it starts in one
 }
 
+#ifdef STRATA_DS41_RUNTIME
+// Owned by the serving thread. Readers publish their maximum possible footprint
+// before enqueue, so cancelled and partially read experts remain eligible.
+struct Rd11Touches {
+    const void* owner=nullptr;
+    unsigned long long bits[40][6]{};
+    bool fallback=false;
+    static int policy() {
+        static int value=[] {
+            const char* p=std::getenv("STRATA_POLY_DS41_RD11_TRIM");
+            if(!p||!*p)return 0;
+            if(*p<'0'||*p>'3'||p[1])throw std::invalid_argument("RD11 trim");
+            return int(*p-'0');
+        }();
+        return value;
+    }
+    static bool detail() {
+        static bool value=Dsv41Groups::enabled("STRATA_POLY_DS41_RD11_AUDIT");
+        return value;
+    }
+    static Rd11Touches& get(const void* owner) {
+        static thread_local Rd11Touches t;
+        if(t.owner!=owner) {
+            t.owner=owner;t.fallback=false;
+            std::memset(t.bits,0,sizeof(t.bits));
+        }
+        return t;
+    }
+    void touch(int il,int e) {
+        if(unsigned(il)>=40 || unsigned(e)>=384)throw std::logic_error("RD11 bad touch");
+        // A shared page may be unlocked only when both neighbours are victims.
+        for(int i=std::max(0,e-1);i<=std::min(383,e+1);++i)
+            bits[il][i/64]|=1ull<<(i%64);
+    }
+    bool test(int il,int e) const {return (bits[il][e/64]>>(e%64))&1ull;}
+    void clear(int il,int e) {bits[il][e/64]&=~(1ull<<(e%64));}
+};
+#include "dsv41_hybrid_ahead.inc"
+
+#endif
 // The mapped file's pages come into this process's page table as they are first read, a fault every few pages,
 // and an expert read through those faults arrives at half the speed: 21.0 against 11.0 ms a token for GLM 5.3
 // Flash's CPU experts on the two-socket Xeon, while every expert a token meets is new to the process.  So one
@@ -1678,6 +1731,10 @@ void* Engine::dmalloc(size_t bytes, const char* what) {
                                  " MiB): " + cudaGetErrorString(e));
     }
     dev_allocs_.push_back(p);
+#ifdef STRATA_DS41_RUNTIME
+    if (Dsv41Groups::enabled("STRATA_POLY_DS41_VRAM_TRACE"))
+        std::fprintf(stderr, "strata-poly: DS41_ALLOC bytes=%zu label=%s\n", std::max<size_t>(bytes, 256), what);
+#endif
     return p;
 }
 
@@ -4945,6 +5002,14 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (qwen35) return std::make_unique<Qwen35>();
         if (name == "gemma4") return std::make_unique<Gemma4>();
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
+#ifdef STRATA_DS41_RUNTIME
+        if (name == "deepseek41") {
+            const char* enable = std::getenv("STRATA_POLY_DS41");
+            if (!enable || std::strcmp(enable, "1") != 0)
+                throw std::runtime_error("native deepseek41 is experimental, set STRATA_POLY_DS41=1 to enable it");
+            return std::make_unique<DeepSeek4>();
+        }
+#endif
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
         if (name == "kolibri1") return std::make_unique<Kolibri1>();
@@ -5126,7 +5191,23 @@ const Shards& Engine::home(const TensorInfo& t) const {
 // model's tensors through twice).
 Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                    float (*fix)(float)) {
+#ifdef STRATA_DS41_RUNTIME
+    const size_t before = dense_at_;
+    // Route the target's resident Q5_K matrices through the existing
+    // two-pass packer. Draft tensors and mapped routed experts bypass upload().
+    const bool convert = ds41_requant_ && want == kAnyMat && t &&
+                         t->type == uint32_t(strata::quant::Type::Q5_K) &&
+                         (!ds41_attention_only_ || name.ends_with(".attn_q_b.weight") ||
+                          name.ends_with(".attn_output_a.weight") || name.ends_with(".attn_output_b.weight"));
+    Dev d = upload_as(t, name, n_in, n_out, convert ? kGuessMat : want, fix);
+    if (convert && d.type != guess_type_)
+        throw std::runtime_error("DS41 cannot requantize " + name);
+    if (dense_ && Dsv41Groups::enabled("STRATA_POLY_DS41_VRAM_TRACE"))
+        std::fprintf(stderr, "strata-poly: DS41_MATRIX bytes=%zu type=%u name=%s\n",
+                     dense_at_ - before, unsigned(d.type), name.c_str());
+#else
     Dev d = upload_as(t, name, n_in, n_out, want, fix);
+#endif
     d.scale = global_scale(*t);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const bool is_custom_mat = (d.type == hc_fp8::kTypeHcFp8);
@@ -5188,6 +5269,9 @@ Dev Engine::upload_as(const TensorInfo* t, const std::string& name, int64_t n_in
         if (out > 0 && out < bytes) {
             const Dev d{dense_ ? dense_ + dense_at_ : nullptr, guess_type_, (int) n_in, (int) n_out};
             void (*quantize)(const float*, void*, int64_t) = guess_type_ == 6    ? strata::quant::quantize_q5_0_ref
+#ifdef STRATA_DS41_RUNTIME
+                                                             : guess_type_ == 11 ? strata::poly::quantize_q3_K_ref
+#endif
                                                              : guess_type_ == 12 ? strata::poly::quantize_q4_K_ref
                                                              : guess_type_ == 13 ? strata::quant::quantize_q5_K_ref
                                                              : guess_type_ == 14 ? strata::quant::quantize_q6_K_ref
@@ -9435,6 +9519,15 @@ void Engine::load(const Options& o) {
                      hc_fp8_count_, pack_mib, orig_mib, freed_mib);
     }
 #endif
+#ifdef STRATA_DS41_RUNTIME
+    if (ds41_requant_) {
+        if (!requant_tensors_ || !requant_saved_bytes_)
+            throw std::runtime_error("DS41 trunk requantization found no Q5_K matrices");
+        std::fprintf(stderr, "strata-poly: DS41_TRUNK format=%s matrices=%d saved_bytes=%zu dense_bytes=%zu\n",
+                     ds41_attention_only_ ? "attn_q4_k" : (guess_type_ == 11 ? "q3_k" : "q4_k"),
+                     requant_tensors_, requant_saved_bytes_, dense_bytes_);
+    }
+#endif
     if (!opt_.dense_requant.empty()) {
         std::fprintf(stderr, "strata-poly: dense requant (%s): %d tensors requantized, saved %.1f MiB VRAM\n",
                      opt_.dense_requant.c_str(), requant_tensors_, (double) requant_saved_bytes_ / 1048576.0);
@@ -10003,7 +10096,17 @@ void Engine::load(const Options& o) {
     }
     // nothing is read from the files when every expert is in VRAM, nor through the mapping for the mirror,
     // bounded pinned, cold LUT, or an opt-in/cgroup uncached pool (whose cold misses bypass the OS file cache)
+#ifdef STRATA_DS41_RUNTIME
+    // With no routing profile, ram_keep() ranks unused experts equally. Faulting that arbitrary
+    // subset into the working set on 1214 competes with the first request for RAM and disk reads.
+    const auto* map_arch = gg_->get("general.architecture");
+    bool demand_only = map_arch && map_arch->s == "deepseek41" && soft_mmap_ && prior_.empty() &&
+                       !opt_.lock_experts && outside.empty();
+    if (demand_only) std::fprintf(stderr, "strata-poly: deepseek41 mapped experts on demand (no profile)\n");
+    if (!demand_only && !all_cached() && mirror_of_.empty() && !bounded_pinned_ && !(pool_uncached_ && pool_) &&
+#else
     if (!all_cached() && mirror_of_.empty() && !bounded_pinned_ && !(pool_uncached_ && pool_) &&
+#endif
         (!cold_lut_active() || !outside.empty())) {
         // Until the mapper finishes it may fault pages back in after trim() drops them.
         const auto start_mapper = [this](auto work) {
@@ -10131,6 +10234,12 @@ void Engine::alloc() {
     rows_ = opt_.dump ? 1 : std::min(opt_.prompt_batch, opt_.max_context);
     const size_t most = std::min<size_t>(kReadBytes / ((size_t) streams() * n_embd_ * sizeof(float)), opt_.max_context);
     read_rows_ = rows_ < kStageRows ? rows_ : std::max(rows_, (int) most / rows_ * rows_);
+#ifdef STRATA_DS41_RUNTIME
+    // Keep the host memory check between tiles even when read() can combine them.
+    if (rows_ >= kStageRows && rows_ <= Ds41PrefillBatch::rows && Ds41PrefillBatch::enabled() && opt_.draft &&
+        !opt_.gpu_experts && !opt_.pool_uncached && meta_u("deepseek41.block_count", 0) == 40)
+        read_rows_ = rows_;
+#endif
     rec_n_ = recurrent_floats();
     const size_t dh = (size_t) draft_h_floats();
     state_n_ = rec_n_ + (draft_ ? dh : 0);
@@ -11253,6 +11362,132 @@ void Engine::warmup_serve_graphs() {
 
 // Drop whole mapped pages in contiguous expert runs. During pressure, stop as soon as the OS
 // reports enough available RAM. A later poll can trim pages that have since been faulted back in.
+#ifdef STRATA_DS41_RUNTIME
+void Engine::trim_mapped_experts(bool hot, uint64_t target_free, size_t limit) {
+    // When all routed experts run on the CPU, no slot trades update kept_. Use the routes
+    // observed so far, including during the first request. Re-ranking touches no weight pages.
+    auto* const mem = Dsv41Memory::active;
+    const bool active = mem && mem->owner == this && mem->phase >= 0;
+    const bool observe = active && mem->trace;
+    const bool track = observe;
+    const auto started = observe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool direct = soft_mmap_ && !opt_.gpu_experts && !pool_ && !opt_.lock_experts &&
+                        prior_.empty() && n_swap_ == 0;
+    const bool prefer = direct && active && mem->prefer && !mem->state.empty() &&
+                        mirror_of_.empty() && !cold_lut_active();
+    const bool rd11=observe && n_expert_==384 && layers_.size()==40 && n_embd_==5120 && n_ff_exp_==2304;
+    const bool info=rd11 && Rd11Touches::detail();
+    const int policy=rd11 ? Rd11Touches::policy() : 0;
+    auto* bits=rd11 && policy>=2 && direct && prefer && !Rd11Touches::get(this).fallback ? &Rd11Touches::get(this):nullptr;
+    if(rd11 && (info || policy) && Ds41Ahead::active && Ds41Ahead::active->owner==this) {
+        Ds41Ahead::active->shutdown();
+        bits=nullptr;
+    }
+    const auto ws0=info? Dsv41Memory::snapshot().working:0;
+    const auto avail0=info?ram_available():0;
+    const auto drop0=rd11?mem->stats.released:0;
+    using Rc=std::chrono::steady_clock;
+    const auto t0=info?Rc::now():Rc::time_point{};
+    double poll_us=0,unlock_us=0;
+    unsigned polls=0,os=0,skips=0,layers_scanned=0,samples=0,present=0;
+    unsigned long long volume=0;
+    if (!hot && direct) {
+        const auto* arch = gg_->get("general.architecture");
+        if (arch && arch->s == "deepseek41" && prefer) {
+            std::vector<float> rank(kept_.size(), 0.f);
+            for (size_t il = 0; il < layers_.size(); ++il) {
+                const auto& layer = layers_[il];
+                if (!layer.moe) continue;
+                for (size_t e = 0; e < (size_t) n_expert_; ++e)
+                    rank[il * n_expert_ + e] = mem->retention(layer.exp_gate + e * layer.gu_stride);
+            }
+            kept_ = ram_keep(&rank, limit);
+            ++mem->stats.ranked;
+        } else if (arch && arch->s == "deepseek41" &&
+                   std::any_of(use_.begin(), use_.end(), [](int64_t u) { return u > 0; })) {
+            kept_ = ram_keep(nullptr, limit);
+        }
+    }
+    const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
+    // If pressure persists after trimming cold pages, exhaust the lower
+    // priority tiers of the retained set before revisiting current routes.
+    // Even the highest priority tier stays evictable under real pressure.
+    const bool tiered = prefer && hot && target_free;
+    const auto t1=info?Rc::now():Rc::time_point{};
+    auto emit_range=[&](const uint8_t* p,size_t n) {
+        if(!info) {drop_pages(p,n);return;}
+        const size_t page=page_bytes();
+        const uintptr_t a=(uintptr_t(p)+page-1)/page*page,b=(uintptr_t(p)+n)/page*page;
+        if(!p || b<=a)return;
+        if((os&127u)==0 && samples<8) {
+            PSAPI_WORKING_SET_EX_INFORMATION probe{};
+            probe.VirtualAddress=reinterpret_cast<void*>(a);
+            if(QueryWorkingSetEx(GetCurrentProcess(),&probe,sizeof(probe))) {
+                ++samples;present+=probe.VirtualAttributes.Valid;
+            }
+        }
+        ++os; volume+=b-a;
+        auto stamp=Rc::now();
+        VirtualUnlock(reinterpret_cast<void*>(a),b-a);
+        unlock_us+=std::chrono::duration<double,std::micro>(Rc::now()-stamp).count();
+    };
+    unsigned dropped[3]{};
+    bool done = false;
+    for (int tier = 0; !done && tier < (tiered ? 3 : 1); ++tier) {
+        const auto before = observe ? mem->stats.released : 0;
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const Layer& L = layers_[il];
+            if (!L.moe) continue;
+            if (target_free) {
+                const auto stamp=info?Rc::now():Rc::time_point{};
+                const size_t available = ram_available();
+                if(info){++polls;poll_us+=std::chrono::duration<double,std::micro>(Rc::now()-stamp).count();}
+                if (!available || available >= target_free) {
+                    done = true;
+                    break;
+                }
+            }
+            if(info)++layers_scanned;
+            expert_runs(L, n_expert_, [&](int e) {
+                const size_t x = il * (size_t) n_expert_ + (size_t) e;
+                if(bits && !bits->test(int(il),e)) {
+                    if(info)++skips;
+                    return false;
+                }
+                if (L.slot[(size_t) e] || (kept_[x] != 0) != hot ||
+                    (locks_ready && !locked_.empty() && locked_[x])) return false;
+                if (tiered || track) {
+                    const auto* key = L.exp_gate + (size_t) e * L.gu_stride;
+                    if (tiered && mem->priority(key) != (float) tier) return false;
+                    if (track) mem->drop(key);
+                }
+                if(bits)bits->clear(int(il),e);
+                return true;
+            }, emit_range);
+        }
+        if (observe && tiered) dropped[tier] = (unsigned) (mem->stats.released - before);
+    }
+    if(info) {
+        const auto t2=Rc::now();
+        const double rank=std::chrono::duration<double,std::micro>(t1-t0).count();
+        const double scan=std::chrono::duration<double,std::micro>(t2-t1).count();
+        const auto avail1=ram_available();
+        const auto ws1=Dsv41Memory::snapshot().working;
+        std::fprintf(stderr,"RD11_TRIM req=%u phase=%d wnd=%llu calls=%llu hot=%d mode=%d bits=%d target=%llu avail0=%llu avail1=%llu ws0=%llu ws1=%llu rank_us=%.3f sweep_us=%.3f poll_us=%.3f unlock_us=%.3f scan_us=%.3f polls=%u layers=%u os=%u bytes=%llu skipped=%u dropped=%llu samples=%u present=%u\n",
+            mem->request,mem->phase,(unsigned long long)(mem->stats.calls/40),(unsigned long long)mem->stats.calls,int(hot),policy,int(bits!=nullptr),
+            (unsigned long long)target_free,(unsigned long long)avail0,(unsigned long long)avail1,(unsigned long long)ws0,(unsigned long long)ws1,
+            rank,scan,poll_us,unlock_us,std::max(0.,scan-poll_us-unlock_us),polls,layers_scanned,os,volume,skips,
+            (unsigned long long)(mem->stats.released-drop0),samples,present);
+    }
+    if (observe) {
+        if (tiered && (dropped[0] || dropped[1] || dropped[2]))
+            std::fprintf(stderr, "strata-poly: DS41_PRESSURE request=%u phase=%d other=%u previous=%u current=%u\n",
+                         mem->request, mem->phase, dropped[0], dropped[1], dropped[2]);
+        ++mem->stats.trims;
+        mem->stats.hot_trims += hot;
+        mem->stats.trim_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count();
+#else
 void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
     for (size_t il = 0; il < layers_.size(); ++il) {
@@ -11267,13 +11502,56 @@ void Engine::trim_mapped_experts(bool hot, uint64_t target_free) {
             return !L.slot[(size_t) e] && (kept_[x] != 0) == hot &&
                    (!locks_ready || locked_.empty() || !locked_[x]);
         }, drop_pages);
+#endif
     }
 }
 
+#ifdef STRATA_DS41_RUNTIME
+bool Engine::poll_mapped_budget() const {
+    return soft_mmap_ && host_min_free_bytes_;
+}
+
+
+#endif
 void Engine::trim_soft_budget(uint64_t target_free) {
     const size_t available = ram_available();
     if (!available || available >= target_free || kept_.empty()) return;
     std::lock_guard<std::mutex> l(swap_m_);
+#ifdef STRATA_DS41_RUNTIME
+    auto* m11=Dsv41Memory::active;
+    const int mode=m11 && m11->owner==this && m11->phase>=0 && m11->trace && n_expert_==384 && layers_.size()==40 &&
+        n_embd_==5120 && n_ff_exp_==2304 ? Rd11Touches::policy() : 0;
+    if(m11 && m11->owner==this && m11->trace && !m11->stats.trims)
+        std::fprintf(stderr,"RD11_CFG mode=%d phase=%d depth=%d\n",mode,m11->phase,Ds41Ahead::distance());
+    if(mode>0) {
+        auto& bits=Rd11Touches::get(this);
+        const uint64_t extra=mode==3 ? (uint64_t(256)<<20) : 0;
+        const auto before=m11->stats.trims;
+        const auto cold=target_free+extra, hot=uint64_t(host_min_free_bytes_)+extra;
+        trim_mapped_experts(false,cold);
+        auto now=ram_available();
+        bool retry=false;
+        if(mode>=2 && (!now || now<cold)) {
+            // Recover any unrecorded residency before raising the victim tier.
+            bits.fallback=true;retry=true;
+            trim_mapped_experts(false,cold);
+            bits.fallback=false;now=ram_available();
+        }
+        bool run_hot=host_min_free_bytes_ && (!now || now<hot);
+        if(run_hot) {
+            trim_mapped_experts(true,hot);
+            now=ram_available();
+            if(mode>=2 && (!now || now<hot)) {
+                bits.fallback=true;retry=true;
+                trim_mapped_experts(true,hot);
+                bits.fallback=false;
+            }
+        }
+        if(Rd11Touches::detail())std::fprintf(stderr,"RD11_SWEEP mode=%d hot=%d fallback=%d passes=%llu extra=%llu\n",mode,int(run_hot),int(retry),
+            (unsigned long long)(m11->stats.trims-before),(unsigned long long)extra);
+        return;
+    }
+#endif
     trim_mapped_experts(false, target_free);
     if (host_min_free_bytes_) trim_mapped_experts(true, host_min_free_bytes_);
 }
@@ -11821,6 +12099,35 @@ void Engine::invalidate_held_x_epoch() noexcept {
 #endif
 
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
+#ifdef STRATA_DS41_RUNTIME
+    // DS41 verification only. Use the typed multi-column kernels directly:
+    // generic dispatch may switch to a different tensor-core reduction at n >= 3.
+    if (Dsv41Groups::batch(n) && !xq_is_half && (!rows_per_x || rows_per_x == w.n_out)) {
+        decltype(&kernels::native_q8_0_mmvq) mul = nullptr;
+        switch ((strata::quant::Type) w.type) {
+            case strata::quant::Type::Q8_0:   mul = kernels::native_q8_0_mmvq; break;
+            case strata::quant::Type::Q4_0:   mul = kernels::native_q4_0_mmvq; break;
+            case strata::quant::Type::Q3_K:
+                if (ds41_requant_) mul = kernels::native_q3_k_mmvq;
+                break;
+            case strata::quant::Type::Q4_K:   mul = kernels::native_q4_k_mmvq; break;
+            case strata::quant::Type::Q5_K:   mul = kernels::native_q5_k_mmvq; break;
+            case strata::quant::Type::Q6_K:   mul = kernels::native_q6_k_mmvq; break;
+            case strata::quant::Type::IQ4_XS: mul = kernels::native_iq4_xs_mmvq; break;
+            default: break;
+        }
+        if (mul) {
+            if (!kernels::native_mmvq_multi_exact())
+                throw std::runtime_error("DS41 GPU batch needs exact multi-column MMVQ");
+            if (!xq) {
+                kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
+                xq = q8_;
+            }
+            ++Dsv41Groups::current->gpu_mm;
+            return mul(w.p, xq, y, w.n_in, w.n_out, n, st_);
+        }
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (dense_tc_ && !recording_ && (rows_per_x == 0 || rows_per_x == w.n_out) &&
         dense_tc_->mul(blas_, (int) w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
@@ -12051,7 +12358,16 @@ void Engine::moe_router(const Layer& L, int n) {
 #endif
     if (!ahead && !router_rows_to_host(n)) return;
     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
+#ifdef STRATA_DS41_RUNTIME
+    // Score the target router directly on this layer's state. The
+    // existing router event also fences these lookahead copies.
+    if (auto* a = Ds41Ahead::active; a && a->owner == this) {
+        j = int(&L - layers_.data()) + a->depth;
+        if (j >= n_layer_) return;
+    } else if (!ahead) return;
+#else
     if (!ahead) return;
+#endif
     float* d = ahead_dev_ + part * 16 * ne;   // pool_ahead()
     lin(layers_[(size_t) j].gate_inp, xn_, d, n, xq_);
     ck(cudaMemcpyAsync(h_ahead_ + part * 16 * ne, d, (size_t) n * ne * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
@@ -12209,7 +12525,11 @@ int Engine::first_moe_layer() const {
 // The CPU's experts this process keeps in its working set, by (layer, expert): the most used lately, then by the
 // profile's and this run's counts, as many as Options::ram_experts_mib holds past pool_; every one without a budget.
 // The card's are none of them.
+#ifdef STRATA_DS41_RUNTIME
+std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately, size_t limit) const {
+#else
 std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
+#endif
     const size_t ne = (size_t) n_expert_;
     std::vector<uint8_t> keep(layers_.size() * ne, 1);
     if (opt_.ram_experts_mib < 0) return keep;
@@ -12235,6 +12555,9 @@ std::vector<uint8_t> Engine::ram_keep(const std::vector<float>* lately) const {
     });
     size_t room = remaining_expert_ram(cold_lut_budget(opt_.ram_experts_mib), pool_bytes_,
                                         cold_lut_reserved_, warm_pin_bytes_);
+#ifdef STRATA_DS41_RUNTIME
+    room = std::min(room, limit);
+#endif
     for (const Cand& c : cands) {
         size_t bytes = 0;
         expert_bytes(layers_[c.i / ne], 0, 1, [&](const uint8_t*, size_t n) { bytes += n; });
@@ -13204,14 +13527,45 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
     const size_t xq_row = kernels::native_q8_1_bytes(n_embd_);
     bool any_host = false;
     // A window's tokens together: the CPU reads an expert that several of them chose once.
+#ifdef STRATA_DS41_RUNTIME
+    // The product has one fixed six-route tile and no research scheduler.
+    constexpr bool study = false;
+    constexpr int max_route_rows = std::max(kCpuRows, Ds41PrefillBatch::rows);
+    constexpr int max_route_jobs = std::max(kCpuRows * kMaxUsed, Ds41PrefillBatch::routes);
+    int grain = kCpuRows;
+    const auto* memory = Dsv41Memory::active;
+    if (n > kCpuRows && n <= Ds41PrefillBatch::rows && !study && !Dsv41Groups::current &&
+        memory && memory->owner == this && memory->phase == 0 && memory->trace &&
+        soft_mmap_ && !pool_ && !split_ && !opt_.gpu_experts && opt_.draft && !block_pass_ &&
+        n_used_ == Ds41PrefillBatch::used && n_embd_ == Dsv41Hybrid::width &&
+        n_ff_exp_ == Dsv41Hybrid::hidden && Ds41PrefillBatch::enabled())
+        grain = n;
+    if (grain > max_route_rows || grain * n_used_ > max_route_jobs)
+        throw std::logic_error("DS41 CPU route capacity exceeded");
+    for (int at = 0; at < n; at += grain) {
+        const int m = std::min(grain, n - at);
+#else
     for (int at = 0; at < n; at += kCpuRows) {
         const int m = std::min(kCpuRows, n - at);
+#endif
         struct Cached {
             const uint8_t* slot;
             float w;
             int row;
             int e;
         };
+#ifdef STRATA_DS41_RUNTIME
+        CpuExpert host[max_route_jobs];
+        Cached cached[max_route_jobs];
+        int32_t host_e[max_route_jobs], host_k[max_route_jobs];   // a host entry's expert and its place
+        ExpertCard::Job card2[max_route_jobs];   // --expert-gpu: the experts the second card holds
+        int n_far = 0;
+        float host_rel[max_route_jobs];   // and its weight's share of its token's experts' weight
+        float host_w[max_route_jobs];     // unscaled router weight of each host entry (for --tail-renorm)
+        float w_orig[max_route_rows] = {};
+        float w_kept[max_route_rows] = {};
+        bool pruned[max_route_rows] = {};
+#else
         CpuExpert host[kCpuRows * kMaxUsed];
         Cached cached[kCpuRows * kMaxUsed];
         int32_t host_e[kCpuRows * kMaxUsed], host_k[kCpuRows * kMaxUsed];   // a host entry's expert and its place
@@ -13224,13 +13578,95 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         float w_orig[kCpuRows] = {};
         float w_kept[kCpuRows] = {};
         bool pruned[kCpuRows] = {};
+#endif
         int n_host = 0, n_cached = 0;
         // A row's routing is a softmax over every expert and a search for the likeliest: 3.4 us a row of Qwen3.6's
         // 256, which on this thread was 27 us of a step's half of 8 rows.  The workers take a row each, as a prompt's
         // rows (moe_rows()); --cache-bias's scores are in one buffer, so its rows go one by one here.
+#ifdef STRATA_DS41_RUNTIME
+        int ids_of[max_route_rows][kMaxUsed];
+        float w_of[max_route_rows][kMaxUsed];
+        route_host_batch(L, il, at, m, /*allow_spread=*/true, &ids_of[0][0], &w_of[0][0], kMaxUsed);
+        unsigned omit[max_route_rows]{};
+        const char* const head_path = Ds41PrefillBatch::phase_head(memory ? memory->phase : -1);
+        static const bool rd10_light=Dsv41Groups::enabled("STRATA_POLY_DS41_RD10_LIGHT");
+        int micro_kept = 0;
+        double rd10_cut=0;
+        if (head_path) {
+            const auto begin = Clock::now();
+            if (at || m != n || m > 64 || n_used_ != 6 || n_expert_ != 384 || n_layer_ != 40 ||
+                n_embd_ != 5120 || n_ff_exp_ != 2304 || !soft_mmap_ || split_ || pool_ || study ||
+                !memory || memory->owner != this || !memory->trace || block_pass_ || opt_.gpu_experts ||
+                !opt_.draft || opt_.window != 6 || opt_.prompt_batch != 64 ||
+                (!(opt_.max_context == 384 && Dsv41Groups::enabled("STRATA_POLY_DS41_PREFILL_RELEASE")) &&
+                 !Ds41PrefillBatch::long_spark(opt_.max_context)) ||
+                opt_.tail_renorm || opt_.tail_skip || opt_.skip_weight > 0.f || opt_.gpu_skip_weight > 0.f || opt_.route_top > 0 ||
+                opt_.gpu_route_top > 0)
+                throw std::logic_error("DS41 predictor requires mapped 1214 release or persistent 8192 profile");
+            static const Ds41MicroPredictor head(head_path, std::getenv("STRATA_POLY_DS41_MICRO_CAP"));
+            constexpr char hex[] = "0123456789abcdef";
+            char masks[2 * max_route_rows + 1]{};
+            for (int r = 0; r < m; ++r) {
+                const unsigned mask=Ds41Phase::mask(head,h_x_ + size_t(r) * e_row,il,ids_of[r],w_of[r]);
+                omit[r] = mask;
+                if (!rd10_light) {
+                    masks[2 * r] = hex[mask >> 4];
+                    masks[2 * r + 1] = hex[mask & 15];
+                }
+                for (int k = 0; k < 6; ++k) micro_kept += !(mask & (1u << k));
+            }
+            rd10_cut=double(head.threshold(il));
+            if (!rd10_light) std::fprintf(stderr,
+                "strata-poly: DS41_MICRO_HEAD phase=%d layer=%d rows=%d kept=%d total=%d us=%.3f masks=%s cutoff=%.16f\n",
+                memory->phase, il, m, micro_kept, 6 * m, ms_since(begin) * 1000., masks, double(head.threshold(il)));
+        }
+        // A single record per tile, no per-row mask/logit output for timing.
+        // Count actual routed rows in both phases, even when the head is off.
+        if (rd10_light && memory && memory->owner==this && memory->phase>=0 &&
+            memory->phase<=1 && n_embd_==5120 && n_ff_exp_==2304 && n_used_==6 &&
+            n_expert_==384 && !block_pass_) {
+            struct Tile {
+                int layers=0, rows=0, kept=0;
+                double cutoff=0;
+                unsigned long long fingerprint=14695981039346656037ull;
+            };
+            static thread_local Tile tile;
+            if (il==0) { tile=Tile{};tile.rows=m;tile.cutoff=rd10_cut; }
+            if (tile.rows!=m || tile.layers!=il || tile.cutoff!=rd10_cut || at || m!=n ||
+                (memory->phase==0 && Dsv41Groups::current))
+                throw std::logic_error("RD10 partial tile or prefill dispatch");
+            for(int j=0;j<m;++j)tile.fingerprint=(tile.fingerprint^omit[j])*1099511628211ull;
+            tile.kept+=head_path ? micro_kept : m*6;
+            if (++tile.layers==40)
+                std::fprintf(stderr,"RD10_TILE phase=%d rows=%d layers=40 kept=%d total=%d cutoff=%.16f hash=%016llx\n",
+                    memory->phase,m,tile.kept,40*6*m,tile.cutoff,tile.fingerprint);
+        }
+        if (auto* a = Ds41Ahead::active; a && a->owner == this) {
+            a->consume(il, &ids_of[0][0], kMaxUsed, m, head_path ? omit : nullptr);
+            const int future = il + a->depth;
+            if (future < n_layer_) {
+                size_t part = 0;
+                for (size_t q = 0; q < 8; ++q)
+                    if (ev_ == ev_row_[q]) part = q;
+                float* predicted = h_ahead_ + part * 16 * 384;
+                if (!std::isfinite(predicted[0]))
+                    throw std::logic_error("DS41 ahead missing future score copy");
+                for (int r = 0; r < m; ++r) {
+                    int ids[6];
+                    float weights[6], probs[2 * 384];
+                    route(future, predicted + r * 384, -1, ids, weights, probs);
+                    for (int k = 0; k < 6; ++k)
+                        a->target[future].scores[ids[k]] += (1.f + weights[k]) / float(k + 1);
+                }
+                predicted[0] = std::numeric_limits<float>::quiet_NaN();
+                a->offer(layers_[size_t(future)], future, *Dsv41Memory::active);
+            }
+        }
+#else
         int ids_of[kCpuRows][kMaxUsed];
         float w_of[kCpuRows][kMaxUsed];
         route_host_batch(L, il, at, m, /*allow_spread=*/true, &ids_of[0][0], &w_of[0][0], kMaxUsed);
+#endif
         const int top_cap = (opt_.route_top > 0 && opt_.gpu_route_top > 0)
                                 ? std::min(opt_.route_top, opt_.gpu_route_top)
                                 : (opt_.route_top > 0 ? opt_.route_top : opt_.gpu_route_top);
@@ -13249,6 +13685,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             for (int k = 0; k < n_used_; ++k) w_all += raw_prob(ids[k], w[k]);
             w_orig[t] = w_all;
             for (int k = 0; k < n_used_; ++k) {
+#ifdef STRATA_DS41_RUNTIME
+                // Discard before addressing the expert or queuing any of its pages.
+                // The teacher sums the survivors with their unmodified router weights.
+                if (head_path && (omit[t] & (1u << k))) continue;
+#endif
                 // a block of guesses routed among fewer experts than a token takes: the rest weigh nothing
                 if (block_pass_ && w[k] == 0.f) continue;
                 if (top_cap > 0 && k >= top_cap) {   // --route-top / --gpu-route-top: the token's last places
@@ -13309,7 +13750,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // Options::skip_weight in place of the places: one whose weight is under that share of its token's experts'
         // weight, for every token here.  It keeps an expert the router weighs high at any place, and leaves out one it
         // weighs low at any place, so for the same change of the answers it leaves out more (docs/BACKENDS.md).
+#ifdef STRATA_DS41_RUNTIME
+        int32_t kept_e[max_route_jobs];   // host_e of the ones kept
+#else
         int32_t kept_e[kCpuRows * kMaxUsed];   // host_e of the ones kept
+#endif
         if (opt_.skip_weight > 0.f) {
             int kept = 0;
             for (int i = 0; i < n_host; ++i) {
@@ -13345,7 +13790,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         }
         if (opt_.tail_renorm) {
             for (int i = 0; i < n_host; ++i) w_kept[host[i].row] += host_w[i];
+#ifdef STRATA_DS41_RUNTIME
+            float scale[max_route_rows];
+#else
             float scale[kCpuRows];
+#endif
             bool any_scale = false;
             for (int t = 0; t < m; ++t) {
                 float sc = 1.f;
@@ -13423,6 +13872,10 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         }
         if (!host_dropped_.empty())
             for (int i = 0; i < n_host; ++i) clear_host_dropped(il, (size_t) host_e[i]);
+#ifdef STRATA_DS41_RUNTIME
+        if (head_path && (n_host != micro_kept || n_cached || n_far))
+            throw std::logic_error("DS41 predictor compact route mismatch");
+#endif
         if (pool_) pool_take(L, il, host, n_host);
         stats_.gpu_experts += n_cached;
 #if !defined(STRATA_GPU_METAL)
@@ -13545,7 +13998,11 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             n_cached > 0 || (first && at == 0) || (ahead_j >= 0 && at == 0) ? &launch : nullptr;
         // The experts still being read (missed now, or read ahead and not there yet) are computed last, by
         // cpu_experts(), and the others meanwhile: read before them, a call's reads held its whole CPU part up.
+#ifdef STRATA_DS41_RUNTIME
+        uint8_t late[max_route_jobs];
+#else
         uint8_t late[kCpuRows * kMaxUsed];
+#endif
         bool any_late = false;
         pool_queue_reads(L);
         for (int i = 0; i < n_host && pool_; ++i) {
@@ -13578,6 +14035,18 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         // for them.  `first` moves the buffers to the other half's rows while it runs, so this call's are taken now.
         const float* x = h_x_ + (size_t) at * e_row;
         const bool aside = meanwhile && aside_;
+#ifdef STRATA_DS41_RUNTIME
+        if(memory && memory->owner==this && memory->phase>=0 && il<40 && n_expert_==384 &&
+           n_embd_==5120 && n_ff_exp_==2304 && !block_pass_ && Rd11Touches::policy()>=2) {
+            auto& bits=Rd11Touches::get(this);
+            for(int j=0;j<n_host;++j)bits.touch(il,host_e[j]);
+        }
+        const auto* const group = Dsv41Groups::current;
+        const auto* const lane = group && group->hybrid ? &group->hybrid_stats : nullptr;
+        const int hits_before = lane ? lane->hit_routes : 0;
+        const int uploads_before = lane ? lane->transfers() : 0;
+        const auto bytes_before = lane ? lane->bytes : 0;
+#endif
         if (aside) aside_->start(*meanwhile);
         try {
             cpu_experts(*workers_, host, n_host, m, (int) L.gu_type, (int) L.u_type, (int) L.d_type, n_embd_, n_ff_exp_,
@@ -13591,6 +14060,39 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             throw;
         }
         if (aside) aside_->finish();
+#ifdef STRATA_DS41_RUNTIME
+        // At the normal 20 GiB floor a single wide tile can touch more
+        // than the gap to the external 14 GiB watchdog. No pending CPU
+        // jobs or speculative readers at an input layer boundary.
+        if (memory && memory->owner==this && memory->trace && memory->phase==0 &&
+            !block_pass_ && !pool_ && !split_ && soft_mmap_ && !opt_.gpu_experts &&
+            n_used_==6 && n_embd_==5120 && n_ff_exp_==2304 && n_expert_==384 &&
+            host_min_free_bytes_ && Ds41PrefillBatch::long_spark(opt_.max_context)) {
+            static const bool within=Dsv41Groups::enabled("STRATA_POLY_DS41_RD11_INPUT_GUARD");
+            if(within) {
+                const auto before=ram_available();
+                if(!before || Ds41Ahead::active)throw std::runtime_error("RD11 input guard unavailable");
+                // Limit the number of sweeps between tiles. Each layer has
+                // at most 384 routed rows in the supported 64-token profile.
+                if(before < std::min<uint64_t>(host_min_free_bytes_,ds41_budget::active.sweep())) {
+                    trim_soft_budget(host_min_free_bytes_);
+                    const auto after=ram_available();
+                    std::fprintf(stderr,"RD11_INPUT req=%u layer=%d before=%llu after=%llu\n",memory->request,il,
+                        (unsigned long long)before,(unsigned long long)after);
+                    if(!after || after < ds41_budget::active.checkpoint())throw std::runtime_error("RD11 prefill RAM floor");
+                }
+            }
+        }
+        if (lane) {
+            // DONE reports cache hits. A miss staged on CUDA remains a miss.
+            // DS41_HYBRID counts all routes executed on CUDA separately.
+            const int hits = lane->hit_routes - hits_before;
+            stats_.cpu_experts -= hits;
+            stats_.gpu_experts += hits;
+            stats_.htod_count += lane->transfers() - uploads_before;
+            stats_.htod_bytes += lane->bytes - bytes_before;
+        }
+#endif
 #if !defined(STRATA_GPU_METAL)
         if (n_far > 0) ecard_->finish_into(cpu);
 #endif
@@ -17009,7 +17511,11 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
     const int rr = n * n_used_;
+#ifdef STRATA_DS41_RUNTIME
+    if (poll_mapped_budget() && !all_cached()) {
+#else
     if (soft_mmap_ && host_min_free_bytes_ && !all_cached()) {
+#endif
         // A long prefill can fault in many GiB before it returns to the server's pressure poll.
         // Leave room for this layer's distinct experts. Only sacrifice hot pages below the floor itself.
         const size_t layer_bytes = saturating_mul_sz((size_t) std::min(n_expert_, rr), L.gu2() + L.d_bytes);
@@ -20167,7 +20673,18 @@ void Engine::run(const int32_t* tokens, int n) {
     const auto up = [&](int il, int m, size_t rec) {
         Layer& L = layers_[(size_t) il];
         prefetch_layer(il, m);
+#ifdef STRATA_DS41_RUNTIME
+        size_t head = (size_t) head_key(il, m) * recs + rec;
+        // A prompt's final one-row graph has no lookahead copy. DS41 does
+        // not split windows (reads_by_layer is false) and a single row can
+        // never have halves. Reserve that row's unused first half key.
+        if (m == 1 && Ds41Ahead::active && Ds41Ahead::active->owner == this) {
+            if (rec != 0 || reads_by_layer()) throw std::logic_error("DS41 ahead recording key");
+            head += wn;
+        }
+#else
         const size_t head = (size_t) head_key(il, m) * recs + rec;
+#endif
         if (replay && L.fixed) replayed(L.heads, head, [&] { layer_head(L, il, m); });
         else layer_head(L, il, m);
         card_picks = false;
@@ -23912,7 +24429,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                         w_p0 = w_p1;
                         continue;
                     }
+#ifdef STRATA_DS41_RUNTIME
+                    if (poll_mapped_budget() && !all_cached()) {
+#else
                     if (soft_mmap_ && host_min_free_bytes_ && !all_cached()) {
+#endif
                         // A long prefill can fault in many GiB before it returns to the server's pressure poll.
                         // Leave room for this layer's distinct experts. Only sacrifice hot pages below the floor itself.
                         const size_t layer_bytes = saturating_mul_sz(
@@ -24447,6 +24968,31 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
     if (want_fuse && block_guess_)
         cover(std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()));
     try {
+#ifdef STRATA_DS41_RUNTIME
+        std::unique_ptr<Ds41Ahead> reader;
+        if (Ds41Ahead::enabled() && Dsv41Groups::current && Dsv41Groups::current->allow_hybrid) {
+            auto* mem = Dsv41Memory::active;
+            if (!mem || mem->owner != this || !mem->trace || mem->phase != 1)
+                throw std::logic_error("DS41 ahead outside mapped decode");
+            if (!soft_mmap_ || pool_ || prefetch_k_ || split_ || halves_ || pass_ || opt_.gpu_experts)
+                throw std::logic_error("DS41 ahead requires one mapped hybrid window");
+            if (n_layer_ != 40 || n_embd_ != 5120 || n_expert_ != 384 || n_used_ != 6 || t > 6)
+                throw std::logic_error("DS41 ahead requires DS41 1214");
+            // CPU-mapped verification skips MMQ scratch allocation. Reserve
+            // the normal router layout once, before recording any window.
+            constexpr size_t score_bytes = 8 * 16 * 384 * sizeof(float);
+            if (!ahead_dev_) ahead_dev_ = (float*)dmalloc(score_bytes, "DS41 ahead scores");
+            if (!h_ahead_) h_ahead_ = (float*)hmalloc(score_bytes, "DS41 ahead host");
+            for (int i = 0; i < n_layer_; ++i) {
+                const auto& layer = layers_[i];
+                if (!layer.moe || !layer.exp_gate || !layer.exp_up || !layer.exp_down)
+                    throw std::logic_error("DS41 ahead requires mapped experts");
+            }
+            for (int i = 0; i < 8; ++i)
+                h_ahead_[i * 16 * 384] = std::numeric_limits<float>::quiet_NaN();
+            reader = std::make_unique<Ds41Ahead>(this, t, mem->request);
+        }
+#endif
         if (!pass_ && next_ && split_elastic_) cover_all(pos_ + t);
         run(tokens, t);
     } catch (...) {
@@ -24497,7 +25043,17 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
                "logits");
         if (want_fuse) fused_draft_ready_ = fuse_draft_after_window(tokens, t);
     } else {
+#ifdef STRATA_DS41_RUNTIME
+        bool scalar_verify=own_blocks();
+        if (t > 1 && scalar_verify && meta_u("deepseek41.block_count", 0) == 40 && !Dsv41Groups::batch(t)) {
+            for (int i = 0; i < t; ++i)
+                lin(output_, h + i * n_embd_, wlogits_ + i * n_vocab_, 1);
+        } else {
+            lin(output_, h, wlogits_, t);
+        }
+#else
         lin(output_, h, wlogits_, t);
+#endif
         finish_logits(wlogits_, t);
         if (picks) {
             likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);

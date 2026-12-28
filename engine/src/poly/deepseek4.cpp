@@ -3,12 +3,35 @@
 #include "deepseek4.hpp"
 
 #include "runtime.hpp"
+#ifdef STRATA_DS41_RUNTIME
+#include "dsv41_kernels.hpp"
+#include "dsv41_groups.hpp"
+#include "dsv41_memory_plan.hpp"
+#include "dsv41_schedule.hpp"
+#include "dsv41_adapt.hpp"
+#include "strata/core/conversation_memory.hpp"
+#include <exception>
+#include <thread>
+#include "strata/kernels/quantize_act.hpp"
+#include "dsv41_prefill_batch.hpp"
+#include "gguf_types.hpp"
+#include "gguf_vocab.hpp"
+#endif
 #include "strata/kernels/native_mmvq.hpp"
 
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#ifdef STRATA_DS41_RUNTIME
+#include <fstream>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <atomic>
+#include <cstdlib>
+#else
+#include <cmath>
+#endif
 #include <cstring>
 #include <stdexcept>
 
@@ -64,18 +87,37 @@ void DeepSeek4::layer_tail(Layer&, int, int n) { hc_post(fo_, hcw_, r_, n_embd_,
 void DeepSeek4::shift_rows(ptrdiff_t by) {
     Engine::shift_rows(by);
     hcw_ += by * (kHc + kHc * kHc);
+#ifdef STRATA_DS41_RUNTIME
+    if (v41_) {
+        attn_pre_ += by * kHc;
+        ffn_pre_ += by * kHc;
+    }
+#endif
 }
 
 // The model's output for `rows` tokens from row `first` of the call: the streams mixed by their own weights, normed.
 void DeepSeek4::output_rows(int first, int rows, float* h) {
+#ifdef STRATA_DS41_RUNTIME
+    if (v41_) {
+        dsv41_read(r_ + (size_t) first * kHc * n_embd_, ffn_pre_ + first * kHc, cur_, n_embd_, rows, st_);
+    } else
+    {
+        hc_head(r_ + (size_t) first * kHc * n_embd_, fp(hc_head_fn_), fp(hc_head_scale_), fp(hc_head_base_),
+                mix_, cur_, n_embd_, rows, rms_eps_, hc_eps_, st_);
+    }
+#else
     hc_head(r_ + (size_t) first * kHc * n_embd_, fp(hc_head_fn_), fp(hc_head_scale_), fp(hc_head_base_), mix_, cur_,
             n_embd_, rows, rms_eps_, hc_eps_, st_);
+#endif
     rms_norm(cur_, fp(out_norm_), h, n_embd_, rows, rms_eps_, st_);
 }
 
 void DeepSeek4::load_geometry() {
     check_tu_abi("deepseek4");
     load_shape();
+#ifdef STRATA_DS41_RUNTIME
+    v41_ = gg_->get("general.architecture")->s == "deepseek41";
+#endif
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
     auto need = [](bool ok, const char* what) {
         if (!ok) throw std::runtime_error(std::string("unsupported model: ") + what);
@@ -111,10 +153,18 @@ void DeepSeek4::load_geometry() {
     ratio_.assign((size_t) n_layer_, 0);
     for (int il = 0; il < n_layer_; ++il) {
         const int r = (int) ratios->items[(size_t) il].u;
+#ifdef STRATA_DS41_RUNTIME
+        need(v41_ ? (r >= 0 && r <= 2) : (r == 0 || r == 4 || r == 128), "unsupported attention compression");
+#else
         need(r == 0 || r == 4 || r == 128, "a compress ratio other than 0, 4 and 128");
+#endif
         ratio_[(size_t) il] = r;
     }
 
+#ifdef STRATA_DS41_RUNTIME
+    if (v41_) geometry41();
+
+#endif
     // The window layers turn by rope.freq_base alone.  The compressed ones, their compressed rows and the indexer
     // turn by the compressor's base with the file's YaRN scaling.
     rope_raw_ = make_rope(shape_f("rope.freq_base"), n_rot_, 1.0f, 0.0f, 0, 0.0f, 0.0f);
@@ -132,11 +182,334 @@ void DeepSeek4::load_geometry() {
     clamp_shexp_ = find("swiglu_clamp_shexp") ? clamp_limits(find("swiglu_clamp_shexp"), n_layer_) : clamp_exp_;
 }
 
+#ifdef STRATA_DS41_RUNTIME
+// Only the first 64 elements of a large GGUF array are retained in MetaValue.
+// Read the compact I32 map from the first shard without copying the vocabulary.
+static std::vector<int32_t> engram_map(const Shards& model, int vocab) {
+    // Shards::views() omits the metadata-only shard in the Atomic 7-file pack.
+    detail::FileVocabSource src(model.paths().front());
+    uint64_t count;
+    if (!src.skip_bytes(16) || !detail::read_pod(src, count) || count > src.remaining() / 12)
+        throw std::runtime_error("deepseek41: invalid metadata directory");
+    for (uint64_t i = 0; i < count; ++i) {
+        std::string key;
+        uint32_t type;
+        if (!detail::read_string(src, key, 65536) || !detail::read_pod(src, type)) break;
+        if (key == "deepseek41.engram.token_map") {
+            uint32_t elem;
+            uint64_t len;
+            if (type != detail::kGgufArray || !detail::read_pod(src, elem) || elem != detail::kGgufI32 ||
+                !detail::read_pod(src, len) || len != (uint64_t) vocab) break;
+            std::vector<int32_t> map((size_t) vocab);
+            if (!src.read_bytes(map.data(), map.size() * sizeof(int32_t))) break;
+            for (int32_t v : map)
+                if (v < -1 || v >= vocab) throw std::runtime_error("deepseek41: invalid Engram token");
+            return map;
+        }
+        if (!detail::skip_value(src, type)) break;
+    }
+    throw std::runtime_error("deepseek41: missing or invalid Engram token map");
+}
+
+// The partial mode keeps the verification policy and DSpark footprint of
+// the 64-row release control. Value "1" still stages all 40 pairs.
+static bool ds41_partial_attention() {
+    static const bool partial = [] {
+        const char* mode = std::getenv("STRATA_POLY_DS41_ATTN_STREAM");
+        return mode && !std::strcmp(mode, "12");
+    }();
+    return partial;
+}
+
+#include "dsv41_dspark.inc"
+#include "dsv41_hybrid.inc"
+#include "dsv41_preload.inc"
+
+// DS41 1214 only. Each of these Q5_K matrices is 27.5 MiB. Keep
+// layer-specific host storage but just two stable pairs on the GPU. CUDA
+// graphs reference the same addresses on replay as during capture.
+struct Dsv41Attention {
+    static constexpr size_t matrix = size_t(1280) * 32768 / 256 * 176;
+    static constexpr size_t step = matrix + kTail;
+    static constexpr size_t pair = 2 * step;
+    static constexpr int layers = 40;
+    // Alternate the two slots across layers 2, 5, ..., 35. The two
+    // intervening resident layers leave time for the next pair to arrive.
+    static constexpr int first = 2, gap = 3, staged = 12;
+    static constexpr int last = first + (staged - 1) * gap;
+    static_assert(last < layers && (gap & 1) && !(staged & 1));
+    const bool partial = ds41_partial_attention();
+    bool streams(int il) const {
+        return !partial || (il >= first && il <= last && (il - first) % gap == 0);
+    }
+    size_t copies = 0;
+    uint8_t* src[layers]{};
+    uint8_t* dst = nullptr;
+    Ds41Stream dma;
+    Ds41Event ready[2], consumed;
+    int loaded[2] = {-1, -1};
+    int active = -1;
+
+    ~Dsv41Attention() {
+        // A final look-ahead can still be reading pinned input on unwind.
+        if (dma.p) cudaStreamSynchronize(dma.p);
+        if (partial)
+            std::fprintf(stderr, "strata-poly: DS41_ATTN_TOTAL copies=%zu bytes=%zu\n", copies, copies * pair);
+    }
+    void copy(int il) {
+        const int slot = il & 1;
+        if (loaded[slot] == il) return;
+        if (!src[il]) throw std::logic_error("DS41 missing attention pair");
+        ck(cudaMemcpyAsync(dst + slot * pair, src[il], pair, cudaMemcpyHostToDevice, dma.p),
+           "DS41 prefetch attention");
+        ready[slot].record(dma.p);
+        loaded[slot] = il;
+        ++copies;
+        if (auto* g = Dsv41Groups::current) g->attention_bytes += pair;
+    }
+    void prepare(int il, cudaStream_t compute) {
+        if (active == il) return;
+        if (!streams(il)) {
+            // Start the first transfer outside graph capture. Later passes
+            // normally find this pair prefetched by layer 35.
+            if (il == 0 && loaded[first & 1] != first) {
+                consumed.record(compute);
+                ck(cudaStreamWaitEvent(dma.p, consumed.p, 0), "DS41 first attention reuse");
+                copy(first);
+            }
+            active = il;
+            return;
+        }
+        // Only overwrite a slot after all prior readers on the compute
+        // stream have finished. The copy of the NEXT layer doesn't block
+        // the current one. A jump or a cancelled window may miss both.
+        consumed.record(compute);
+        ck(cudaStreamWaitEvent(dma.p, consumed.p, 0), "DS41 attention reuse");
+        copy(il);
+        ck(cudaStreamWaitEvent(compute, ready[il & 1].p, 0), "DS41 attention ready");
+        copy(partial ? (il == last ? first : il + gap) : (il + 1) % layers);
+        active = il;
+    }
+};
+
+// The hook runs outside the graph on every replay of an eval layer.
+void DeepSeek4::prefetch_layer(int il, int) {
+    if (attn_stage_) attn_stage_->prepare(il, cs(st_));
+}
+
+Dev DeepSeek4::attention_weight(int il, const char* name, int in, int out, int part) {
+    using A = Dsv41Attention;
+    const auto* t = tensor(il, name);
+    constexpr uint32_t type = uint32_t(strata::quant::Type::Q5_K);
+    if (!t || t->type != type || t->shape.size() != 2 || t->shape[0] != uint64_t(in) ||
+        t->shape[1] != uint64_t(out) || home(*t).payload(*t) != A::matrix ||
+        !kernels::native_mmvq_supported(int(type)))
+        throw std::invalid_argument("DS41 attention staging requires the 1214 Q5_K projections");
+    Dev d{nullptr, type, in, out};
+    if (!dense_) return d;  // sizing pass excludes both weights
+    auto& a = *attn_stage_;
+    if (!a.dst) {
+        a.dst = static_cast<uint8_t*>(dmalloc(2 * A::pair, "DS41 attention buffers"));
+        std::fprintf(stderr,
+            "strata-poly: DS41_ATTN_INIT layers=%d pinned_bytes=%zu device_bytes=%zu pair_bytes=%zu\n",
+            a.partial ? A::staged : A::layers, (a.partial ? A::staged : A::layers) * A::pair,
+            2 * A::pair, A::pair);
+    }
+    if (!a.src[il]) a.src[il] = static_cast<uint8_t*>(hmalloc(A::pair, "DS41 pinned attention"));
+    auto* p = a.src[il] + part * A::step;
+    std::memcpy(p, home(*t).data(*t), A::matrix);
+    std::memset(p + A::matrix, 0, kTail);
+    d.p = a.dst + (il & 1) * A::pair + part * A::step;
+    mats_.push_back(d);  // preserve the same dense scratch requirements
+    return d;
+}
+
+void DeepSeek4::geometry41() {
+    // Until the first 513th compressed row, every visible position is selected.
+    // Keep that build's path for short requests, including its weight footprint.
+    long41_ = opt_.max_context > idx_top_k_ && Dsv41Groups::enabled("STRATA_POLY_DS41_LONG");
+    if (opt_.max_context < 1 || idx_top_k_ != 512 || (!long41_ && opt_.max_context > idx_top_k_))
+        throw std::runtime_error("deepseek41: use --max-context 1..512 or opt into STRATA_POLY_DS41_LONG=1 on CUDA");
+    const bool long_draft = long41_ && Ds41PrefillBatch::long_spark(opt_.max_context) &&
+                            opt_.draft && opt_.window == 6 && opt_.prompt_batch == Ds41PrefillBatch::rows &&
+                            !opt_.pool_uncached && !opt_.gpu_experts;
+    if (long41_ && (opt_.max_context > 1048576 || opt_.max_context > shape_i("context_length") ||
+                    opt_.graphs || (!long_draft && (opt_.draft || opt_.prompt_batch > 32)) || opt_.prompt_batch < 1 ||
+                    std::getenv("STRATA_POLY_DS41_REPLAY")))
+        throw std::runtime_error("deepseek41: long context needs <=1048576, --no-graphs, no replay and either "
+                                 "--no-draft --prompt-batch 1..32 or the 8192 DSpark micro profile");
+    if (split_ || opt_.batch || draft_ || !opt_.draft_model.empty())
+        throw std::runtime_error("deepseek41: use one GPU, one sequence and no draft model");
+    if (n_layer_ != 40 || n_embd_ != 5120 || n_vocab_ != 129280 || head_dim_ != 512 || n_head_ != 64 ||
+        n_expert_ != 384 || n_used_ != 6 || hash_layers_ || shape_i("ple.ngram_size") != kOrders + 1 ||
+        shape_i("ple.heads_per_ngram") != kHeads || shape_i("embedding_length_per_layer_input") != kCols)
+        throw std::runtime_error("deepseek41: expected Flash 1214 text geometry");
+    auto array = [&](const char* name, size_t count) {
+        const MetaValue* a = meta_in(*gg_, name);
+        if (!a || a->type != MetaType::ARRAY || (a->elem != MetaType::U64 && a->elem != MetaType::U32) ||
+            a->count != count || a->items.size() != count)
+            throw std::runtime_error(std::string("deepseek41: invalid ") + name);
+        std::vector<uint64_t> out;
+        for (auto& i : a->items) out.push_back(i.u);
+        return out;
+    };
+    const bool stage = ds41_partial_attention() || Dsv41Groups::enabled("STRATA_POLY_DS41_ATTN_STREAM");
+    if (ds41_partial_attention() &&
+        (!Ds41PrefillBatch::enabled() || !Dsv41Groups::enabled("STRATA_POLY_DS41_PREFILL_RELEASE") ||
+         !Dsv41Groups::enabled("STRATA_POLY_DS41_DRAFT_CACHE") || opt_.prompt_batch != 64 ||
+         opt_.max_context != 384 || opt_.pool_uncached || n_layer_ != Dsv41Attention::layers))
+        throw std::invalid_argument("DS41 partial attention requires the 1214 single-prompt release profile");
+    const char* trunk = std::getenv("STRATA_POLY_DS41_TRUNK");
+    if (trunk && *trunk && std::strcmp(trunk, "q5_k")) {
+        if (stage) throw std::invalid_argument("DS41 trunk requantization requires resident attention");
+        using Q = strata::quant::Type;
+        ds41_attention_only_ = !std::strcmp(trunk, "attn_q4_k");
+        if (ds41_attention_only_ || !std::strcmp(trunk, "q4_k")) guess_type_ = uint32_t(Q::Q4_K);
+        else if (!std::strcmp(trunk, "q3_k")) guess_type_ = uint32_t(Q::Q3_K);
+        else throw std::invalid_argument("STRATA_POLY_DS41_TRUNK expects q5_k, q4_k, q3_k or attn_q4_k");
+        if (!kernels::native_mmvq_supported(int(guess_type_)))
+            throw std::invalid_argument("DS41 target format needs native CUDA MMVQ");
+        ds41_requant_ = true;
+    }
+    if (stage || ds41_requant_ || Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_TRIPLES")) {
+        const auto* path = std::getenv("STRATA_POLY_DS41_DSPARK");
+        if (!path || !*path || !opt_.draft || opt_.gpu_experts || opt_.window != 6 ||
+            !Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_GU_HOT") ||
+            !Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_GU") ||
+            !Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_DOWN") ||
+            !Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID"))
+            throw std::invalid_argument("DS41 VRAM experiment needs DSpark and the mapped hot GU lane");
+        if (stage) attn_stage_ = std::make_shared<Dsv41Attention>();
+    }
+    const auto src = array("attention.kv_source_layers", 4);
+    if (long41_) {
+        if (src != std::vector<uint64_t>{2, 8, 14, 20} || idx_heads_ != 32 || n_rot_ != 64 || window_ != 128 ||
+            array("attention.indexer.source_layers", 8) != std::vector<uint64_t>{2, 8, 14, 20, 24, 28, 32, 36} ||
+            shape_i("attention.indexer.candidate_source_layer") != 20 ||
+            shape_i("attention.indexer.candidate_top_k_blocks") != 2048 ||
+            shape_i("attention.indexer.candidate_block_size") != 8)
+            throw std::runtime_error("deepseek41: expected the 1214 two-stage indexer");
+        // The metadata also includes three draft layers after the 40 text layers.
+        // Layers 37..39 share the L36 selection and the L20 cache.
+        for (int l = 0; l < n_layer_; ++l)
+            if (ratio_[l] != (l < 2 ? 0 : l < 20 ? 2 : 1))
+                throw std::runtime_error("deepseek41: unexpected 1214 KV ratio");
+    }
+    int last = -1;
+    size_t cursor = 0;
+    sources_.assign(n_layer_, -1);
+    for (int i = 0; i < n_layer_; ++i) {
+        if (cursor < src.size() && src[cursor] == (size_t) i) {
+            if (!ratio_[i]) throw std::runtime_error("deepseek41: uncompressed KV source");
+            last = i;
+            ++cursor;
+        }
+        if (!ratio_[i]) continue;
+        if (last < 0 || ratio_[last] != ratio_[i]) throw std::runtime_error("deepseek41: missing KV source");
+        sources_[i] = last;
+    }
+    if (cursor != src.size()) throw std::runtime_error("deepseek41: invalid KV source layers");
+
+    const auto eg = array("ple.layers", 2);
+    eg_index_.assign(n_layer_, -1);
+    for (size_t j = 0; j < eg.size(); ++j) {
+        if (eg[j] >= (size_t) n_layer_ || eg_index_[eg[j]] >= 0)
+            throw std::runtime_error("deepseek41: invalid Engram layers");
+        eg_index_[eg[j]] = (int) j;
+    }
+    eg_mul_ = array("ple.layer_multipliers", eg.size() * (kOrders + 1));
+    eg_offset_ = array("ple.head_offsets", eg.size() * kOrders * kHeads);
+    eg_mod_ = array("ple.head_vocab_sizes", eg_offset_.size());
+    eg_map_ = engram_map(*gg_, n_vocab_);
+    const int pad = shape_i("engram.pad_token_id");
+    if (pad < 0 || pad >= n_vocab_ || eg_map_[pad] < 0) throw std::runtime_error("deepseek41: bad pad id");
+    eg_pad_ = eg_map_[pad];
+    eg_history_.assign(opt_.max_context, -1);
+
+    const TensorInfo* t = gg_->find("per_layer_token_embd.weight");
+    if (!t || t->shape.size() != 2 || t->shape[0] != kCols || !t->shape[1] ||
+        !type_converts(t->type) || type_block_values(t->type) <= 0 || kCols % type_block_values(t->type))
+        throw std::runtime_error("deepseek41: expected a supported per_layer_token_embd.weight matrix");
+    for (size_t j = 0; j < eg_mod_.size(); ++j) {
+        if (!eg_mod_[j] || eg_offset_[j] >= t->shape[1] || eg_mod_[j] > t->shape[1] - eg_offset_[j])
+            throw std::runtime_error("deepseek41: out-of-range Engram table");
+    }
+    eg_stride_ = gg_->payload(*t) / t->shape[1];
+    eg_table_ = gg_->data(*t);
+    eg_type_ = t->type;
+    if (long41_)
+        std::fprintf(stderr, "strata-poly: native deepseek41 text, two-stage selection, context %d, "
+                             "4 KV sources, 8 index sources, host KV=%zu MiB, device keys=%zu MiB\n", opt_.max_context,
+                             (3 * size_t(opt_.max_context / 2) + opt_.max_context) * 1024 >> 20,
+                             (3 * size_t(opt_.max_context / 2) + opt_.max_context) * 256 >> 20);
+    else
+        std::fprintf(stderr, "strata-poly: native deepseek41 text, %zu KV sources, full selection through %d, "
+                             "%zu Engram layers, mapped row %zu bytes\n", src.size(), opt_.max_context, eg.size(), eg_stride_);
+}
+
+void DeepSeek4::begin_step(const int32_t* tokens, int n) {
+    if (!v41_) return;
+    if (rows_of_ || pos_ < 0 || n < 1 || pos_ + n > (int64_t) eg_history_.size())
+        throw std::runtime_error("deepseek41: invalid sequence");
+    if (spark_.file) {
+        if (auto* g = Dsv41Groups::current; g && g->allow_hybrid) g->hybrid = spark_.hybrid.get();
+        if (auto* mem = Dsv41Memory::active; mem && mem->owner == this) {
+            static const bool prompt_gpu = Dsv41Groups::enabled("STRATA_POLY_DS41_PREFILL_HOT");
+            mem->prompt_lane = (prompt_gpu || (Ds41Schedule::enabled() && ds41_sched.seeded)) &&
+                               mem->phase == 0 ? spark_.hybrid.get() : nullptr;
+        }
+        // A new step overwrites any rejected suffix. Do not mix in cached turns for
+        // which the three feature rows have not been captured by this process.
+        if (pos_ > spark_.captured) throw std::runtime_error("DSpark needs an uncached text prompt");
+        spark_.captured = int(pos_) + n;
+        spark_.injected = std::min(spark_.injected, int(pos_));
+    }
+    for (int t = 0; t < n; ++t) {
+        const int64_t p = pos_ + t;
+        if (tokens[t] < 0 || tokens[t] >= n_vocab_ || image_at(p))
+            throw std::runtime_error("deepseek41: only text tokens are supported");
+        eg_history_[p] = eg_map_[tokens[t]];
+        uint64_t id[kOrders + 1];
+        bool blocked = false;
+        for (int k = 0; k <= kOrders; ++k) {
+            blocked = blocked || p < k || eg_history_[p - k] < 0;
+            id[k] = blocked ? eg_pad_ : eg_history_[p - k];
+        }
+        for (int e = 0; e < 2; ++e) {
+            const uint64_t* mult = eg_mul_.data() + e * (kOrders + 1);
+            uint64_t hash = id[0] * mult[0];
+            float* dst = eg_host_ + (size_t) (e * n + t) * kWidth;
+            for (int order = 0; order < kOrders; ++order) {
+                hash ^= id[order + 1] * mult[order + 1];
+                for (int h = 0; h < kHeads; ++h) {
+                    const int col = (e * kOrders + order) * kHeads + h;
+                    const size_t row = eg_offset_[col] + hash % eg_mod_[col];
+                    type_to_floats(eg_type_, eg_table_ + row * eg_stride_, dst, kCols);
+                    dst += kCols;
+                }
+            }
+        }
+    }
+    ck(cudaMemcpyAsync(eg_input_, eg_host_, (size_t) 2 * n * kWidth * sizeof(float), cudaMemcpyHostToDevice,
+                       cs(st_)), "deepseek41 Engram rows");
+}
+
+#endif
 void DeepSeek4::load_layer(int il) {
     Layer& L = layers_[(size_t) il];
     Block& B = blocks_[(size_t) il];
     auto f32 = [&](const char* n, int64_t a, int64_t b = 1) { return upload(tensor(il, n), blk(il, n), a, b, kF32); };
+#ifdef STRATA_DS41_RUNTIME
+    auto mat = [&](const char* n, int64_t a, int64_t b) {
+        if (attn_stage_ && attn_stage_->streams(il)) {
+            if (!std::strcmp(n, "attn_q_b.weight")) return attention_weight(il, n, int(a), int(b), 0);
+            if (!std::strcmp(n, "attn_output_b.weight")) return attention_weight(il, n, int(a), int(b), 1);
+        }
+        return upload(tensor(il, n), blk(il, n), a, b, kAnyMat);
+    };
+#else
     auto mat = [&](const char* n, int64_t a, int64_t b) { return upload(tensor(il, n), blk(il, n), a, b, kAnyMat); };
+#endif
     const int n_mix = kHc * (2 + kHc);
 
     B.ratio = ratio_[(size_t) il];
@@ -167,7 +540,34 @@ void DeepSeek4::load_layer(int il) {
         S.ape = f32(ape, S.width, B.ratio);
         S.norm = f32(norm, dim);
     };
+#ifdef STRATA_DS41_RUNTIME
+    if (v41_) {
+        B.source = sources_[il];
+        if (B.source == il) {
+            B.comp.dim = B.comp.width = head_dim_;
+            B.comp.wkv = mat("attn_compressor_kv.weight", n_embd_, head_dim_);
+            if (B.ratio == 2) B.comp.wgate = mat("attn_compressor_gate.weight", n_embd_, head_dim_);
+            B.comp.norm = f32("attn_compressor_norm.weight", head_dim_);
+        }
+        if (long41_ && (B.source == il || (il > 20 && il <= 36 && il % 4 == 0))) {
+            B.index_layer = il;
+            if (B.source == il) {
+                B.idx_k = mat("indexer.attn_k.weight", head_dim_, idx_dim_);
+                B.idx_k_norm = f32("indexer.k_norm.weight", idx_dim_);
+            }
+            B.idx_q_b = mat("indexer.attn_q_b.weight", q_rank_, (int64_t) idx_heads_ * idx_dim_);
+            B.idx_proj = mat("indexer.proj.weight", n_embd_, idx_heads_);
+        }
+        B.engram = eg_index_[il];
+        if (B.engram >= 0) {
+            const char* kv = tensor(il, "engram_kv.weight") ? "engram_kv.weight" : "engram_wkv.weight";
+            B.eg_kv = mat(kv, kWidth, (kHc + 1) * n_embd_);
+            B.eg_gate = f32("engram_gate.weight", n_embd_, kHc);
+        }
+    } else if (B.ratio)
+#else
     if (B.ratio)
+#endif
         squeeze_of(B.comp, "attn_compressor_kv.weight", "attn_compressor_gate.weight", "attn_compressor_ape.weight",
                    "attn_compressor_norm.weight", head_dim_);
     if (B.ratio == 4) {
@@ -201,7 +601,11 @@ void DeepSeek4::load_layer(int il) {
             if (e < 0 || e >= n_expert_) throw std::runtime_error(t->name + " names an expert the layer has not");
     }
 
+#ifdef STRATA_DS41_RUNTIME
+    if (!v41_ && il == n_layer_ - 1) {   // the output's read of the streams, on the card that has the output
+#else
     if (il == n_layer_ - 1) {   // the output's read of the streams, on the card that has the output
+#endif
         auto top = [&](const char* n, int64_t a, int64_t b = 1) { return upload(gg_->find(n), n, a, b, kF32); };
         hc_head_fn_ = top("output_hc_fn.weight", kHc * n_embd_, kHc);
         hc_head_scale_ = top("output_hc_scale.weight", 1);
@@ -217,11 +621,22 @@ int DeepSeek4::widest() const {
 // sequence: a row for each block of ratio positions.
 void DeepSeek4::alloc_caches() {
     raw_ring_ = std::min(opt_.max_context, window_ + rows_);
+#ifdef STRATA_DS41_RUNTIME
+    if (v41_) {
+        const size_t bytes = (size_t) 2 * rows_ * kWidth * sizeof(float);
+        eg_host_ = (float*) hmalloc(bytes, "Engram inputs");
+        eg_input_ = (float*) dmalloc(bytes, "Engram inputs");
+    }
+#endif
     for (int il = 0; il < (int) blocks_.size(); ++il) {
         Block& B = blocks_[(size_t) il];
         if (!runs(il)) continue;
         B.raw = (uint16_t*) seq_alloc((size_t) raw_ring_ * head_dim_ * sizeof(uint16_t), "the attention cache");
+#ifdef STRATA_DS41_RUNTIME
+        if (!B.ratio || (v41_ && B.source != il)) continue;
+#else
         if (!B.ratio) continue;
+#endif
         // a call's rows and the ones before it that its first block reads: the block's own, and with the overlap
         // the block before
         B.ring = rows_ + (B.ratio == 4 ? 2 : 1) * B.ratio;
@@ -230,9 +645,33 @@ void DeepSeek4::alloc_caches() {
             S->kv = (float*) seq_alloc((size_t) B.ring * S->width * sizeof(float), "the compressor's rows");
             S->score = (float*) seq_alloc((size_t) B.ring * S->width * sizeof(float), "the compressor's rows");
         }
+#ifdef STRATA_DS41_RUNTIME
+        if (long41_) {
+            const size_t count = opt_.max_context / B.ratio;
+            void* host = hmalloc(count * head_dim_ * sizeof(uint16_t), "1214 compressed rows", true);
+            void* mapped = nullptr;
+            ck(cudaHostGetDevicePointer(&mapped, host, 0), "1214 mapped compressed rows");
+            B.rows = static_cast<uint16_t*>(mapped);
+            B.keys = (uint16_t*) dmalloc(count * idx_dim_ * sizeof(uint16_t), "1214 index keys");
+            continue;
+        }
+#endif
         B.rows = (uint16_t*) kv_alloc((size_t) head_dim_ * sizeof(uint16_t), B.ratio);
         if (B.ratio == 4) B.keys = (uint16_t*) kv_alloc((size_t) idx_dim_ * sizeof(uint16_t), 4);
     }
+#ifdef STRATA_DS41_RUNTIME
+    if (long41_) {
+        const size_t count = size_t(rows_) * idx_top_k_;
+        stage41_ = (uint16_t*) dmalloc(count * head_dim_ * sizeof(uint16_t), "1214 selected KV");
+        slots_ = (int32_t*) dmalloc(count * sizeof(int32_t), "1214 local slots");
+        sel_ = (int32_t*) dmalloc(count * sizeof(int32_t), "1214 selected IDs");
+        if (opt_.max_context > 16384) {
+            shortlist_ = (int32_t*) dmalloc(size_t(rows_) * 2048 * sizeof(int32_t), "1214 candidate blocks");
+            short_keys_ = (uint16_t*) dmalloc(size_t(rows_) * 16384 * idx_dim_ * sizeof(uint16_t), "1214 candidate keys");
+        }
+    }
+    if (v41_) return;
+#endif
     score_stride_ = opt_.max_context / 4 + 1;
     score_rows_ = (int) std::clamp<size_t>(kScoreBytes / (score_stride_ * sizeof(float)), 1, (size_t) rows_);
     if (!sel_) sel_ = (int32_t*) dmalloc((size_t) rows_ * idx_top_k_ * sizeof(int32_t), "scratch");
@@ -245,13 +684,31 @@ void DeepSeek4::assign_scratch() {
     hcw_ = fbuf(n * (kHc + kHc * kHc));
     t1_ = fbuf(n * q_rank_);
     qr_ = fbuf(n * q_rank_);
+#ifdef STRATA_DS41_RUNTIME
+    q_ = fbuf(heads);   // the queries, and after the attention its output in groups (project_groups())
+#else
     q_ = fbuf(heads);   // the queries, and after the attention its output in groups (out_proj())
+#endif
     kv_ = fbuf(n * head_dim_);
     att_ = fbuf(heads);
     oa_ = fbuf(n * o_groups_ * o_rank_);
     ob_ = fbuf(n * o_groups_ * o_rank_);
     ckv_ = fbuf(n * 2 * head_dim_);
     cscore_ = fbuf(n * 2 * head_dim_);
+#ifdef STRATA_DS41_RUNTIME
+    if (v41_) {
+        attn_pre_ = fbuf(n * kHc);
+        ffn_pre_ = fbuf(n * kHc);
+        eg_kv_ = fbuf(n * (kHc + 1) * n_embd_);
+        if (!long41_) return;
+        latent41_ = fbuf(n * head_dim_);
+        ik41_ = fbuf(n * idx_dim_);
+        // The last score used in this layer is consumed before the next projection.
+        score_stride_ = opt_.max_context;
+        score_rows_ = rows_;
+        if (opt_.max_context > 16384) max41_ = fbuf(n * ((score_stride_ + 7) / 8));
+    }
+#endif
     iq_ = fbuf(n * idx_heads_ * idx_dim_);
     iw_ = fbuf(n * idx_heads_);
     score_ = fbuf((size_t) score_rows_ * score_stride_);
@@ -261,33 +718,111 @@ void DeepSeek4::assign_scratch() {
 // turned by the block's first position and stored as fp16.  xn_ and xq_ hold the layer's input.
 void DeepSeek4::squeeze(Block& B, Squeeze& S, int64_t pos, int n) {
     const long long* at = recording_ ? at_ : nullptr;
+#ifdef STRATA_DS41_RUNTIME
+    if (B.ratio == 1) lin(S.wkv, xn_, ckv_, n, xq_);
+    else pair(S.wkv, S.wgate, ckv_, cscore_, n);
+    dsv4_state(ckv_, B.ratio == 1 ? nullptr : cscore_, v41_ ? nullptr : fp(S.ape), S.kv, S.score,
+               B.ring, S.width, B.ratio, pos, n, st_, at);
+    if (long41_) {
+        dsv41_compress(S.kv, S.score, B.ring, B.ratio, fp(S.norm), rms_eps_, rope_comp_, pos, n,
+                       B.rows, latent41_, st_);
+        return;
+    }
+#else
     pair(S.wkv, S.wgate, ckv_, cscore_, n);
     dsv4_state(ckv_, cscore_, fp(S.ape), S.kv, S.score, B.ring, S.width, B.ratio, pos, n, st_, at);
+#endif
     dsv4_squeeze(S.kv, S.score, B.ring, S.dim, B.ratio, S.width != S.dim, fp(S.norm), rms_eps_, rope_comp_, n_rot_,
                  pos, n, &S == &B.comp ? B.rows : B.keys, st_, at);
 }
 
+#ifdef STRATA_DS41_RUNTIME
+// 1214 shares the latest selection across layers. L20 also publishes the best
+// 2048 blocks of eight for L24/28/32/36. Indices stay in chronological order.
+void DeepSeek4::index41(Block& B, int64_t pos, int n) {
+    if (recording_ || rows_of_ || n > rows_) throw std::logic_error("1214 long context requires eager execution");
+    const int ratio = B.ratio, first = int(pos / ratio), visible = int((pos + n) / ratio);
+    const int fresh = visible - first;
+    Block& owner = blocks_[B.source];
+    // Before the first selection we still need the index keys for future queries.
+    if (&B == &owner && fresh) {
+        lin(B.idx_k, latent41_, ik41_, fresh);
+        rms_norm(ik41_, fp(B.idx_k_norm), ik41_, idx_dim_, fresh, rms_eps_, st_);
+        dsv4_rope(ik41_, ik41_, idx_dim_, 1, idx_dim_ - n_rot_, n_rot_, rope_comp_, first * ratio, ratio,
+                  fresh, false, 0.f, false, st_, nullptr);
+        dsv41_fp4(ik41_, B.keys + size_t(first) * idx_dim_, fresh * idx_dim_, st_);
+    }
+    const bool sparse = B.index_layer > 20 && visible > 16384;
+    const int top = idx_top_k_;
+    const float scale = 1.f / std::sqrt(float(idx_heads_ * idx_dim_));
+    if (visible > top) {
+        lin(B.idx_q_b, qr_, iq_, n);
+        dsv4_rope(iq_, iq_, idx_dim_, idx_heads_, idx_dim_ - n_rot_, n_rot_, rope_comp_, pos, 1, n,
+                  false, 0.f, false, st_, nullptr);
+        dsv41_fp4(iq_, nullptr, n * idx_heads_ * idx_dim_, st_);
+        lin(B.idx_proj, xn_, iw_, n);
+    }
+    if (sparse) {
+        for (int t = 0; t < n; ++t) {
+            const int len = int(pos) + t + 1;
+            // The final (possibly partial) block was pinned and is last after sorting.
+            const int count = len <= 16384 ? len : 16384 - (8 - len % 8) % 8;
+            const auto* keys = len <= 16384 ? owner.keys : short_keys_ + size_t(t) * 16384 * idx_dim_;
+            dsv4_idx_score(iq_ + size_t(t) * idx_heads_ * idx_dim_, iw_ + t * idx_heads_, keys, score_,
+                           score_stride_, idx_dim_, idx_heads_, 1, count - 1, 1, scale, st_, nullptr, 0);
+            dsv4_select(score_, score_stride_, sel_ + t * top, top, top, 1, count - 1, 1, st_, nullptr);
+        }
+    } else {
+        if (visible > top)
+            dsv4_idx_score(iq_, iw_, owner.keys, score_, score_stride_, idx_dim_, idx_heads_, ratio, pos, n,
+                           scale, st_, nullptr, 0);
+        if (B.index_layer == 20 && visible > 16384)
+            dsv41_candidates(score_, score_stride_, max41_, shortlist_, B.keys, short_keys_, int(pos), n, st_);
+        dsv4_select(score_, score_stride_, sel_, top, top, ratio, pos, n, st_, nullptr);
+    }
+    // Read each selected host row just once for all 64 heads and all the
+    // following layers up to the next index source.
+    dsv41_stage(owner.rows, sel_, sparse ? shortlist_ : nullptr, stage41_, slots_, ratio, int(pos), n, st_);
+}
+
+#endif
 // A layer with compressed rows reads more of them as the sequence grows: its recordings are numbered by the rows
 // they are sized for.
 int DeepSeek4::head_key(int il, int n) const { return blocks_[(size_t) il].ratio ? room_key(n) : 0; }
 
 // The output projection: the heads in groups, each group through its own low-rank matrix, then all of them through
 // one.  A group of a token is n_head / groups heads that lie together.
+#ifdef STRATA_DS41_RUNTIME
+const float* DeepSeek4::project_groups(const Dev& wa, int n) {
+    const int in = n_head_ * head_dim_ / o_groups_;
+    const size_t row = strata::quant::row_bytes((int) wa.type, in);
+    if (n == 1 && o_groups_ <= 8 && kernels::native_mmvq_supported((int) wa.type)) {
+#else
 void DeepSeek4::out_proj(Block& B, int n) {
     const int in = n_head_ * head_dim_ / o_groups_;
     const size_t row = strata::quant::row_bytes((int) B.wo_a.type, in);
     if (n == 1 && o_groups_ <= 8 && kernels::native_mmvq_supported((int) B.wo_a.type)) {
+#endif
         // a token's groups lie one behind the other: quantized as one vector, then every group in one launch
         kernels::native_quantize_q8_1(att_, q8_, n_head_ * head_dim_, 1, st_);
         kernels::MmvqSlots slots{};
         const size_t xrow = kernels::native_q8_1_bytes(in);
         for (int g = 0; g < o_groups_; ++g) {
+#ifdef STRATA_DS41_RUNTIME
+            slots.w[g] = (const uint8_t*) wa.p + (size_t) g * o_rank_ * row;
+#else
             slots.w[g] = (const uint8_t*) B.wo_a.p + (size_t) g * o_rank_ * row;
+#endif
             slots.x[g] = (const uint8_t*) q8_ + (size_t) g * xrow;
             slots.y[g] = oa_ + (size_t) g * o_rank_;
         }
+#ifdef STRATA_DS41_RUNTIME
+        if (kernels::native_mmvq_slots((int) wa.type, slots, o_groups_, in, o_rank_, st_))
+            return oa_;
+#else
         if (kernels::native_mmvq_slots((int) B.wo_a.type, slots, o_groups_, in, o_rank_, st_))
             return lin(B.wo_b, oa_, ao_, 1);
+#endif
     }
     const float* x = att_;
     if (n > 1) {   // a group's tokens together, for its matrix
@@ -295,8 +830,13 @@ void DeepSeek4::out_proj(Block& B, int n) {
         x = q_;
     }
     for (int g = 0; g < o_groups_; ++g) {
+#ifdef STRATA_DS41_RUNTIME
+        Dev w = wa;
+        w.p = (uint8_t*) wa.p + (size_t) g * o_rank_ * row;
+#else
         Dev w = B.wo_a;
         w.p = (uint8_t*) B.wo_a.p + (size_t) g * o_rank_ * row;
+#endif
         w.n_out = o_rank_;
         lin(w, x + (size_t) g * n * in, oa_ + (size_t) g * n * o_rank_, n);
     }
@@ -305,7 +845,11 @@ void DeepSeek4::out_proj(Block& B, int n) {
         permute_groups(oa_, ob_, o_rank_, o_groups_, n, true, st_);
         y = ob_;
     }
+#ifdef STRATA_DS41_RUNTIME
+    return y;
+#else
     lin(B.wo_b, y, ao_, n);
+#endif
 }
 
 // Two matrices of the layer's input (xq_): for a token alone in one launch when they are of a shape and a format.
@@ -366,7 +910,12 @@ void DeepSeek4::attention(Block& B, int64_t pos, int n) {
     lin(B.q_a, xn_, t1_, n, xq_);
     rms_norm(t1_, fp(B.q_a_norm), qr_, q_rank_, n, rms_eps_, st_);
     lin(B.q_b, qr_, q_, n);
+#ifdef STRATA_DS41_RUNTIME
+    // V4.1 normalizes the low-rank query only, not the projected heads.
+    dsv4_rope(q_, q_, dim, n_head_, off, n_rot_, B.rope, pos, 1, n, !v41_, rms_eps_, false, st_, at);
+#else
     dsv4_rope(q_, q_, dim, n_head_, off, n_rot_, B.rope, pos, 1, n, true, rms_eps_, false, st_, at);
+#endif
     lin(B.wkv, xn_, kv_, n, xq_);
     rms_norm(kv_, fp(B.kv_norm), kv_, dim, n, rms_eps_, st_);
     dsv4_rope(kv_, kv_, dim, 1, off, n_rot_, B.rope, pos, 1, n, false, 0.f, false, st_, at);
@@ -379,9 +928,19 @@ void DeepSeek4::attention(Block& B, int64_t pos, int n) {
     }
 
     // The compressed rows the tokens finish are there before they attend: a token reads its own block's.
+#ifdef STRATA_DS41_RUNTIME
+    if (B.comp.dim) squeeze(B, B.comp, pos, n);
+    const float scale = 1.f / std::sqrt((float) dim);
+    if (long41_ && B.ratio) {
+        if (B.index_layer >= 0) index41(B, pos, n);
+        dsv4_attend(q_, B.raw, raw_ring_, window_, stage41_, B.ratio, slots_, idx_top_k_, idx_top_k_,
+                    fp(B.sinks), att_, dim, n_head_, scale, pos, n, st_, nullptr, 0);
+    } else if (B.ratio == 4) {
+#else
     if (B.ratio) squeeze(B, B.comp, pos, n);
     const float scale = 1.f / std::sqrt((float) dim);
     if (B.ratio == 4) {
+#endif
         squeeze(B, B.idx, pos, n);
         lin(B.idx_q_b, qr_, iq_, n);
         dsv4_rope(iq_, iq_, idx_dim_, idx_heads_, idx_dim_ - n_rot_, n_rot_, rope_comp_, pos, 1, n, false, 0.f, false,
@@ -402,11 +961,20 @@ void DeepSeek4::attention(Block& B, int64_t pos, int n) {
         dsv4_attend(q_, B.raw, raw_ring_, window_, B.rows, 4, sel_, idx_top_k_, idx_top_k_, fp(B.sinks), att_, dim,
                     n_head_, scale, pos, n, st_, at, sized);
     } else {
+#ifdef STRATA_DS41_RUNTIME
+        const uint16_t* cache = B.source >= 0 ? blocks_[(size_t) B.source].rows : B.rows;
+        dsv4_attend(q_, B.raw, raw_ring_, window_, cache, std::max(B.ratio, 1), nullptr, 0, 0,
+#else
         dsv4_attend(q_, B.raw, raw_ring_, window_, B.ratio ? B.rows : nullptr, std::max(B.ratio, 1), nullptr, 0, 0,
+#endif
                     fp(B.sinks), att_, dim, n_head_, scale, pos, n, st_, at, sized);
     }
     dsv4_rope(att_, att_, dim, n_head_, off, n_rot_, B.rope, pos, 1, n, false, 0.f, true, st_, at);
+#ifdef STRATA_DS41_RUNTIME
+    lin(B.wo_b, project_groups(B.wo_a, n), ao_, n);
+#else
     out_proj(B, n);
+#endif
 }
 
 // What ggml's MoE graph does for this model: sqrt(softplus) of the router's scores; the n_used largest of those
@@ -453,16 +1021,114 @@ bool DeepSeek4::route_card(int il, int n, int32_t* ids, float* w) {
 
 // The shared expert.  It runs on the GPU while the host routes.
 void DeepSeek4::moe_shared(const Layer& L, int il, int n) {
+#ifdef STRATA_DS41_RUNTIME
+    if (grouped_verify(n) && !Dsv41Groups::batch(n)) {
+        const size_t stride = kernels::native_q8_1_bytes(n_embd_);
+        for (int i = 0; i < n; ++i) {
+            lin_pair(L.sh_gate, L.sh_up, xn_ + i * n_embd_, g_, u_, 1, (const uint8_t*) xq_ + i * stride);
+            swiglu_clamp(g_, u_, h_, n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+            lin(L.sh_down, h_, fo_ + i * n_embd_, 1);
+        }
+        return;
+    }
+    if (Dsv41Groups::batch(n)) {
+        // Keep the gate and up reductions on the exact multi-column path.
+        lin(L.sh_gate, xn_, g_, n, xq_);
+        lin(L.sh_up, xn_, u_, n, xq_);
+    } else {
+        lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+    }
+#else
     lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, xq_);
+#endif
     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
     lin(L.sh_down, h_, fo_, n);
 }
 
+#ifdef STRATA_DS41_RUNTIME
+// In V4.1 the input uses the preceding sublayer's mixture. Each call writes the next
+// mixture to a different buffer so all blocks can still read the previous one.
+void DeepSeek4::collapse(Block& B, int il, bool attention, int n) {
+    const float* fn = fp(attention ? B.hc_attn_fn : B.hc_ffn_fn);
+    const float* scale = fp(attention ? B.hc_attn_scale : B.hc_ffn_scale);
+    const float* base = fp(attention ? B.hc_attn_base : B.hc_ffn_base);
+    if (v41_) {
+        const float* prev = attention ? (il == 0 ? nullptr : ffn_pre_) : attn_pre_;
+        dsv41_hc(r_, fn, scale, base, mix_, hcw_, prev, attention ? attn_pre_ : ffn_pre_,
+                 cur_, n_embd_, n, rms_eps_, hc_eps_, sinkhorn_, st_);
+        return;
+    }
+    hc_pre(r_, fn, scale, base, mix_, hcw_, cur_, n_embd_, n, rms_eps_, hc_eps_, sinkhorn_, st_);
+}
+
+// A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.
+void DeepSeek4::router_scores(const Layer& L, int n) {
+    if (!grouped_verify(n) || Dsv41Groups::batch(n)) return Engine::router_scores(L, n);
+    const size_t stride = kernels::native_q8_1_bytes(n_embd_);
+    for (int i = 0; i < n; ++i)
+        lin(L.gate_inp, xn_ + i * n_embd_, rl_ + i * n_expert_, 1, (const uint8_t*) xq_ + i * stride);
+}
+
+
+void DeepSeek4::layer_head(Layer& L, int il, int n) {
+    // Unrecorded prompt paths may enter directly, without prefetch_layer().
+    if (attn_stage_ && attn_stage_->active != il) {
+        if (recording_) throw std::logic_error("DS41 missing attention prefetch before graph capture");
+        prefetch_layer(il, n);
+    }
+    // Match scalar decode's projection kernels. A change of quantized reduction
+    // order can flip a token even when every accepted proposal is correct.
+    // The MoE dispatch still sees all rows, with one run per distinct expert.
+    if (grouped_verify(n) && !Dsv41Groups::batch(n)) {
+        int at = 0;
+        try {
+            for (int i = 0; i < n; ++i) {
+                if (i) { shift_rows(1); ++at; }
+                dense_head(L, il, 1, n, i);
+            }
+        } catch (...) {
+            shift_rows(-at);
+            throw;
+        }
+        shift_rows(-at);
+    } else {
+        if (grouped_verify(n) && Dsv41Groups::batch(n)) {
+            ++Dsv41Groups::current->gpu_layers;
+            Dsv41Groups::current->gpu_rows += n;
+        }
+        dense_head(L, il, n, n, 0);
+    }
+    if (!batched(L, n)) moe_router(L, n);
+}
+
+void DeepSeek4::dense_head(Layer& L, int il, int n, int stride, int row) {
+    Block& B = blocks_[(size_t) il];
+    if (B.engram >= 0) {
+        lin(B.eg_kv, eg_input_ + ((size_t) B.engram * stride + row) * kWidth, eg_kv_, n);
+        dsv41_engram(r_, eg_kv_, fp(B.eg_gate), n_embd_, n, rms_eps_, st_);
+    }
+    if (spark_.file && il >= 37 && il <= 39) {
+        if (long41_) {
+            if (recording_ || n > Ds41PrefillBatch::rows)
+                throw std::logic_error("DS41 invalid long draft tile");
+            const int slot = int(pos_ % kSparkTape);
+            const int head = std::min(n, kSparkTape - slot);
+            dsv41_tap(r_, spark_.features, n_embd_, il - 37, slot, head, nullptr, st_);
+            if (head < n)
+                dsv41_tap(r_ + size_t(head) * kHc * n_embd_, spark_.features, n_embd_, il - 37,
+                          0, n - head, nullptr, st_);
+        } else {
+            dsv41_tap(r_, spark_.features, n_embd_, il - 37, pos_, n, recording_ ? at_ : nullptr, st_);
+        }
+    }
+    collapse(B, il, true, n);
+#else
 // A layer from its input to its router's copy.  A prompt batch's MoE (moe_rows) does its own routing.
 void DeepSeek4::layer_head(Layer& L, int il, int n) {
     Block& B = blocks_[(size_t) il];
     hc_pre(r_, fp(B.hc_attn_fn), fp(B.hc_attn_scale), fp(B.hc_attn_base), mix_, hcw_, cur_, n_embd_, n, rms_eps_,
            hc_eps_, sinkhorn_, st_);
+#endif
     rms_norm(cur_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     dbg("attn_in", il, xn_, n_embd_);
@@ -470,12 +1136,18 @@ void DeepSeek4::layer_head(Layer& L, int il, int n) {
     dbg("attn", il, ao_, n_embd_);
     hc_post(ao_, hcw_, r_, n_embd_, n, st_);
 
+#ifdef STRATA_DS41_RUNTIME
+    collapse(B, il, false, n);
+#else
     hc_pre(r_, fp(B.hc_ffn_fn), fp(B.hc_ffn_scale), fp(B.hc_ffn_base), mix_, hcw_, cur_, n_embd_, n, rms_eps_,
            hc_eps_, sinkhorn_, st_);
+#endif
     rms_norm(cur_, fp(L.ffn_norm), xn_, n_embd_, n, rms_eps_, st_);
     kernels::native_quantize_q8_1(xn_, xq_, n_embd_ * n, 1, st_);
     dbg("ffn_in", il, xn_, n_embd_);
+#ifndef STRATA_DS41_RUNTIME
     if (!batched(L, n)) moe_router(L, n);
+#endif
 }
 
 // The positions before the next one whose compressor rows a block still needs: its own, and with the overlap the
@@ -492,7 +1164,11 @@ size_t DeepSeek4::layer_extra(const Block& B) const {
 }
 
 size_t DeepSeek4::extra_bytes() const {
+#ifdef STRATA_DS41_RUNTIME
+    size_t b = v41_ ? kOrders * sizeof(int32_t) : 0;
+#else
     size_t b = 0;
+#endif
     for (const Block& B : blocks_) b += layer_extra(B);
     return b;
 }
@@ -501,6 +1177,30 @@ size_t DeepSeek4::extra_bytes() const {
 // position before the sequence's start leaves zeros.
 void DeepSeek4::save_layer(int il, int64_t pos, uint8_t* dst) {
     dst += state_n_ * sizeof(float);
+#ifdef STRATA_DS41_RUNTIME
+    if (v41_) {
+        if (il == 0) {
+            if (auto* t = Ds41TurnTape::saving) {
+                const size_t stride = size_t(n_embd_) * 3 * sizeof(float);
+                if (long41_ && spark_.file && spark_.captured == pos && pos_ == pos &&
+                    spark_.fc.n_in == 3*n_embd_ && t->data.size() == kSparkHistory * stride) {
+                    // Same stream as the raw rings. save_state synchronizes before returning.
+                    ring_runs(pos, kSparkHistory, kSparkTape, [&](size_t i, size_t at, size_t n) {
+                        ck(cudaMemcpyAsync(t->data.data() + i*stride,
+                           (const uint8_t*)spark_.features + at*stride, n*stride,
+                           cudaMemcpyDeviceToHost, cs(st_)), "RD12 save draft history");
+                    });
+                    t->pos = pos;
+                    t->owner = this;
+                }
+            }
+            const size_t m = (size_t) std::min<int64_t>(kOrders, pos);
+            std::memset(dst, 0, kOrders * sizeof(int32_t));
+            std::memcpy(dst, eg_history_.data() + pos - m, m * sizeof(int32_t));
+        }
+        dst += kOrders * sizeof(int32_t);
+    }
+#endif
     for (int j = 0; j < il; ++j) dst += layer_extra(blocks_[(size_t) j]);
     const Block& B = blocks_[(size_t) il];
     if (!B.raw) return;
@@ -527,6 +1227,30 @@ void DeepSeek4::save_layer(int il, int64_t pos, uint8_t* dst) {
 }
 
 void DeepSeek4::load_extra(const uint8_t* src, int64_t pos) {
+#ifdef STRATA_DS41_RUNTIME
+    if (v41_) {
+        // A stored checkpoint contains trunk KV and Engram history only. Failing
+        // closed avoids silently injecting features from a different conversation.
+        if (block_guess_ && pos > 0) {
+            const auto* t = Ds41TurnTape::loading;
+            const size_t stride = size_t(n_embd_) * 3 * sizeof(float);
+            if (!long41_ || !spark_.file || !t || t->pos != pos || t->owner != this ||
+                t->data.size() != kSparkHistory * stride || spark_.fc.n_in != 3*n_embd_)
+                throw std::logic_error("DSpark needs prompt caches disabled");
+            ring_runs(pos, kSparkHistory, kSparkTape, [&](size_t i, size_t at, size_t n) {
+                ck(cudaMemcpy((uint8_t*)spark_.features + at*stride, t->data.data() + i*stride,
+                   n*stride, cudaMemcpyHostToDevice), "RD12 load draft history");
+            });
+            // Re-inject every still-visible row before the next proposal. No draft
+            // KV or rejected target suffix from the intervening branch is trusted.
+            spark_.captured = int(pos);
+            spark_.injected = std::max(0, int(pos)-kSparkHistory);
+        }
+        const size_t m = (size_t) std::min<int64_t>(kOrders, pos);
+        std::memcpy(eg_history_.data() + pos - m, src, m * sizeof(int32_t));
+        src += kOrders * sizeof(int32_t);
+    }
+#endif
     const size_t raw_row = (size_t) head_dim_ * sizeof(uint16_t);
     for (const Block& B : blocks_) {
         if (!B.raw) continue;
@@ -554,9 +1278,15 @@ void DeepSeek4::load_extra(const uint8_t* src, int64_t pos) {
 size_t DeepSeek4::card_row_bytes() const {
     size_t b = 0;
     for (const Block& B : blocks_) {
+#ifdef STRATA_DS41_RUNTIME
+        if (!B.raw || !B.rows) continue;
+        b += (size_t) head_dim_ * sizeof(uint16_t);
+        if (B.keys) b += (size_t) idx_dim_ * sizeof(uint16_t);
+#else
         if (!B.raw || !B.ratio) continue;
         b += (size_t) head_dim_ * sizeof(uint16_t);
         if (B.ratio == 4) b += (size_t) idx_dim_ * sizeof(uint16_t);
+#endif
     }
     return b;
 }
@@ -566,7 +1296,11 @@ void DeepSeek4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
         throw std::logic_error("save_rows: the rows are outside the context");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
     for (const Block& B : blocks_) {
+#ifdef STRATA_DS41_RUNTIME
+        if (!B.raw || !B.rows || n == 0) continue;
+#else
         if (!B.raw || !B.ratio || n == 0) continue;
+#endif
         const int64_t r = B.ratio, b0 = (first + r) / r - 1, b1 = (first + n) / r;   // the blocks these rows end
         for (const auto& [cache, width] :
              {std::pair{(const uint16_t*) B.rows, head_dim_}, std::pair{(const uint16_t*) B.keys, idx_dim_}}) {
@@ -588,7 +1322,11 @@ void DeepSeek4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, 
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");
     for (const Block& B : blocks_) {
+#ifdef STRATA_DS41_RUNTIME
+        if (!B.raw || !B.rows) continue;
+#else
         if (!B.raw || !B.ratio) continue;
+#endif
         const int64_t r = B.ratio, b0 = (first + r) / r - 1, b1 = (first + n) / r;
         for (const auto& [cache, width] : {std::pair{B.rows, head_dim_}, std::pair{B.keys, idx_dim_}}) {
             if (!cache) continue;

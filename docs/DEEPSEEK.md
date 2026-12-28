@@ -1,5 +1,7 @@
 # DeepSeek V4 Flash (`strata-poly`)
 
+For the separate DeepSeek V4.1 Flash 1214 R2 worker on Windows CUDA, see [1214 R2 setup and limits](DS41_1214_RUNTIME.md).
+
 `strata-poly`, the engine that runs GLM 5.3 Flash, also runs DeepSeek V4 Flash: llama.cpp's architecture
 `deepseek4`, read from Unsloth's GGUF. The server, the web app and the API are the ones the README describes.
 
