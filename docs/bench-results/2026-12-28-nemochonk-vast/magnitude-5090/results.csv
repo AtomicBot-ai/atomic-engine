@@ -1,0 +1,15 @@
+model,engine,prompt_tokens,generation_tps,requests
+MXFP4_MOE,atomic-engine,4096,135.84,3
+MXFP4_MOE,Strata,4096,122.28,3
+MXFP4_MOE,Magnitude,4095,101.48,3
+MXFP4_MOE,llama.cpp,4096,77.48,3
+MXFP4_MOE,atomic-engine,512,144.04,3
+MXFP4_MOE,Strata,512,135.50,3
+MXFP4_MOE,Magnitude,511,133.62,3
+MXFP4_MOE,llama.cpp,512,79.66,3
+IQ2_M,atomic-engine,4096,148.80,3
+IQ2_M,Magnitude,4095,124.85,3
+IQ2_M,llama.cpp,4096,132.76,3
+IQ2_M,atomic-engine,512,180.01,3
+IQ2_M,Magnitude,511,130.44,3
+IQ2_M,llama.cpp,512,126.14,3

@@ -1,0 +1,8 @@
+[13:26:16.784] INFO (#12): Network access resolved
+  remoteApp: false
+  bind: 127.0.0.1
+[13:26:16.816] INFO (#61): Model store resolved
+  root: ./.magnitude/models
+  source: Default
+Magnitude is ready.
+On this computer:   http://127.0.0.1:10100

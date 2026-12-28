@@ -1,0 +1,173 @@
+{
+  "modelId": "local:nemochonk-nano-95b-a7b-preview-mxfp4_moe:27bd0b90511d",
+  "legacyAliases": [],
+  "origin": {
+    "_tag": "Found",
+    "source": {
+      "_tag": "Folder",
+      "path": "./mx"
+    }
+  },
+  "presentation": {
+    "displayName": "NemoChonk Nano 95B A7B Preview",
+    "variantLabel": "MXFP4_MOE",
+    "description": "",
+    "sourceLabel": "mx",
+    "variantOf": "hf:magnitudedev/NemoChonk-Nano-95B-A7B-Preview-GGUF/IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-IQ2_XXS.gguf",
+    "developer": {
+      "lab": "mistral",
+      "name": "Mistral AI",
+      "country": "FR"
+    },
+    "license": "mistral-5-ecosystem-open-weight-license",
+    "sourceUrls": []
+  },
+  "drafterPending": false,
+  "drafterWithheld": false,
+  "drafterChoice": {
+    "_tag": "None"
+  },
+  "contextChoice": {
+    "_tag": "Fixed",
+    "tokens": 8192
+  },
+  "storageBytes": 53382543904,
+  "servingState": {
+    "_tag": "Assessed",
+    "metadata": {
+      "format": "gguf",
+      "architecture": "nemochonk",
+      "quantization": "MXFP4 MoE",
+      "quantizationName": "4-bit",
+      "storageBytes": 53382543904,
+      "maximumContextLength": 1048576
+    },
+    "capabilities": {
+      "vision": false,
+      "tools": false,
+      "structuredOutput": true,
+      "reasoning": {
+        "supported": true,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "defaultEffort": "low"
+      }
+    },
+    "assessment": {
+      "_tag": "Fits",
+      "profile": {
+        "contextLength": 1048576
+      },
+      "served": {
+        "contextLength": 8192
+      },
+      "memory": {
+        "totalRequiredBytes": 35024971737,
+        "requiredSystemMemoryBytes": 2361287973,
+        "breakdown": {
+          "weightsBytes": 32933546088,
+          "contextBytes": 298900544,
+          "overheadBytes": 1792525105
+        }
+      },
+      "residency": {
+        "_tag": "Streamed",
+        "bank": {
+          "experts": 512,
+          "slots": 289,
+          "floorSlots": 18,
+          "coldExperts": {
+            "_tag": "HostRam",
+            "cacheBytes": 47802482688
+          }
+        },
+        "performance": {
+          "_tag": "Estimated",
+          "samples": [
+            {
+              "contextTokens": 8192,
+              "estimatedTokensPerSecond": 149.50951418741894
+            }
+          ]
+        },
+        "floorPerformance": {
+          "_tag": "Estimated",
+          "samples": [
+            {
+              "contextTokens": 8192,
+              "estimatedTokensPerSecond": 65.31934339616281
+            }
+          ]
+        }
+      },
+      "placement": {
+        "deviceBytes": 31691570476,
+        "hostBytes": 21671706624,
+        "diskBytes": 0,
+        "lookupDiskBytes": 0
+      }
+    }
+  },
+  "acquisitionState": {
+    "_tag": "External",
+    "installation": {
+      "installedBytes": 53382543904
+    },
+    "residencyState": {
+      "_tag": "Ready",
+      "allocation": {
+        "contextWindowTokens": 8192,
+        "memoryDomains": [
+          {
+            "modelBytes": 31951100152,
+            "contextBytes": 112254016,
+            "computeBytes": 450890440,
+            "auxiliaryBytes": 0
+          },
+          {
+            "modelBytes": 11939749888,
+            "contextBytes": 0,
+            "computeBytes": 12820480,
+            "auxiliaryBytes": 0
+          }
+        ],
+        "promptGroupPlaces": {
+          "held": 1,
+          "capacity": 16
+        },
+        "streaming": {
+          "experts": 512,
+          "slots": 288,
+          "floorSlots": 18,
+          "ceilingSlots": 297,
+          "tiers": [
+            {
+              "bytes": 27271374088
+            },
+            {
+              "bytes": 11764498432
+            }
+          ],
+          "host": {
+            "slots": 121,
+            "ceilingSlots": 512,
+            "bytes": 11494490112
+          },
+          "diskBytes": 47507963904,
+          "tables": []
+        }
+      },
+      "device": {
+        "backend": "cuda"
+      },
+      "devices": [
+        {
+          "backend": "cuda"
+        }
+      ]
+    }
+  }
+}

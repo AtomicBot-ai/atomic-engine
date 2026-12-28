@@ -4,6 +4,7 @@
 llama.cpp on the RTX 3070, 3060 and 4070 Ti SUPER.
 The **[24–48 GB results](iteration-2/README.md)** compare the same second-round
 source snapshot on four larger GPUs with the first round, Strata and llama.cpp.
+The **[RTX 5090 generation speeds](magnitude-5090/README.md)** put atomic-engine, Strata, Magnitude and llama.cpp side by side.
 The tables below preserve the first round and the original benchmarks.
 
 ## Combined CUDA results on four GPUs

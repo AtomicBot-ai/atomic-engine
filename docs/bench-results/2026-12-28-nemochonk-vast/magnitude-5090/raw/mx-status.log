@@ -1,0 +1,10 @@
+2026-12-28T13:29:38.675307+00:00 Loading initializing 0.5
+2026-12-28T13:29:44.132188+00:00 Loading initializing 0.5
+2026-12-28T13:29:49.617602+00:00 Loading initializing 0.5
+2026-12-28T13:29:55.096864+00:00 Loading loading_weights 0.5388611
+2026-12-28T13:30:00.604836+00:00 Loading loading_weights 0.61671484
+2026-12-28T13:30:06.095302+00:00 Loading loading_weights 0.6929995
+2026-12-28T13:30:11.547335+00:00 Loading loading_weights 0.7725347
+2026-12-28T13:30:16.978406+00:00 Loading finalizing 1
+2026-12-28T13:30:22.453850+00:00 Ready None None
+{'_tag': 'Ready', 'allocation': {'contextWindowTokens': 8192, 'memoryDomains': [{'modelBytes': 31951100152, 'contextBytes': 112254016, 'computeBytes': 450890440, 'auxiliaryBytes': 0}, {'modelBytes': 11939749888, 'contextBytes': 0, 'computeBytes': 12820480, 'auxiliaryBytes': 0}], 'promptGroupPlaces': {'held': 1, 'capacity': 16}, 'streaming': {'experts': 512, 'slots': 288, 'floorSlots': 18, 'ceilingSlots': 297, 'tiers': [{'bytes': 27271374088}, {'bytes': 11764498432}], 'host': {'slots': 121, 'ceilingSlots': 512, 'bytes': 11494490112}, 'diskBytes': 47507963904, 'tables': []}}, 'device': {'backend': 'cuda'}, 'devices': [{'backend': 'cuda'}]}

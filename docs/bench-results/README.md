@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 209 folders and 3 loose files, 3535 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 209 folders and 3 loose files, 3556 files in all.
 
 
 ## 2026-09
@@ -234,7 +234,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-17-qwen4-auto3](2026-12-17-qwen4-auto3/) | Qwen4-35B-A3B IQ2_XS on CUDA · Atomic Engine r7 and Auto 3 | 5 |
 | [2026-12-17-qwen4-auto3-ple](2026-12-17-qwen4-auto3-ple/) | Qwen4 Auto 3 on CUDA with 16 and 32 GiB host memory budgets | 5 |
 | [2026-12-28-muse-glimmer](2026-12-28-muse-glimmer/) | Muse Glimmer 1.5 30B on eight devices, 28 December 2026 | 23 |
-| [2026-12-28-nemochonk-vast](2026-12-28-nemochonk-vast/) | NemoChonk Nano 95B A7B Preview on Vast.ai (28 December 2026) | 134 |
+| [2026-12-28-nemochonk-vast](2026-12-28-nemochonk-vast/) | NemoChonk Nano 95B A7B Preview on Vast.ai (28 December 2026) | 155 |
 
 ## Loose files
 
