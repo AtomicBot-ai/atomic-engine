@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="316" height="60" viewBox="0 0 316 60" role="img" aria-labelledby="title">
+  <title id="title">Try in Atomic Chat</title>
+  <defs>
+    <linearGradient id="mint" x2="1" y2="1">
+      <stop stop-color="#82ffbe"/>
+      <stop offset="1" stop-color="#48e69c"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="315" height="59" rx="14" fill="url(#mint)" stroke="#178d62"/>
+  <g stroke="#09261d" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M23 24a6 6 0 0 1 6-6h14a6 6 0 0 1 6 6v9a6 6 0 0 1-6 6h-9l-8 5v-6a6 6 0 0 1-3-5z"/>
+    <path d="M30 26h12m-12 6h7"/>
+    <path d="M275 38l16-16m-14 0h14v14"/>
+  </g>
+  <text x="158" y="37.5" text-anchor="middle" fill="#09261d" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="bold">Try in Atomic Chat</text>
+</svg>
