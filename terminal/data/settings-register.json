@@ -30740,6 +30740,1808 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MUSE_ATTN_VEC4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/attention.cpp",
+     "line": 197,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_CPU_FFN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 389,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_DF_IQ2_WARPS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1273,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e1228d5938",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_DIRECT_SLOTS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/attention.cpp",
+     "line": 191,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_DRAFT_FRAGMENTS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 115,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_DRAFT_IDS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8275,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 626,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Path to the draft vocabulary for Metal.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_DRAFT_SPLIT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 113,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_FAST_PREFILL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1285,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MUSE_GLIMMER.md:138",
+    "docs/MUSE_GLIMMER.md:144"
+   ],
+   "first_commit": "e1228d5938",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Auto selects prompt kernels for the RTX 3090 and RTX 5090. Set to 0 to disable. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_FULL_GRAPH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1304,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MUSE_GLIMMER.md:131",
+    "docs/bench-results/2026-12-28-muse-glimmer/CUDA.md:65"
+   ],
+   "first_commit": "e1228d5938",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Auto selects graph replay by GPU and position. Set to 0 to disable or 1 to allow replay beyond the measured ranges.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_FUSE_TREE",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 605,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_tree.inc",
+     "line": 5,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_GPU_FFN_LAYERS",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8352,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 383,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_GPU_MMVQ",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 369,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_HOST_FFN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 367,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ2_8",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 413,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 89,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ2_BALANCE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 421,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ2_COMPACT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 419,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ2_DECODE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8399,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8440,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1319,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ2_P17",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cu",
+     "line": 429,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ2_SPLIT_K",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cu",
+     "line": 439,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ3S_TILE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 398,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ4_FRAGMENTS",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 107,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ4_SPLIT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 96,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_IQ_TILE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 396,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_KV_SPLIT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 111,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_MMA",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 93,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_OVERLAP_PCT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 400,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PACK8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 101,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PAIR8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 105,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PI256",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8324,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8414,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8543,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 425,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1324,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1374,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PI_FIXED_PCT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1351,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PI_LAYER_PCT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1352,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1371,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PI_REPLAY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1354,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1377,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PI_SPLIT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 59,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_POST8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 99,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PREFETCH8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 411,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PREFILL",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/quantized.cpp",
+     "line": 2296,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PREFILL_MMQ",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8500,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 371,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PROFILE_FFN",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 376,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_PROGRESS",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 6727,
+     "backend": "cuda",
+     "fn": "env_flag_truthy"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 6727,
+     "backend": "metal",
+     "fn": "env_flag_truthy"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_QKV8",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 103,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_REPEAT_NET",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 1253,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8465,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8535,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1281,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Path to the MUSERP01 selector used by the CUDA repetition tree.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_REPEAT_TREE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8399,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8441,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1269,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_SHARED_INPUT",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 109,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "599190451e",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_SPLIT_CHECK",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 180,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_TREE_REPEAT",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_tree.inc",
+     "line": 18,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/metal/src/poly/attention.cpp",
+     "line": 326,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Set by the Muse Auto preset for compatible profiles. See docs/MUSE_GLIMMER.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_TREE_WEIGHTS",
+   "backends": [
+    "cuda",
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8274,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8274,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8322,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8322,
+     "backend": "metal",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1275,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 1482,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/muse_glimmer.cpp",
+     "line": 469,
+     "backend": "metal",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "599190451e",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "default",
+   "owner": "",
+   "note": "Path to the seven-node DFlash2 selector for Metal or CUDA.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_VERIFY",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 1952,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8324,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/poly/main.cpp",
+     "line": 8414,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "e1228d5938",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_XXS8",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 415,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MUSE_XXS8_COMPACT",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/muse_cuda.cpp",
+     "line": 417,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c294873555",
+   "first_date": "2026-12-28",
+   "since": null,
+   "last_commit": "c294873555",
+   "last_date": "2026-12-28",
+   "status": "research",
+   "owner": "",
+   "note": "Internal Muse experiment or diagnostic. Outside the measured Auto presets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NANO_METAL_WORKING_SET_MIB",
    "backends": [
     "metal"

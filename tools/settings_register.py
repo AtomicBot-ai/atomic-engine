@@ -197,13 +197,15 @@ def _backend_of(path: str, flavours: set[str]) -> list[str]:
     p = path
     # These sources are only added to CUDA targets in strata_poly.cmake.
     if p in ("engine/src/poly/qwen4_gdn_prompt.cu", "engine/src/poly/qwen4_qsa_verify.cu",
+             "engine/src/poly/muse_cuda.cpp", "engine/src/poly/muse_glimmer.cu",
+             "engine/src/poly/muse_tree.inc",
              "engine/src/poly/qwen4_lm_head_sm120.cu",
              "engine/src/poly/qwen4_ops.cu", "engine/src/poly/qwen4_cells_test.cpp",
              "engine/src/poly/qwen4_qsa_select.cuh", "engine/src/poly/dense_tc.cu"):
         return ["cuda"]
     if p.startswith("engine/sycl/src"):
         return ["sycl"]
-    if p.startswith("engine/metal/src"):
+    if p.startswith("engine/metal/src") or p == "engine/src/poly/muse_glimmer.cpp":
         return ["metal"]
     if "/cpu/" in p or p.endswith(("_cpu.cpp", "_cpu.hpp")):
         return ["cpu"]
@@ -341,6 +343,12 @@ def scan_engine():
                     continue
                 kind, dstate, dflt = _analyze(lines, i, name, fn, m.start())
                 backends = _backend_of(rel, states[i])
+                # The Muse CLI shares main.cpp with backends that do not build Muse.
+                if rel == "engine/src/poly/main.cpp" and name.startswith("STRATA_MUSE_"):
+                    if name in ("STRATA_MUSE_PROGRESS", "STRATA_MUSE_TREE_WEIGHTS"):
+                        backends = ["cuda", "metal"]
+                    else:
+                        backends = ["metal"] if name == "STRATA_MUSE_DRAFT_IDS" else ["cuda"]
                 # The shared MTP priority parser is also compiled into the Metal CLI.
                 if name == "STRATA_DRAFT_CACHE_BOOST" and "metal" in states[i] and "metal" not in backends:
                     backends.append("metal")
@@ -630,6 +638,16 @@ def build(with_git=True):
     for nm in sorted(names):
         sites = reads[nm]
         kind, dstate, dflt = _merge_parse(sites)
+        # Muse parses these values after selecting the device and placement.
+        if nm in ("STRATA_MUSE_DF_IQ2_WARPS", "STRATA_MUSE_GPU_FFN_LAYERS",
+                  "STRATA_MUSE_IQ2_SPLIT_K", "STRATA_MUSE_PI_FIXED_PCT"):
+            kind = "int"
+        elif nm in ("STRATA_MUSE_FAST_PREFILL", "STRATA_MUSE_FULL_GRAPH", "STRATA_MUSE_OVERLAP_PCT",
+                    "STRATA_MUSE_PI256", "STRATA_MUSE_PI_LAYER_PCT", "STRATA_MUSE_PI_REPLAY",
+                    "STRATA_MUSE_REPEAT_NET"):
+            kind = "string"
+        elif nm == "STRATA_MUSE_PREFILL_MMQ":
+            kind = "flag"
         backends = sorted({s["backend"] for s in sites})
         if nm == "STRATA_COLD_LUT_CACHE":
             # The empty-string check looks like a flag. Metal and SYCL also build this shared engine.
