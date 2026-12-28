@@ -137,24 +137,24 @@ void check_work(const std::filesystem::path& dir) {
 }
 
 void check_layout_margin(const std::filesystem::path& dir) {
-    static constexpr int n=8192, out=129;
+    constexpr int n=8192, out=129;
     const int bin=P::bin(n,true);
     const P::Choice df{bin,P::Dflash,"measured"};
     std::array<P::Estimate,3> prices{};
     prices[0]={5971.99/n,1140.31/128};
     prices[1]={5817.41/n,1254.08/128};
-    auto decide=[&](int fastest, const char* reason="time", int safe=n+out) {
+    auto decide=[&](int fastest, int safe, const char* reason="time") {
         P::DevicePlan plan{fastest,0,reason};
         auto t=P::stabilize(plan,prices,n,out,safe,false);
         return std::make_pair(plan,t);
     };
     // A 41 ms lead in a seven-second request is inside the initial margin.
-    const auto first=decide(P::Basin);
+    const auto first=decide(P::Basin,n+out);
     assert(first.first.layout==P::Dense && first.second.selection==1);
     assert(std::strcmp(first.first.reason,"decode")==0);
     for (const char* reason : {"probe_offload","reserve","backoff","explicit","probe_basin","probe"})
-        assert(!decide(P::Basin,reason).second.selection);
-    assert(!decide(P::Basin,"time",n).second.selection);
+        assert(!decide(P::Basin,n+out,reason).second.selection);
+    assert(!decide(P::Basin,n).second.selection);
 
     P p;
     assert(!p.open(dir,94));
@@ -177,16 +177,16 @@ void check_layout_margin(const std::filesystem::path& dir) {
     prices[0].selected=prior.selected;
     prices[0].error=prior.error;
     prices[1].input=5660./n;
-    auto held=decide(P::Basin);
+    auto held=decide(P::Basin,n+out);
     assert(held.first.layout==P::Dense && !std::strcmp(held.first.reason,"hold"));
     assert(held.second.selection==2 && held.second.previous==P::Dense);
     prices[0].error=.9;
     prices[1].input=5300./n;
-    assert(decide(P::Basin).first.layout==P::Basin); // clear win despite outlier
+    assert(decide(P::Basin,n+out).first.layout==P::Basin); // clear win despite outlier
     prices[1]={5870./n,1254./128,0.,2};
-    assert(decide(P::Dense).first.layout==P::Basin); // can hold either layout
+    assert(decide(P::Dense,n+out).first.layout==P::Basin); // can hold either layout
     prices[1].input=0.;
-    assert(decide(P::Dense).first.layout==P::Dense); // no comparable prefill
+    assert(decide(P::Dense,n+out).first.layout==P::Dense); // no comparable prefill
     const auto path=dir/"spec-v4-94.txt";
     std::ofstream(path,std::ios::app)<<"partial";
     assert(!restored.open(dir,94));
