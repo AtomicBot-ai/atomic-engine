@@ -6,6 +6,7 @@
 #include "muse_cpu.hpp"
 #include "muse_tree.hpp"
 #include "muse_overlap.hpp"
+#include <array>
 #include <map>
 #include <tuple>
 #endif
@@ -23,6 +24,7 @@ class MuseGlimmer final : public Gemma4 {
 public:
 #if defined(STRATA_MUSE_CUDA)
     ~MuseGlimmer() override;
+    bool launch_verify_graph();
     void stage_tree_prefix(const int32_t* history, int total, int n, int32_t token);
     void select_tree(const int32_t* history,int total,int n,int32_t token,PolyTreeSpec& tree,int32_t* d);
     bool repeat_tree() const { return repeat_tree_; }
@@ -54,11 +56,37 @@ private:
     void load_extra(const uint8_t* src, int64_t pos) override;
     bool host_ffn_ = false, cpu_ffn_ = false;
     int resident_ = 0;
+    bool spread_ = false;
+    int pending_layer_ = -1;
+    bool streamed(int il) const {
+        return host_ffn_ && (spread_ ? (il == 25 || il == 51) : il >= resident_);
+    }
+    bool prepare_spread(uint64_t bytes);
+    void queue_spread(int il);
     bool gpu_mmvq_ = false;
     bool repeat_tree_ = false;
     bool iq2_decode_ = false;
+    unsigned char df_iq2_warps_ = 0;
+    bool pair_ffn_ = false, pair_attention_ = false;
+#if defined(__linux__)
+    bool fast_swa_ = false, fast_xxs_ = false;
+    int fast_prefill_min_ = 0;
+    bool used_swa_ = false, used_gate_up_ = false, used_down_ = false;
+#endif
+    bool share_short_prefix_ = false, share_long_prefix_ = false;
     bool iq2_packed_[52]{}, iq2_attn_packed_[52]{};
     void* gpu_codes_ = nullptr;
+    // A single executable, never a graph per position, tree or layer.
+    MuseGraphStep* graph_step_ = nullptr;
+    void* verify_exec_ = nullptr;
+    int graph_last_pos_ = 0;
+    bool graph_recording_ = false, graph_failed_ = false;
+    std::array<const void*, 23 + 2*52> graph_addresses_{};
+    int graph_captures_ = 0, graph_replays_ = 0, graph_fallbacks_ = 0;
+    int graph_linear_ = 0, graph_forks_ = 0, graph_cold_ = 0;
+    size_t graph_nodes_ = 0;
+    double graph_ms_ = 0;
+    void report_graph() const;
     int gpu_calls_[24]{};
     bool profile_ffn_ = false;
     struct FfnTimes {

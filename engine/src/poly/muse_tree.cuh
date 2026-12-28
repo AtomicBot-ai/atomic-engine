@@ -304,14 +304,68 @@ __device__ int tree_slot(const PolyTreeSpec& tree,int node,int pos,int logical,i
     int physical=logical<pos ? logical : pos+tree.anc[node][logical-pos];
     return ring ? physical%ring : physical;
 }
+// Four queries share a prefix key. Preserve the dot and warp reduction
+// order; leave each branch's path and the entire softmax in tree_scores.
+template<bool sliding = false, bool dynamic = false>
+__global__ void tree_prefix4(const float* q,const half* keys,float* scores,int count,int stride,float scale,
+                             int start=0,int ring=0,unsigned depths=0,const MuseGraphStep* step=nullptr) {
+    if constexpr (dynamic) {
+        count=sliding ? step->local_count : step->pos;
+        if (blockIdx.y*64>=count) return;
+        stride=sliding ? step->local_stride : step->pos+8;
+        if constexpr (sliding) {
+            start=step->local_start;
+            depths=step->dropped;
+        }
+    }
+    const int lane=threadIdx.x%32,warp=threadIdx.x/32,h=blockIdx.x;
+    const int node=blockIdx.z*4,first=blockIdx.y*64;
+    float4 query[4];
+    #pragma unroll
+    for(int i=0;i<4;++i)
+        query[i]=reinterpret_cast<const float4*>(q)[((node+i)*32+h)*32+lane];
+    // A bounded grid covers an arbitrary prefix in 64-key tiles. Every
+    // final tile stops at this launch's actual prefix, including after reset.
+    for (int tile=first;tile<count;tile+=gridDim.y*64)
+    for(int j=tile+warp;j<min(tile+64,count);j+=8) {
+        int slot=j;
+        if constexpr (sliding) {
+            slot+=start;
+            if(slot>=ring) slot-=ring;
+        }
+        const half2* x=reinterpret_cast<const half2*>(keys+slot*256+(h/16)*128+4*lane);
+        const float2 a=__half22float2(x[0]),b=__half22float2(x[1]);
+        #pragma unroll
+        for(int i=0;i<4;++i) {
+            float v=0;
+            v+=query[i].x*a.x;v+=query[i].y*a.y;
+            v+=query[i].z*b.x;v+=query[i].w*b.y;
+            v=warp_sum(v);
+            // j starts at the root's first key. A deeper path drops one
+            // additional old key per ancestor, shifting its softmax row.
+            const int col=sliding ? j-int((depths>>(4*(node+i)))&15u) : j;
+            if(!lane && col>=0) scores[((node+i)*32+h)*stride+col]=v*scale;
+        }
+    }
+}
+__device__ const PolyTreeSpec& graph_tree(const PolyTreeSpec& tree,int&,int&,int) {
+    return tree;
+}
+__device__ const PolyTreeSpec& graph_tree(const MuseGraphStep* step,int& pos,int& stride,int window) {
+    pos=step->pos;
+    stride=window ? step->local_stride : pos+8;
+    return step->tree;
+}
+template<bool prefix, class Args>
 __global__ void tree_scores(const float* q,const half* keys,float* scores,int pos,int stride,
-                            int window,int ring,PolyTreeSpec tree,float scale) {
+                            int window,int ring,Args args,float scale) {
+    const auto& tree=graph_tree(args,pos,stride,window);
     const int node=blockIdx.y,h=blockIdx.x,end=pos+tree.depth[node]+1;
     const int first=window ? max(0,end-window) : 0, len=end-first;
     const int lane=threadIdx.x%32,warp=threadIdx.x/32;
     const float4 query=reinterpret_cast<const float4*>(q)[(node*32+h)*32+lane];
     float* row=scores+(node*32+h)*stride;
-    for (int j=warp;j<len;j+=8) {
+    for (int j=(prefix ? pos-first : 0)+warp;j<len;j+=8) {
         const int address=tree_slot(tree,node,pos,first+j,ring);
         const half* x=keys+address*256+(h/16)*128+4*lane;
         float v=0;
@@ -342,8 +396,10 @@ __global__ void tree_scores(const float* q,const half* keys,float* scores,int po
     const float inv=sum>0 ? 1.f/sum : 0.f;
     for(int j=threadIdx.x;j<len;j+=256) row[j]*=inv;
 }
+template<class Args>
 __global__ void tree_values(const float* scores,const half* values,float* out,int pos,int stride,
-                            int window,int ring,PolyTreeSpec tree) {
+                            int window,int ring,Args args) {
+    const auto& tree=graph_tree(args,pos,stride,window);
     __shared__ float share[8][32][32];
     const int node=blockIdx.y,h=blockIdx.x/4*8,end=pos+tree.depth[node]+1;
     const int lane=threadIdx.x%32,s=threadIdx.x/32,d=(blockIdx.x%4)*32+lane;
@@ -381,12 +437,59 @@ __global__ void tree_gather(half* keys,half* vals,int pos,int ring,float* featur
 }
 } // namespace
 void muse_tree_attend(const float* q,const uint16_t* keys,const uint16_t* vals,int64_t pos,float* score,
-                      float* out,int window,int ring,const PolyTreeSpec& tree,void* stream) {
+                      float* out,int window,int ring,const PolyTreeSpec& tree,bool share_prefix,void* stream) {
     auto st=static_cast<cudaStream_t>(stream);
     const int stride=window ? std::min(int(pos)+tree.n,window) : int(pos)+tree.n;
-    tree_scores<<<dim3(32,tree.n),256,0,st>>>(q,reinterpret_cast<const half*>(keys),score,int(pos),stride,window,ring,tree,1.f/sqrtf(128.f));
+    const half* k = reinterpret_cast<const half*>(keys);
+    const float scale = 1.f/sqrtf(128.f);
+    // A full sliding window has window-1 prefix keys at the root.
+    // Only [first, pos) is shared. Keep the DFS suffix in tree_scores.
+    const bool sliding=window>=8 && pos>=window && ring>=window;
+    if (share_prefix && tree.n==8 && pos>=128 &&
+        (sliding || ((!window || pos+tree.n<=window) && (!ring || pos+tree.n<=ring)))) {
+        if (sliding) {
+            unsigned depths=0;
+            for(int i=0;i<8;++i) depths|=unsigned(tree.depth[i])<<(4*i);
+            const int count=window-1, start=(int(pos)-count)%ring;
+            tree_prefix4<true><<<dim3(32,(count+63)/64,2),256,0,st>>>(q,k,score,count,stride,scale,start,ring,depths);
+        } else {
+            tree_prefix4<false><<<dim3(32,(int(pos)+63)/64,2),256,0,st>>>(q,k,score,int(pos),stride,scale);
+        }
+        tree_scores<true><<<dim3(32,tree.n),256,0,st>>>(q,k,score,int(pos),stride,window,ring,tree,scale);
+    } else {
+        tree_scores<false><<<dim3(32,tree.n),256,0,st>>>(q,k,score,int(pos),stride,window,ring,tree,scale);
+    }
     tree_values<<<dim3(16,tree.n),1024,0,st>>>(score,reinterpret_cast<const half*>(vals),out,int(pos),stride,window,ring,tree);
     launched("Muse tree attention");
+}
+// By-value kernel arguments snapshot the host descriptor at submission.
+__global__ void put_step(MuseGraphStep* dst,MuseGraphStep src) {
+    *dst=src;
+}
+void muse_graph_step(MuseGraphStep* dst,const MuseGraphStep& step,void* stream) {
+    put_step<<<1,1,0,static_cast<cudaStream_t>(stream)>>>(dst,step);
+    launched("Muse graph step");
+}
+void muse_graph_norm(const float* x,const float* w,float* y,int heads,int rot,float theta,
+                     float eps,const MuseGraphStep* step,void* stream) {
+    head_kernel<<<8*heads,32,0,static_cast<cudaStream_t>(stream)>>>(x,w,y,128,heads,rot,theta,0,eps,0,step);
+    launched("Muse graph RoPE");
+}
+void muse_graph_attend(const float* q,const uint16_t* keys,const uint16_t* vals,float* score,
+                       float* out,int window,int ring,const MuseGraphStep* step,void* stream) {
+    auto st=static_cast<cudaStream_t>(stream);
+    const half* k=reinterpret_cast<const half*>(keys);
+    const float scale=1.f/sqrtf(128.f);
+    // Up to 1024 blocks per sweep. Further tiles use the same queries.
+    const int tiles=window ? std::min(16,(window+62)/64) : 16;
+    const dim3 grid(32,tiles,2);
+    if (window)
+        tree_prefix4<true,true><<<grid,256,0,st>>>(q,k,score,0,0,scale,0,ring,0,step);
+    else
+        tree_prefix4<false,true><<<grid,256,0,st>>>(q,k,score,0,0,scale,0,0,0,step);
+    tree_scores<true><<<dim3(32,8),256,0,st>>>(q,k,score,0,0,window,ring,step,scale);
+    tree_values<<<dim3(16,8),1024,0,st>>>(score,reinterpret_cast<const half*>(vals),out,0,0,window,ring,step);
+    launched("Muse graph attention");
 }
 void muse_tree_commit(uint16_t* keys,uint16_t* vals,int64_t pos,int ring,float* features,int width,int n,
                       const PolyCommitPath& path,void* stream) {

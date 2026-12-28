@@ -43,6 +43,66 @@ __device__ __forceinline__ unsigned repeat_mask(unsigned bits) {
     return mask;
 }
 
+// N tokens, two output channels per warp. Both rows consume each
+// Q8_1 vector before loading the next one. Keep the scalar lane order.
+template<int Groups, int N>
+__global__ void __launch_bounds__(128,8) iq2_row_pair(
+        const uint2* __restrict__ gate, const uint2* __restrict__ up,
+        const int4* __restrict__ x, float* y, float* y2) {
+    const int row = blockIdx.x * 8 + threadIdx.y * 2;
+    const uint2* w = blockIdx.y ? up : gate;
+    const float* scale = reinterpret_cast<const float*>(x + 2 * N * Groups);
+    float sums[2][N] = {};
+#pragma unroll 1
+    for (int i = threadIdx.x; i < Groups; i += 32) {
+        int weights[2][8], mult[2];
+        float base[2];
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int idx = (row + k) * Groups + i;
+            const int tile = idx >> 9;
+            const uint2 code = w[idx + tile * 16];
+            const auto* d = reinterpret_cast<const unsigned short*>(w + tile * 528 + 512);
+            base[k] = __half2float(__ushort_as_half(d[(idx >> 3) & 63]));
+            mult[k] = int((code.y >> 27) | 1);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint64_t v = iq2xxs_grid[(code.x >> (8*j)) & 255u];
+                const unsigned bits = (code.y >> (7*j)) & 127u;
+                const unsigned signs = bits | ((__popc(bits) & 1u) << 7);
+                weights[k][2*j] = signed_bytes(unsigned(v), repeat_mask(signs));
+                weights[k][2*j+1] = signed_bytes(unsigned(v >> 32), repeat_mask(signs >> 4));
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < N; ++r) {
+            const int ix = r * Groups + i;
+            const int4 a = x[ix], b = x[ix + Groups*N];
+            const float sc = scale[ix];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                int lo = STRATA_DP4A(weights[k][0], a.x, 0);
+                int hi = STRATA_DP4A(weights[k][4], b.x, 0);
+                lo = STRATA_DP4A(weights[k][1], a.y, lo);
+                hi = STRATA_DP4A(weights[k][5], b.y, hi);
+                lo = STRATA_DP4A(weights[k][2], a.z, lo);
+                hi = STRATA_DP4A(weights[k][6], b.z, hi);
+                lo = STRATA_DP4A(weights[k][3], a.w, lo);
+                hi = STRATA_DP4A(weights[k][7], b.w, hi);
+                const int dot = (lo + hi) * mult[k] / 8;
+                sums[k][r] += (base[k] * sc) * dot;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < N; ++r) {
+        const float a = warp_sum(sums[0][r]);
+        const float b = warp_sum(sums[1][r]);
+        if (!threadIdx.x)
+            reinterpret_cast<float2*>(blockIdx.y ? y2 : y)[r * gridDim.x * 4 + row/2] = make_float2(a,b);
+    }
+}
+
 // One warp per output row. Keep the GGUF lane order and the integer
 // truncation before FP32 accumulation, including the 16-lane final turn.
 template<unsigned Type, int Groups, int Warps, int N>
@@ -135,7 +195,8 @@ void iq2_layout(void* gate, void* up, void* down, Iq2Types types, int hidden, bo
 }
 
 void iq2_decode(const void* gate, const void* up, const void* q81, void* scratch,
-                float* y, float* y2, unsigned type, unsigned other, int hidden, void* stream, int rows) {
+                float* y, float* y2, unsigned type, unsigned other, int hidden, void* stream, int rows,
+                int df_warps, bool pair_rows) {
     if (hidden != 4096 && hidden != 19968) throw std::invalid_argument("Muse IQ2 decode shape");
     const int groups = rows * ((up ? 6656 : hidden) / 32);
     auto s = static_cast<cudaStream_t>(stream);
@@ -144,13 +205,39 @@ void iq2_decode(const void* gate, const void* up, const void* q81, void* scratch
     launched("Muse IQ2 input");
     // Always reuse the activation packing, even if the projections need
     // different codebooks. Only matching types share the same launch.
-    auto run = [&](auto format, auto width, const void* first, const void* second, float* out) {
+    auto run = [&](auto format, auto width, const void* first, const void* second, float* out,
+                   auto block_warps) {
         constexpr int n = decltype(width)::value;
         constexpr unsigned t = decltype(format)::value;
-        constexpr int warps = 2;
+        constexpr int warps = decltype(block_warps)::value;
         const dim3 block(32, warps);
         const auto* g = static_cast<const uint2*>(first);
         const auto* u = static_cast<const uint2*>(second);
+        if constexpr (t == 16 && (n == 8 || n <= 4)) {
+            if (pair_rows && hidden == 19968) {
+                if (up)
+                    iq2_row_pair<208,n><<<dim3(hidden/8,second ? 2 : 1),dim3(32,4),0,s>>>(g,u,x,out,y2);
+                else
+                    iq2_row_pair<624,n><<<6656/8,dim3(32,4),0,s>>>(g,nullptr,x,out,nullptr);
+                launched("Muse IQ2 FFN pair");
+                return;
+            }
+        }
+        // Attention: each group of eight output channels shares the same
+        // four-warp tile as FFN. Q and gate project from 6656, O from 4096.
+        // For different Q/gate formats, up still denotes the direction,
+        // while second tells whether both projections share this launch.
+        if constexpr (t == 16 && n == 8 && warps == 8) {
+            if (pair_rows && hidden == 4096 && !(reinterpret_cast<uintptr_t>(out) & 7) &&
+                (!second || !(reinterpret_cast<uintptr_t>(y2) & 7))) {
+                if (up)
+                    iq2_row_pair<208,n><<<dim3(4096/8,second ? 2 : 1),dim3(32,4),0,s>>>(g,u,x,out,y2);
+                else
+                    iq2_row_pair<128,n><<<6656/8,dim3(32,4),0,s>>>(g,nullptr,x,out,nullptr);
+                launched("Muse IQ2 attention pair");
+                return;
+            }
+        }
         if (up)
             iq2_decode_rows<t,208,warps,n><<<dim3(hidden/warps,second ? 2 : 1),block,0,s>>>(g,u,x,out,y2);
         else if (hidden == 19968)
@@ -160,12 +247,21 @@ void iq2_decode(const void* gate, const void* up, const void* q81, void* scratch
         launched("Muse IQ2 decode");
     };
     auto launch = [&](auto format, const void* first, const void* second, float* out) {
+        auto issue = [&](auto width, auto warps) { run(format, width, first, second, out, warps); };
+        constexpr std::integral_constant<int,2> normal{};
         switch (rows) {
-            case 1: return run(format, std::integral_constant<int,1>{}, first, second, out);
-            case 2: return run(format, std::integral_constant<int,2>{}, first, second, out);
-            case 3: return run(format, std::integral_constant<int,3>{}, first, second, out);
-            case 4: return run(format, std::integral_constant<int,4>{}, first, second, out);
-            case 8: return run(format, std::integral_constant<int,8>{}, first, second, out);
+            case 1: return issue(std::integral_constant<int,1>{}, normal);
+            case 2: return issue(std::integral_constant<int,2>{}, normal);
+            case 3: return issue(std::integral_constant<int,3>{}, normal);
+            case 4: return issue(std::integral_constant<int,4>{}, normal);
+            case 8: {
+                constexpr std::integral_constant<int,8> width{};
+                if constexpr (decltype(format)::value == 16) {
+                    if (df_warps == 1) return issue(width, std::integral_constant<int,1>{});
+                    if (df_warps == 8) return issue(width, std::integral_constant<int,8>{});
+                }
+                return issue(width, normal);
+            }
             default: throw std::invalid_argument("Muse IQ2 decode rows");
         }
     };

@@ -8371,17 +8371,51 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
         muse::supports_prefill(file, [](uint32_t type, int cols) {
             return strata::poly::Mmq::int8(int(type), cols);
         });
+    const bool measured = file.file_size() == 7459970848ull &&
+        session_path(o.model).filename() == "Muse-Glimmer-1.5-30B-GSQ-RCO-7460M-IQ2_XXS_XS.gguf";
+    const auto ram = strata::core::available_host_bytes().value_or(0);
     muse::ResidentTarget resident;
-    bool tested_gpu = false;
+    bool staged = false;
+    bool try_resident = false;
+    const auto context = muse::context_extra(file, o.max_context);
+    int packed_limit = 4096;
+    auto packed_options = [&] {
+        return o.max_context <= packed_limit && !o.all_logits && !enabled("STRATA_MUSE_HOST_FFN", false) &&
+            !enabled("STRATA_MUSE_CPU_FFN", false) && enabled("STRATA_MUSE_PREFILL_MMQ", true) &&
+            enabled("STRATA_MUSE_GPU_MMVQ", true);
+    };
 #if defined(__linux__)
-    tested_gpu = known_gpu && !std::strcmp(prop.name, "NVIDIA GeForce RTX 3070");
+    const std::string gpu = known_gpu ? prop.name : "";
+    const bool rtx3070 = gpu == "NVIDIA GeForce RTX 3070";
+    const bool rtx3060 = gpu == "NVIDIA GeForce RTX 3060";
+    const int paired_warps = muse::paired_attention_warps(gpu);
+    const bool tested = rtx3060 || paired_warps != 0;
+    // The 8 GiB streaming plan and the WDDM plan are calibrated only at 4K.
+    if (tested && measured && allow_repeat && !batch_set && requested < 0)
+        packed_limit = gpu == "NVIDIA GeForce RTX 5090" ? 32768 : 16384;
+    // allow_target_only excludes an explicit drafter or a custom tree.
+    const bool sibling = tested && measured && allow_target_only && allow_repeat &&
+        o.draft && o.window == 8 && !o.draft_model.empty() && !batch_set && requested < 0 &&
+        !std::getenv("STRATA_MUSE_IQ2_DECODE") && !std::getenv("STRATA_MUSE_REPEAT_TREE");
+    const auto selector = assets / "selector.bin";
+    const int df_batch = rtx3060 ? 128 : 512;
+    const bool df_ready = sibling && packed_options() &&
+        free > (rtx3060 ? 11ull : 14ull) * 1024 * muse::MiB &&
+        std::filesystem::file_size(session_path(o.draft_model)) == 1573620736ull &&
+        muse::weight_budget(free, total, o.vram_reserve_mib, context + muse::prompt_extra(df_batch, true)) >=
+            muse::target_bytes(file) + 1573620736ull &&
+        muse::asset(selector, 6544, 0xb72bd887eab5f575ull);
+    // Across the short and long requests only the 3060 finished sooner
+    // with the repeat net. Keep it as a fallback if DFlash2 cannot fit.
+    const bool use_repeat = sibling && (rtx3060 || !df_ready) &&
+        muse::asset(assets / "muse-rep.bin", 6412, 0x96aebfa30f9dfcd8ull);
+    // Retain the original 3070 policy for manual runs and other layouts.
+    try_resident = rtx3070 || (automatic && measured && tested && (o.draft_model.empty() || use_repeat) &&
+        !std::getenv("STRATA_MUSE_PI256") && !std::getenv("STRATA_MUSE_VERIFY"));
 #elif defined(_WIN32)
-    tested_gpu = automatic && known_gpu && !std::strcmp(prop.name, "NVIDIA GeForce RTX 4070 Laptop GPU");
+    try_resident = automatic && known_gpu && !std::strcmp(prop.name, "NVIDIA GeForce RTX 4070 Laptop GPU");
 #endif
-    if (allow_target_only && tested_gpu &&
-        o.max_context <= 4096 && !o.all_logits && (requested < 0 || requested == 52) &&
-        !enabled("STRATA_MUSE_HOST_FFN", false) && !enabled("STRATA_MUSE_CPU_FFN", false) &&
-        enabled("STRATA_MUSE_PREFILL_MMQ", true) && enabled("STRATA_MUSE_GPU_MMVQ", true)) {
+    if (allow_target_only && try_resident && (requested < 0 || requested == 52) && packed_options()) {
         using Type = strata::quant::Type;
         const auto* head = file.find("output.weight");
         if (head && head->elements() == 6656ull * 202048 &&
@@ -8397,20 +8431,27 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
             std::fprintf(stderr, "strata-poly: Muse Auto: WDDM %zu MiB physical free, %zu MiB CUDA free, "
                                  "%zu MiB target\n", size_t(physical >> 20), free >> 20, size_t(weights >> 20));
             resident = muse::wddm_target(physical, free, weights, o.vram_reserve_mib, fixed, o.max_context);
-#else
-            resident = muse::resident_target(free, weights, o.vram_reserve_mib, fixed);
+#elif defined(__linux__)
+            // A wider batch made less than 0.01% difference end to end on the 3060.
+            const bool wide = automatic && measured && !rtx3070 && !rtx3060;
+            resident = muse::resident_target(free > context ? free - context : 0, weights,
+                                              o.vram_reserve_mib, fixed, wide);
+            if (!resident.rows && rtx3070 && measured && allow_repeat && !cpu && requested < 0 &&
+                !fixed && o.draft_model.empty() && !std::getenv("STRATA_MUSE_IQ2_DECODE") &&
+                !std::getenv("STRATA_MUSE_REPEAT_TREE")) {
+                resident = muse::staged_target(free, weights, o.vram_reserve_mib, ram);
+                staged = resident.rows != 0;
+            }
 #endif
         }
     }
     if (resident.rows) {
-        std::fprintf(stderr, "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve %d MiB\n",
-                     std::max(768, o.vram_reserve_mib));
+        std::fprintf(stderr, "strata-poly: Muse Auto: %s IQ2 target, no drafter, reserve %d MiB\n",
+                     staged ? "staged" : "resident", std::max(768, o.vram_reserve_mib));
         o.draft_model.clear();
         o.draft = false;
         // Auto-enable the repacked kernels only on the measured layouts.
         // An explicitly disabled drafter or a single-row request stays scalar.
-        const bool measured = file.file_size() == 7459970848ull &&
-            session_path(o.model).filename() == "Muse-Glimmer-1.5-30B-GSQ-RCO-7460M-IQ2_XXS_XS.gguf";
         const bool packed = enabled("STRATA_MUSE_IQ2_DECODE", automatic && measured);
         const bool tree = enabled("STRATA_MUSE_REPEAT_TREE", allow_repeat && measured && packed);
         if (tree && !packed) throw std::invalid_argument("Muse Auto: repeat tree requires IQ2 decode");
@@ -8425,12 +8466,28 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
         }
         o.window = tree ? 4 : 1;
         o.prompt_batch = resident.rows;
-        requested = 52;
+        if (!staged) requested = 52;
     }
-    bool mmq = enabled("STRATA_MUSE_PREFILL_MMQ", supported || resident.rows) && o.prompt_batch >= 32 &&
+    bool df_tree = false;
+#if defined(__linux__)
+    if (df_ready && !resident.rows) {
+        df_tree = true;
+        // Only the eight-row IQ2_XXS verification kernel uses this setting.
+        muse::preset("STRATA_MUSE_DF_IQ2_WARPS", paired_warps == 1 ? "1" : paired_warps == 8 ? "8" : "2");
+        o.prompt_batch = df_batch;
+        if (paired_warps) muse::preset("STRATA_MUSE_FULL_GRAPH", "auto");
+        if (muse::fast_prefill_profile(gpu, o.max_context, df_batch))
+            muse::preset("STRATA_MUSE_FAST_PREFILL", "auto");
+        muse::preset("STRATA_MUSE_TREE_WEIGHTS", path_utf8(selector).c_str());
+        muse::preset("STRATA_MUSE_FUSE_TREE", "1");
+        muse::preset("STRATA_MUSE_TREE_REPEAT", "1");
+        muse::preset("STRATA_POLY_OMNI_TREE", "0");
+        muse::preset("STRATA_AUTO_DF2_WINDOW", "0");
+        muse::preset("STRATA_DCUT", "1");
+    }
+#endif
+    bool mmq = enabled("STRATA_MUSE_PREFILL_MMQ", supported || resident.rows || df_tree) && o.prompt_batch >= 32 &&
                      strata::poly::Mmq::int8(16, 6656);
-    const auto context = muse::context_extra(file, o.max_context);
-    const auto ram = strata::core::available_host_bytes().value_or(0);
     auto budget_for = [&](int rows) {
         if (resident.rows) return resident.budget;
         return muse::weight_budget(free, total, o.vram_reserve_mib, context + muse::prompt_extra(rows, mmq));
@@ -8446,7 +8503,7 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
     }
     // Try smaller tiles when the larger one displaces too many weights or
     // would evict the CPU cache. Never shorten the request to fit a tile.
-    if (mmq && !batch_set && requested < 0 && prompt_tokens >= muse::wide_threshold && plan.pinned) {
+    if (mmq && !resident.rows && !batch_set && requested < 0 && prompt_tokens >= muse::wide_threshold && plan.pinned) {
         for (int rows : {512, 256}) {
             try {
                 const auto wide = muse::place(file, budget_for(rows), ram, cpu);
@@ -8473,6 +8530,11 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
     if (mmq) preset("STRATA_MUSE_PREFILL_MMQ", "1");
     preset("STRATA_MUSE_GPU_MMVQ", "1");
     preset("STRATA_MUSE_GPU_FFN_LAYERS", std::to_string(plan.resident).c_str());
+#if defined(__linux__)
+    muse::next_spread_bytes = staged && rtx3070 && measured && !cpu && mmq && o.window == 4 &&
+        std::getenv("STRATA_MUSE_REPEAT_NET") && muse::asset(assets / "muse-rep.bin", 6412, 0x96aebfa30f9dfcd8ull)
+        ? muse::spread_bytes(file, plan, budget) : 0;
+#endif
     if (plan.pinned) {
         preset("STRATA_MUSE_HOST_FFN", "1");
         if (cpu) {

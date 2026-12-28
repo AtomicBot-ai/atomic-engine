@@ -14,6 +14,11 @@ ASSETS = {
     "muse-rep.bin": "3402d8c060eff697dbdfa1c5d4180cfd7245f287ba57107ae863466087bf910c",
 }
 BACKENDS = {"macos-arm64": "metal", "linux-x86_64": "cuda12-sm86", "windows-x64": "cuda13-sm89"}
+PLATFORM_ASSETS = {
+    "macos-arm64": ("selector.bin", "vocab.bin"),
+    "linux-x86_64": ("muse-rep.bin", "selector.bin"),
+    "windows-x64": ("muse-rep.bin",),
+}
 
 
 def digest(path):
@@ -38,7 +43,7 @@ def main():
         ap.error("Missing worker")
     if apple and b"@executable_path/metal/muse.metal" not in a.worker.read_bytes():
         ap.error("Build the Metal worker with STRATA_POLY_BUNDLED_SHADERS=ON")
-    for name in (["selector.bin", "vocab.bin"] if apple else ["muse-rep.bin"]):
+    for name in PLATFORM_ASSETS[a.platform]:
         path = a.assets / name
         if not path.is_file() or digest(path) != ASSETS[name]:
             ap.error(f"Missing or incompatible asset {name}")

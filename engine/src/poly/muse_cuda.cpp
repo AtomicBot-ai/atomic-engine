@@ -12,6 +12,10 @@
 
 #if defined(STRATA_MUSE_CUDA)
 #include "strata/quant/isa.hpp"
+#include "muse_auto.hpp"
+#if defined(__linux__)
+#include "muse_prefill.hpp"
+#endif
 #include "muse_cpu.hpp"
 #include "muse_mmvq.hpp"
 #include <chrono>
@@ -71,6 +75,7 @@ void muse_unpack(const void* packed, void* dst, int in, int out, void* stream);
 // checkpoints contain no draft KV. Discard old tags when changing history
 // and let encode() repopulate them from the next verified prefix.
 void MuseGlimmer::on_reset() {
+    if (graph_last_pos_ && tree_calls_) report_graph();
     for (const auto& layer : draft_layers_)
         ck(cudaMemsetAsync(layer.tags, 0xff, size_t(draft_ring_) * sizeof(long long), cs(st_)), "Muse reset draft tags");
 }
@@ -81,6 +86,14 @@ void MuseGlimmer::load_extra(const uint8_t* src, int64_t pos) {
 }
 
 MuseGlimmer::~MuseGlimmer() {
+    if (graph_last_pos_) report_graph();
+#if defined(__linux__)
+    if (fast_swa_ || fast_xxs_)
+        std::fprintf(stderr, "Muse fast prefill used SWA=%d IQ2_XXS 128x128 gate/up=%d down=%d\n",
+                     int(used_swa_), int(used_gate_up_), int(used_down_));
+#endif
+    if (verify_exec_) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(verify_exec_));
+    if (graph_step_) cudaFree(graph_step_);
     if (fuse_tree_) std::fprintf(stderr, "Muse fused tree calls %d\n", fused_tree_calls_);
     if (tree_prompt_)
         std::fprintf(stderr,"Muse prompt matches %d extras %d selected %d\n",
@@ -197,6 +210,52 @@ static size_t matrix_size(const Dev& w) {
     return quant::row_bytes(w.type, w.n_in) * size_t(w.n_out);
 }
 
+// Settle the optional stream and the three-slot budget before changing
+// residency. The two-slot path needs neither the stream nor these events.
+bool MuseGlimmer::prepare_spread(uint64_t bytes) {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ready = nullptr, available = nullptr;
+    auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (status == cudaSuccess) status = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming);
+    if (status == cudaSuccess) status = cudaEventCreateWithFlags(&available, cudaEventDisableTiming);
+    size_t free = 0, total = 0;
+    if (status == cudaSuccess) status = cudaMemGetInfo(&free, &total);
+    const auto budget = muse::resident_target(free, 0, opt_.vram_reserve_mib, 32).budget;
+    if (status != cudaSuccess || bytes > budget) {
+        if (available) cudaEventDestroy(available);
+        if (ready) cudaEventDestroy(ready);
+        if (stream) cudaStreamDestroy(stream);
+        if (status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported) cudaGetLastError();
+        else if (status != cudaSuccess) ck(status, "Muse FFN upload setup");
+        return false;
+    }
+    upload_stream_ = stream;
+    uploaded_[0] = ready;
+    consumed_[0] = available;
+    std::fprintf(stderr, "Muse FFN prefetch layers 25,51, three slots, %zu/%zu MiB budget\n",
+                 size_t(bytes >> 20), size_t(budget >> 20));
+    return true;
+}
+
+void MuseGlimmer::queue_spread(int il) {
+    if (pending_layer_ != -1) throw std::runtime_error("Muse FFN upload still pending");
+    // The previous down projection and all earlier scratch users precede
+    // this event. Do not reuse any of the three slots until they finish.
+    const auto stream = cs(upload_stream_);
+    const auto available = static_cast<cudaEvent_t>(consumed_[0]);
+    ck(cudaEventRecord(available, cs(st_)), "Muse FFN release");
+    ck(cudaStreamWaitEvent(stream, available, 0), "Muse FFN acquire");
+    const auto& b = blocks_[il];
+    int slot = 0;
+    for (const auto* w : {&b.ffn_up, &b.ffn_gate, &b.ffn_down}) {
+        ck(cudaMemcpyAsync(ffn_stage_ + slot * matrix_bytes_, w->p, matrix_size(*w),
+                           cudaMemcpyHostToDevice, stream), "Muse FFN upload");
+        ++slot;
+    }
+    ck(cudaEventRecord(static_cast<cudaEvent_t>(uploaded_[0]), stream), "Muse FFN ready");
+    pending_layer_ = il;
+}
+
 void MuseGlimmer::queue_matrix(Dev w, int slot) {
     const auto stream = cs(upload_stream_);
     if (is_iq4(w.type))
@@ -303,6 +362,8 @@ void MuseGlimmer::load_geometry() {
     need(base_swa_ > 0 && rms_eps_ > 0 && logit_scale_ > 0 && softcap_ >= 0, "invalid normalization or logit scale");
     gates_.resize(n_layer_);
 #if defined(STRATA_MUSE_CUDA)
+    const uint64_t spread_bytes = muse::next_spread_bytes;
+    muse::next_spread_bytes = 0;
     const char* host = std::getenv("STRATA_MUSE_HOST_FFN");
     host_ffn_ = host && std::strcmp(host, "1") == 0;
     const char* mmvq = std::getenv("STRATA_MUSE_GPU_MMVQ");
@@ -327,6 +388,9 @@ void MuseGlimmer::load_geometry() {
         }
         const char* cpu = std::getenv("STRATA_MUSE_CPU_FFN");
         cpu_ffn_ = cpu && std::strcmp(cpu, "1") == 0 && resident_ < n_layer_;
+        if (spread_bytes && !cpu_ffn_ && resident_ == 50 && n_layer_ == 52 && opt_.window == 4 &&
+            opt_.prompt_batch == 32 && opt_.max_context <= 4096 && prompt_mm_)
+            spread_ = prepare_spread(spread_bytes);
         if (cpu_ffn_) {
 #if defined(STRATA_POLY_HAVE_CPU_IQ8_VNNI)
             const char* cache = std::getenv("STRATA_MUSE_IQ_TILE");
@@ -445,7 +509,7 @@ void MuseGlimmer::load_layer(int il) {
 #endif
     auto ffn = [&](const char* name, int in, int out) {
 #if defined(STRATA_MUSE_CUDA)
-        if (host_ffn_ && il >= resident_) {
+        if (streamed(il)) {
             const auto* t = tensor(il, name);
             if (!t || !muse_host_type(t->type))
                 throw std::runtime_error("Muse CUDA unsupported host FFN type " +
@@ -496,6 +560,15 @@ void MuseGlimmer::project(const Dev& w, const float* x, float* y, int n, const v
         // Pack the input once for both projections.
         Mmq::quantize(x, nullptr, prompt_x_, w.type, w.n_in, w.n_in, n, st_);
         const auto mul = [&](const Dev& a, float* out) {
+#if defined(STRATA_MUSE_CUDA) && defined(__linux__)
+            // Only full GGUF tiles. The original MMQ packing above is shared by gate and up.
+            if (fast_xxs_ && n == 512 && prefill_request_tokens() >= fast_prefill_min_ && a.type == 16 &&
+                ((a.n_in == 6656 && a.n_out == 19968) || (a.n_in == 19968 && a.n_out == 6656))) {
+                muse::prefill_xxs(a.p, prompt_x_, a.n_in, out, st_);
+                (a.n_in == 6656 ? used_gate_up_ : used_down_) = true;
+                return;
+            }
+#endif
             prompt_mm_->mul(a.p, a.type, a.n_out, a.n_in, 0, 1, prompt_x_, nullptr, nullptr, n, n, out, a.n_out, st_);
         };
         mul(w, y);
@@ -527,11 +600,134 @@ void MuseGlimmer::project(const Dev& w, const float* x, float* y, int n, const v
     else lin(w, x, y, n, xq);
 }
 
+#if defined(STRATA_MUSE_CUDA)
+void MuseGlimmer::report_graph() const {
+    std::fprintf(stderr, "Muse full graph captures=%d replays=%d fallback=%d packing=%d linear=%d forks=%d "
+                 "build_ms=%.4f trees=%d nodes=%zu\n", graph_captures_, graph_replays_, graph_fallbacks_,
+                 graph_cold_, graph_linear_, graph_forks_, graph_ms_, tree_calls_, graph_nodes_);
+}
+
+// Called after embedding, before layer 0. Only dense verification is eligible.
+bool MuseGlimmer::launch_verify_graph() {
+    if (!graph_last_pos_ || pos_ > graph_last_pos_) return false;
+    auto fallback = [&] { ++graph_fallbacks_; return false; };
+    if (graph_failed_ || graph_recording_ || !st_ || lo_ || hi_!=52 || !own_blocks() ||
+        !tree_weights_ || host_ffn_ || pi_heads_ || !replay_order_.empty() || n_head_!=32 ||
+        window_<8 || ring_<std::min(window_+7,opt_.max_context) || chunk_<8 ||
+        pos_<128 || pos_>opt_.max_context-8 || (tree_verify_ && cur_tree_.n!=8) ||
+        !((share_short_prefix_ && pos_<=1024) || (share_long_prefix_ && pos_>=3584)))
+        return fallback();
+    // Model weights are fixed for this object's lifetime. Check every cache
+    // and scratch address that can change when switching request or layout.
+    decltype(graph_addresses_) addresses{st_,r_,cur_,xn_,ao_,fo_,g_,u_,h_,xq_,q8_,gpu_codes_,
+        qraw_,q_,kraw_,k_,v_,att_,score_,features_,scratch_,layers_.data(),blocks_.data()};
+    for (int i=0;i<52;++i) {
+        const auto& b=blocks_[i];
+        if (layers_[i].moe || b.dim!=128 || b.n_kv!=2 || !b.keys || !b.vals) return fallback();
+        if (!iq2_packed_[i] || !iq2_attn_packed_[i]) {
+            // MMQ prompts restore GGUF. Let one normal step finish all transitions.
+            ++graph_cold_;
+            return false;
+        }
+        addresses[23+2*i]=b.keys;
+        addresses[24+2*i]=b.vals;
+    }
+    const bool replay=verify_exec_!=nullptr;
+    if (replay && addresses!=graph_addresses_) return fallback();
+    auto stream=cs(st_);
+    if (!replay) {
+        using Timer=std::chrono::steady_clock;
+        const auto start=Timer::now();
+        constexpr size_t MiB=size_t(1)<<20, budget=128*MiB;
+        const size_t reserve=size_t(std::max(768,opt_.vram_reserve_mib))*MiB;
+        size_t before=0,after=0,total=0;
+        ck(cudaMemGetInfo(&before,&total),"Muse graph memory");
+        if (before<reserve+budget) {
+            graph_failed_=true;
+            return fallback();
+        }
+        cudaGraph_t graph=nullptr;
+        cudaGraphExec_t exec=nullptr;
+        cudaError_t status=cudaMalloc(reinterpret_cast<void**>(&graph_step_),sizeof(MuseGraphStep));
+        if (status==cudaSuccess) status=cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal);
+        if (status==cudaSuccess) {
+            graph_recording_=true;
+            try {
+                for (int i=0;i<52;++i) layer_head(layers_[i],i,max_block);
+            } catch (...) {
+                graph_recording_=false;
+                cudaStreamEndCapture(stream,&graph);
+                if (graph) cudaGraphDestroy(graph);
+                throw;
+            }
+            graph_recording_=false;
+            status=cudaStreamEndCapture(stream,&graph);
+            if (status==cudaSuccess) status=cudaGraphGetNodes(graph,nullptr,&graph_nodes_);
+            if (status==cudaSuccess) status=cudaGraphInstantiateWithFlags(&exec,graph,0);
+            if (graph) cudaGraphDestroy(graph);
+        }
+        graph_ms_+=std::chrono::duration<double,std::milli>(Timer::now()-start).count();
+        if (status!=cudaSuccess) {
+            if (status!=cudaErrorMemoryAllocation && status!=cudaErrorNotSupported &&
+                status!=cudaErrorStreamCaptureUnsupported && status!=cudaErrorStreamCaptureInvalidated)
+                ck(status,"Muse full graph capture");
+            cudaGetLastError();
+            std::fprintf(stderr,"Muse full graph disabled: %s\n",cudaGetErrorString(status));
+            if (graph_step_) cudaFree(graph_step_);
+            graph_step_=nullptr;
+            graph_failed_=true;
+            return fallback();
+        }
+        ck(cudaMemGetInfo(&after,&total),"Muse graph free memory");
+        std::fprintf(stderr,"Muse full graph layers=52 nodes=%zu free_before=%zu free_after=%zu "
+                     "reserve=%zu budget=%zu descriptor=%zu window=%d ring=%d\n",
+                     graph_nodes_,before,after,reserve,budget,sizeof(MuseGraphStep),window_,ring_);
+        if (after<reserve || before>after+budget) {
+            cudaGraphExecDestroy(exec);
+            cudaFree(graph_step_);
+            graph_step_=nullptr;
+            graph_failed_=true;
+            return fallback();
+        }
+        verify_exec_=exec;
+        graph_addresses_=addresses;
+        ++graph_captures_;
+    }
+    MuseGraphStep step{};
+    if (tree_verify_) step.tree=cur_tree_;
+    else fill_linear_poly_tree(step.tree,8);
+    step.pos=int(pos_);
+    const int first=std::max(0,step.pos+1-window_);
+    step.local_count=step.pos-first;
+    step.local_start=first%ring_;
+    step.local_stride=std::min(step.pos+8,window_);
+    for (int i=0;i<8;++i) {
+        const int rotated=step.pos+step.tree.depth[i];
+        step.offsets[2*i]=step.pos+i;
+        step.offsets[2*i+1]=rotated;
+        step.dropped|=unsigned(std::max(0,rotated+1-window_)-first)<<(4*i);
+    }
+    muse_graph_step(graph_step_,step,st_);
+    // Never retry after submission: r_ and the KV stores may already be live.
+    ck(cudaGraphLaunch(static_cast<cudaGraphExec_t>(verify_exec_),stream),"Muse full graph launch");
+    if (replay) ++graph_replays_;
+    if (tree_verify_) ++graph_forks_;
+    else {
+        ++graph_linear_;
+        encode(max_block);
+    }
+    return true;
+}
+#endif
+
 void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     const Block& B = blocks_[il];
     const int all = n * n_embd_;
 #if defined(STRATA_MUSE_CUDA)
-    const bool host = host_ffn_ && il >= resident_;
+    const bool host = streamed(il);
+    // Keep both streamed FFNs in GGUF order. Only resident weights can
+    // reuse a packed layout across decode steps.
+    if (spread_ && (il == 0 || il == 26)) queue_spread(il + 25);
     const bool pipeline = host && cpu_ffn_ && n > max_block;
     if (n == max_block && prefetch_layer(il) && !prefetch_layer(il - 1))
         queue_prefix(B.ffn_gate, &B.ffn_up);
@@ -553,8 +749,11 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     void* qx = xq_;
     if (n >= kStageRows && prompt_mm_) qx = nullptr;
 #if defined(STRATA_MUSE_CUDA)
-    const bool packed_rows = iq2_decode_ && (n == 1 || (repeat_tree_ && windowed_ && n >= 2 && n <= 4));
-    const bool fused_norm = repeat_tree_ && packed_rows;
+    // The assistant file has already been released by the time we verify.
+    const bool df_window = df_iq2_warps_ && windowed_ && n == max_block;
+    const bool packed_rows = iq2_decode_ && !host &&
+        (n == 1 || (repeat_tree_ && windowed_ && n >= 2 && n <= 4) || df_window);
+    const bool fused_norm = (repeat_tree_ || df_window) && packed_rows;
     if (fused_norm)
         kernels::native_add_rms_norm_q8_1(r_, nullptr, fp(L.attn_norm), xn_, qx, n_embd_, n,
                                          rms_eps_, sum_threads(n_embd_), st_);
@@ -575,7 +774,8 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
         // The FFN scratch is free until attention has consumed the gate.
         attn_gate = g_;
         muse::iq2_decode(B.wq.p, gates_[il].p, qx, gpu_codes_, qraw_, attn_gate,
-                         B.wq.type, gates_[il].type, 4096, st_, n);
+                         B.wq.type, gates_[il].type, 4096, st_, n, df_iq2_warps_,
+                         pair_attention_ && graph_recording_ && df_window);
     } else
 #endif
         project(B.wq, xn_, qraw_, n, qx);
@@ -594,6 +794,8 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     // The converter folds Q scaling into the norm weights. V is unnormalized.
     auto normalize = [&](float* src, const Dev& norm, float* dst, int heads) {
 #if defined(STRATA_MUSE_CUDA)
+        if (graph_recording_)
+            return muse_graph_norm(src,fp(norm),dst,heads,B.n_rot,B.theta_scale,rms_eps_,graph_step_,st_);
         if (tree_verify_)
             return muse_tree_norm(src,fp(norm),dst,heads,B.n_rot,B.theta_scale,pos_,rms_eps_,cur_tree_,st_);
 #endif
@@ -601,18 +803,41 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     };
     normalize(qraw_, B.q_norm, q_, n_head_);
     normalize(kraw_, B.k_norm, k_, B.n_kv);
-    store(k_, B, pos_, n, false);
-    store(v_, B, pos_, n, true);
+#if defined(STRATA_MUSE_CUDA)
+    if (graph_recording_) {
+        // Store in DFS order. Rotary positions may repeat on sibling branches.
+        const int ring = B.swa ? ring_ : 0;
+        store_f16_at(k_, B.keys, 256, graph_step_->offsets, n, ring, st_);
+        store_f16_at(v_, B.vals, 256, graph_step_->offsets, n, ring, st_);
+    } else
+#endif
+    {
+        store(k_, B, pos_, n, false);
+        store(v_, B, pos_, n, true);
+    }
     const int window = B.swa ? window_ : 0, ring = B.swa ? ring_ : 0;
     const float scale = 1.f / std::sqrt(float(B.dim));
 #if defined(STRATA_MUSE_CUDA)
-    if (tree_verify_)
-        muse_tree_attend(q_,B.keys,B.vals,pos_,score_,att_,window,ring,cur_tree_,st_);
+    if (graph_recording_) {
+        muse_graph_attend(q_,B.keys,B.vals,score_,att_,window,ring,graph_step_,st_);
+    } else if (tree_verify_) {
+        const bool share = (share_short_prefix_ && pos_ <= 1024) ||
+                           (share_long_prefix_ && pos_ >= 3584);
+        muse_tree_attend(q_,B.keys,B.vals,pos_,score_,att_,window,ring,cur_tree_,share,st_);
+    }
     else
 #endif
     if (n >= kStageRows) {
         bool flash = false;
 #if defined(STRATA_MUSE_CUDA)
+#if defined(__linux__)
+        if (fast_swa_ && prefill_request_tokens() >= fast_prefill_min_ &&
+            B.swa && window == 2048 && ring == 2560 && B.dim == 128 && B.n_kv == 2 &&
+            n_head_ == 32 && n == 512 && pos_ >= 0 && pos_ <= 16384 - n) {
+            muse::prefill_swa(q_, B.keys, B.vals, att_, pos_, scale, st_);
+            used_swa_ = flash = true;
+        }
+#endif
         if (prompt_mm_ && !B.swa && B.dim == 128 && n_head_ == 32 && B.n_kv == 2 && pos_ >= 4096)
             flash = muse_flash128(q_, B.keys, B.vals, att_, pos_, n, scale, st_);
 #endif
@@ -627,7 +852,8 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_MUSE_CUDA)
     if (packed_rows && muse::iq2(B.wo.type)) {
         kernels::native_quantize_q8_1(att_, q8_, B.wo.n_in * n, 1, st_);
-        muse::iq2_decode(B.wo.p, nullptr, q8_, gpu_codes_, ao_, nullptr, B.wo.type, 0, 4096, st_, n);
+        muse::iq2_decode(B.wo.p, nullptr, q8_, gpu_codes_, ao_, nullptr, B.wo.type, 0, 4096, st_, n, df_iq2_warps_,
+                         pair_attention_ && graph_recording_ && df_window);
     } else
 #endif
         project(B.wo, att_, ao_, n);
@@ -648,7 +874,11 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
 #if defined(STRATA_MUSE_CUDA)
     // MMQ prefill still reads GGUF. Track the format of each device layer
     // across requests and enqueue the transition on the same compute stream.
-    if (iq2_decode_ && iq2_packed_[il] != packed_rows) {
+    if (spread_ && host) {
+        if (pending_layer_ != il) throw std::runtime_error("Muse FFN upload mismatch");
+        ck(cudaStreamWaitEvent(cs(st_), static_cast<cudaEvent_t>(uploaded_[0]), 0), "Muse FFN wait");
+        pending_layer_ = -1;
+    } else if (iq2_decode_ && iq2_packed_[il] != packed_rows) {
         muse::iq2_layout(B.ffn_gate.p, B.ffn_up.p, B.ffn_down.p,
                          {B.ffn_gate.type, B.ffn_up.type, B.ffn_down.type}, n_ff_, packed_rows, st_);
         iq2_packed_[il] = packed_rows;
@@ -682,7 +912,7 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
             if (pipeline) return await_matrix(w, slot);
             if (host) {
                 auto* device = ffn_stage_ + size_t(slot) * matrix_bytes_;
-                h2d(device, w.p, matrix_size(w));
+                if (!spread_) h2d(device, w.p, matrix_size(w));
                 w.p = device;
             }
 #else
@@ -695,7 +925,8 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
             if (packed_rows) {
                 if (!second || !fused_norm) kernels::native_quantize_q8_1(x, q8_, w.n_in * n, 1, st_);
                 muse::iq2_decode(w.p, second ? second->p : nullptr, q8_, gpu_codes_, y, y2,
-                                 w.type, second ? second->type : 0, n_ff_, st_, n);
+                                 w.type, second ? second->type : 0, n_ff_, st_, n, df_iq2_warps_,
+                                 pair_ffn_ && (df_window || repeat_tree_));
                 if (profile_ffn_) {
                     ++gpu_calls_[w.type];
                     if (second) ++gpu_calls_[second->type];
@@ -738,6 +969,10 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
         } else
 #endif
         {
+            int down_slot = 0;
+#if defined(STRATA_MUSE_CUDA)
+            if (spread_) down_slot = 2;
+#endif
             const Dev gate = stage(B.ffn_gate, 1), up = stage(B.ffn_up, 0);
 #if defined(STRATA_MUSE_CUDA)
             if (masked) kernels::muse_pi_pair(gate.p, up.p, q8_, pi_mask_, g_, u_, st_);
@@ -752,7 +987,7 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
             }
 #endif
             swiglu_clamp(g_, u_, h_, n * n_ff_, INFINITY, st_);
-            ffn(stage(B.ffn_down, 0), h_, fo_, nullptr, nullptr);
+            ffn(stage(B.ffn_down, down_slot), h_, fo_, nullptr, nullptr);
 #if defined(STRATA_MUSE_CUDA)
             if (pipeline) release_matrix(0);
 #endif
@@ -760,6 +995,9 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     }
     rms_norm(fo_, fp(B.post_ffn), cur_, n_embd_, n, post_eps, st_);
     axpy(cur_, 1.f, r_, all, true, st_);
+#if defined(STRATA_MUSE_CUDA)
+    if (graph_recording_) return; // encode must see the current position and commit path
+#endif
     if (own_blocks() && il == n_layer_ - 1 && !tree_verify_) encode(n);
 }
 
@@ -1028,12 +1266,55 @@ void MuseGlimmer::load_block_drafter() {
     const char* repeat = std::getenv("STRATA_MUSE_REPEAT_TREE");
     repeat_tree_ = repeat && !std::strcmp(repeat, "1");
     if (repeat_tree_ && (n_head_ != 32 || dim_swa_ != 128 || kv_[0] != 2 || opt_.window != 4))
-        throw std::runtime_error("Muse repeat tree needs resident Muse Auto with a four-row window");
-    if (const char* mode = std::getenv("STRATA_MUSE_IQ2_DECODE"); mode && !std::strcmp(mode, "1")) {
-        if (n_layer_ != 52 || blocks_.size() != 52 || !gpu_mmvq_ || host_ffn_ ||
-            !kernels::native_mmvq_multi_exact() || assistant_ || opt_.window != (repeat_tree_ ? 4 : 1) ||
+        throw std::runtime_error("Muse repeat tree needs Muse Auto with a four-row window");
+    if (const char* w = std::getenv("STRATA_MUSE_DF_IQ2_WARPS"); w && std::strcmp(w, "0")) {
+        if (!assistant_ || opt_.window != max_block || host_ffn_ || repeat_tree_ ||
+            !std::getenv("STRATA_MUSE_TREE_WEIGHTS") ||
+            (std::strcmp(w, "1") && std::strcmp(w, "2") && std::strcmp(w, "8")))
+            throw std::runtime_error("Muse DFlash2 IQ2 needs a resident eight-row tree and 1, 2 or 8 warps");
+        df_iq2_warps_ = static_cast<unsigned char>(*w - '0');
+    }
+#if defined(__linux__)
+    if (df_iq2_warps_ || (repeat_tree_ && !host_ffn_ && std::getenv("STRATA_MUSE_REPEAT_NET"))) {
+        // Select the attention kernel independently of the IQ2 block size.
+        int device = 0;
+        cudaDeviceProp prop{};
+        const char* fast = std::getenv("STRATA_MUSE_FAST_PREFILL");
+        const bool auto_prefill = fast && !std::strcmp(fast, "auto");
+        const bool requested = fast && (auto_prefill || !std::strcmp(fast, "1")) &&
+                               df_iq2_warps_ == 8 && prompt_mm_;
+        auto status = cudaGetDevice(&device);
+        if (status == cudaSuccess) status = cudaGetDeviceProperties(&prop, device);
+        if (requested) ck(status, "Muse prefill device");
+        if (status == cudaSuccess) {
+            if (requested && prop.major == 12 && prop.minor == 0 &&
+                muse::fast_prefill_profile(prop.name, opt_.max_context, opt_.prompt_batch)) {
+                fast_prefill_min_ = auto_prefill ? int(muse::wide_threshold) : 0;
+                fast_swa_ = muse::prepare_swa(prop.sharedMemPerBlockOptin);
+                fast_xxs_ = muse::prepare_xxs(prop.sharedMemPerBlockOptin);
+            }
+            const char* graph = std::getenv("STRATA_MUSE_FULL_GRAPH");
+            // Pair FFN outputs only with the measured IQ2 attention block size.
+            const int measured_warps = muse::paired_attention_warps(prop.name);
+            pair_ffn_ = repeat_tree_ ? !std::strcmp(prop.name, "NVIDIA GeForce RTX 3060")
+                                     : df_iq2_warps_ == measured_warps;
+            if (df_iq2_warps_ && pair_ffn_ && graph && !profile_ffn_)
+                graph_last_pos_ = muse::graph_last_position(prop.name, graph);
+            pair_attention_ = graph_last_pos_ && df_iq2_warps_ == 8 &&
+                              !std::strcmp(prop.name, "NVIDIA GeForce RTX 5060 Ti");
+            // On 3090 and GB10 only the graph uses shared keys for short prefixes.
+            share_short_prefix_ = measured_warps == 1 || measured_warps == 8 || graph_last_pos_;
+            share_long_prefix_ = measured_warps != 0;
+        }
+    }
+#endif
+    if (const char* mode = std::getenv("STRATA_MUSE_IQ2_DECODE"); df_iq2_warps_ || (mode && !std::strcmp(mode, "1"))) {
+        if (n_layer_ != 52 || blocks_.size() != 52 || !gpu_mmvq_ ||
+            (host_ffn_ && (cpu_ffn_ || !repeat_tree_ || resident_ < 50)) ||
+            !kernels::native_mmvq_multi_exact() ||
+            (!df_iq2_warps_ && (assistant_ || opt_.window != (repeat_tree_ ? 4 : 1))) ||
             opt_.dump || !opt_.dense_requant.empty() || std::getenv("STRATA_MUSE_PI256"))
-            throw std::runtime_error("Muse IQ2 decode requires resident CUDA MMVQ, compatible window and no drafter");
+            throw std::runtime_error("Muse IQ2 decode needs CUDA MMVQ, at least 50 GPU FFNs and a compatible window");
         auto check = [](const Dev& w, int in, int out) {
             if (!w.p || !muse::iq2(w.type) || w.scale != 1.f ||
                 w.n_in != in || w.n_out != out)
@@ -1051,6 +1332,12 @@ void MuseGlimmer::load_block_drafter() {
         }
         iq2_decode_ = true;
         std::fprintf(stderr, "Muse IQ2 decode enabled, in-place attention and FFN layout\n");
+        if (df_iq2_warps_)
+            std::fprintf(stderr, "Muse DFlash2 packed verification, 8 rows, IQ2_XXS warps %d%s%s\n",
+                         int(df_iq2_warps_), share_short_prefix_ || share_long_prefix_ ? ", shared prefix keys" : "",
+                         pair_ffn_ ? ", paired FFN (4 warps)" : "");
+        else if (pair_ffn_)
+            std::fprintf(stderr, "Muse repeat IQ2_XXS paired FFN (4 warps), 1-4 rows\n");
     }
     if (repeat_tree_ && !iq2_decode_) throw std::runtime_error("Muse repeat tree needs STRATA_MUSE_IQ2_DECODE=1");
     const char* fixed = std::getenv("STRATA_MUSE_PI_FIXED_PCT");
@@ -1202,7 +1489,8 @@ void MuseGlimmer::assign_scratch() {
     if (grid_enabled_) packed_x_ = fbuf(muse_tile_bytes(std::max({widest(), n_ff_, n_embd_})) / sizeof(float));
 #else
     if (gpu_mmvq_ || overlap_pct_) gpu_codes_ = fbuf(muse::mmvq_scratch_bytes(std::max(n_ff_, n_embd_), max_block) / sizeof(float));
-    if (host_ffn_ && !cpu_ffn_ && resident_ < n_layer_) ffn_stage_ = reinterpret_cast<uint8_t*>(fbuf(2 * matrix_bytes_ / sizeof(float)));
+    if (host_ffn_ && !cpu_ffn_ && resident_ < n_layer_)
+        ffn_stage_ = reinterpret_cast<uint8_t*>(fbuf((spread_ ? 3 : 2) * matrix_bytes_ / sizeof(float)));
 #endif
     if (prompt_mm_) {
         const int width = std::max({widest(), n_embd_, n_ff_});

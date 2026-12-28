@@ -185,7 +185,7 @@ static void attend_impl(const float* q,const uint16_t* k,const uint16_t* v,int64
     const int per=heads/kv;
     const bool use_256_q8_g4 = (dim==256 && kq.codes!=nullptr && vq.codes!=nullptr && per>=4 && gpu::metal::optimize());
     const int g_max=(dim<=128 || use_256_q8_g4)?4:1;
-    // Only specialize non-wrapping, fully occupied four-group splits.
+    // Direct indexing needs fully occupied four-group splits.
     // An eight-position tree uses physical slots pos..pos+7.
     static const bool direct_slots=[] {
         const char* v=std::getenv("STRATA_MUSE_DIRECT_SLOTS");
@@ -197,7 +197,16 @@ static void attend_impl(const float* q,const uint16_t* k,const uint16_t* v,int64
         const char* v=std::getenv("STRATA_MUSE_ATTN_VEC4");
         return v && std::strcmp(v,"1")==0;
     }();
-    const char* kname=contiguous ? (vector_heads ? "poly_muse_vec4" : "poly_muse_contiguous") : muse_fast ? "poly_muse_tree_fast" : tree ? "poly_muse_tree_attention" : use_256_q8_g4 ? "poly_attention_256_q8_g4" :
+    // At a full Muse window even the suffix of a fork fits in one
+    // revolution, including the seven spare physical DFS rows.
+    static const bool m4_max = [] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p,0)==gpu::kSuccess && !std::strcmp(p.name,"Apple M4 Max");
+    }();
+    const bool ring4 = m4_max && muse_fast && direct_slots && vector_heads && stable && splits>1 &&
+                       window==2048 && ring>=window+7 && pos>=window && pos+8>ring && pos<=65536;
+    if (ring4) a.rot=int((pos-window+1)%ring); // root's first key in the ring
+    const char* kname=ring4 ? "poly_muse_ring4" : contiguous ? (vector_heads ? "poly_muse_vec4" : "poly_muse_contiguous") : muse_fast ? "poly_muse_tree_fast" : tree ? "poly_muse_tree_attention" : use_256_q8_g4 ? "poly_attention_256_q8_g4" :
                       ((dim<=128)?"poly_attention_128":((dim<=256)?"poly_attention_256":"poly_attention"));
     const int nh_tile=std::min(per,g_max),n_gqa=(per+g_max-1)/g_max;
     int groups=1;

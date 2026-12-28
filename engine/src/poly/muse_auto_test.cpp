@@ -5,6 +5,28 @@
 
 using namespace strata::poly::muse;
 
+static_assert(paired_attention_warps("NVIDIA GeForce RTX 4090") == 1);
+static_assert(paired_attention_warps("NVIDIA GeForce RTX 3090") == 2);
+static_assert(paired_attention_warps("NVIDIA GB10") == 2);
+static_assert(paired_attention_warps("NVIDIA GeForce RTX 5060 Ti") == 8);
+static_assert(paired_attention_warps("NVIDIA GeForce RTX 5090") == 8);
+static_assert(paired_attention_warps("NVIDIA GeForce RTX 3060") == 0);
+static_assert(paired_attention_warps("NVIDIA GeForce RTX 3070") == 0);
+static_assert(paired_attention_warps("NVIDIA GeForce RTX 4090 Laptop GPU") == 0);
+static_assert(graph_last_position("NVIDIA GeForce RTX 3090", "auto") == 1024);
+static_assert(graph_last_position("NVIDIA GeForce RTX 3090", "1") >= 8192);
+static_assert(graph_last_position("NVIDIA GeForce RTX 4090", "auto") >= 8192);
+static_assert(graph_last_position("NVIDIA GeForce RTX 5060 Ti", "auto") >= 8192);
+static_assert(graph_last_position("NVIDIA GB10", "auto") >= 8192);
+static_assert(graph_last_position("NVIDIA GeForce RTX 5090", "auto") == 16384 - 8);
+static_assert(graph_last_position("NVIDIA GeForce RTX 5090", "0") == 0);
+static_assert(graph_last_position("NVIDIA GeForce RTX 3060", "auto") == 0);
+static_assert(graph_last_position("NVIDIA GeForce RTX 3070", "auto") == 0);
+static_assert(fast_prefill_profile("NVIDIA GeForce RTX 5090", 16384, 512));
+static_assert(!fast_prefill_profile("NVIDIA GeForce RTX 5090", 4096, 512));
+static_assert(!fast_prefill_profile("NVIDIA GeForce RTX 5090", 16384, 128));
+static_assert(!fast_prefill_profile("NVIDIA GeForce RTX 4090", 16384, 512));
+
 #define require(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
 
 template<class F> void rejected(F fn) {
@@ -57,6 +79,15 @@ int main(int argc, char** argv) try {
     require(resident_target(compact + 958 * MiB - 1, compact, 0, 0).rows == 0);
     require(resident_target(768 * MiB, compact, 0, 0).rows == 0);
     require(resident_target(7730 * MiB, target_bytes(model), -1, 0).rows == 0);
+    const auto large = resident_target(compact + 2048 * MiB, compact, 768, 0, true);
+    require(large.rows == 512 && large.budget == compact + 384 * MiB);
+    require(resident_target(compact + 2048 * MiB, compact, 1153, 0, true).rows == 128);
+    require(resident_target(compact + 2048 * MiB, compact, 768, 32, true).rows == 32);
+    require(staged_target(7679 * MiB, compact, 768, ram).budget == 6721 * MiB);
+    require(staged_target(7679 * MiB, compact, 768, 9216 * MiB - 1).rows == 0);
+    require(staged_target(compact + 830 * MiB, compact, 768, ram).rows == 32);
+    require(staged_target(compact + 830 * MiB - 1, compact, 768, ram).rows == 0);
+    require(staged_target(compact + 958 * MiB, compact, 768, ram).rows == 0);
     // WDDM can report a smaller CUDA budget than physical memory.
     // Never override a forced batch or shorten the caller's context to fit.
     require(wddm_target(7710 * MiB, 7068 * MiB, compact, 768, 0, 4096).rows == 8);

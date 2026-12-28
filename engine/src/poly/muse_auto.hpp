@@ -8,10 +8,20 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace strata::poly::muse {
 
 constexpr uint64_t MiB = 1ull << 20;
+// Zero means no measured paired FFN profile. The 3060 has a separate
+// optional DFlash2 path with the ordinary two-warp kernel.
+constexpr int paired_attention_warps(std::string_view gpu) {
+    if (gpu == "NVIDIA GeForce RTX 4090") return 1;
+    if (gpu == "NVIDIA GeForce RTX 3090" || gpu == "NVIDIA GB10") return 2;
+    if (gpu == "NVIDIA GeForce RTX 5090" || gpu == "NVIDIA GeForce RTX 5060 Ti") return 8;
+    return 0;
+}
+
 struct AutoPlan {
     int resident = 52;
     uint64_t pinned = 0, tiles = 0;
@@ -60,6 +70,20 @@ inline bool supports_prefill(const GgufFile& file, Takes takes) {
 }
 
 constexpr size_t wide_threshold = 8192;
+
+// A server can alternate short and long requests in the same context.
+// Keep explicit graph opt-in available outside the measured Auto ranges.
+constexpr int graph_last_position(std::string_view gpu, std::string_view mode) {
+    if (!paired_attention_warps(gpu)) return 0;
+    if (mode == "1") return INT32_MAX;
+    if (mode != "auto") return 0;
+    return gpu == "NVIDIA GeForce RTX 3090" ? 1024 : 16384 - 8;
+}
+
+constexpr bool fast_prefill_profile(std::string_view gpu, int context, int batch) {
+    return gpu == "NVIDIA GeForce RTX 5090" && context == 16384 && batch == 512;
+}
+
 // Server weights and upload slots are fixed for the worker lifetime.
 // Reserve for the longest request with room for at least one output.
 inline size_t prompt_capacity(bool serving, int context, size_t input) {
@@ -107,14 +131,28 @@ struct ResidentTarget {
     uint64_t budget = 0;
 };
 
-inline ResidentTarget resident_target(uint64_t free, uint64_t weights, int reserve_mib, int fixed_rows) {
+inline ResidentTarget resident_target(uint64_t free, uint64_t weights, int reserve_mib, int fixed_rows,
+                                      bool wide = false) {
     const auto reserve = uint64_t(std::max(768, reserve_mib)) * MiB;
+    if (wide && !fixed_rows && free >= weights + 2048 * MiB) {
+        const auto overhead = reserve + 320 * MiB + prompt_extra(512, true) - prompt_extra(128, true);
+        if (free >= overhead && weights <= free - overhead) return {512, free - overhead};
+    }
     for (int rows : {128, 32}) {
         if (fixed_rows && fixed_rows != rows) continue;
         const auto overhead = reserve + (rows == 128 ? 320 : 190) * MiB;
         if (free >= overhead && weights <= free - overhead) return {rows, free - overhead};
     }
     return {};
+}
+
+// A small shortfall on the 8 GiB 3070 can be covered by streaming the last
+// two FFNs. place() also charges both upload slots and checks pinned RAM.
+inline ResidentTarget staged_target(uint64_t free, uint64_t weights, int reserve_mib, uint64_t ram) {
+    const auto small = resident_target(free, 0, reserve_mib, 32);
+    if (ram < 9216 * MiB || !small.budget || weights <= small.budget ||
+        weights - small.budget > 128 * MiB) return {};
+    return small;
 }
 
 // Legion, WDDM, 8 GiB. The OS keeps part of the physical reserve
@@ -171,6 +209,26 @@ inline AutoPlan place(const GgufFile& file, uint64_t budget, uint64_t available,
         plan.cache = available >= plan.pinned + plan.tiles + 8192 * MiB;
     }
     return plan;
+}
+
+// The single-device Auto worker calls Engine::open on the same thread.
+// Consume once in load_geometry, before either weight placement pass.
+inline thread_local uint64_t next_spread_bytes = 0;
+
+inline uint64_t spread_bytes(const GgufFile& file, const AutoPlan& plan, uint64_t budget) {
+    if (plan.resident != 50 || !plan.pinned) return 0;
+    uint64_t largest = 0;
+    for (const auto* part : {"gate", "up", "down"}) {
+        const auto suffix = std::string(".ffn_") + part + ".weight";
+        const auto* a = file.find("blk.25" + suffix);
+        const auto* b = file.find("blk.50" + suffix);
+        const auto* c = file.find("blk.51" + suffix);
+        // The exchange must leave both the pinned and dense byte counts unchanged.
+        if (!a || !b || !c || a->shape != b->shape || a->type != b->type) return 0;
+        largest = std::max<uint64_t>(largest, std::max(tensor_payload_bytes(*a), tensor_payload_bytes(*c)));
+    }
+    const auto bytes = target_bytes(file) - plan.pinned + 3 * largest;
+    return bytes <= budget ? bytes : 0;
 }
 
 } // namespace strata::poly::muse

@@ -11,6 +11,9 @@
 #include "strata/kernels/gdn_mma_policy.hpp"
 #endif
 
+#if defined(__linux__) && !defined(STRATA_USE_HIP)
+#include "muse_prefill.hpp"
+#endif
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -26,6 +29,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 
@@ -3001,12 +3005,18 @@ attn_flash64_kernel(const float* __restrict__ q, const half* __restrict__ kcache
 constexpr int FLASH128_TOKENS = 16, FLASH128_KEYS = 64, FLASH128_ROW = 128 + 8;
 constexpr int FLASH128_SMEM = 2 * 2 * FLASH128_KEYS * FLASH128_ROW * int(sizeof(half));
 
-template<int Groups>
+template<int Groups, bool MuseSwa = false>
 __global__ void __launch_bounds__(FLASH128_TOKENS / 2 * WARP)
 attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcache, const half* __restrict__ vcache,
                      float* __restrict__ out, int rows, int n_head, int kv_heads, long long pos, float scale_log2,
                      int window, int ring, const float* __restrict__ sinks) {
 #if STRATA_POLY_MMA
+    // Muse prefill uses a 2048-position window in a 2560-position ring.
+    // Addresses fit in 32 bits for the guarded path. A tile cannot cross
+    // the ring boundary because both the ring and its start are 64-aligned.
+    using Index = std::conditional_t<MuseSwa, int, long long>;
+    const Index start_pos = Index(pos);
+    if constexpr (MuseSwa) window = 2048;
     constexpr int DIM = 128, G = 8, KEYS = FLASH128_KEYS, ROW = FLASH128_ROW;
     extern __shared__ __align__(16) half flash_sm[];
     half(*ks)[KEYS][ROW] = reinterpret_cast<half(*)[KEYS][ROW]>(flash_sm);
@@ -3027,23 +3037,25 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
     float o[16][4], m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
     for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
     // the block's tokens attend positions [lo, hi): from the first one's window to the last one
-    const long long hi = pos + min(t0 + FLASH128_TOKENS, rows);
-    const long long lo = window > 0 ? max(0LL, pos + t0 - window + 1) : 0;
-    const auto fetch = [&](int buf, long long k0) {
+    const Index hi = start_pos + min(t0 + FLASH128_TOKENS, rows);
+    const Index lo = window > 0 ? max(Index(0), start_pos + t0 - window + 1) : 0;
+    const auto fetch = [&](int buf, Index k0) {
+        const int physical = MuseSwa ? int(unsigned(k0) % 2560u) : 0;
         for (int i = threadIdx.x; i < KEYS * DIM / 8; i += FLASH128_TOKENS / 2 * WARP) {
             const int r = i / (DIM / 8), c = 8 * (i % (DIM / 8));
-            const long long key = k0 + r;
+            const Index key = k0 + r;
             const bool whole = key >= lo && key < hi;   // the others are zeros, which no weight reads
-            const size_t at = whole ? (size_t(ring > 0 ? key % ring : key) * kv_heads + g) * DIM + c : 0;
+            const Index physical_key = MuseSwa ? physical + r : (ring > 0 ? key % ring : key);
+            const size_t at = whole ? (size_t(physical_key) * kv_heads + g) * DIM + c : 0;
             flash_copy(&ks[buf][r][c], kcache + at, whole);
             flash_copy(&vs[buf][r][c], vcache + at, whole);
         }
         flash_commit();
     };
-    const long long first = lo / KEYS * KEYS;
+    const Index first = lo / KEYS * KEYS;
     fetch(0, first);
     int buf = 0;
-    for (long long k0 = first; k0 < hi; k0 += KEYS, buf ^= 1) {
+    for (Index k0 = first; k0 < hi; k0 += KEYS, buf ^= 1) {
         __syncthreads();   // the buffer the last block was worked on in is free
         if (k0 + KEYS < hi) {
             fetch(buf ^ 1, k0 + KEYS);
@@ -3063,14 +3075,18 @@ attn_flash128_kernel(const float* __restrict__ q, const half* __restrict__ kcach
             }
         }
         for (int i = 0; i < 2; ++i) {
-            const long long own = pos + tok[i];   // the row's token attends positions (own - window, own]
+            const Index own = start_pos + tok[i];   // the row's token attends positions (own - window, own]
+            // Only boundary tiles need per-key window and causal masks.
+            if (!MuseSwa || k0 + KEYS - 1 > own || k0 <= own - window) {
+                for (int n = 0; n < 8; ++n)
+                    for (int j = 2 * i; j < 2 * i + 2; ++j) {
+                        const Index key = k0 + 8 * n + 2 * tig + j % 2;
+                        if (key > own || (window > 0 && key <= own - window)) s[n][j] = -INFINITY;
+                    }
+            }
             float mx = -INFINITY;
             for (int n = 0; n < 8; ++n)
-                for (int j = 2 * i; j < 2 * i + 2; ++j) {
-                    const long long key = k0 + 8 * n + 2 * tig + j % 2;
-                    if (key > own || (window > 0 && key <= own - window)) s[n][j] = -INFINITY;
-                    mx = fmaxf(mx, s[n][j]);
-                }
+                for (int j = 2 * i; j < 2 * i + 2; ++j) mx = fmaxf(mx, s[n][j]);
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
             const float now = fmaxf(m[i], mx), base = now == -INFINITY ? 0.0f : now;
@@ -5896,6 +5912,20 @@ void probe_mma_speed(double* mma_ms, double* dp4a_ms) {
 }
 
 #if !defined(STRATA_USE_HIP)
+#if defined(__linux__)
+bool muse::prepare_swa(size_t limit) {
+    return prefill_ready(attn_flash128_kernel<2, true>, FLASH128_TOKENS / 2 * WARP, FLASH128_SMEM, limit);
+}
+
+void muse::prefill_swa(const float* q, const uint16_t* k, const uint16_t* v, float* out,
+                       int64_t pos, float scale, void* stream) {
+    attn_flash128_kernel<2, true><<<dim3(512 / FLASH128_TOKENS, 2, 2),
+                                    FLASH128_TOKENS / 2 * WARP, FLASH128_SMEM, cs(stream)>>>(
+        q, (const half*) k, (const half*) v, out, 512, 32, 2, pos, scale * 1.44269504f, 2048, 2560, nullptr);
+    prefill_check(cudaGetLastError(), "Muse SWA prefill");
+}
+#endif
+
 // Muse has 16 queries per KV head. Two independent groups of eight
 // share the same FP16 cache, with disjoint rows in the query and output.
 bool muse_flash128(const float* q, const uint16_t* k, const uint16_t* v, float* out, int64_t pos, int rows,

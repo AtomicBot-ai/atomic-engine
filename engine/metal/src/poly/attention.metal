@@ -208,7 +208,7 @@ inline float cache_value(device void* raw,device void* codes,device void* scales
 }
 // One threadgroup per (kv head * gqa_tile, token, split), grouping up to G_MAX query heads in VGPRs so K and V are
 // read & dequantized once across G_MAX query heads.
-template<int PER,int G_MAX,bool Tree=false,bool Muse=false,bool Contiguous=false,bool VectorHeads=false>
+template<int PER,int G_MAX,bool Tree=false,bool Muse=false,bool Contiguous=false,bool VectorHeads=false,bool Ring4=false>
 kernel void poly_attention(constant Args& a [[buffer(0)]],threadgroup float* part [[threadgroup(0)]],
                            uint3 group [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
                            uint sg [[simdgroup_index_in_threadgroup]],uint groups [[simdgroups_per_threadgroup]]) {
@@ -256,8 +256,15 @@ kernel void poly_attention(constant Args& a [[buffer(0)]],threadgroup float* par
             device const float* q=static_cast<device const float*>(a.p[0])+head0*128+lane+32*k;
             queries[k]=float4(q[0],q[128],q[256],q[384]);
         }
+        // Indexed from the root's oldest key. Map the DFS suffix before
+        // wrapping. Displacement is in [0, window+6], less than ring.
+        const uint oldest=uint(start)+1u-uint(a.window);
         for (uint p=uint(lo)+sg;p<=uint(hi);p+=4) {
-            const uint slot=p>=uint(start) ? uint(start)+uint(a.anc[t][p-uint(start)]) : p;
+            uint slot=p>=uint(start) ? uint(start)+uint(a.anc[t][p-uint(start)]) : p;
+            if constexpr (Ring4) {
+                slot=uint(a.rot)+(slot-oldest);
+                if (slot>=uint(a.ring)) slot-=uint(a.ring);
+            }
             const uint offset=(slot*2+kh)*128+lane;
             float4 dots=0;
             for (uint k=0;k<4;k++) dots=fma(queries[k],float4(k16[offset+32*k]),dots);
@@ -491,6 +498,7 @@ kernel void poly_attention_join(constant Args& a [[buffer(0)]],uint2 group [[thr
     }
 }
 template [[host_name("poly_attention")]] kernel decltype(poly_attention<32,1>) poly_attention<32,1>;
+template [[host_name("poly_muse_ring4")]] kernel decltype(poly_attention<4,4,true,true,true,true,true>) poly_attention<4,4,true,true,true,true,true>;
 template [[host_name("poly_muse_vec4")]] kernel decltype(poly_attention<4,4,true,true,true,true>) poly_attention<4,4,true,true,true,true>;
 template [[host_name("poly_muse_contiguous")]] kernel decltype(poly_attention<4,4,true,true,true>) poly_attention<4,4,true,true,true>;
 template [[host_name("poly_muse_tree_fast")]] kernel decltype(poly_attention<4,4,true,true>) poly_attention<4,4,true,true>;

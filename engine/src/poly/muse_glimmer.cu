@@ -2,6 +2,10 @@
 // attention and DFlash2 block use the existing strata-poly CUDA kernels.
 #include "strata/poly/kernels.hpp"
 #include "muse_cpu.hpp"
+#include "muse_tree.hpp"
+#if defined(__linux__)
+#include "muse_prefill.hpp"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -27,7 +31,7 @@ __device__ float warp_sum(float x) {
 
 // One warp per head. Local layers rotate adjacent pairs. Global layers only normalize.
 __global__ void head_kernel(const float* x, const float* w, float* y, int dim, int heads,
-                            int rot, float theta, int64_t pos, float eps, unsigned depths=0) {
+                            int rot, float theta, int64_t pos, float eps, unsigned depths=0, const MuseGraphStep* step=nullptr) {
     const int lane = threadIdx.x;
     const size_t off = size_t(blockIdx.x) * dim;
     float ss = 0;
@@ -37,7 +41,8 @@ __global__ void head_kernel(const float* x, const float* w, float* y, int dim, i
     }
     const float inv = rsqrtf(warp_sum(ss) / dim + eps);
     const unsigned row = blockIdx.x / heads;
-    const float p = float(pos + (depths ? ((depths >> (row*4)) & 15u) : row));
+    const float p = step ? float(step->offsets[2*row+1])
+                         : float(pos + (depths ? ((depths >> (row*4)) & 15u) : row));
     for (int i = 2 * lane; i < dim; i += 64) {
         const float a = x[off+i] * inv * w[i], b = x[off+i+1] * inv * w[i+1];
         if (i < rot) {
@@ -404,6 +409,9 @@ void launch_iq(const void* gate, const void* up, const int4* codes, float* y, fl
 } // namespace
 
 #include "muse_iq2_decode.cuh"
+#if defined(__linux__)
+#include "muse_prefill.cuh"
+#endif
 
 void ffn_mmvq(int type, const void* gate, const void* up, const void* q81, void* scratch, float* y, float* y2,
               int width, int channels, int n, void* stream) {

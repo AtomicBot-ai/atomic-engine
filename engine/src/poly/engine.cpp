@@ -20162,6 +20162,11 @@ void Engine::run(const int32_t* tokens, int n) {
         }
         copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
     }
+#if defined(STRATA_MUSE_CUDA)
+    // Embedding and selection are per request. Only the dense layer loop is replayable.
+    if (n == 8 && windowed_ && !replay && !prompt_scratch_ && !pass_ && !next_ && !halves_ && !block_pass_)
+        if (auto* muse = dynamic_cast<MuseGlimmer*>(this); muse && muse->launch_verify_graph()) return;
+#endif
     // A layer's launches around its routed experts.  up(): to its router's copy, with the shared expert behind it.
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the
