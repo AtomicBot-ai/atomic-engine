@@ -9,7 +9,7 @@ from strata_control import user_args
 from strata_control.mac_fit import parse_apple_chip
 from tools.gguf_reader import GGUFFile
 
-Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "qwen4", "inkling"})
+Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "qwen4", "qwen4-unsloth", "inkling"})
 Q4_FAMILIES = frozenset({"inkling"})
 BASINKV_FAMILIES = frozenset({"qwen4-poly", "qwen4-unsloth", "qwen4-gsq", "qwen4-gsq-swift", "qwen4", "qwen36", "ornith", "ornith122", "tiel", "clover"})
 GDN_FAMILIES = frozenset({"qwen4-poly", "qwen4-unsloth", "qwen4-gsq", "qwen4-gsq-swift", "qwen4", "qwen36", "ornith", "ornith122", "tiel"})

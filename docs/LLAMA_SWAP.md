@@ -1,17 +1,17 @@
-# Running PolyStrata behind llama-swap
+# Running atomic-engine behind llama-swap
 
 [llama-swap](https://github.com/mostlygeek/llama-swap) puts several model servers behind one address, starts the one a
 request names and stops the others to free the GPU. This page is for people who already run llama-swap and want
-PolyStrata as one of its models. It needs a [source checkout](SOURCE_INSTALL.md), not the desktop installer.
+atomic-engine as one of its models. It needs a [source checkout](SOURCE_INSTALL.md), not the desktop installer.
 
-With PolyStrata models only, PolyStrata can do the switching itself: `"switch_on_request": true` in the config it starts
+With atomic-engine models only, atomic-engine can do the switching itself: `"switch_on_request": true` in the config it starts
 with lists every installed model in `/v1/models` and loads the one a request names, on one port, with the web page and
 its Host check as usual ([DETAILS.md](DETAILS.md#using-it), "Switching models on request"). llama-swap stays the way to
-put PolyStrata next to other servers (llama.cpp, vLLM, ...).
+put atomic-engine next to other servers (llama.cpp, vLLM, ...).
 
 ## Quick start
 
-1. Set up PolyStrata without starting it: `./setup.sh --no-start`. This writes `strata-<model>.json` in the checkout's
+1. Set up atomic-engine without starting it: `./setup.sh --no-start`. This writes `strata-<model>.json` in the checkout's
    `terminal` folder.
 2. Add an entry to llama-swap's config. The start script that setup writes (`run-<model>.sh`) fixes the port at 8080,
    so call `terminal/serve/server.py` with llama-swap's port instead:
@@ -36,8 +36,8 @@ models:
 
 - `exec` makes the Python server the process llama-swap stops. On SIGTERM the server stops its engine and the
   GPU memory is freed.
-- `checkEndpoint: /health` works because PolyStrata's `/health` answers only once the model is loaded.
-- PolyStrata needs the card's memory to itself. If other models share the GPU, put them in a llama-swap group or let
+- `checkEndpoint: /health` works because atomic-engine's `/health` answers only once the model is loaded.
+- atomic-engine needs the card's memory to itself. If other models share the GPU, put them in a llama-swap group or let
   swapping unload them.
 
 ## Host is not allowed
@@ -48,7 +48,7 @@ A client that reaches the proxy by name (`http://my-server:8040`) gets:
 403 Host 'my-server:8040' is not allowed (DNS rebinding protection)
 ```
 
-PolyStrata only answers to the host names it knows, so a web page cannot reach it by pointing a DNS name at 127.0.0.1.
+atomic-engine only answers to the host names it knows, so a web page cannot reach it by pointing a DNS name at 127.0.0.1.
 llama-swap passes the client's Host header through. Requests by IP address and to `localhost` always pass, so a quick
 local test can work while the same setup fails from another machine. Any one of these fixes it:
 
@@ -58,9 +58,9 @@ local test can work while the same setup fails from another machine. Any one of 
 | `"allowed_hosts": ["my-server"]` in `strata-<model>.json` | Same effect, stored in the config. |
 | An `"api_key"` in the config | Turns the host check off. Every client must then send the key. |
 
-## PolyStrata's own pages through llama-swap
+## atomic-engine's own pages through llama-swap
 
-llama-swap forwards `/upstream/<model>/...` unchanged. PolyStrata's status and health pages stay reachable, and calling one
+llama-swap forwards `/upstream/<model>/...` unchanged. atomic-engine's status and health pages stay reachable, and calling one
 also loads the model without sending a chat request:
 
 ```bash
@@ -71,7 +71,7 @@ curl http://my-server:8040/upstream/strata/v1/status
 ## Claude Code and other Anthropic-API clients
 
 Claude Code and the Claude Agent SDK send `"output_config": {"effort": "high"}` with every request unless told
-otherwise, so PolyStrata thinks at its highest level. Set `CLAUDE_CODE_EFFORT_LEVEL=medium` (or `low`) in the client's
+otherwise, so atomic-engine thinks at its highest level. Set `CLAUDE_CODE_EFFORT_LEVEL=medium` (or `low`) in the client's
 environment to change it.
 
 ## History / older measurements

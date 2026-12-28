@@ -1,7 +1,7 @@
 """serve/mcp.py - tools from MCP (Model Context Protocol) servers, for requests that ask for them ("strata_mcp": true).
 
 The user lists servers in the run config (`"mcp_servers"`, or Claude Desktop's `"mcpServers"` block pasted as is) or
-in a separate file (`--mcp-config`).  Each one is either a program PolyStrata starts (`command`, `args`, `env`, `cwd`:
+in a separate file (`--mcp-config`).  Each one is either a program atomic-engine starts (`command`, `args`, `env`, `cwd`:
 the stdio transport, newline-delimited JSON-RPC 2.0 on its stdin/stdout) or an address (`url`, `headers`: the
 Streamable HTTP transport, JSON-RPC POSTed, answered as JSON or as an event stream).  Both are implemented here with
 the standard library only; no MCP SDK is needed.
@@ -41,7 +41,7 @@ import urllib.request
 
 from serve import lifeline
 
-PROTOCOL = "2025-06-18"               # the MCP revision PolyStrata asks for; the server's answer is used as given
+PROTOCOL = "2025-06-18"               # the MCP revision atomic-engine asks for; the server's answer is used as given
 # image_results: None = not set in the config, which means on when the loaded model has a picture reader (#2343, the owner's rule
 # that every picture-capable model reads pictures by default); true / false in the config decide it (resolve_image_results)
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0, "image_results": None}
@@ -122,7 +122,7 @@ def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str
 
 # ------------------------------------------------------------------------------------------------ transports
 class StdioTransport:
-    """A server PolyStrata starts: JSON-RPC messages one per line on its stdin and stdout; its stderr is its log."""
+    """A server atomic-engine starts: JSON-RPC messages one per line on its stdin and stdout; its stderr is its log."""
     kind = "stdio"
 
     def __init__(self, name: str, cfg: dict):
@@ -714,7 +714,7 @@ def _check_server(name, cfg, where) -> dict:
     if cfg.get("url"):
         if cfg.get("type") == "sse":
             raise SystemExit(f"[strata] {where}: MCP server {name!r} uses the old SSE transport (\"type\": \"sse\"); "
-                             "PolyStrata speaks Streamable HTTP - most servers offer it at /mcp")
+                             "atomic-engine speaks Streamable HTTP - most servers offer it at /mcp")
         if not isinstance(cfg.get("headers") or {}, dict):
             raise SystemExit(f"[strata] {where}: MCP server {name!r}: \"headers\" must be an object")
         return cfg

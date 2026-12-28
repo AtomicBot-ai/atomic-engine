@@ -391,7 +391,7 @@ BACKEND_LISTS = {
              "mmvq": MMVQ | {40}, "embed_extra": {30}},
     # metal/src/engine/iq_host.cpp (host helpers; the kernels are mac-kern's, metal/src/engine/window.cpp: not audited)
     "metal": {"gu": {16, 17, 18, 21, 22, 23, 29, 12, 13, 14, 42, 144, 145, 147, 148, 149, 8, 40},    # 40: PolyStrata, NVFP4 from a ready pack
-              "down": {18, 22, 23, 42, 144, 146, 147, 148, 149, 20, 7, 6, 8, 11, 12, 13, 14, 21, 40},
+              "down": {23, 42, 144, 146, 147, 148, 149, 20, 7, 6, 8, 11, 12, 13, 14, 21, 40},
               "is_iq": {16, 17, 18, 20, 21, 22, 23, 29, 42, 11, 12, 13, 14, 7, 6, 2, 3, 8, 40, 144, 145, 146, 147, 148, 149},
               "mmvq": MMVQ, "embed_extra": {30}},
 }

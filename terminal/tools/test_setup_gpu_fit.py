@@ -84,7 +84,7 @@ class SetupFitRule(unittest.TestCase):
         argv = ["--family", "qwen", "--no-start", "--model", "IQ3_XXS", "--context", "32768"]
         code, out, cfg, asked = install(62.0, found, argv, answers={"Which cards?": "1"}, extra=patches)
         self.assertEqual(code, 0, out)
-        self.assertIn("This PC has NVIDIA and AMD cards PolyStrata can use", out)
+        self.assertIn("This PC has NVIDIA and AMD cards atomic-engine can use", out)
         self.assertIn("never split across NVIDIA and AMD cards", out)
         self.assertIn("two models at the same", out)
         self.assertIn("not supported yet", out)

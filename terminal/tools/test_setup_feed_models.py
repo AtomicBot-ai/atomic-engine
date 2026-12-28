@@ -47,8 +47,8 @@ def file_entry(name, folder=""):
 
 
 def flash_next(**kw):
-    m = {"id": "qwen4-test", "title": "Qwen4 Test", "by": "Qwen", "about": "a test model", "licence": "Apache 2.0",
-         "licence_url": "https://huggingface.co/test/qwen4-test", "family": "qwen4exp", "repo": "test/Qwen4-Test-GGUF", "revision": REV,
+    m = {"id": "feed-test", "title": "Qwen4 Test", "by": "Qwen", "about": "a test model", "licence": "Apache 2.0",
+         "licence_url": "https://huggingface.co/test/feed-test", "family": "qwen4exp", "repo": "test/Qwen4-Test-GGUF", "revision": REV,
          "pictures": True, "drafter": "mtp", "context": 131072, "min_engine": "0.2.12", "mmproj": file_entry("mmproj-q4.gguf"),
          "quants": [{"name": "Q4_K_M", "about": "4-bit", "ram_gb": 48, "arena_gb": 30.5,
                      "files": [file_entry("a-00001-of-00002.gguf", "Q4_K_M"), file_entry("a-00002-of-00002.gguf", "Q4_K_M")]}]}
@@ -157,15 +157,15 @@ class FlashNextModel(Base):
     def setUp(self):
         super().setUp()
         self.result = feed_models.apply(self.setup, parsed(flash_next()), {"qwen4exp", "qwen35moe"})
-        self.fam = self.setup.FAMILIES["qwen4-test"]
+        self.fam = self.setup.FAMILIES["feed-test"]
 
     def test_it_is_listed_after_the_built_in_ones(self):
-        self.assertEqual(self.result.registered, ["qwen4-test"])
+        self.assertEqual(self.result.registered, ["feed-test"])
         built_in = list(fresh_setup("setup_reference").FAMILIES)
-        self.assertEqual(list(self.setup.FAMILIES), built_in + ["qwen4-test"])
-        self.assertEqual(self.setup.menu_families(False)[-1], "qwen4-test")
+        self.assertEqual(list(self.setup.FAMILIES), built_in + ["feed-test"])
+        self.assertEqual(self.setup.menu_families(False)[-1], "feed-test")
         self.assertEqual(self.fam["title"], "Qwen4 Test")
-        self.assertIn("Apache 2.0: https://huggingface.co/test/qwen4-test", self.fam["license"])
+        self.assertIn("Apache 2.0: https://huggingface.co/test/feed-test", self.fam["license"])
 
     def test_files_folders_and_shards_come_from_the_feed(self):
         m = "Q4_K_M"
@@ -175,7 +175,7 @@ class FlashNextModel(Base):
         self.assertEqual(self.setup.model_hf(self.fam, m), base)
         self.assertEqual(self.fam["mmproj_hf"], f"{self.setup.hf_endpoint()}/test/Qwen4-Test-GGUF/resolve/{REV}/")
         d = self.setup.MODELS[m]
-        self.assertEqual((d["download_gb"], d["ram_gb"], d["arena_gb"], d["engine"], d["families"]), (0.0, 48.0, 30.5, (0, 2, 12), ("qwen4-test",)))
+        self.assertEqual((d["download_gb"], d["ram_gb"], d["arena_gb"], d["engine"], d["families"]), (0.0, 48.0, 30.5, (0, 2, 12), ("feed-test",)))
         self.assertTrue(d["vision"])
 
     def test_every_file_is_pinned_where_downloads_look_it_up(self):
@@ -187,20 +187,20 @@ class FlashNextModel(Base):
         self.assertIsNone(self.setup.file_pin(base + "other.gguf"))
 
     def test_its_config_is_found_again_by_choices_from_config(self):
-        cfg = self.root / "strata-qwen4-test-q4_k_m.json"
+        cfg = self.root / "strata-feed-test-q4_k_m.json"
         cfg.write_text(json.dumps({"args": ["--max-context", "65536"], "arch": "qwen4exp"}), encoding="utf-8")
         got = self.setup.choices_from_config(cfg)
-        self.assertEqual((got["family"], got["model"], got["context"]), ("qwen4-test", "Q4_K_M", 65536))
+        self.assertEqual((got["family"], got["model"], got["context"]), ("feed-test", "Q4_K_M", 65536))
 
     def test_a_size_name_that_a_built_in_model_has_gets_the_models_id(self):
-        feed_models.apply(self.setup, parsed(flash_next(id="qwen4-two", quants=[{"name": "IQ3_S", "about": "x", "ram_gb": 40, "files": [file_entry("Q4-model.gguf")]}])), None)
+        feed_models.apply(self.setup, parsed(flash_next(id="feed-two", quants=[{"name": "IQ3_S", "about": "x", "ram_gb": 40, "files": [file_entry("Q4-model.gguf")]}])), None)
         self.assertIn("IQ3_S", self.setup.MODELS)                                   # the built-in one is untouched
         self.assertEqual(self.setup.MODELS["IQ3_S"], fresh_setup("setup_reference").MODELS["IQ3_S"])
-        self.assertEqual(self.setup.MODELS["IQ3_S-qwen4-two"]["quant"], "IQ3_S")
+        self.assertEqual(self.setup.MODELS["IQ3_S-feed-two"]["quant"], "IQ3_S")
 
     def test_a_built_in_id_or_tag_is_never_replaced(self):
         before = copy.deepcopy(self.setup.FAMILIES["swift"])
-        for clash in ("swift", "qwen", "unsloth", "qwen36", "coder-x", "unsloth-2"):
+        for clash in ("swift", "qwen", "unsloth", "qwen36", "coder-x", "unsloth-2", "qwen4-test"):
             result = feed_models.apply(self.setup, parsed(flash_next(id=clash)), None)
             self.assertEqual(result.registered, [], clash)
             self.assertEqual(len(result.skipped), 1, clash)
@@ -398,13 +398,13 @@ class RefusalsAndOffline(Base):
     def test_offline_the_last_verified_list_is_what_the_tables_get(self):
         feed = self.signed_feed("f", 7, [flash_next()])
         self.setup.feed_models_setup(feed)
-        self.assertIn("qwen4-test", self.setup.FAMILIES)
+        self.assertIn("feed-test", self.setup.FAMILIES)
         other = fresh_setup("setup_offline")
         other.feed_models_setup(str(self.root / "unreachable"))
-        self.assertEqual(list(other.FAMILIES)[-1], "qwen4-test")
+        self.assertEqual(list(other.FAMILIES)[-1], "feed-test")
         none = fresh_setup("setup_none")
         none.feed_models_setup(fetch=False)
-        self.assertIn("qwen4-test", none.FAMILIES)                                       # the Terminal and app read the cache only
+        self.assertIn("feed-test", none.FAMILIES)                                       # the Terminal and app read the cache only
 
 
 class TerminalAndApp(Base):
@@ -430,17 +430,17 @@ class TerminalAndApp(Base):
             self.key["key_id"]: base64.b64decode(self.key["public"])})
         s, rows = self.table()
         by = {r["family"]: r for r in rows}
-        self.assertEqual([r["family"] for r in rows][-2:], ["qwen4-test", "later-one"])
-        row = by["qwen4-test"]
+        self.assertEqual([r["family"] for r in rows][-2:], ["feed-test", "later-one"])
+        row = by["feed-test"]
         self.assertEqual([x["model"] for x in row["sizes"]], ["Q4_K_M"])
         size = row["sizes"][0]
-        self.assertEqual((size["id"], size["images"], size["engine_min"], size["ram_needed_gb"]), ("qwen4-test-q4_k_m", True, "0.2.12", 48.0))
+        self.assertEqual((size["id"], size["images"], size["engine_min"], size["ram_needed_gb"]), ("feed-test-q4_k_m", True, "0.2.12", 48.0))
         self.assertEqual(by["later-one"]["sizes"], [])                                   # the app hides a family without sizes
         self.assertFalse(by["later-one"]["available"])
         self.assertEqual(by["later-one"]["unavailable_reason"], feed_models.UNAVAILABLE_UNKNOWN)
         import strata_mcp as M
-        plan, args = M.Tools(s).install_plan("qwen4-test", "Q4_K_M", 65536, "no", None, None, None, None, "auto", None, None)
-        self.assertEqual(args[args.index("--family") + 1:args.index("--family") + 4:2], ["qwen4-test", "Q4_K_M"])        # the install runs setup with the feed model's names
+        plan, args = M.Tools(s).install_plan("feed-test", "Q4_K_M", 65536, "no", None, None, None, None, "auto", None, None)
+        self.assertEqual(args[args.index("--family") + 1:args.index("--family") + 4:2], ["feed-test", "Q4_K_M"])        # the install runs setup with the feed model's names
         self.assertEqual(plan["download_gb"], 0.0)
 
 
@@ -517,10 +517,10 @@ class MacTables(Base):
 
     def test_a_feed_model_of_one_or_two_files_is_a_mac_size(self):
         feed_models.apply(self.setup, parsed(flash_next()), None)
-        self.assertEqual(self.mf.all_families(), ("qwen", "unsloth", "gyro", "qwen4-test"))
-        self.assertEqual(self.mf.app_sizes("qwen4-test"), ["Q4_K_M"])
+        self.assertEqual(self.mf.all_families(), ("qwen", "unsloth", "gyro", "feed-test"))
+        self.assertEqual(self.mf.app_sizes("feed-test"), ["Q4_K_M"])
         d = self.mf.MAC_MODELS["Q4_K_M"]
-        self.assertEqual((d["family"], d["shards"], d["tested"]), ("qwen4-test", 2, False))
+        self.assertEqual((d["family"], d["shards"], d["tested"]), ("feed-test", 2, False))
         self.assertIn("has not been measured on a Mac", " ".join(self.mf.model_note("Q4_K_M", 64.0)))
         self.assertEqual(self.mf.repacked_gb("Q4_K_M"), 0.0)
 
@@ -537,8 +537,8 @@ class MacTables(Base):
         import strata_mcp as M
         rows = M.Strata(ROOT).model_table({"ram_gb": 64.0, "gpus": [], "mac": {"chip": "M4", "unified_gb": 64}})
         by = {r["family"]: r for r in rows}
-        self.assertTrue(by["qwen4-test"]["feed"])
-        self.assertEqual([x["model"] for x in by["qwen4-test"]["sizes"]], ["Q4_K_M"])
+        self.assertTrue(by["feed-test"]["feed"])
+        self.assertEqual([x["model"] for x in by["feed-test"]["sizes"]], ["Q4_K_M"])
         self.assertNotIn("feed", by["qwen"])
 
     def test_the_terminal_setup_reads_the_feed_for_a_name_it_does_not_know(self):
@@ -556,8 +556,8 @@ class MacTables(Base):
                     setattr(global_setup, k, v)
         self.addCleanup(restore)
         feed = self.signed_feed("f", 7, [flash_next()])
-        setup_mac._feed_models(["--family", "qwen4-test", "--feed", feed], False)
-        self.assertIn("qwen4-test", global_setup.FAMILIES)
+        setup_mac._feed_models(["--family", "feed-test", "--feed", feed], False)
+        self.assertIn("feed-test", global_setup.FAMILIES)
         self.assertEqual(setup_mac.model_shard_names("Q4_K_M"), ["a-00001-of-00002.gguf", "a-00002-of-00002.gguf"])
         self.assertEqual(setup_mac.model_shard_names("Q2_0"), [global_setup.model_file(global_setup.FAMILIES["qwen"], "Q2_0", i) for i in (1, 2)])
 

@@ -366,7 +366,7 @@ class VaeDecoder(unittest.TestCase):
 
     def test_flags(self):
         self.assertRegex((ROOT / "setup.py").read_text(encoding="utf-8"), re.escape('ap.add_argument("--image-vae"'))
-        self.assertIn('warn(f"PolyStrata\'s own picture decoder runs with CUDA or ROCm only; image generation on {backend} keeps "\n'
+        self.assertIn('warn(f"atomic-engine\'s own picture decoder runs with CUDA or ROCm only; image generation on {backend} keeps "\n'
                       '             "stable-diffusion.cpp\'s decoder")',
                       (ROOT / "setup.py").read_text(encoding="utf-8"))     # the owner's wording of 11-11
         self.assertRegex((ROOT / "tools" / "image" / "install.py").read_text(encoding="utf-8"),

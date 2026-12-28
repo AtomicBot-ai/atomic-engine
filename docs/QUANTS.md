@@ -2,7 +2,7 @@
 
 This page covers Unsloth's files of the model ([unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF),
 revision `38bb39e`; the repository's head `766911a` has the same files, byte for byte): what each file stores in
-each layer, which of PolyStrata's kernels run those formats on each kind of hardware, and how close each file comes to
+each layer, which of atomic-engine's kernels run those formats on each kind of hardware, and how close each file comes to
 the Q8_0 reference. Setup and the per-file details: [UD-Q4_K_XL](UNSLOTH_Q4.md), [UD-Q6_K_XL](UNSLOTH_Q6.md),
 [MODELS.md](MODELS.md).
 
@@ -34,7 +34,7 @@ SHA-256), so a PC that has one of them can link those two shards instead of down
 
 | Format (role) | CUDA decode (grouped experts) | CUDA prompt | CPU pool | AMD (HIP) decode | AMD prompt | Intel (SYCL) decode | Intel prompt |
 |---|---|---|---|---|---|---|---|
-| Q4_K (gate/up) | yes | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; UD-Q4_K_XL's experts (a Q4_K or Q5_K gate/up with a Q5_1 or Q8_0 down) are read by PolyStrata's own kernels on RTX A6000, RTX 3090 and RTX PRO 5000 class cards, and on RTX A4000 and RTX 5070 class cards for the launches PolyStrata stages, and on the DGX Spark (its defaults table sets the switch); `STRATA_PF_FUSED_KQ=0` gives MMQ back | ggml AVX2 dot; multi-token AVX2 (`STRATA_KQ256=1`) | yes (CUDA layout; `STRATA_EXPERT_V2K=1` bitwise) | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; gfx11 fused (`STRATA_PF_FUSED_KQ=1`) | kernels built, not run with these files | FP16 path |
+| Q4_K (gate/up) | yes | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; UD-Q4_K_XL's experts (a Q4_K or Q5_K gate/up with a Q5_1 or Q8_0 down) are read by atomic-engine's own kernels on RTX A6000, RTX 3090 and RTX PRO 5000 class cards, and on RTX A4000 and RTX 5070 class cards for the launches atomic-engine stages, and on the DGX Spark (its defaults table sets the switch); `STRATA_PF_FUSED_KQ=0` gives MMQ back | ggml AVX2 dot; multi-token AVX2 (`STRATA_KQ256=1`) | yes (CUDA layout; `STRATA_EXPERT_V2K=1` bitwise) | FP16 path; MMQ with `STRATA_MMQ_KQ=1`; gfx11 fused (`STRATA_PF_FUSED_KQ=1`) | kernels built, not run with these files | FP16 path |
 | Q5_K (gate/up) | yes | as Q4_K | ggml AVX2 dot | as Q4_K | as Q4_K | kernels built, not run with these files | FP16 path |
 | Q6_K (gate/up) | yes (since this change; was `-DSTRATA_Q6K_EXPERTS=ON`) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | ggml AVX2 dot | yes (CUDA layout) | FP16 path; MMQ with `STRATA_MMQ_KQ=1` | kernels built, not run with these files | FP16 path |
 | Q5_1 (down) | yes | as Q4_K | ggml AVX2 dot; multi-token AVX2 (`STRATA_KQ256=1`) | yes (CUDA layout; V2K) | as Q4_K | kernels built, not run with these files | FP16 path |
@@ -46,7 +46,7 @@ SHA-256), so a PC that has one of them can link those two shards instead of down
   kernel needs VRAM later, mid-prompt), which is why kernels for formats a model does not have used to take expert
   slots from every model. The Q6_K expert kernels are now part of every build: one more instance per grouped kernel,
   +19 KB of sm_60 code, and the expert-cache slot counts measured unchanged (IQ3_XXS: 6,028 slots on a P100, 15,878
-  and 1,980 on an R9700). Q4_K, Q5_K, Q5_1 and Q6_K experts take PolyStrata's fused prompt kernels where they cover
+  and 1,980 on an R9700). Q4_K, Q5_K, Q5_1 and Q6_K experts take atomic-engine's fused prompt kernels where they cover
   a layer, and the FP16 path elsewhere. The separate K-quant library (`libstrata_kq.so` / `strata_kq.dll`) left in 0.2.16.
 - `STRATA_MMQ_KQ=1` is opt-in because MMQ rounds the prompt's products differently from the FP16 path (the output
   differs at the rounding level); its speed and KL are measured before it becomes a default.
@@ -154,7 +154,7 @@ story 39.5 -> 53.3 tok/s, code 60.1 -> 80.4, after a 6K document 49.0 -> 68.8, 5
 32K x1.03.
 
 **The route tail skip** (`STRATA_ROUTE_TAIL_SKIP=7`: a missed expert every token of a window routes at rank 7 or lower is
-skipped; the engine default from 0.1.42 to 0.1.62, off by default in PolyStrata since 0.2.17) costs these files more than the
+skipped; the engine default from 0.1.42 to 0.1.62, off by default in atomic-engine since 0.2.17) costs these files more than the
 2-3-bit packs: UD-Q4_K_XL's yardstick KL against Q8_0 goes from 0.056 to 0.086 with every expert in RAM (R9700, the auto
 cache) and from 0.053 to 0.115 in the RAM budget mode (A4000, 1,500 GPU slots), for +4-10% decode in RAM and +26-67% in the
 budget mode (5 pairs each). On an RTX 5090 (UD-Q4_K_XL, 12,288 forced-token positions, KL against exact routing) it is

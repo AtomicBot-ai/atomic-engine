@@ -24,7 +24,7 @@ class RunScriptNewlines(unittest.TestCase):
                 script = setup.write_run_script("IQ3_XXS", Path(d) / "strata-iq3_xxs.json", 8080)
             data = script.read_bytes()
         self.assertNotIn(b"\r\r\n", data)
-        self.assertTrue(data.startswith(b"@echo off\r\ntitle PolyStrata IQ3_XXS\r\n"), data[:40])
+        self.assertTrue(data.startswith(b"@echo off\r\ntitle atomic-engine IQ3_XXS\r\n"), data[:40])
         self.assertTrue(data.endswith(b"if errorlevel 1 pause\r\n"))
 
 

@@ -1,4 +1,4 @@
-"""Which PolyStrata model a GGUF is - and whether PolyStrata can run it - from its header alone.
+"""Which atomic-engine model a GGUF is - and whether atomic-engine can run it - from its header alone.
 
 Reads only the files' headers (a few MB each, by HTTP range requests for a remote file) with quantscope, prints the
 real storage of every weight group (bits per weight, quantization types), then compares the routed experts and the
@@ -34,7 +34,7 @@ import quantscope as qs  # noqa: E402
 
 FINGERPRINTS = ROOT / "data" / "gguf_fingerprints.json"
 ARCH = "qwen4exp"                                       # Qwen3.8-Flash-Next's general.architecture
-PREVIEW_ARCHS = {"qwen35moe": "Qwen3.6-35B-A3B"}         # model families PolyStrata knows but does not run yet (T0)
+PREVIEW_ARCHS = {"qwen35moe": "Qwen3.6-35B-A3B"}         # model families atomic-engine knows but does not run yet (T0)
 # strata-poly engine architectures: general.architecture -> FAMILIES[family]["title"] from setup.py
 # (setup.py's POLY_GGUF_ARCHS lists the arch set; keep these values byte-identical to those titles so
 # resolve_custom_gguf can map a "family" verdict back to --family/--model)
@@ -142,28 +142,28 @@ def header_rows(table: dict) -> dict:
 
 
 def verdict(fp: dict, table: dict) -> tuple[str, str]:
-    """(kind, sentence): kind is "known" (a file setup installs, under any name), "family" (another family PolyStrata
+    """(kind, sentence): kind is "known" (a file setup installs, under any name), "family" (another family atomic-engine
     runs on its own engine path - Qwen3.6 on its CUDA/HIP path, or a strata-poly model such as Gemma 4, GLM,
     DeepSeek, LFM, Flint), "layout" (the same routed-expert
-    layout as one: a fine-tune made with the same recipe, untested), "no" (PolyStrata cannot run it) or "untested"
-    (naming the tensors whose quantization no file PolyStrata runs has for them)."""
+    layout as one: a fine-tune made with the same recipe, untested), "no" (atomic-engine cannot run it) or "untested"
+    (naming the tensors whose quantization no file atomic-engine runs has for them)."""
     known = header_rows(table)
     if fp["arch"] in PREVIEW_ARCHS:
-        return "family", (f"{PREVIEW_ARCHS[fp['arch']]} (architecture {fp['arch']!r}): PolyStrata runs it on its own "
+        return "family", (f"{PREVIEW_ARCHS[fp['arch']]} (architecture {fp['arch']!r}): atomic-engine runs it on its own "
                           "engine path in the NVIDIA (CUDA) and AMD (HIP) builds, not yet on Intel Arc (SYCL); setup "
                           "installs it with --family qwen36-strata, and with --family qwen36 on the strata-poly "
                           "engine")
     if fp["arch"] in POLY_ARCHS:
         how = ("install it with setup's --custom-gguf <file> (a size setup does not offer becomes a size of its own)"
                if POLY_ARCHS[fp["arch"]] == "Inkling 2 Mini" else "give its folder with --gguf-dir")
-        return "family", (f"{POLY_ARCHS[fp['arch']]} (architecture {fp['arch']!r}): PolyStrata runs it on the "
+        return "family", (f"{POLY_ARCHS[fp['arch']]} (architecture {fp['arch']!r}): atomic-engine runs it on the "
                           f"strata-poly engine; {how}")
     if fp.get("shape") in SHAPE_ARCHS:
         shape = fp["shape"]
-        return "family", (f"{SHAPE_ARCHS[shape]} (architecture {fp['arch']!r}, geometry {shape!r}): PolyStrata runs it "
+        return "family", (f"{SHAPE_ARCHS[shape]} (architecture {fp['arch']!r}, geometry {shape!r}): atomic-engine runs it "
                           "on the strata-poly engine; install it with --family qwen4-unsloth or --custom-gguf <file>")
     if fp["arch"] != ARCH:
-        return "no", f"not Qwen3.8-Flash-Next (architecture {fp['arch']!r}): PolyStrata runs only that model"
+        return "no", f"not Qwen3.8-Flash-Next (architecture {fp['arch']!r}): atomic-engine runs only that model"
     exact = [k for k, v in known.items() if v["expert_bytes"] == fp["expert_bytes"] and v["bytes"] == fp["bytes"]
              and v["tensors"] == fp["tensors"]]
     if exact:
@@ -177,17 +177,17 @@ def verdict(fp: dict, table: dict) -> tuple[str, str]:
     runs = set().union(*(v["expert_bytes"] for v in known.values()))
     other = sorted(set(fp["expert_bytes"]) - runs)
     if other:
-        return "no", ("its routed experts use " + ", ".join(other) + ", a quantization no file PolyStrata runs uses "
-                      "(PolyStrata's expert kernels cover " + ", ".join(sorted(runs)) + ")")
+        return "no", ("its routed experts use " + ", ".join(other) + ", a quantization no file atomic-engine runs uses "
+                      "(atomic-engine's expert kernels cover " + ", ".join(sorted(runs)) + ")")
     seen = table.get("_roles", {})
     new = [f"{r} {'/'.join(t for t in ts if t not in seen.get(r, []))}" for r, ts in fp.get("roles", {}).items()
            if any(t not in seen.get(r, []) for t in ts)]
-    head = ("its routed experts use only quantizations PolyStrata runs (" + ", ".join(fp["expert_bytes"]) +
+    head = ("its routed experts use only quantizations atomic-engine runs (" + ", ".join(fp["expert_bytes"]) +
             "), but this file is not one setup installs: not tested (and setup still refuses the GGUF names "
             "it lists as unsupported, such as UD-Q2_K_XL: this is a header reading, not a promise that it runs)")
     if new:
-        return "untested", head + ". Stored differently from every file PolyStrata runs: " + ", ".join(new)
-    return "untested", head + "; every tensor uses a quantization some file PolyStrata runs has for it"
+        return "untested", head + ". Stored differently from every file atomic-engine runs: " + ", ".join(new)
+    return "untested", head + "; every tensor uses a quantization some file atomic-engine runs has for it"
 
 
 def make_fingerprints(out: Path) -> None:

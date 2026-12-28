@@ -1,5 +1,5 @@
 #!/bin/sh
-# Benchmark this PolyStrata install the way it is used and write a report you can share (docs/COMMUNITY_BENCHMARKS.md).
+# Benchmark this atomic-engine install the way it is used and write a report you can share (docs/COMMUNITY_BENCHMARKS.md).
 # It starts the model with your settings (or uses the one already running), takes about 10 minutes and changes nothing.
 # Options: --clients 4 (several requests at once), --long (a 32K prompt), --compare <older results folder>.
 # This is the quick speed check. The standard benchmark (docs/BENCHMARK_PROTOCOL.md), whose results other people can compare with, is `strata bench run`.
@@ -9,5 +9,5 @@ if [ -x .venv/bin/python ]; then
   echo
   exec .venv/bin/python tools/strata_bench.py "$@"
 fi
-echo "PolyStrata is not set up here yet: run ./setup.sh first."
+echo "atomic-engine is not set up here yet: run ./setup.sh first."
 exit 1

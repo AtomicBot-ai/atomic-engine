@@ -1,5 +1,5 @@
 {
-  "header.github": "GitHub의 PolyStrata",
+  "header.github": "GitHub의 atomic-engine",
   "model.alreadyUnloaded": "이미 해제되어 있습니다",
   "model.busy": "모델이 사용 중입니다",
   "model.confirmUnload": "모델을 해제하고 GPU를 비울까요? 불러오기 또는 다음 메시지로 다시 돌아옵니다.",

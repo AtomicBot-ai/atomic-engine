@@ -74,12 +74,13 @@ class PictureDefaults(unittest.TestCase):
 class MacPictureDefaults(unittest.TestCase):
     """setup.py on a Mac: pictures on by default, on the Metal reader (strata_control/vision_reader.py)."""
 
-    def test_nothing_asked_means_the_gpu_reader_for_every_mac_size(self):
+    def test_mac_gpu_reader_only_for_sizes_with_vision(self):
         from strata_control import mac_fit as MF
         for model in MF.MAC_MODELS:
             for ram in (32.0, 64.0, 128.0):
-                self.assertEqual(setup.mac_vision(None, model, ram), "gpu", (model, ram))
-                self.assertEqual(setup.mac_vision("yes", model, ram), "gpu", (model, ram))
+                expected = "none" if setup.MODELS[model].get("vision") is False else "gpu"
+                self.assertEqual(setup.mac_vision(None, model, ram), expected, (model, ram))
+                self.assertEqual(setup.mac_vision("yes", model, ram), expected, (model, ram))
 
     def test_off_and_cpu_are_kept_as_asked(self):
         for off in ("no", "none", "off"):

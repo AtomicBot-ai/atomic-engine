@@ -73,14 +73,14 @@ class UpdatePull(unittest.TestCase):
         rc, call, out = self.update(self.clone, self.clone / "setup.py")
         self.assertEqual(rc, 0)
         self.assertEqual(out.count("\n"), 2, out)                               # "Getting the newest ..." + one summary line
-        self.assertIn("Got the newest PolyStrata (60 files changed).", out)
+        self.assertIn("Got the latest atomic-engine (60 files changed).", out)
         for noise in ("rename ", "create mode", "Fast-forward", "Updating ", "|"):
             self.assertNotIn(noise, out)
         self.assertTrue((self.clone / "lib" / "f59.txt").is_file())
 
     def test_u1_up_to_date_says_so_in_one_line(self):
         rc, call, out = self.update(self.clone, self.clone / "setup.py")
-        self.assertIn("PolyStrata is up to date.", out)
+        self.assertIn("atomic-engine is up to date.", out)
         self.assertNotIn("Already up to date", out)
 
     def test_u1_a_failing_pull_still_shows_gits_own_words(self):
@@ -225,7 +225,7 @@ class UpdatePull(unittest.TestCase):
         (zipped / "CMakeLists.txt").write_text("project(strata VERSION 0.1.0)\n", encoding="utf-8")
         rc, call, out = self.update(zipped, zipped / "setup.py")
         self.assertIsNone(rc)
-        self.assertIn("https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip", out)   # PolyStrata's, not the Strata project's
+        self.assertIn("https://github.com/AtomicBot-ai/atomic-engine/archive/refs/heads/main.zip", out)
 
     def test_an_installed_terminal_neither_pulls_nor_talks(self):
         installed = self.tmp / "install" / "terminal" / "0.2.16"

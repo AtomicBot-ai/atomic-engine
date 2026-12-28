@@ -137,7 +137,7 @@ void check_work(const std::filesystem::path& dir) {
 }
 
 void check_layout_margin(const std::filesystem::path& dir) {
-    constexpr int n=8192, out=129;
+    static constexpr int n=8192, out=129;
     const int bin=P::bin(n,true);
     const P::Choice df{bin,P::Dflash,"measured"};
     std::array<P::Estimate,3> prices{};

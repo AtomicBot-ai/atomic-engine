@@ -31,7 +31,7 @@ class HeaderBrand(unittest.TestCase):
 
     def test_the_name_is_a_link_to_the_project(self) -> None:
         self.assertEqual(self.tag, "a")
-        self.assertEqual(self.attrs.get("href"), "https://github.com/simplexai-labs/PolyStrata")   # (this project's page)
+        self.assertEqual(self.attrs.get("href"), "https://github.com/AtomicBot-ai/atomic-engine")   # (this project's page)
         self.assertEqual(self.attrs.get("target"), "_blank")
         self.assertTrue({"noopener", "noreferrer"} <= set((self.attrs.get("rel") or "").split()))
 
@@ -42,7 +42,7 @@ class HeaderBrand(unittest.TestCase):
         self.assertEqual(en[key], self.attrs.get("title"))
         for lang in ("ar", "de", "es", "fr", "he", "hu", "ja", "ko", "pt", "zh"):
             text = json.loads((WEB / "locales" / f"{lang}.json").read_text(encoding="utf-8")).get(key)
-            self.assertTrue(text and "GitHub" in text, f"{lang}: {text!r}")
+            self.assertTrue(text and "GitHub" in text and "atomic-engine" in text, f"{lang}: {text!r}")
 
     def test_it_keeps_the_look_of_the_name(self) -> None:
         css = (WEB / "app.css").read_text(encoding="utf-8")

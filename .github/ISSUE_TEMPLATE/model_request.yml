@@ -1,5 +1,5 @@
 name: Model request
-description: Ask for a model PolyStrata does not run yet
+description: Ask for a model atomic-engine does not run yet
 title: "[Model]: "
 labels: ["enhancement"]
 body:
@@ -7,7 +7,7 @@ body:
     value: |
       The engine reads the same GGUF files as llama.cpp, so a model llama.cpp runs is much less work to add.
       Give the numbers from the model card or the GGUF. You can let an AI agent fill this in, but check what it
-      writes. There is also a vote for the next model: https://github.com/simplexai-labs/PolyStrata/issues/16
+      writes.
   - type: input
     id: model
     attributes:
@@ -49,4 +49,4 @@ body:
     id: why
     attributes:
       label: Why this model?
-      description: Benchmarks against a model PolyStrata already runs, or what you would use it for.
+      description: Benchmarks against a model atomic-engine already runs, or what you would use it for.

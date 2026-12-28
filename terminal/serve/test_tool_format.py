@@ -151,7 +151,7 @@ class UnknownPreTokenizerAtStart(unittest.TestCase):
             self.assertEqual(cm.exception.code, 2)
             self.assertIn("'qwen99'", err.getvalue())
             self.assertIn("so it isn't loaded", err.getvalue())
-            self.assertIn("PolyStrata doesn't have yet ('qwen99')", err.getvalue())
+            self.assertIn("atomic-engine doesn't have yet ('qwen99')", err.getvalue())
             self.assertIn("the model's tokenizer (", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
 

@@ -1,7 +1,7 @@
 # Strix Halo (Ryzen AI Max, gfx1151)
 
 This page is for people with a Ryzen AI Max "Strix Halo" PC (Radeon 8060S / 8050S, RDNA 3.5, `gfx1151`, one pool of LPDDR5X
-shared by the CPU and the GPU). PolyStrata runs there through the same HIP backend as the Radeon cards in [AMD_HIP.md](AMD_HIP.md).
+shared by the CPU and the GPU). atomic-engine runs there through the same HIP backend as the Radeon cards in [AMD_HIP.md](AMD_HIP.md).
 **Status: experimental.**
 
 > **On this page:** [Quick start](#quick-start) · [What the engine does differently](#what-the-engine-does-differently) ·
@@ -70,7 +70,7 @@ the default is about half of the RAM) and `amd_iommu=off`. Both are host setting
 The engine build needs no llama.cpp checkout.
 
 ```sh
-git clone https://github.com/Niko1221/Strata.git && cd PolyStrata
+git clone https://github.com/AtomicBot-ai/atomic-engine.git && cd atomic-engine
 cmake -S engine -B build-halo -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
   -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
@@ -81,7 +81,7 @@ cmake --build build-halo --target strata -j 8        # about 25 minutes the firs
 ```
 
 The build warns that `gfx1151` is "unvalidated". The engine is built without llama.cpp's MMQ kernels: the prompt experts run on
-PolyStrata's own kernels where they cover a layer and on the FP16 path elsewhere. To test:
+atomic-engine's own kernels where they cover a layer and on the FP16 path elsewhere. To test:
 `cmake --build build-halo -j 8` builds the tests and `ctest --test-dir build-halo` runs them. `hip_prefill_hcd_exact_parity` and
 `hip_prefill_hipblaslt_gemm` need the table (next section) and skip without it.
 

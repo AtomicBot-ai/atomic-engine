@@ -3,7 +3,7 @@
 `strata-split` gives every card a share of **every** layer instead of some of the layers, and the cards exchange the layer sums through
 page-locked host memory. It is built from [sFNX](https://github.com/johnfink8/sfnx) by John Fink (MIT; the licence and credit travel with the
 code in `engine/third_party/sfnx`). `strata launch` starts it by itself when the rule below says yes, and starts the normal layer split, with no message, when it does not.
-That is the Strata project's Terminal, which PolyStrata carries as `terminal/strata.py` ([TERMINAL.md](TERMINAL.md)). The run configs that
+That is the Strata project's Terminal, which atomic-engine carries as `terminal/strata.py` ([TERMINAL.md](TERMINAL.md)). The run configs that
 setup writes (`START-HERE.bat`, `./setup.sh`) do not use the split engine.
 
 ## What it is for

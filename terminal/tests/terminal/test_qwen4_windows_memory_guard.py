@@ -68,14 +68,19 @@ class MemoryGuard(unittest.TestCase):
         engines.engine_has_text.return_value = None
         self.assertEqual(self.start(16380), self.cfg["args"])
 
-    def test_server_opt_in_and_linux_ram_only(self):
+    def test_server_windows_default_and_linux_opt_in(self):
         cfg = dict(self.cfg)
         del cfg["memory_guard"]
-        with mock.patch.object(server.drafting, "hardware_for", return_value=("cuda", ["sm_89"])), \
-                mock.patch.object(server, "drafting_vram_mib", return_value=16380):
-            before = server.engine_args(cfg, announce=False)
+        with mock.patch.object(server, "qwen4_windows_discrete_card", return_value=True), \
+                mock.patch.object(server, "qwen4_windows_card_gib", return_value=16), \
+                mock.patch.object(server, "_qwen4_host_ram_gib", return_value=31), \
+                mock.patch.object(server, "engine_has_text", side_effect=lambda exe, flag: flag == RAM.encode()), \
+                mock.patch.object(server, "_qwen4_is_windows", return_value=True) as windows:
+            before = server.engine_args({**cfg, "memory_guard": False}, announce=False)
             self.assertNotIn(RAM, before)
-            os.environ["STRATA_QWEN4_MEMORY_GUARD"] = "1"
+            self.assertNotIn(VRAM, before)
             self.assertEqual(server.engine_args(cfg, announce=False), before + [VRAM, "1280", RAM, "7168"])
-            engines.sys.platform = "linux"
+            windows.return_value = False
+            self.assertEqual(server.engine_args(cfg, announce=False), before)
+            os.environ["STRATA_QWEN4_MEMORY_GUARD"] = "1"
             self.assertEqual(server.engine_args(cfg, announce=False), before + [RAM, "7168"])

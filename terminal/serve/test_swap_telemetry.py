@@ -227,7 +227,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(got["warnSwap"]["tone"], "warn")
         self.assertEqual(got["warnSwap"]["text"], "2.5 / 8.0 GB")
         self.assertEqual(got["warnPressure"]["tone"], "warn")
-        self.assertEqual(got["warnPressure"]["text"], "1.0 / 8.0 GB · elevated pressure")
+        self.assertEqual(got["warnPressure"]["text"], "1.0 / 8.0 GB · warn pressure")
         self.assertEqual(got["dangerSwap"]["tone"], "danger")
         self.assertEqual(got["dangerPressure"]["tone"], "danger")
         self.assertEqual(got["dangerPressure"]["text"], "1.0 / 8.0 GB · critical pressure")

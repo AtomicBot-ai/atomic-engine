@@ -1,4 +1,4 @@
-# PolyStrata standard benchmark protocol
+# atomic-engine standard benchmark protocol
 
 **Status: draft, implemented in `strata bench run`; pilot validation pending.** Protocol ID: `strata-qwen38-thinking-v1-draft.1`.
 Result format: `strata-standard-benchmark`, schema version `1`.
@@ -27,7 +27,7 @@ output or add a protocol ID to make it appear standard. The draft becomes final 
 
 ## Run it
 
-Install PolyStrata, set up the Flash-Next model you want to measure, and close other programs that use the GPU. Then:
+Install atomic-engine, set up the Flash-Next model you want to measure, and close other programs that use the GPU. Then:
 
 ```sh
 strata bench run --profile NAME --track default --track-notes "0.2.1 release, setup defaults"
@@ -128,7 +128,7 @@ protocol Git commit. Changes to prompts, order, scoring, caps, or defaults requi
 changes use a separate schema version.
 
 `python terminal/tools/build_standard_corpus.py --tokenizer PACK/tokenizer` rebuilds the bundle byte for byte. It needs the
-tokenizer files (`vocab.json`, `merges.txt`, `token_type.json`) of a Flash-Next pack and the chat template PolyStrata
+tokenizer files (`vocab.json`, `merges.txt`, `token_type.json`) of a Flash-Next pack and the chat template atomic-engine
 ships (`terminal/serve/chat_template.jinja`). The frozen counts are 211 records for `prompt-4k` (4,093 tokens) and 858
 records for `prompt-16k` (16,386 tokens). Besides each request's token count, the bundle stores the longest token
 prefix the request shares with any other request (`max_shared_prefix_tokens`); that is the cache reuse the
@@ -255,7 +255,7 @@ README.
 
 ### Where the numbers come from
 
-PolyStrata's streaming chat answer ends with a chunk that carries `usage` and `timings` (llama.cpp's names). The runner
+atomic-engine's streaming chat answer ends with a chunk that carries `usage` and `timings` (llama.cpp's names). The runner
 maps them as follows. Nothing else feeds a throughput rate.
 
 | Protocol field | Source in the answer |

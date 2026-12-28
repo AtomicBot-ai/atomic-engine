@@ -31,6 +31,8 @@ from serve import toolformat
 HERE = Path(__file__).resolve().parent
 with gzip.open(HERE / "fixtures" / "family_templates.json.gz", "rt", encoding="utf-8") as _f:
     FAMILIES = json.load(_f)
+# The Qwen4 suite already keeps this template as a standalone fixture.
+FAMILIES["qwen4-poly"] = {"pre": "qwen4", "chat_template": (HERE / "fixtures" / "qwen4_template.jinja").read_text(encoding="utf-8")}
 
 #: family: (the template's tool-call form, the parser class, the call format)
 MATRIX = {
@@ -40,6 +42,7 @@ MATRIX = {
     "flint": ("json", JsonOutputParser, "glm"),
     "kolibri": ("json", JsonOutputParser, "function"),
     "qwen36": ("xml", OutputParser, "function"),
+    "qwen4-poly": ("xml", OutputParser, "function"),
     "clover": ("xml", OutputParser, "function"),
     "ornith": ("xml", OutputParser, "function"),
     "gemma4": ("other", OutputParser, "gemma"),

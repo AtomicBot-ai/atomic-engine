@@ -4,12 +4,12 @@ This page is for people who already have a model and want to read a running serv
 To set up and serve a new model, use [`strata launch`](TERMINAL_LAUNCH.md).
 
 The commands use `strata`, the Strata project's Terminal ([where the command comes from](TERMINAL_LAUNCH.md#where-the-command-comes-from)).
-In a PolyStrata copy, type `terminal/.venv/bin/python terminal/strata.py` in place of `strata`, from the top folder. These commands read, prepare
+In an atomic-engine copy, type `terminal/.venv/bin/python terminal/strata.py` in place of `strata`, from the top folder. These commands read, prepare
 and rerun a model you already have; they do not download one. All options, permissions and limits are in [TERMINAL.md](TERMINAL.md).
 
 ## Read a running server
 
-With PolyStrata already serving locally, get one machine-readable snapshot:
+With atomic-engine already serving locally, get one machine-readable snapshot:
 
 ```sh
 strata status --url http://127.0.0.1:8080 --json

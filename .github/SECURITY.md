@@ -2,21 +2,21 @@
 
 ## Reporting a vulnerability
 
-Please report anything that should not be public until it is fixed **privately**, through GitHub's private
-vulnerability reporting: the repository's **Security** tab, **Report a vulnerability**
-([direct link](https://github.com/simplexai-labs/PolyStrata/security/advisories/new)). Say what you found, how to reproduce it
-(the request, the config keys involved, the PolyStrata version), and what an attacker gains. We answer there, fix it in
-a release, and credit you in the advisory unless you ask us not to.
+Keep vulnerability details private. If **Report a vulnerability** is available on the
+[Security tab](https://github.com/AtomicBot-ai/atomic-engine/security), use it to contact the maintainers.
+Otherwise, ask the maintainers for a private reporting channel. Keep that request free of technical details,
+logs, credentials and reproduction steps.
 
-Ordinary hardening ideas and findings that are safe to discuss in public are welcome as an
-[issue](https://github.com/simplexai-labs/PolyStrata/issues) (#544 collects audit findings) or as a pull request, which we
-review like our own code.
+In the private report, include the atomic-engine version or commit, the affected configuration,
+steps to reproduce the problem and its impact.
+
+For public hardening suggestions, open an [issue](https://github.com/AtomicBot-ai/Atomic-Chat/issues).
 
 Supported: the latest release. Fixes go into the next release, not into older ones.
 
 ## What the server exposes
 
-PolyStrata runs a model on your PC and serves it over HTTP (`terminal/serve/server.py`). Out of the box it is reachable from
+atomic-engine runs a model on your PC and serves it over HTTP (`terminal/serve/server.py`). Out of the box it is reachable from
 this PC only. The details and every setting are in [docs/DETAILS.md](../docs/DETAILS.md) ("From other devices",
 "Host names", "Web pages without an API key", "Tools from MCP servers").
 
@@ -31,13 +31,13 @@ this PC only. The details and every setting are in [docs/DETAILS.md](../docs/DET
   it knows (`localhost`, an IP address, the address it listens on and, when it listens beyond this PC, this PC's
   name). Others get 403. `"allowed_hosts"` adds names; with an API key the key decides.
 - **Origin check (0.1.38).** Without an API key, a browser `POST` to `/v1/*` from another web site's page (it carries
-  an `Origin` header) gets 403 unless that origin is PolyStrata's own page, `localhost`, an allowed host, or listed in
+  an `Origin` header) gets 403 unless that origin is atomic-engine's own page, `localhost`, an allowed host, or listed in
   `"trusted_origins"` / `"cors_origins"`. Changing settings (`/settings`, and `/config`: the few run config keys the
   page's Model settings may change - never the network, key, MCP or program keys), `/load` and `/unload` and the
-  MCP tools are accepted only as JSON from PolyStrata's own page (or `"trusted_origins"`), so a page elsewhere cannot
+  MCP tools are accepted only as JSON from atomic-engine's own page (or `"trusted_origins"`), so a page elsewhere cannot
   change settings or run tools.
 - **CORS** is off unless `"cors_origins"` lists origins, and then only for `/v1/*`.
-- **MCP tools** are opt-in: only the servers you put in the run config, only for requests from PolyStrata's own page
+- **MCP tools** are opt-in: only the servers you put in the run config, only for requests from atomic-engine's own page
   that ask for them. They run with your user's rights, and the model decides when to call them.
 - **The request monitor** (`/api-monitor`, which keeps the last prompts and answers in memory) is off unless
   `"api_monitor": true` is set. Apart from it, the server keeps in its process memory the text and tokens of its
@@ -57,7 +57,7 @@ Terminal adds.
 - **Starting a model and serving never download anything.** Downloads and updates are one explicit step: `strata update`. Models and
   saved tuning are never replaced by an update.
 - **Updates come from a signed feed.** The release publishes `strata-feed.json` and `strata-feed.json.sig` (Ed25519). An installed
-  PolyStrata checks the signature against the public key it carries (`strata_control/update_keys.json`), refuses a feed older than the last
+  atomic-engine checks the signature against the public key it carries (`strata_control/update_keys.json`), refuses a feed older than the last
   one it accepted (a replayed old feed) or expired, and checks every engine package against its SHA-256, its signed manifest and the
   card in your PC before it test-starts it and switches to it. Any failure keeps the engine you had. The private keys are kept offline
   by the owner.
@@ -65,12 +65,12 @@ Terminal adds.
 
 ### Installing from this repository
 
-PolyStrata is installed from a git clone or the source zip of
-[simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata), so the first trust rests on HTTPS and on that
+atomic-engine is installed from a git clone or the source zip of
+[AtomicBot-ai/atomic-engine](https://github.com/AtomicBot-ai/atomic-engine), so the first trust rests on HTTPS and on that
 GitHub repository. Setup then checks every model file it downloads against a pinned SHA-256, and a ready-made engine
 against the SHA-256 GitHub publishes for it, and does not use a file that does not match (when GitHub cannot say, setup
 warns and installs the engine anyway: [docs/SAFETY.md](../docs/SAFETY.md)). Read the scripts before you run them if that
 is not enough (`START-HERE.bat`, `setup.sh` and `terminal/setup.py`), or build the engine yourself (`--build`).
 
-PolyStrata has not had an outside security audit yet.
-What PolyStrata downloads, when it uses the internet, what stays on your PC and how downloads are checked is written up in [docs/SAFETY.md](../docs/SAFETY.md).
+atomic-engine has not had an outside security audit yet.
+What atomic-engine downloads, when it uses the internet, what stays on your PC and how downloads are checked is written up in [docs/SAFETY.md](../docs/SAFETY.md).

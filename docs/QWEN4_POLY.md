@@ -5,7 +5,7 @@ Choose `--family qwen4-poly` for Poly's expert cache, CPU experts, growing KV ca
 conversations. They can read the same weights. Setup gives Poly its own tokenizer directory,
 expert profile and launch configuration.
 
-For the local OpenAI API with MTP, use the [optional setup scripts](../README.md#optional-setup-scripts-and-openai-api).
+For the local OpenAI API with MTP, use the [optional setup scripts](../README.md#quick-start).
 Setup accepts `--qwen4-metal-fast` on Apple Silicon and `--qwen4-cuda-fast` on
 NVIDIA. Either option selects `qwen4-poly` and enables embedded MTP unless
 you explicitly turn it off. Ordinary CUDA setup lets the worker detect the draft block.
@@ -76,7 +76,7 @@ The following settings and results describe the earlier implementations. Use the
 
 Compatible Qwen4 text runs now use [BasinKV QSA and Horizon](BASINKV_QSA.md)
 automatically. Device MTP adapts up to four positions. The optional
-[one-shot DFlash2 worker](../README.md#qwen4-dflash2) adapts up to eight.
+[one-shot DFlash2 worker](QWEN4_NATIVE.md#dflash2) adapts up to eight.
 For older native KV measurements below, pass `--no-basinkv` and the
 documented window, lookup and vocabulary settings.
 
@@ -770,7 +770,7 @@ the selected mode. Use `--mtp-hnorm pooled` or `--mtp-hnorm stream` to override 
 
 The native DFlash2 CLI also accepts the RadixArk Q4-K-Mixed GGUF with its
 BF16 selector. Pass it to `--qwen4-dflash2` and use the same target GGUF.
-See the [one-shot DFlash2 example](../README.md#qwen4-dflash2).
+See the [one-shot DFlash2 example](QWEN4_NATIVE.md#dflash2).
 
 For a single greedy DFlash2 request, `--draft-vocab-file FILE` replaces
 the numeric prefix with at least 16 unique little-endian int32 token IDs.

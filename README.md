@@ -278,7 +278,7 @@ Some guides and translations use upstream names and releases. For atomic-engine,
 
 ## Contributing
 
-[Report an issue](https://github.com/AtomicBot-ai/atomic-engine/issues) with your revision, OS, GPU, VRAM, RAM, exact model file and command. For performance reports, include input and output lengths, draft settings and generation speed in TPS. Remove credentials and private prompts from logs. [Contribution guidelines](.github/CONTRIBUTING.md) · [Benchmark protocol](docs/BENCHMARK_PROTOCOL.md)
+[Report an engine issue in Atomic Chat](https://github.com/AtomicBot-ai/Atomic-Chat/issues) with your revision, OS, GPU, VRAM, RAM, exact model file and command. For performance reports, include input and output lengths, draft settings and generation speed in TPS. Remove credentials and private prompts from logs. [Contribution guidelines](.github/CONTRIBUTING.md) · [Benchmark protocol](docs/BENCHMARK_PROTOCOL.md)
 
 ## Acknowledgments
 

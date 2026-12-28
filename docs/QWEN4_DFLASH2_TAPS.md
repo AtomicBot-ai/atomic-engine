@@ -62,7 +62,7 @@ checkpoint. The engine disables automatic MTP and defaults to
 limit is eight on CUDA device BasinKV QSA (equivalent to `--window auto8`
 or `--auto8`) and four elsewhere. Smaller prompt batches cap the implicit
 limit. Use `--window 4` to restore fixed four-row verification.
-See the [launch examples](../README.md#qwen4-dflash2). Compatible CUDA BasinKV runs also use adaptive VRAM
+See the [launch examples](QWEN4_NATIVE.md#dflash2). Compatible CUDA BasinKV runs also use adaptive VRAM
 unless you pass `--no-adaptive-vram`. Hardware memory budgets stay
 under your control.
 This experimental path uses the CUDA or Metal backend and

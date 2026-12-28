@@ -99,7 +99,7 @@ picture). The rule is the same on NVIDIA and AMD.
 | `--vision off` | no pictures (also "no" to setup's question) |
 | `--vision cpu` / `--vision gpu` | choose the reader |
 
-- **AMD:** `strata-vision-hip` is the card's reader. If it cannot start, PolyStrata uses the CPU reader ([AMD_HIP.md](AMD_HIP.md)).
+- **AMD:** `strata-vision-hip` is the card's reader. If it cannot start, atomic-engine uses the CPU reader ([AMD_HIP.md](AMD_HIP.md)).
 - **Mac:** pictures run on the GPU ([MAC.md](MAC.md)).
 - **Intel Arc:** an Arc with 24 GB or more keeps the CPU reader unless you pass `--vision gpu`. A Battlemage card (B580, B70) has pictures off until you pass `--vision on` ([INTEL.md](INTEL.md)).
 
@@ -182,8 +182,8 @@ START-HERE.bat --setup --family gyro --model Gyro-S        # Linux and Mac: ./se
 
 | App name | `--model` | What it is | Download |
 | --- | --- | --- | ---: |
-| **NVFP4 (PolyStrata's version)** | `NVFP4` | PolyStrata's own conversion (GPTQ; the ready pack is sergqwer's strata-nvfp4). Best quality of the three | 128 GB |
-| **NVFP4 (NVIDIA's version)** | `NVFP4-NVIDIA` | NVIDIA's own checkpoint (plain rounding), converted for PolyStrata. Same size and speed as the first | 128 GB |
+| **NVFP4 (atomic-engine's version)** | `NVFP4` | atomic-engine's own conversion (GPTQ; the ready pack is sergqwer's strata-nvfp4). Best quality of the three | 128 GB |
+| **NVFP4 (NVIDIA's version)** | `NVFP4-NVIDIA` | NVIDIA's own checkpoint (plain rounding), converted for atomic-engine. Same size and speed as the first | 128 GB |
 | **NVFP4 (NVIDIA, trained for FP4)** | `NVFP4-QAD` | NVIDIA's retrained model, slightly faster on short prompts | 102 GB (+110 GB of disk to prepare) |
 
 All three need about 80 GB of RAM to keep every expert in RAM, run on NVIDIA cards only and read pictures. RTX 50 cards
@@ -191,8 +191,8 @@ have FP4 tensor cores; other NVIDIA cards run NVFP4 at 8-bit precision. Details 
 
 **NVFP4-QAD** is NVIDIA's [Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local),
 retrained for 4-bit experts (quantization-aware distillation). Setup downloads NVIDIA's files as they are (102 GB) and
-turns them into a PolyStrata pack on your PC once (20 to 40 minutes, about 110 GB more disk while it runs; the 102 GB can be
-deleted afterwards). PolyStrata does not redistribute NVIDIA's weights. Pictures use the original model's reader file, which
+turns them into an atomic-engine pack on your PC once (20 to 40 minutes, about 110 GB more disk while it runs; the 102 GB can be
+deleted afterwards). atomic-engine does not redistribute NVIDIA's weights. Pictures use the original model's reader file, which
 setup downloads with it. Licenses: NVIDIA Open Model Agreement and Qwen's Community License.
 More: [NVFP4.md](NVFP4.md#nvidias-fp4-local-checkpoint).
 
@@ -211,7 +211,7 @@ A smaller model from the same maker: [Qwen3.6-35B-A3B](https://huggingface.co/Qw
 parameters, 3 billion active per token, 256 experts, Apache 2.0). The Strata project's engine runs
 [Unsloth's GGUFs with the MTP draft layer](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) on a path of its own,
 chosen by the file: setup's `--family qwen36-strata`. It runs on NVIDIA and AMD cards, and on a Mac as an experiment
-that is slow there ([MAC.md](MAC.md#additional-qwen-and-ready-pack-choices)); the Intel Arc engine does not run it. `--family qwen36` runs the same model on PolyStrata's own engine, strata-poly, with other sizes
+that is slow there ([MAC.md](MAC.md#additional-qwen-and-ready-pack-choices)); the Intel Arc engine does not run it. `--family qwen36` runs the same model on atomic-engine's own engine, strata-poly, with other sizes
 and on smaller cards ([qwen36.md](models/qwen36.md), [BACKENDS.md](BACKENDS.md#qwen36-on-two-engines)). It reads
 pictures and serves several requests at once.
 
@@ -278,7 +278,7 @@ and a request that names one loads it ([DETAILS.md](DETAILS.md#connecting-apps))
 `START-HERE.bat --calibrate` (Linux: `./setup.sh --calibrate`) measures the engine's settings on your PC for the
 selected model ([INSTALL.md](INSTALL.md#tuning-for-your-pc)). Results depend on the backend and machine. All speed measurements, long-context numbers and estimates for other cards are in
 [DETAILS.md](DETAILS.md#speed-measured). AMD measurements per card are in [AMD_HIP.md](AMD_HIP.md#rdna4-gfx1201).
-Measured PolyStrata on your own PC? See [Community benchmark results](COMMUNITY_BENCHMARKS.md).
+Measured atomic-engine on your own PC? See [Community benchmark results](COMMUNITY_BENCHMARKS.md).
 
 <a id="how-fast-is-each-size"></a>
 
