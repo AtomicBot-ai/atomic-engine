@@ -1,0 +1,43 @@
+Mon Dec 28 13:29:19 UTC 2026
+0.3.56
+Python 3.12.3
+name, memory.total [MiB], driver_version
+NVIDIA GeForce RTX 5090, 32607 MiB, 615.71.09
+Model name:                              AMD EPYC 9354 32-Core Processor
+cpu.max memory.max
+1536000 100000
+275349766144
+334f1cb6f2d55175f9f5dc9df46e1da9f29101e7493b30b373ba3e4dabbabcee  ../probe/magnitude.tgz
+e3abdad9bba8ca89881de1be035bd4a474fab2d8d2b309dd57c179f48b83c6c1  ../iter2/unified/strata-poly
+7001969e0a70ae230a52fc1d0612353fbb7da4c9414e457827795b002fe7d57f  ../iter2/unified/iq/poly.jsonl
+d3ea847cebbf2b86df0f893f7994ca57c974e327a2606408a858a070b376d89a  ../iter2/unified/mx/poly.jsonl
+3a 27956404315 34709497440 ../iter2/unified/iq/model.gguf
+3a 15044623281 31282506496 ../iter2/unified/mx/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf
+3a 15044800637 22100037408 ../iter2/unified/mx/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf
+3a 27956404315 34709497440 iq/NemoChonk-Nano-95B-A7B-Preview-IQ2_M.gguf
+3a 15044623281 31282506496 ../mx/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf
+3a 15044800637 22100037408 ../mx/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00002-of-00002.gguf
+['bp/strata-poly', '--serve', '--model', 'NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf', '--auto', '--max-context', '8192', '--no-draft', '--answer-reserve', '0']
+READY 8192 stop
+poly 0 128 16 694.56 184.33 128.76 128.83
+poly 1 512 128 307.12 1668.3 143.94 143.97
+poly 2 512 128 309.69 1654.28 144.29 144.31
+poly 3 512 128 309.46 1655.89 144.04 144.04
+poly 4 4096 128 1212.52 3379.26 135.18 135.2
+poly 5 4096 128 1198.12 3419.6 135.84 135.85
+poly 6 4096 128 1202.75 3406.52 139.04 139.05
+['bp/strata-poly', '--serve', '--model', 'model.gguf', '--auto', '--max-context', '8192', '--no-draft', '--answer-reserve', '0']
+READY 8192 stop
+poly 0 128 16 532.27 240.56 137.11 137.2
+poly 1 512 128 179.01 2861.93 173.57 173.59
+poly 2 512 128 172.5 2969.84 180.01 180.04
+poly 3 512 128 172.83 2966.4 181.64 181.67
+poly 4 4096 128 1498.91 2733.58 148.8 148.81
+poly 5 4096 128 1491.91 2746.23 142.84 142.85
+poly 6 4096 128 1492.88 2744.39 152.46 152.48
+../iter2/unified/mx/poly.stderr:Nano Auto: experts=MXFP4 sm80_tc=1 budget_mib=30159 pin_room=1 context=8192 batch=2048 cpu=15 fused=1 cache=1 mx=1 iq2s_tc=0 vnni=0 depth=0 draft=off
+../iter2/unified/mx/poly.stderr:Nano CPU experts: 15 threads, MXFP4 AVX2 Q8_1
+../iter2/unified/mx/poly.stderr:NemoChonk CUDA: expert weights 22032 MiB resident, 23664 MiB mapped
+../iter2/unified/iq/poly.stderr:Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=30159 pin_room=1 context=8192 batch=2048 cpu=15 fused=1 cache=1 mx=0 iq2s_tc=1 vnni=0 depth=0 draft=off
+../iter2/unified/iq/poly.stderr:Nano CPU experts: 15 threads, IQ2_S AVX2 Q8_1, skip_zero=1
+../iter2/unified/iq/poly.stderr:NemoChonk CUDA: expert weights 22476 MiB resident, 5412 MiB mapped

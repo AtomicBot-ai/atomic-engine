@@ -1,0 +1,28 @@
+mx NemoChonk Nano 95B A7B Preview nemochonk tekken-num3
+template bytes 787 cc1ede0b07bfb931eeafea64edd9d2e2018add2587aa5a491b8d48ff64f34a36
+{{- bos_token -}}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high', 'max'] else 'low' -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]' -}}
+{{- '[INST]' + message['content'] + '[/INST]' -}}
+settings <s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]
+case 0 unchanged
+case 1 at 482 [1032, 1010] -> 2722 ' \n'
+case 2 at 482 [1032, 1010] -> 2722 ' \n'
+case 3 at 482 [1032, 1010] -> 2722 ' \n'
+case 4 at 4066 [1032, 1010] -> 2722 ' \n'
+case 5 at 4066 [1044, 1010] -> 1480 ',\n'
+case 6 at 4066 [1044, 1010] -> 1480 ',\n'
+iq NemoChonk Nano 95B A7B Preview nemochonk tekken-num3
+template bytes 787 cc1ede0b07bfb931eeafea64edd9d2e2018add2587aa5a491b8d48ff64f34a36
+{{- bos_token -}}
+{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high', 'max'] else 'low' -%}
+{{- '[MODEL_SETTINGS]{"reasoning_effort": "' + effort + '"}[/MODEL_SETTINGS]' -}}
+{{- '[INST]' + message['content'] + '[/INST]' -}}
+settings <s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]
+case 0 unchanged
+case 1 at 482 [1032, 1010] -> 2722 ' \n'
+case 2 at 482 [1032, 1010] -> 2722 ' \n'
+case 3 at 482 [1032, 1010] -> 2722 ' \n'
+case 4 at 4066 [1032, 1010] -> 2722 ' \n'
+case 5 at 4066 [1044, 1010] -> 1480 ',\n'
+case 6 at 4066 [1044, 1010] -> 1480 ',\n'

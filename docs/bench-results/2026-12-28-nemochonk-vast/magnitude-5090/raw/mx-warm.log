@@ -1,0 +1,8 @@
+0 128 128 True 'Harbor operations, day 1. Re'
+1 512 511 False 'Station operations, day 2. R'
+2 512 511 False 'Market operations, day 3. Re'
+3 512 511 False 'Cinema operations, day 4. Re'
+4 4096 4095 False 'Museum operations, day 5. Re'
+5 4096 4095 False 'Garden operations, day 6. Re'
+6 4096 4095 False 'Airport operations, day 7. R'
+usage {'prompt_tokens': 128, 'completion_tokens': 16, 'total_tokens': 144, 'prompt_tokens_details': {'cached_tokens': 0}} {'cache_n': 0, 'prompt_n': 128, 'prompt_ms': 3042.913385, 'time_to_first_token_ms': 7821.510118, 'prompt_per_token_ms': 23.7727608203125, 'prompt_per_second': 42.06495019903434, 'predicted_n': 16, 'predicted_ms': 1668.563434, 'predicted_per_token_ms': 111.23756226666666, 'predicted_per_second': 8.989769099782395, 'sampler_ms': 0.0, 'parser_ms': 0.8664890000000001} boundaries [(8007.103472, 1), (8327.915647, 2)] [(9569.421028, 15), (9662.030574, 16)] text 16 "[THINK]I'll respond to the user. Should analyze request. User gives log:\n"
