@@ -1,5 +1,7 @@
 # atomic-engine reference for AI tools and automated readers
 
+Upstream release 0.2.20, engine 0.1.66.
+
 atomic-engine is a fork of [PolyStrata](https://github.com/simplexai-labs/PolyStrata). This page holds the
 technical context behind the short [README](../README.md). Use [AI_SETUP.md](AI_SETUP.md) to install atomic-engine for a
 user, [AGENTS.md](../AGENTS.md) for repository work, and [MEDIA_KIT.md](MEDIA_KIT.md) for articles or videos.

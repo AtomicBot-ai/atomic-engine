@@ -1,5 +1,7 @@
 # atomic-engine media and video guide
 
+Upstream release 0.2.20.
+
 For people and AI tools creating an article, overview or video.
 Use [AI_REFERENCE.md](AI_REFERENCE.md) for product facts and [README.md](../README.md) for the public introduction.
 
