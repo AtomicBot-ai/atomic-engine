@@ -11,7 +11,7 @@ The expert cache is normally one big `cudaMalloc`. With `"vram_elastic": true` i
 `--vram-elastic`, segment size `"vram_segment_mib"`, default 512, at least 64) it is allocated in segments instead.
 `POST /v1/vram` then keeps a number of MiB of VRAM free for another program by unmapping the last segments, or maps
 them again when more is free. Nothing resizes on its own. Only the expert cache moves: the dense weights, the K/V, the
-MTP head, the CUDA context and the prompt buffers stay, so PolyStrata never gives back "everything".
+MTP head, the CUDA context and the prompt buffers stay, so atomic-engine never gives back "everything".
 
 The engine switches the feature off at start, with one line in its log (`--vram-elastic is off: ...`), when it is not
 a `--serve` engine, with helper caches on other GPUs (`--peer-device`, an expert-profile tier), with a segment below 64 MiB, and on HIP
@@ -19,7 +19,7 @@ a `--serve` engine, with helper caches on other GPUs (`--peer-device`, an expert
 (`--vram-elastic is off: the driver or this GPU offers no virtual memory management`) **(code; not run on such a driver)**.
 Without the flag nothing changes: the same answers as without it. Across a `--layer-split` each card keeps its own segmented cache, so by default one call keeps the reserve on every card at once; pass a `"device"` to free just that CUDA device and leave the others with their full expert cache.
 
-This page is about the Strata project's engine (Qwen3.8). strata-poly, the engine of the models PolyStrata adds, has no flag for
+This page is about the Strata project's engine (Qwen3.8). strata-poly, the engine of the models atomic-engine adds, has no flag for
 it: its expert cache takes `POST /v1/vram` as it is, and the server does not pass the config's `"vram_elastic"` on to
 it (strata-poly ends at an option it does not know). A reserve of 0 leaves strata-poly its smallest one, 256 MiB.
 
@@ -35,7 +35,7 @@ Content-Type: application/json          (anything else: 415)
 - The server's API key applies as for the other `/v1` routes. A request that carries a foreign `Origin` is refused
   (403) unless the origin is in `trusted_origins`.
 - `reserve_mib` is the free VRAM you want left on the card after the call (it counts what any program holds, not only
-  PolyStrata). Below 0, a string, a boolean or a fraction: 400.
+  atomic-engine). Below 0, a string, a boolean or a fraction: 400.
 - `null` and `0` are the grow-back requests: `null` keeps the `--vram-reserve-mib` the engine started with, `0` keeps
   nothing free on purpose. With a layer split these apply to every card; add `"device"` to aim one call at that device only.
 - `device` is an optional CUDA index (the engine's grammar is `VRAM <reserve_mib> [dev]`, reserve first). It needs an explicit
@@ -49,7 +49,7 @@ Content-Type: application/json          (anything else: 415)
 | The model is unloaded | 200 | `{"status": "not loaded", "reserve_mib": N, "note": "applied when the model loads"}` |
 | Bad `reserve_mib` | 400 | `invalid_request_error` |
 | The engine refuses the command | 400 | `invalid_request_error`, the engine's reason in `message`. The engine stays up. |
-| Not from PolyStrata's own page, or wrong content type | 403 / 415 | |
+| Not from atomic-engine's own page, or wrong content type | 403 / 415 | |
 | A request is still running or queued (waited up to 300 s) | 409 | `model_busy` |
 | The engine ended, or did not answer in 120 s | 503 | `server_error` |
 

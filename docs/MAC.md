@@ -1,6 +1,6 @@
-# PolyStrata on a Mac (Apple Silicon, Metal)
+# atomic-engine on a Mac (Apple Silicon, Metal)
 
-This page is for people with an Apple Silicon Mac (M1 or newer). PolyStrata runs there on its own Metal engine: the NVIDIA kernels
+This page is for people with an Apple Silicon Mac (M1 or newer). atomic-engine runs there on its own Metal engine: the NVIDIA kernels
 are replaced by Metal ones (`engine/metal/`), and the host code and the server are the PC's. Intel Macs cannot run it.
 
 > **On this page:** [What you need](#what-you-need) · [Install](#install) · [Defaults](#defaults-and-options) ·
@@ -10,7 +10,7 @@ are replaced by Metal ones (`engine/metal/`), and the host code and the server a
 ## Quick start
 
 Install Apple's Command Line Tools once (`xcode-select --install`; Xcode itself is not needed), then run `./setup.sh` in the
-PolyStrata folder. It sets things up the way `START-HERE.bat` does on Windows and builds the engine on your Mac (about 1 to
+atomic-engine folder. It sets things up the way `START-HERE.bat` does on Windows and builds the engine on your Mac (about 1 to
 15 minutes); there is no ready-made Mac engine in this repository's releases. `./setup.sh --list-models` lists every model
 and size.
 
@@ -65,10 +65,10 @@ DeepSeek, Ornith 35B, Gemma 4, Tiel and MiniCPM-V. There is no broad model-quali
 The measured Qwen3.8 numbers elsewhere on this page do not describe these families. The default smaller-model
 context is 8,192 tokens.
 
-The engine uses the shared PolyStrata architecture code, expert cache, CPU experts, conversations, batching and
+The engine uses the shared atomic-engine architecture code, expert cache, CPU experts, conversations, batching and
 speculative decoding. It speaks the existing server protocol; OpenAI and Anthropic APIs and the web app remain
 in `serve/server.py`. `--parallel`, `--conversation-cache-mib` and `--vram-reserve-mib` can be written by setup.
-`--vision yes` builds the picture reader, PolyStrata's own vision tower with Metal kernels (no llama.cpp in it),
+`--vision yes` builds the picture reader, atomic-engine's own vision tower with Metal kernels (no llama.cpp in it),
 and uses the family's projector. It reads Qwen3.6's, Gemma 4's and MiniCPM-V 4.7's pictures on the GPU
 ([Local validation](#local-validation) has what was measured). GLM uses native KDA,
 hyper-connections and sparse latent attention. DeepSeek uses native compression, indexer and attention kernels.
@@ -293,7 +293,7 @@ rule.
 Setup builds the Metal engine on your Mac:
 
 ```sh
-git clone https://github.com/simplexai-labs/PolyStrata && cd PolyStrata
+git clone https://github.com/AtomicBot-ai/atomic-engine && cd atomic-engine
 ./setup.sh                 # asks the model and size; --yes takes the recommended answers
 ```
 
@@ -317,7 +317,7 @@ What the first run does (each step is skipped when it is already done):
 
 After that, `./setup.sh` or the model's `terminal/run-<model>.sh` starts it directly. The server is the same as on a PC: the OpenAI-compatible
 API on `http://127.0.0.1:8080/v1`, the Anthropic API on `/v1/messages`, and the Monitor page on `http://127.0.0.1:8080/`.
-`python polystrata.py --list-models` in the PolyStrata folder lists the installed models, as on a PC.
+`python polystrata.py --list-models` in the atomic-engine folder lists the installed models, as on a PC.
 
 | Option | Meaning |
 | --- | --- |
@@ -365,7 +365,7 @@ checks the decoder against the format definition and the expert kernels against 
 
 ## Measured (M5 Max, 128 GB)
 
-**Measured on:** Apple M5 Max, 128 GB, macOS 27.2, Qwen3.8-Flash-Next packs, greedy, 200 generated tokens, PolyStrata engine version
+**Measured on:** Apple M5 Max, 128 GB, macOS 27.2, Qwen3.8-Flash-Next packs, greedy, 200 generated tokens, atomic-engine version
 not recorded. Decode tok/s for a short question and a story ("prompt1 / story").
 
 | | Q2_0 | IQ3_XXS | IQ3_S |
@@ -428,7 +428,7 @@ The first request after a model loads also waits once while the engine builds it
 #5369) the first word came after about 20 seconds, 9.2 s of it for the kernels; later requests started in under a second.
 
 - **Images (vision):** on by default. `./setup.sh` builds the picture reader, `strata-vision`, beside the engine and asks
-  "Should the model also read images?" (default yes). The reader is PolyStrata's own vision tower (`terminal/tools/vision/own`)
+  "Should the model also read images?" (default yes). The reader is atomic-engine's own vision tower (`terminal/tools/vision/own`)
   with Metal kernels for the Qwen models', Gemma 4's and MiniCPM-V 4.7's towers; no llama.cpp or ggml is built into it. With
   `--gpu` it reads on the Mac's GPU, without it on the CPU, from the same program. A Mac always gets the GPU reader, whatever its
   memory. `--vision cpu` is still allowed and prints a note (M5 Ultra, Qwen3.6's projector, a 256-token picture: 0.85 s on the
@@ -588,7 +588,7 @@ The code is in `engine/metal/` (the engine's side in `engine/metal/src/engine`, 
 - **Decode and prompt work** run in Metal kernels: one command buffer per verify window, experts read in place from the mapped
   model file, hyper-connections, GDN state and QSA attention on the GPU, and a whole MTP draft round in one command buffer.
 - **PC paths stay separate:** every shared file's change is behind `STRATA_GPU_METAL` or `__APPLE__`, and the Metal build has
-  its own CMake project. Whether PolyStrata's PC builds come out byte-identical with this code present was not measured.
+  its own CMake project. Whether atomic-engine's PC builds come out byte-identical with this code present was not measured.
 
 ## History / older measurements
 

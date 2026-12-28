@@ -1,5 +1,5 @@
 {
-  "header.github": "PolyStrata no GitHub",
+  "header.github": "atomic-engine no GitHub",
   "model.alreadyUnloaded": "Já estava descarregado",
   "model.busy": "O modelo está ocupado",
   "model.confirmUnload": "Descarregar o modelo e liberar a GPU? Carregar, ou a próxima mensagem, o traz de volta.",

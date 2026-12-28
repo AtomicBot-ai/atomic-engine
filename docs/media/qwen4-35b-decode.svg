@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="512" viewBox="0 0 960 512" role="img" aria-labelledby="title description">
+  <title id="title">Qwen4 35B-A3B · AD-IQ3_S · Generation speed</title>
+  <desc id="description">Each llama.cpp value is the higher rate from the default and MTP runs. Speedup is the generation rate of atomic-engine divided by that of llama.cpp. All bars share a zero baseline and the same scale.</desc>
+  <!-- Source: docs/bench-results/2026-12-05-qwen4-35b-7-nvidia/results.csv -->
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #f0faf6; font-size: 19px }
+    .note { fill: #adc3bf; font-size: 17px }
+    .gpu { font-size: 17px; font-weight: bold }
+    .value, .delta { text-anchor: end; font-variant-numeric: tabular-nums }
+    .delta { fill: #5af5ab; font-weight: bold }
+  </style>
+  <rect width="960" height="512" rx="18" fill="#0c1618"/>
+  <text x="30" y="46" style="font-size:30px;font-weight:bold;letter-spacing:-.7px">Qwen4 35B-A3B <tspan fill="#5af5ab">· AD-IQ3_S</tspan></text>
+  <text x="30" y="78" class="note">80 input tokens · 512 output tokens · One warm request</text>
+  <text x="930" y="46" text-anchor="end" font-weight="bold">Generation speed</text>
+  <text x="930" y="78" text-anchor="end" class="note">TPS · Higher is better</text>
+  <path d="M30 100H930" stroke="#304142"/>
+  <text x="30" y="134" class="note">NVIDIA GPU</text>
+  <text x="208" y="134" class="note">VRAM</text>
+  <text x="294" y="134" font-weight="bold">atomic-engine</text>
+  <text x="560" y="134" font-weight="bold">llama.cpp</text>
+  <text x="930" y="134" class="note" text-anchor="end">Speedup</text>
+  <g transform="translate(0 172)">
+    <rect x="16" y="-24" width="928" height="48" rx="6" fill="#142326"/>
+    <text class="gpu" x="30" y="6">RTX 4060</text><text x="208" y="6" class="note">8 GB</text>
+    <rect x="294" y="-5" width="16.60" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">41.5</text>
+    <rect x="560" y="-5" width="6.40" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">16.0</text>
+    <text class="delta" x="930" y="6">2.59×</text>
+  </g>
+  <g transform="translate(0 222)">
+    <text class="gpu" x="30" y="6">RTX 4060 Ti</text><text x="208" y="6" class="note">8 GB</text>
+    <rect x="294" y="-5" width="29.68" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">74.2</text>
+    <rect x="560" y="-5" width="12.52" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">31.3</text>
+    <text class="delta" x="930" y="6">2.37×</text>
+  </g>
+  <g transform="translate(0 272)">
+    <rect x="16" y="-24" width="928" height="48" rx="6" fill="#142326"/>
+    <text class="gpu" x="30" y="6">RTX 3060</text><text x="208" y="6" class="note">12 GB</text>
+    <rect x="294" y="-5" width="31.12" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">77.8</text>
+    <rect x="560" y="-5" width="9.96" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">24.9</text>
+    <text class="delta" x="930" y="6">3.12×</text>
+  </g>
+  <g transform="translate(0 322)">
+    <text class="gpu" x="30" y="6">RTX 4070</text><text x="208" y="6" class="note">12 GB</text>
+    <rect x="294" y="-5" width="46.92" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">117.3</text>
+    <rect x="560" y="-5" width="15.64" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">39.1</text>
+    <text class="delta" x="930" y="6">3.00×</text>
+  </g>
+  <g transform="translate(0 372)">
+    <rect x="16" y="-24" width="928" height="48" rx="6" fill="#142326"/>
+    <text class="gpu" x="30" y="6">RTX 3090</text><text x="208" y="6" class="note">24 GB</text>
+    <rect x="294" y="-5" width="88.52" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">221.3</text>
+    <rect x="560" y="-5" width="71.52" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">178.8</text>
+    <text class="delta" x="930" y="6">1.24×</text>
+  </g>
+  <g transform="translate(0 422)">
+    <text class="gpu" x="30" y="6">RTX 4090</text><text x="208" y="6" class="note">24 GB</text>
+    <rect x="294" y="-5" width="119.72" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">299.3</text>
+    <rect x="560" y="-5" width="94.32" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">235.8</text>
+    <text class="delta" x="930" y="6">1.27×</text>
+  </g>
+  <g transform="translate(0 472)">
+    <rect x="16" y="-24" width="928" height="48" rx="6" fill="#142326"/>
+    <text class="gpu" x="30" y="6">RTX 5090</text><text x="208" y="6" class="note">32 GB</text>
+    <rect x="294" y="-5" width="166.88" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">417.2</text>
+    <rect x="560" y="-5" width="116.64" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">291.6</text>
+    <text class="delta" x="930" y="6">1.43×</text>
+  </g>
+</svg>

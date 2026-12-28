@@ -1,6 +1,7 @@
 """Mac poly controls and GGUF-derived memory estimates; no GPU/network/model payloads."""
 import argparse
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -142,8 +143,11 @@ class Options(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ex:
                     M.main(argv)
                 self.assertEqual(ex.exception.code, 2)
-        for family in P.Q8_FAMILIES:
+        # The dedicated qwen4 launcher is outside the Mac strata-poly catalog.
+        for family in P.Q8_FAMILIES - {'qwen4'}:
             P.validate(args('--family', family, '--poly-kv', 'q8_0'), M.MAC_POLY_FAMILIES)
+        with self.assertRaises(ValueError):
+            P.validate(args('--family', 'qwen4', '--poly-kv', 'q8_0'), M.MAC_POLY_FAMILIES)
         P.validate(args('--family', 'lfm25', '--poly-kv', 'fp16'), M.MAC_POLY_FAMILIES)
 
     def test_broken_existing_config_is_ignored(self):
@@ -158,22 +162,23 @@ class Options(unittest.TestCase):
     def test_actual_setup_defaults_and_estimate_policy(self):
         captured = []
         original_apply = P.apply_options
-        def apply(command, a, old):
-            original_apply(command, a, {})
-            captured.append(command.copy())
+        def apply(command, a, old, **kwargs):
+            original_apply(command, a, {}, **kwargs)
+            captured.append((a.family, command.copy()))
         with mock.patch.object(P, 'apply_options', side_effect=apply), \
                 mock.patch.object(P, 'read_headers', return_value=([header()], None)), \
                 mock.patch.object(P, 'estimate', wraps=P.estimate) as estimate:
             H.SmallerModelSetup('test_existing_files_keep_shared_server_features').test_existing_files_keep_shared_server_features()
         self.assertTrue(captured)
-        for command in captured:
+        self.assertEqual(len(estimate.call_args_list), len(captured))
+        for (family, command), call in zip(captured, estimate.call_args_list):
+            # qwen4_poly_args pins fp16 on Metal. The remaining families choose at load.
+            expected = 'fp16' if family == 'qwen4-poly' else None
             self.assertIn('--metal-optimize', command)
             self.assertEqual(P.flag_value(command, '--metal-memory'), 'balanced')
-            self.assertIsNone(P.flag_value(command, '--kv'))
-        self.assertTrue(estimate.call_args_list)
-        for call in estimate.call_args_list:
+            self.assertEqual(P.flag_value(command, '--kv'), expected, family)
             self.assertEqual(call.kwargs['memory'], 'balanced')
-            self.assertEqual(call.kwargs['kv'], 'auto')
+            self.assertEqual(call.kwargs['kv'], expected or 'auto', family)
 
     def test_actual_setup_forwards_options(self):
         # Reuse the no-download installer harness over every poly family, with legal options.
@@ -185,8 +190,8 @@ class Options(unittest.TestCase):
             extra = ['--metal-optimize', '--metal-memory', 'balanced', '--poly-kv', kv]
             return original(argv + extra)
         original_apply = P.apply_options
-        def apply(command, a, old):
-            original_apply(command, a, old)
+        def apply(command, a, old, **kwargs):
+            original_apply(command, a, old, **kwargs)
             captured.append(command.copy())
         with mock.patch.object(M, 'main', side_effect=run), mock.patch.object(P, 'apply_options', side_effect=apply), \
                 mock.patch.object(P, 'read_headers', return_value=([header()], None)):
@@ -233,29 +238,19 @@ def inkling_header(arch='inkling2_loop', *, key_length=128, value_length=None, h
     return SimpleNamespace(metadata=meta, tensors=[])
 
 
-def qwen4_header():
-    meta = {
-        'general.architecture': 'qwen4exp',
-        'qwen4exp.block_count': 41,
-        'qwen4exp.nextn_predict_layers': 1,
+def indexed_qwen4_header():
+    h = qwen4_header()
+    h.metadata.update({
         'qwen4exp.embedding_length': 2048,
+        'qwen4exp.hyper_connection.count': 4,
+        'qwen4exp.ple.layers': [0],
+        'qwen4exp.ple.conv_kernel': 4,
+        'qwen4exp.ple.ngram_size': 3,
         'qwen4exp.attention.indexer.head_count': 4,
         'qwen4exp.attention.indexer.key_length': 128,
-        'qwen4exp.attention.head_count_kv': 2,
-        'qwen4exp.attention.key_length': 256,
-        'qwen4exp.attention.value_length': 256,
-        'qwen4exp.ssm.state_size': 128,
-        'qwen4exp.ssm.group_count': 16,
-        'qwen4exp.ssm.time_step_rank': 32,
-        'qwen4exp.ssm.inner_size': 4096,
-    }
-    names = [
-        f'blk.{i}.attn_k.weight' if i % 4 == 3 or i == 40 else f'blk.{i}.attn_qkv_gate.weight'
-        for i in range(41)
-    ]
-    names.append('blk.40.nextn.eh_proj.weight')
-    names.append('per_layer_token_embd.weight')
-    return SimpleNamespace(metadata=meta, tensors=[SimpleNamespace(name=n) for n in names])
+        'qwen4exp.attention.compress_ratios': [0, 0, 0, 4] * 10 + [4],
+    })
+    return h
 
 
 class Estimates(unittest.TestCase):
@@ -290,26 +285,26 @@ class Estimates(unittest.TestCase):
         self.assertIsNone(P.estimate([inkling_header()], 8192, prompt_batch=0)['kv_max_bytes'])
 
     def test_qwen4_index_and_ple_with_embedded_mtp(self):
-        h = qwen4_header()
+        h = indexed_qwen4_header()
         auto = P.estimate([h], 16384, kv='auto', memory='balanced')
         self.assertEqual(auto['kv_format'], 'fp16')
         self.assertTrue(auto['draft_enabled'])
         self.assertEqual(auto['kv_initial_bytes'], 11 * 2048 * 4096)
         self.assertEqual(auto['kv_max_bytes'], 11 * 2048 * 16384)
-        self.assertEqual(auto['index_initial_bytes'], 11 * 1024 * 4096)
-        self.assertEqual(auto['index_max_bytes'], 11 * 1024 * 16384)
-        self.assertEqual(auto['recurrent_bytes'], (30 * (3 * 8192 + 32 * 128 * 128) + 9 * 8192 + 2) * 4)
+        self.assertEqual(auto['index_initial_bytes'], 11 * (4096 // 4) * 128 * 4)
+        self.assertEqual(auto['index_max_bytes'], 11 * (16384 // 4) * 128 * 4)
+        self.assertEqual(auto['recurrent_bytes'], (30 * (3 * 8192 + 32 * 128 * 128) + 9 * 8192) * 4)
         lines = []
         P.report(auto, lines.append)
         self.assertIn('additional QSA index', lines[1])
 
     def test_qwen4_no_draft_and_incomplete_shards(self):
-        h = qwen4_header()
+        h = indexed_qwen4_header()
         h.tensors = [t for t in h.tensors if not t.name.startswith('blk.40.')]
         self.assertIsNone(P.estimate([h], 8192, draft=True)['kv_max_bytes'])
         e = P.estimate([h], 8192, kv='q8_0', draft=False, parallel=2)
         self.assertEqual(e['kv_initial_bytes'], 10 * 1088 * 8192 * 3)
-        self.assertEqual(e['index_max_bytes'], 10 * 1024 * 8192 * 3)
+        self.assertEqual(e['index_max_bytes'], 10 * (8192 // 4) * 128 * 4 * 3)
         del h.metadata['qwen4exp.attention.indexer.key_length']
         self.assertIsNone(P.estimate([h], 8192, draft=False)['kv_max_bytes'])
 
@@ -518,9 +513,9 @@ class Qwen4Estimates(unittest.TestCase):
 class HardwareAutoConfigMatrix(unittest.TestCase):
     def setUp(self):
         H.no_feed(self)
-        self.qwen4 = M.S.QWEN4_FAMILIES['qwen4']['models']
+        self.qwen4 = M.S.QWEN4_FAMILIES['qwen4-unsloth']['models']
 
-    def _plan(self, chip, ram_gb, family='qwen4', model='UD-IQ2_XS', *, context=8192, parallel=1,
+    def _plan(self, chip, ram_gb, family='qwen4-unsloth', model='UD-IQ2_XS', *, context=8192, parallel=1,
               draft=True, profile='lossless', model_spec=None, estimate=None, metal_memory='balanced'):
         if model_spec is None:
             model_spec = M.S.family_models(family)[model]
@@ -535,7 +530,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         for chip in ('Apple M1', 'Apple M4'):
             with self.subTest(chip=chip):
                 # Single 16K lossless
-                p1 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1, profile='lossless')
+                p1 = self._plan(chip, 16, 'qwen4-unsloth', 'UD-IQ2_XS', context=16384, parallel=1, profile='lossless')
                 self.assertEqual(p1['regime'], 'partial_cache')
                 a1 = p1['args']
                 self.assertIn('--ple-direct', a1)
@@ -553,7 +548,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                     self.assertNotIn(forbidden, a1)
 
                 # Single 8K lossless still gets shared-prefix + conversation-cache + effort_position=end
-                p1_8k = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1, profile='lossless')
+                p1_8k = self._plan(chip, 16, 'qwen4-unsloth', 'UD-IQ2_XS', context=8192, parallel=1, profile='lossless')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--shared-prefix-mib'), '512')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--conversation-cache-mib'), '1024')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--snap-dtype'), 'fp16')
@@ -561,7 +556,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertNotIn('reasoning_budget_tokens', p1_8k['cfg_updates'])
 
                 # Single 16K fast
-                p1f = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1, profile='fast')
+                p1f = self._plan(chip, 16, 'qwen4-unsloth', 'UD-IQ2_XS', context=16384, parallel=1, profile='fast')
                 a1f = p1f['args']
                 self.assertEqual(P.flag_value(a1f, '--dense-requant'), 'q4_k')
                 self.assertEqual(P.flag_value(a1f, '--cache-bias'), '1.0')
@@ -581,7 +576,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertNotIn('--cold-q2-lut', a1f)
 
                 # Batch=2 32K lossless -> switches from --kv q8_0 to BasinKV
-                p2 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2, profile='lossless')
+                p2 = self._plan(chip, 16, 'qwen4-unsloth', 'UD-IQ2_XS', context=32768, parallel=2, profile='lossless')
                 a2 = p2['args']
                 self.assertIn('--basinkv', a2)
                 self.assertEqual(P.flag_value(a2, '--basinkv-index'), 'sphere')
@@ -598,7 +593,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertNotIn('--kv', a2)
 
                 # Batch=4 64K fast
-                p4 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=65536, parallel=4, profile='fast')
+                p4 = self._plan(chip, 16, 'qwen4-unsloth', 'UD-IQ2_XS', context=65536, parallel=4, profile='fast')
                 a4 = p4['args']
                 self.assertEqual(P.flag_value(a4, '--basinkv-pool-mib'), '480')
                 self.assertEqual(p4['cfg_updates'].get('max_active_decode'), 'auto')
@@ -615,30 +610,30 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
     def test_24gb_m3_and_m4_qwen4_tiers(self):
         for chip, model in (('Apple M3', 'UD-IQ2_XS'), ('Apple M4', 'UD-Q2_K_XL')):
             with self.subTest(chip=chip, model=model):
-                p2 = self._plan(chip, 24, 'qwen4', model, context=32768, parallel=2)
+                p2 = self._plan(chip, 24, 'qwen4-unsloth', model, context=32768, parallel=2)
                 self.assertEqual(p2['regime'], 'partial_cache')
                 self.assertEqual(P.flag_value(p2['args'], '--conversation-cache-min-free-mib'), '1536')
                 self.assertIn('--ple-direct', p2['args'])
                 self.assertEqual(P.flag_value(p2['args'], '--basinkv-pool-mib'), '512')
-                p4 = self._plan(chip, 24, 'qwen4', model, context=32768, parallel=4)
+                p4 = self._plan(chip, 24, 'qwen4-unsloth', model, context=32768, parallel=4)
                 self.assertEqual(P.flag_value(p4['args'], '--basinkv-pool-mib'), '768')
                 self.assertEqual(p4['cfg_updates'].get('max_active_decode'), 'auto')
 
     def test_32gb_m1_pro_and_m4_all_cached_vs_tight_fit(self):
         for chip in ('Apple M1 Pro', 'Apple M4'):
             with self.subTest(chip=chip):
-                small = self._plan(chip, 32, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1)
+                small = self._plan(chip, 32, 'qwen4-unsloth', 'UD-IQ2_XS', context=8192, parallel=1)
                 self.assertEqual(small['regime'], 'all_cached')
                 self.assertIn('--ple-direct', small['args'])
                 for absent in ('--conversation-cache-min-free-mib', '--defer-rank', '--window', '--basinkv', '--kv'):
                     self.assertNotIn(absent, small['args'])
 
-                big_single = self._plan(chip, 32, 'qwen4', 'UD-Q4_K_XL', context=8192, parallel=1)
+                big_single = self._plan(chip, 32, 'qwen4-unsloth', 'UD-Q4_K_XL', context=8192, parallel=1)
                 self.assertIn(big_single['regime'], ('tight_fit', 'partial_cache'))
                 self.assertEqual(P.flag_value(big_single['args'], '--kv'), 'q8_0')
                 self.assertIn('--ple-direct', big_single['args'])
 
-                big_batch = self._plan(chip, 32, 'qwen4', 'UD-Q4_K_XL', context=32768, parallel=2)
+                big_batch = self._plan(chip, 32, 'qwen4-unsloth', 'UD-Q4_K_XL', context=32768, parallel=2)
                 self.assertIn(big_batch['regime'], ('tight_fit', 'partial_cache'))
                 self.assertIn('--basinkv', big_batch['args'])
                 self.assertEqual(P.flag_value(big_batch['args'], '--batch-mtp'), 'auto')
@@ -646,12 +641,12 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
 
     def test_36gb_and_48gb_m4_pro_max(self):
         # 36 GB + UD-Q3_K_XL: all_cached; 48 GB + UD-Q4_K_XL: all_cached without --ple-direct or fast distortion
-        p36_q3 = self._plan('Apple M4 Pro', 36, 'qwen4', 'UD-Q3_K_XL', context=8192, parallel=1, profile='fast')
+        p36_q3 = self._plan('Apple M4 Pro', 36, 'qwen4-unsloth', 'UD-Q3_K_XL', context=8192, parallel=1, profile='fast')
         self.assertEqual(p36_q3['regime'], 'all_cached')
         for absent in ('--defer-rank', '--basinkv', '--dense-requant', '--cache-bias', '--window'):
             self.assertNotIn(absent, p36_q3['args'])
 
-        p48_q4 = self._plan('Apple M4 Max', 48, 'qwen4', 'UD-Q4_K_XL', context=8192, parallel=1, profile='fast')
+        p48_q4 = self._plan('Apple M4 Max', 48, 'qwen4-unsloth', 'UD-Q4_K_XL', context=8192, parallel=1, profile='fast')
         self.assertEqual(p48_q4['regime'], 'all_cached')
         self.assertIn('--kv-whole', p48_q4['args'])
         self.assertEqual(P.flag_value(p48_q4['args'], '--conversation-cache-mib'), '2048')
@@ -674,7 +669,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         for chip, ram, model, expect_ple in cases:
             with self.subTest(chip=chip, ram=ram, model=model):
                 exp_conv = '8192' if ram >= 96 else '2048'
-                p_single = self._plan(chip, ram, 'qwen4', model, context=32768, parallel=1, profile='fast')
+                p_single = self._plan(chip, ram, 'qwen4-unsloth', model, context=32768, parallel=1, profile='fast')
                 self.assertEqual(p_single['regime'], 'all_cached')
                 self.assertEqual('--ple-direct' in p_single['args'], expect_ple)
                 self.assertIn('--kv-whole', p_single['args'])
@@ -684,7 +679,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                                '--conversation-cache-min-free-mib'):
                     self.assertNotIn(absent, p_single['args'])
 
-                p_batch = self._plan(chip, ram, 'qwen4', model, context=32768, parallel=4, profile='fast')
+                p_batch = self._plan(chip, ram, 'qwen4-unsloth', model, context=32768, parallel=4, profile='fast')
                 self.assertEqual(p_batch['regime'], 'all_cached')
                 self.assertIn('--kv-whole', p_batch['args'])
                 self.assertEqual(P.flag_value(p_batch['args'], '--conversation-cache-mib'), exp_conv)
@@ -714,10 +709,10 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
 
     def test_profile_off_and_validation(self):
         cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
-        a = args('--family', 'qwen4', '--poly-profile', 'off')
+        a = args('--family', 'qwen4-unsloth', '--poly-profile', 'off')
         plan = P.apply_auto_profile(
             cfg, a, {}, info={'chip': 'Apple M4', 'ram_gb': 16, 'perf_cores': 4},
-            family='qwen4', model='UD-IQ2_XS', model_spec=self.qwen4['UD-IQ2_XS'], context=32768, parallel=2,
+            family='qwen4-unsloth', model='UD-IQ2_XS', model_spec=self.qwen4['UD-IQ2_XS'], context=32768, parallel=2,
         )
         self.assertEqual(plan['args'], [])
         self.assertEqual(cfg['args'], ['--metal-optimize', '--metal-memory', 'balanced'])
@@ -726,9 +721,9 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         # Persists across reruns when CLI omits --poly-profile
         cfg2 = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
         P.apply_auto_profile(
-            cfg2, args('--family', 'qwen4'), {'poly_profile': 'off'},
+            cfg2, args('--family', 'qwen4-unsloth'), {'poly_profile': 'off'},
             info={'chip': 'Apple M4', 'ram_gb': 16, 'perf_cores': 4},
-            family='qwen4', model='UD-IQ2_XS', model_spec=self.qwen4['UD-IQ2_XS'], context=32768, parallel=2,
+            family='qwen4-unsloth', model='UD-IQ2_XS', model_spec=self.qwen4['UD-IQ2_XS'], context=32768, parallel=2,
         )
         self.assertEqual(cfg2['args'], ['--metal-optimize', '--metal-memory', 'balanced'])
         self.assertEqual(cfg2['poly_profile'], 'off')
@@ -747,7 +742,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--kv', 'fp16',
                         '--window', '4', '--conversation-cache-min-free-mib', '2048', '--ple-mmap']}
         P.apply_auto_profile(
-            cfg, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
+            cfg, args('--family', 'qwen4-unsloth'), {}, info=info, family='qwen4-unsloth', model='UD-IQ2_XS',
             model_spec=spec, context=32768, parallel=2,
         )
         self.assertEqual(P.flag_value(cfg['args'], '--kv'), 'fp16')
@@ -761,7 +756,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         # Explicit --basinkv already present suppresses auto --kv q8_0
         cfg_bkv = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--basinkv']}
         P.apply_auto_profile(
-            cfg_bkv, args('--family', 'qwen4'), {}, info=info, family='qwen4', model='UD-IQ2_XS',
+            cfg_bkv, args('--family', 'qwen4-unsloth'), {}, info=info, family='qwen4-unsloth', model='UD-IQ2_XS',
             model_spec=spec, context=8192, parallel=1,
         )
         self.assertNotIn('--kv', cfg_bkv['args'])
@@ -769,8 +764,8 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         # Saved poly_profile='fast' persists on rerun, unless overridden by --poly-profile lossless
         cfg_fast = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
         P.apply_auto_profile(
-            cfg_fast, args('--family', 'qwen4'), {'poly_profile': 'fast', 'max_active_decode': 0},
-            info=info, family='qwen4', model='UD-IQ2_XS', model_spec=spec, context=16384, parallel=4,
+            cfg_fast, args('--family', 'qwen4-unsloth'), {'poly_profile': 'fast', 'max_active_decode': 0},
+            info=info, family='qwen4-unsloth', model='UD-IQ2_XS', model_spec=spec, context=16384, parallel=4,
         )
         self.assertEqual(cfg_fast['poly_profile'], 'fast')
         self.assertEqual(P.flag_value(cfg_fast['args'], '--dense-requant'), 'q4_k')
@@ -778,8 +773,8 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
 
         cfg_lossless = {'args': ['--metal-optimize', '--metal-memory', 'balanced']}
         P.apply_auto_profile(
-            cfg_lossless, args('--family', 'qwen4', '--poly-profile', 'lossless'), {'poly_profile': 'fast'},
-            info=info, family='qwen4', model='UD-IQ2_XS', model_spec=spec, context=16384, parallel=1,
+            cfg_lossless, args('--family', 'qwen4-unsloth', '--poly-profile', 'lossless'), {'poly_profile': 'fast'},
+            info=info, family='qwen4-unsloth', model='UD-IQ2_XS', model_spec=spec, context=16384, parallel=1,
         )
         self.assertEqual(cfg_lossless['poly_profile'], 'lossless')
         self.assertNotIn('--dense-requant', cfg_lossless['args'])
@@ -787,7 +782,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
 
     def test_report_plan_and_global_invariants(self):
         lines = []
-        p_part = self._plan('Apple M4', 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=1, profile='lossless')
+        p_part = self._plan('Apple M4', 16, 'qwen4-unsloth', 'UD-IQ2_XS', context=16384, parallel=1, profile='lossless')
         P.report_plan(p_part, lines.append)
         text = '\n'.join(lines)
         self.assertIn('Apple M4', text)
@@ -795,7 +790,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         self.assertIn('--poly-profile fast', text)
 
         lines_big = []
-        p_big = self._plan('Apple M5 Max', 128, 'qwen4', 'UD-Q4_K_XL', context=8192, parallel=1, profile='lossless')
+        p_big = self._plan('Apple M5 Max', 128, 'qwen4-unsloth', 'UD-Q4_K_XL', context=8192, parallel=1, profile='lossless')
         P.report_plan(p_big, lines_big.append)
         self.assertNotIn('--poly-profile fast', '\n'.join(lines_big))
 
@@ -824,31 +819,31 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         self.assertIsNone(P.default_min_free_mib(32))
         self.assertIsNone(P.default_min_free_mib(0))
 
-        p8 = self._plan('Apple M1', 8, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1)
+        p8 = self._plan('Apple M1', 8, 'qwen4-unsloth', 'UD-IQ2_XS', context=8192, parallel=1)
         self.assertEqual(P.flag_value(p8['args'], '--conversation-cache-min-free-mib'), '512')
-        p18 = self._plan('Apple M3 Pro', 18, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1)
+        p18 = self._plan('Apple M3 Pro', 18, 'qwen4-unsloth', 'UD-IQ2_XS', context=8192, parallel=1)
         self.assertEqual(P.flag_value(p18['args'], '--conversation-cache-min-free-mib'), '1152')
 
         # Unknown RAM (ram_gb=0): regime='unknown' and no bogus RAM-sized flags
-        p0 = self._plan('unknown chip', 0, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2)
+        p0 = self._plan('unknown chip', 0, 'qwen4-unsloth', 'UD-IQ2_XS', context=32768, parallel=2)
         self.assertEqual(p0['regime'], 'unknown')
         for absent in ('--shared-prefix-mib', '--conversation-cache-min-free-mib', '--basinkv', '--ple-direct'):
             self.assertNotIn(absent, p0['args'])
 
-        # Fix 8: --snap-dtype fp16 is scoped strictly to family='qwen4' (supports_snap16() == true)
+        # Fix 8: --snap-dtype fp16 is scoped strictly to family='qwen4-unsloth' (supports_snap16() == true)
         p_q36 = self._plan('Apple M4', 16, 'qwen36', 'UD-Q2_K_XL', context=16384, parallel=2)
         self.assertEqual(P.flag_value(p_q36['args'], '--batch-mtp'), 'auto')
         self.assertNotIn('--snap-dtype', p_q36['args'])
-        p_q4 = self._plan('Apple M4', 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=2)
+        p_q4 = self._plan('Apple M4', 16, 'qwen4-unsloth', 'UD-IQ2_XS', context=16384, parallel=2)
         self.assertEqual(P.flag_value(p_q4['args'], '--batch-mtp'), 'auto')
         self.assertEqual(P.flag_value(p_q4['args'], '--snap-dtype'), 'fp16')
 
         # report_plan prints applied_args rather than skipped flags
         cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--kv', 'fp16']}
         plan = P.apply_auto_profile(
-            cfg, args('--family', 'qwen4'), {},
+            cfg, args('--family', 'qwen4-unsloth'), {},
             info={'chip': 'Apple M4', 'ram_gb': 16, 'perf_cores': 4},
-            family='qwen4', model='UD-IQ2_XS', model_spec=self.qwen4['UD-IQ2_XS'],
+            family='qwen4-unsloth', model='UD-IQ2_XS', model_spec=self.qwen4['UD-IQ2_XS'],
             context=32768, parallel=2,
         )
         lines = []
@@ -896,7 +891,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
 
     def test_setup_mac_qwen4_default_model_and_context_by_ram(self):
         from contextlib import ExitStack
-        fam = M.S.QWEN4_FAMILIES['qwen4']
+        fam = M.S.QWEN4_FAMILIES['qwen4-unsloth']
         cases = [
             (16.0, 'Apple M4', 'UD-IQ2_XS', 8192),
             (24.0, 'Apple M4', 'UD-IQ2_XS', 8192),
@@ -937,7 +932,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 for fn in ('say', 'ok', 'step', 'warn'):
                     patch(M.S, fn)
 
-                rc = M.main(['--family', 'qwen4', '--gguf-dir', str(root), '--yes', '--no-start',
+                rc = M.main(['--family', 'qwen4-unsloth', '--gguf-dir', str(root), '--yes', '--no-start',
                              '--no-download-models', '--vision', 'no'])
                 self.assertEqual(rc, 0)
                 cfg_file = root / f'strata-{fam["tag"]}{want_model.lower()}.json'
@@ -998,26 +993,26 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         # Unmodified auto-generated --kv is ephemeral across reruns (drops back to default None).
         args = []
         old_auto = {'poly_auto_kv': True, 'args': ['--kv', 'q8_0'], 'args_written': ['--kv', 'q8_0']}
-        P.apply_options(args, opt, old_auto, family='qwen4', ram_gb=16.0, parallel=1)
+        P.apply_options(args, opt, old_auto, family='qwen4-unsloth', ram_gb=16.0, parallel=1)
         self.assertIsNone(P.flag_value(args, '--kv', None))
 
         # User hand-edited --kv (differs from args_written) is preserved even when poly_auto_kv was True.
         args_edited = []
         old_edited = {'poly_auto_kv': True, 'args': ['--kv', 'fp16'], 'args_written': ['--kv', 'q8_0']}
-        P.apply_options(args_edited, opt, old_edited, family='qwen4', ram_gb=16.0, parallel=1)
+        P.apply_options(args_edited, opt, old_edited, family='qwen4-unsloth', ram_gb=16.0, parallel=1)
         self.assertEqual(P.flag_value(args_edited, '--kv', None), 'fp16')
 
         # Explicit non-auto --kv (poly_auto_kv=False) is preserved as before.
         args_explicit = []
         old_explicit = {'poly_auto_kv': False, 'args': ['--kv', 'q8_0'], 'args_written': ['--kv', 'q8_0']}
-        P.apply_options(args_explicit, opt, old_explicit, family='qwen4', ram_gb=16.0, parallel=1)
+        P.apply_options(args_explicit, opt, old_explicit, family='qwen4-unsloth', ram_gb=16.0, parallel=1)
         self.assertEqual(P.flag_value(args_explicit, '--kv', None), 'q8_0')
 
         # apply_auto_profile skips auto --kv when allow_auto_kv=False or header rejects q8_0 (key_length % 32 != 0).
-        model_spec = M.S.family_models('qwen4')['UD-IQ2_XS']
+        model_spec = M.S.family_models('qwen4-unsloth')['UD-IQ2_XS']
         info = {'chip': 'Apple M4', 'ram_gb': 16.0, 'perf_cores': 4}
         cfg_disallowed = {'args': ['--metal-memory', 'balanced']}
-        P.apply_auto_profile(cfg_disallowed, opt, {}, info=info, family='qwen4', model='UD-IQ2_XS',
+        P.apply_auto_profile(cfg_disallowed, opt, {}, info=info, family='qwen4-unsloth', model='UD-IQ2_XS',
                              model_spec=model_spec, context=8192, parallel=1, allow_auto_kv=False)
         self.assertIsNone(P.flag_value(cfg_disallowed['args'], '--kv', None))
 
@@ -1028,7 +1023,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                       'inkling2_loop.attention.value_length': 48},
             tensors=[],
         )
-        P.apply_auto_profile(cfg_bad_hdr, opt, {}, info=info, family='qwen4', model='UD-IQ2_XS',
+        P.apply_auto_profile(cfg_bad_hdr, opt, {}, info=info, family='qwen4-unsloth', model='UD-IQ2_XS',
                              model_spec=model_spec, context=8192, parallel=1, headers=[bad_hdr])
         self.assertIsNone(P.flag_value(cfg_bad_hdr['args'], '--kv', None))
 

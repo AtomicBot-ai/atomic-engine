@@ -1,0 +1,9 @@
+name, driver_version, memory.total [MiB], power.limit [W], pcie.link.gen.max, pcie.link.width.max
+NVIDIA GeForce RTX 3090, 595.99.02, 24576 MiB, 280.00 W, 4, 16
+CPU(s):                                  256
+Model name:                              AMD EPYC 7713 64-Core Processor
+Socket(s):                               2
+CPU(s) scaling MHz:                      46%
+NUMA node(s):                            2
+6143999 100000
+259579183104

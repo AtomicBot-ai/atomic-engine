@@ -35,7 +35,7 @@ REGISTER = ROOT / "terminal" / "data" / "settings-register.json"
 SETTINGS_PAGE = "docs/SETTINGS.md"
 
 ENGINE_DIRS = ("engine/src", "engine/include", "engine/metal/src", "engine/sycl/src")
-LAUNCH_PATHS = ("strata_control", "strata_cli", "terminal/setup.py", "serve")
+LAUNCH_PATHS = ("terminal/strata_control", "terminal/strata_cli", "terminal/setup.py", "terminal/serve")
 DOC_PATHS = ("docs", "README.md", "AGENTS.md")
 LAUNCH_EXT = (".py", ".mjs", ".js", ".cjs", ".ts")
 SKIP_PARTS = ("node_modules", "/tests/", "/test/", "__pycache__")
@@ -67,8 +67,8 @@ def _files(rel_paths, exts=None):
             yield base
             continue
         for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in ("node_modules", "__pycache__", ".git")]
-            for fn in filenames:
+            dirnames[:] = sorted(d for d in dirnames if d not in ("node_modules", "__pycache__", ".git"))
+            for fn in sorted(filenames):
                 if exts and not fn.endswith(exts):
                     continue
                 yield Path(dirpath) / fn
@@ -635,6 +635,21 @@ def build(with_git=True):
             # The empty-string check looks like a flag. Metal and SYCL also build this shared engine.
             kind, dstate, dflt = "string", None, "auto"
             backends = sorted(set(backends) | {"metal", "sycl"})
+        # These readers parse a local variable outside the scanner's lookahead
+        # or choose a default from the active platform / inference mode.
+        if nm in ("STRATA_POLY_DF2_VERIFY_ROWS", "STRATA_POLY_SWAP_STEADY"):
+            kind, dstate = "int", None
+        elif nm == "STRATA_POLY_CPU_IQ_Q81":
+            kind, dstate = "string", "off"
+        elif nm == "STRATA_PLE_CACHE_ROWS":
+            kind, dflt = "int", "1048576"
+        elif nm == "STRATA_QWEN4_PLE_AHEAD":
+            dstate = None  # opt-in on Windows, opt-out elsewhere
+        elif nm == "STRATA_AUTO_DF2_WINDOW":
+            dstate = "on"
+        elif nm in ("STRATA_QSA_V3_PROMPT", "STRATA_POLY_CPU_IQ2XS_EXACT", "STRATA_POLY_SWAP_SEED",
+                    "STRATA_POLY_TOKEN_TIMES", "STRATA_POLY_REPEATABLE", "STRATA_POLY_DF2_TAIL_TRACE"):
+            dstate = "off"
         e = {
             "name": nm,
             "backends": backends,

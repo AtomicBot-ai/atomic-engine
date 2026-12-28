@@ -1,6 +1,6 @@
 # Community benchmark results
 
-Share measurements from your own hardware so other users can judge how Strata
+Share measurements from your own hardware so other users can judge how atomic-engine
 might run on a similar machine. This guide suggests a report format and a pull
 request workflow; a single model, GPU, or context length is enough to contribute.
 There are two ways to measure. For results other people can compare with, run the **standard benchmark**: `strata bench run`
@@ -18,9 +18,11 @@ includes hardware, settings, and per-run JSON. The
 [technical details](DETAILS.md#speed-measured) explain the published measurements
 and their limits. Report what you actually measured and label estimates separately.
 
-## The models PolyStrata adds
+<a id="the-models-polystrata-adds"></a>
 
-Qwen3.6-35B-A3B, Ornith 1.5, Gemma 4 26B-A4B and GLM 5.3 Flash run on PolyStrata's own engine, `strata-poly`, so
+## Models running on `strata-poly`
+
+Qwen3.6-35B-A3B, Ornith 1.5, Gemma 4 26B-A4B and GLM 5.3 Flash run on `strata-poly`, so
 their reports are listed here, apart from Strata's. The three below were posted on Reddit by people who ran the
 engine of v0.1.41-poly.1 or an earlier one. The numbers are the posters' own, and "not stated" marks what a post
 leaves out.
@@ -98,7 +100,7 @@ leaves out.
 Setup offers Tiel Coder now (`--family tiel`), and not the HauhauCS file. How to give setup such a file is in the
 [FAQ](FAQ.md#can-i-run-a-fine-tune-or-another-model-with-the-same-architecture).
 
-To add yours, open an issue at [simplexai-labs/PolyStrata](https://github.com/simplexai-labs/PolyStrata/issues) with what
+To add yours, open an issue at [Atomic Chat](https://github.com/AtomicBot-ai/Atomic-Chat/issues) with what
 [What to record](#what-to-record) lists. `python polystrata.py benchmark --model <name> --prompt-tokens 24000`
 gives the two speeds the README uses ([what it sends and prints](BACKENDS.md#benchmark)).
 
@@ -138,18 +140,18 @@ minutes because the model kept re-reading its input.
 ### Comparing with llama.cpp
 
 `bench/bench_vs_llama.py` is the script Strata used for
-[its own comparison](bench-results/2026-10-06-llamacpp-0.6.0/README.md). It starts PolyStrata and llama.cpp's
+[its own comparison](bench-results/2026-10-06-llamacpp-0.6.0/README.md). It starts atomic-engine and llama.cpp's
 `llama-server` in turns on the same GGUF, one engine on the card at a time, sends both the same prompts and prints
 the medians. With a size that setup has installed:
 
-1. Stop PolyStrata and anything else that uses the card.
+1. Stop atomic-engine and anything else that uses the card.
 2. Download `llama-server` from llama.cpp's [releases](https://github.com/ggml-org/llama.cpp/releases), the CUDA
    build for an NVIDIA card. Qwen3.6's draft block needs `--spec-type draft-mtp`, which b11540 has.
 3. Make a folder for the run and copy `prompt-4k.txt` and `prompt-32k.txt` into it from
    `docs/bench-results/2026-10-06-llamacpp-0.6.0/`: the first 4,000 and 32,000 tokens of Strata's docs.
-4. Save a file like this one as `machine.json` in the PolyStrata folder, with your paths: the size's GGUF,
-   `llama-server`, the run config setup wrote for the size (`strata-<size>.json` in the PolyStrata folder), the
-   PolyStrata folder's `serve` folder and the PolyStrata folder.
+4. Save a file like this one as `machine.json` in the atomic-engine folder, with your paths: the size's GGUF,
+   `llama-server`, the run config setup wrote for the size (`strata-<size>.json` in the atomic-engine folder), the
+   atomic-engine folder's `serve` folder and the atomic-engine folder.
 
    ```json
    {
@@ -168,7 +170,7 @@ the medians. With a size that setup has installed:
    }
    ```
 
-5. Run it from the PolyStrata folder with setup's Python (`.venv/bin/python` on Linux), then print the table:
+5. Run it from the atomic-engine folder with setup's Python (`.venv/bin/python` on Linux), then print the table:
 
    ```
    .venv\Scripts\python.exe bench\bench_vs_llama.py run --machine machine.json --out <run folder> --rounds 3
@@ -427,7 +429,7 @@ successes. A needle test measures recall on those inputs, not overall model qual
    per-run JSON or CSV and small scripts or prompts needed to repeat it. Use your
    own data format and document its fields and units. Keep large model files and
    generated packs out of the PR.
-4. Open a pull request against `Niko1221/Strata:main`. Summarize the hardware,
+4. Open a pull request against `AtomicBot-ai/atomic-engine:main`. Summarize the hardware,
    model, configurations tested, and limitations. Keep a results-only submission
    separate from engine changes so reviewers can assess the measurements directly.
 

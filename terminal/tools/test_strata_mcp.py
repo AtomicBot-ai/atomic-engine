@@ -396,7 +396,7 @@ class Validation(FakeRoot):
         self.write_config("q2_0", log=str(Path(self.tmp.name).parent / "elsewhere.log"))
         res, err = self.call("strata_logs", {"source": "engine", "model": "q2_0"})
         self.assertTrue(err)
-        self.assertIn("outside the PolyStrata folder", res["error"])
+        self.assertIn("outside the atomic-engine folder", res["error"])
         self.write_config("q2_0")
         res, err = self.call("strata_logs", {"source": "engine"})
         self.assertFalse(err)
@@ -619,7 +619,7 @@ class StartStop(FakeRoot):
         self.write_config("q2_0", port=port, delay=1.5)
         res, err = self.call("strata_start", {"wait_seconds": 30})
         self.assertFalse(err, res)
-        self.assertIn("PolyStrata is running", res["summary"])
+        self.assertIn("atomic-engine is running", res["summary"])
         pid = res["server"]["pid"]
 
         st, _ = self.call("strata_status", {"hardware": False})
@@ -646,7 +646,7 @@ class StartStop(FakeRoot):
 
         res, err = self.call("strata_stop", {})
         self.assertFalse(err, res)
-        self.assertIn("PolyStrata stopped", res["summary"])
+        self.assertIn("atomic-engine stopped", res["summary"])
         self.assertEqual(res["engine_unloaded"], "unloaded")
         self.assertEqual((self.root / "unloaded.txt").read_text().split(), [str(port)])
         ident = M.proc_identity(pid)
@@ -654,7 +654,7 @@ class StartStop(FakeRoot):
         st, _ = self.call("strata_status", {"hardware": False})
         self.assertEqual(st["running"], [])
         res, _ = self.call("strata_stop", {})
-        self.assertEqual(res["summary"], "PolyStrata is not running")
+        self.assertEqual(res["summary"], "atomic-engine is not running")
 
     def test_start_reports_a_crash(self):
         self.write_config("q2_0", port=free_port(), crash=True)
@@ -707,7 +707,7 @@ class StartStop(FakeRoot):
         self.strata.save_state("server", {"pid": other.pid, "ident": "win:1" if M.WIN else "linux:1",
                                           "port": free_port(), "model": "q2_0"})
         res, _ = self.call("strata_stop", {})
-        self.assertEqual(res["summary"], "PolyStrata is not running")
+        self.assertEqual(res["summary"], "atomic-engine is not running")
         self.assertFalse(M.proc_terminate(other.pid, "linux:1"))
         time.sleep(0.3)
         self.assertIsNone(other.poll())
@@ -741,7 +741,7 @@ class Helpers(unittest.TestCase):
     def test_progress_from_setup_output(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "setup.log"
-            f.write_text("=== Step 4: the PolyStrata engine ===\n  [ok] engine\n=== Step 5: downloading X ===\n"
+            f.write_text("=== Step 4: atomic-engine ===\n  [ok] engine\n=== Step 5: downloading X ===\n"
                          "\r  a.gguf:   1.00 / 50.00 GB (2%)   \r  a.gguf:  25.00 / 50.00 GB (50%)   \n")
             p = M.install_progress(M.read_tail(f, 50))
         self.assertEqual(p["step"], "5/7: downloading X")
@@ -1307,7 +1307,7 @@ class DraftLayerAndCancel(unittest.TestCase):
     """#3257: the draft layer's download shows real progress, and a cancel ends the whole tree."""
 
     def test_step_6_shows_the_draft_layer_download_added_to_the_finished_model_files(self):
-        lines = ["=== Step 6: preparing the model for PolyStrata ===", "  > python mtp_fetch.py fetch",
+        lines = ["=== Step 6: preparing the model for atomic-engine ===", "  > python mtp_fetch.py fetch",
                  "  MTP draft layer:   2.00 / 5.00 GB (40%)"]
         with tempfile.TemporaryDirectory() as d:
             shard = Path(d) / "m-00001-of-00001.gguf"

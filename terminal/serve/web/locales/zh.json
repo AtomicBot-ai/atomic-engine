@@ -1,5 +1,5 @@
 {
-  "header.github": "GitHub 上的 PolyStrata",
+  "header.github": "GitHub 上的 atomic-engine",
   "model.alreadyUnloaded": "已经卸载",
   "model.busy": "模型正忙",
   "model.confirmUnload": "要卸载模型并释放 GPU 吗？点击“加载”或发送下一条消息即可恢复。",

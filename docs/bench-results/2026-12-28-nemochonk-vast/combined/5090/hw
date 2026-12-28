@@ -1,0 +1,9 @@
+name, driver_version, memory.total [MiB], power.limit [W], pcie.link.gen.max, pcie.link.width.max
+NVIDIA GeForce RTX 5090, 615.71.09, 32607 MiB, 575.00 W, 5, 16
+CPU(s):                                  128
+Model name:                              AMD EPYC 9354 32-Core Processor
+Socket(s):                               2
+CPU(s) scaling MHz:                      66%
+NUMA node(s):                            4
+1536000 100000
+275349766144

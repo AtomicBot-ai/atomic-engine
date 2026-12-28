@@ -1,7 +1,7 @@
 # Install and build from a source checkout
 
-Use this guide to work on PolyStrata's code or maintain a source-based installation. It is for developers.
-To just use PolyStrata, follow [INSTALL.md](INSTALL.md): it is the same `START-HERE.bat` and `setup.sh`, run with their defaults.
+Use this guide to work on atomic-engine's code or maintain a source-based installation. It is for developers.
+To just use atomic-engine, follow [INSTALL.md](INSTALL.md): it is the same `START-HERE.bat` and `setup.sh`, run with their defaults.
 
 The repository includes `START-HERE.bat`, `UPDATE.bat` and `setup.sh`. (`SETUP.bat` and `update.sh` went away with the 0.2.16 folder
 layout: `START-HERE.bat --setup` and `./setup.sh --setup` do what `SETUP.bat` did, `START-HERE.bat --update` and `./setup.sh --update` what `update.sh` did.)
@@ -20,7 +20,7 @@ acquire or build an engine. Check [model requirements](MODELS.md) before downloa
 
 ## From source: Windows
 
-1. Clone the [repository](https://github.com/simplexai-labs/PolyStrata) or download and extract its source archive.
+1. Clone the [repository](https://github.com/AtomicBot-ai/atomic-engine) or download and extract its source archive.
 2. Open the source folder and run `START-HERE.bat`.
 3. Choose a supported model, storage folder and settings. Keep the window open while setup works.
 
@@ -65,8 +65,8 @@ nix develop ./tools/nix -c ./setup.sh
 ### Build from git on Linux (to try a pull request or change the code)
 
 ```bash
-git clone https://github.com/simplexai-labs/PolyStrata.git
-cd PolyStrata
+git clone https://github.com/AtomicBot-ai/atomic-engine.git
+cd atomic-engine
 ./setup.sh --build --no-start
 ```
 
@@ -129,7 +129,7 @@ Several cards are not always faster than one; measure the workload you care abou
 
 ## Docker (Linux)
 
-[DOCKER.md](DOCKER.md) builds a container for Qwen3.8-Flash-Next on the Strata project's engine (PolyStrata's own
+[DOCKER.md](DOCKER.md) builds a container for Qwen3.8-Flash-Next on the Strata project's engine (atomic-engine's own
 models are not in it), with GPU access and the build instructions. A container is a separate installation route. Intel model
 preparation and host driver requirements still apply.
 

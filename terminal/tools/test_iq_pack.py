@@ -69,11 +69,16 @@ class CompatibilityTests(unittest.TestCase):
             w.write_tensors_to_file()
             w.close()
             model = iq_pack.Model(p)
-            self.assertEqual(len(model.where), 8)
-            for first, second, cut in (("attn_qkv", "attn_gate", 2), ("ssm_beta", "ssm_alpha", 2),
-                                       ("hc_attn_down", "hc_attn_inject", 3), ("hc_ffn_down", "hc_ffn_inject", 3)):
-                self.assertEqual(model.bytes("blk.0." + first + ".weight").tobytes(), rows[:cut].tobytes())
-                self.assertEqual(model.bytes("blk.0." + second + ".weight").tobytes(), rows[cut:].tobytes())
+            try:
+                self.assertEqual(len(model.where), 8)
+                for first, second, cut in (("attn_qkv", "attn_gate", 2), ("ssm_beta", "ssm_alpha", 2),
+                                           ("hc_attn_down", "hc_attn_inject", 3), ("hc_ffn_down", "hc_ffn_inject", 3)):
+                    self.assertEqual(model.bytes("blk.0." + first + ".weight").tobytes(), rows[:cut].tobytes())
+                    self.assertEqual(model.bytes("blk.0." + second + ".weight").tobytes(), rows[cut:].tobytes())
+            finally:
+                # The model owns NumPy memory maps. Windows cannot unlink a
+                # mapped file while TemporaryDirectory is cleaning up.
+                del model
 
     def test_bf16_halfway_rounds_to_even(self):
         values = np.array([0x3F808000, 0x3F818000, 0xBF808000, 0xBF818000], dtype=np.uint32)

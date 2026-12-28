@@ -1,4 +1,4 @@
-<h1 align="center">PolyStrata</h1>
+<h1 align="center">atomic-engine</h1>
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · **Türkçe**
 
@@ -9,13 +9,13 @@ Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, 
 
 <p align="center"><img src="docs/media/speed.svg" width="820" alt="Yanıt yazarken saniyede token: Qwen3.6-35B-A3B 8 GB kartlı bir dizüstünde 106, bir RTX 4090 D'de 374 yazar"></p>
 
-<p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="Bir terminalde Claude Code ve yanında PolyStrata'nın API Monitor ekranı"><br>
+<p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="Bir terminalde Claude Code ve yanında atomic-engine'nın API Monitor ekranı"><br>
 <sub>Claude Code, Qwen3.6-35B-A3B UD-Q3_K_M ile 8 GB kartlı dizüstünde, gerçek zamanlı: küçük bir programa <code>--json</code> seçeneği ekliyor, bunun için bir test yazıyor ve testleri çalıştırıyor. Sunucu, başlarken Claude Code'un sistem prompt'unu okumuştu (<code>"warm_start": true</code>).</sub></p>
 
-<p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="PolyStrata üzerinde Linger bir 3D köy yazıyor"><br>
-<sub>PolyStrata üzerinde <a href="https://github.com/simplexai-labs/linger">Linger</a>: 8 GB kartlı dizüstünde Inkling 2 Mini UD-Q3_K_XL, saniyede yaklaşık 33 token ile tek bir three.js dosyasında low-poly bir köy yazar ve Linger onu açar.</sub></p>
+<p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="atomic-engine üzerinde Linger bir 3D köy yazıyor"><br>
+<sub>atomic-engine üzerinde <a href="https://github.com/simplexai-labs/linger">Linger</a>: 8 GB kartlı dizüstünde Inkling 2 Mini UD-Q3_K_XL, saniyede yaklaşık 33 token ile tek bir three.js dosyasında low-poly bir köy yazar ve Linger onu açar.</sub></p>
 
-PolyStrata, normalde bir sunucu gerektiren büyük yapay zekâ modellerini sıradan bir bilgisayarda çalıştırır. Bu
+atomic-engine, normalde bir sunucu gerektiren büyük yapay zekâ modellerini sıradan bir bilgisayarda çalıştırır. Bu
 modeller sohbet eder, kod yazar, uygulamaların ve kodlama ajanlarınla birlikte çalışır. Hiçbir veri bilgisayarından
 dışarı çıkmaz.
 
@@ -25,7 +25,7 @@ dışarı çıkmaz.
   daha fazla belleği olan bir NVIDIA veya AMD ekran kartında. Resimleri de okur. Motoru
   [Strata](https://github.com/Niko1221/Strata) projesinin motorudur, değiştirilmeden kullanılır.
 
-Diğer on üçü, PolyStrata için yazılmış bir motorda, bir NVIDIA kartıyla ya da [iki](docs/MULTI_GPU.md#the-strata-poly-models) kartla çalışır: hepsi
+Diğer on üçü, atomic-engine için yazılmış bir motorda, bir NVIDIA kartıyla ya da [iki](docs/MULTI_GPU.md#the-strata-poly-models) kartla çalışır: hepsi
 Linux'ta, GLM 5.3 Flash ve DeepSeek V4 Flash dışındakiler Windows'ta da. Deneyseldirler: 32 GB kartlı tek bir
 bilgisayarda, küçüklerden dokuzu ayrıca 8 GB kartlı bir dizüstünde, Groot da 8 GB'lık RTX 5060'lı bir bilgisayarda çalıştırıldı.
 
@@ -98,12 +98,12 @@ Dizüstü: RTX 4070 Laptop (8 GB), Core i7-14700HX, 32 GB RAM. İş istasyonu: R
 
 Qwen3.8-Flash-Next ve Hy4-Flash, [Strata](https://github.com/Niko1221/Strata) projesinin motorlarında çalışır ve o proje tarafından ölçüldü. Qwen3.8-Flash-Next, RTX 5070 (12 GB) ve 64 GB RAM'li bir bilgisayarda: IQ2_XS boyutu saniyede 79 token yazar ve 32K'lık bir prompt'u saniyede 2.090 token hızla okur ([tüm boyutlar](docs/models/qwen38.md)). Hy4-Flash, bir RTX 5090'da: saniyede 90 ila 111 token yazar ve 128K'lık bir prompt'u saniyede 1.694 token hızla okur ([sürüm notları](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)).
 
-PolyStrata'nın kendi motorundaki on bir model, kendi bilgisayarında da çalıştırabileceğin benchmark aracıyla ölçüldü:
+atomic-engine'nın kendi motorundaki on bir model, kendi bilgisayarında da çalıştırabileceğin benchmark aracıyla ölçüldü:
 `python polystrata.py benchmark --model <name> --prompt-tokens 24000`
 ([ne gönderdiği ve ne yazdırdığı](docs/BACKENDS.md#benchmark)).
 Başkalarının kendi kartlarında ölçtükleri ve kendi kartında llama.cpp ile nasıl karşılaştıracağın:
 [topluluk sonuçları](docs/COMMUNITY_BENCHMARKS.md#the-models-polystrata-adds).
-Dizüstünde, Qwen3.6 ve Tiel Coder ile PolyStrata, prompt'ları llama.cpp b11540 sürümüne göre 2,7 ila 3,5 kat daha
+Dizüstünde, Qwen3.6 ve Tiel Coder ile atomic-engine, prompt'ları llama.cpp b11540 sürümüne göre 2,7 ila 3,5 kat daha
 hızlı okudu ve 1,5 ila 1,8 kat daha hızlı yazdı ([iki çalıştırma](docs/COMMUNITY_BENCHMARKS.md#comparing-with-llamacpp)).
 
 ## Ne kadar RAM tutar?
@@ -184,7 +184,7 @@ Nasıl çalıştığı ve nasıl ölçüldüğü: [docs/BACKENDS.md](docs/BACKEN
 | [Inkling 2 Mini](docs/models/inkling.md) (deneysel) | NVIDIA, 8 GB veya daha fazla; bir RTX 4090 D'de ve bir RTX 4070 Laptop'ta (8 GB, UD-Q3_K_XL) çalıştı | UD-Q4_K_XL için 8 GB'lık bir kartın yanında yaklaşık 21 GB, yükleyicinin tahmini | 9 ila 18 GB | Windows, Linux, Mac (beta) |
 | [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) (Strata projesinin motoru) | NVIDIA V100'den RTX 50'ye, 8 GB veya daha fazla; AMD RX 6000'den 9000'e ve Strix Halo; Intel Arc | SQ-64 için 64 GB veya daha fazla, SQ-96 için 96 GB, SQ-128 için 128 GB | 130 ila 181 GB, bir SSD'de | Windows, Linux, Mac |
 
-RAM değeri yükleyicinin tahminidir; daha büyük bir kartla daha azı gerekir. Geri kalan her şeyi yükleyici kurar: Windows'ta motoru hazır derlenmiş olarak indirir; yalnızca AVX2 desteği olmayan bir işlemcide, AMD kartta PolyStrata'nın kendi modelleri için ya da senin kopyandaki motor son sürümden daha yeniyse onu bilgisayarında derler ve gereken araçları kurmayı önerir. İki ya da üç kart bir modeli paylaşabilir ([çoklu GPU](docs/MULTI_GPU.md)). Eski ekran kartları, Intel Arc, Apple Silicon Mac'ler (Qwen3.8-Flash-Next; beta olarak Qwen3.6, LFM2.5 ve Inkling 2 Mini), Strix Halo ve AVX2 desteği olmayan eski işlemciler: [tam liste](docs/INSTALL.md#what-you-need). Her modelin kart, RAM ve boyut ayrıntıları kendi sayfasında.
+RAM değeri yükleyicinin tahminidir; daha büyük bir kartla daha azı gerekir. Geri kalan her şeyi yükleyici kurar: Windows'ta motoru hazır derlenmiş olarak indirir; yalnızca AVX2 desteği olmayan bir işlemcide, AMD kartta atomic-engine'nın kendi modelleri için ya da senin kopyandaki motor son sürümden daha yeniyse onu bilgisayarında derler ve gereken araçları kurmayı önerir. İki ya da üç kart bir modeli paylaşabilir ([çoklu GPU](docs/MULTI_GPU.md)). Eski ekran kartları, Intel Arc, Apple Silicon Mac'ler (Qwen3.8-Flash-Next; beta olarak Qwen3.6, LFM2.5 ve Inkling 2 Mini), Strix Halo ve AVX2 desteği olmayan eski işlemciler: [tam liste](docs/INSTALL.md#what-you-need). Her modelin kart, RAM ve boyut ayrıntıları kendi sayfasında.
 
 Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder ve MiniCPM-V'nin her birinin neye ihtiyaç duyduğu ve bunun nasıl kontrol edildiği: [docs/BACKENDS.md](docs/BACKENDS.md#install).
 
@@ -195,20 +195,20 @@ Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder ve MiniCPM-V'nin her birinin ne
 Bir yapay zekâ kodlama asistanı (Claude Code, Cursor, Codex, GitHub Copilot, ...) kullanıyor musun? Şunu ona yapıştır:
 
 ```text
-Set up PolyStrata on this PC for me: https://github.com/simplexai-labs/PolyStrata - follow docs/AI_SETUP.md in that repository.
+Set up atomic-engine on this PC for me: https://github.com/AtomicBot-ai/atomic-engine - follow docs/AI_SETUP.md in that repository.
 ```
 
 Asistan ekran kartını, RAM'ini ve diskini kontrol eder ve sana uyan modeli seçer. Sonra onu kurar, başlatır ve
-uygulamalarını nasıl bağlayacağını söyler. Yapay zekâ araçları PolyStrata'yı [MCP sunucusu](docs/MCP_SERVER.md)
+uygulamalarını nasıl bağlayacağını söyler. Yapay zekâ araçları atomic-engine'yı [MCP sunucusu](docs/MCP_SERVER.md)
 üzerinden de kurabilir, başlatabilir ve durdurabilir.
 
 ### Ya da kendin yap
 
-[PolyStrata'yı indir](https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip) ve zip'ten çıkar (ya da `git clone` ile klonla).
-**Windows:** **`START-HERE.bat`** dosyasına çift tıkla. **Linux:** PolyStrata klasöründe **`./setup.sh`** komutunu çalıştır.
+[atomic-engine'yı indir](https://github.com/AtomicBot-ai/atomic-engine/archive/refs/heads/main.zip) ve zip'ten çıkar (ya da `git clone` ile klonla).
+**Windows:** **`START-HERE.bat`** dosyasına çift tıkla. **Linux:** atomic-engine klasöründe **`./setup.sh`** komutunu çalıştır.
 
 **Mac (Apple Silicon, M1 ila M5, macOS 15 veya daha yenisi):** Apple'ın Command Line Tools paketini bir kez kur
-(Terminal'de `xcode-select --install`; Xcode'un kendisine gerek yok). Sonra PolyStrata klasöründe Terminal'i aç ve
+(Terminal'de `xcode-select --install`; Xcode'un kendisine gerek yok). Sonran atomic-engine klasöründe Terminal'i aç ve
 **`./setup.sh`** komutunu çalıştır. Mac motorunu Mac'inde derler (yaklaşık 7 dakika), aynı soruları sorar, modeli
 indirir ve başlatır. Bir dahaki sefere `./setup.sh` onu hemen başlatır. Mac'ine hangi boyutun uyduğu ve ne kadar hızlı
 olduğu: [docs/MAC.md](docs/MAC.md). Varsayılan olarak Qwen3.8-Flash-Next'i kurar. `./setup.sh --family qwen36` ya da
@@ -236,12 +236,12 @@ On dördünün hepsi yükleyicinin model listesinde. `./setup.sh --family glm`, 
 `gemma4`, `tiel`, `minicpmv`, `kolibri`, `groot` veya `inkling` doğrudan o modele gider ([ne sorduğu ve ne yazdığı](docs/GLM.md#install)).
 
 > **Model başlarken bilgisayarın 1-3 dakika boyunca yavaşlayabilir ya da yanıt vermeyebilir** (en uzunu ilk seferde).
-> PolyStrata RAM'ine 35-55 GB yükler ve bir kısmını ekran kartı için kilitler. Bu normaldir. Bekle ve pencereyi
-> kapatma. Pencere PolyStrata'nın ne yaptığını gösterir.
+> atomic-engine RAM'ine 35-55 GB yükler ve bir kısmını ekran kartı için kilitler. Bu normaldir. Bekle ve pencereyi
+> kapatma. Pencere atomic-engine'nın ne yaptığını gösterir.
 
 **Bir dahaki sefere** `START-HERE.bat` dosyasını (ya da `./setup.sh` komutunu) yeniden çalıştır. Hemen başlar ve
 hiçbir şeyi iki kez indirmez. Modeli durdurmak için penceresini kapat. `UPDATE.bat` (`./setup.sh --update`)
-PolyStrata'yı başlatmadan günceller.
+atomic-engine'yı başlatmadan günceller.
 0.1.45-poly.10 veya daha eskisinden geliyorsan: setup'ın dosyaları artık `terminal/` içinde ([neyi değiştirmelisin](docs/INSTALL.md#coming-from-0145-poly10-or-older)).
 Güncelleme, birden fazla kart, dosyaların nereye gittiği ve tüm seçenekler:
 [docs/INSTALL.md](docs/INSTALL.md).
@@ -281,7 +281,7 @@ On dört modelin hepsi aynı şekilde, aynı API ile kullanılır.
 
 - **Kişisel ajan olarak:** [Linger](https://github.com/simplexai-labs/linger)'i öneririz. Mac (Apple Silicon), Windows ya da Linux sürümünü
   [son sürümünden](https://github.com/simplexai-labs/linger/releases/latest) indir.
-- **Terminalde:** PolyStrata klasöründe `python polystrata.py --model <name>` kurulu bir modelle sohbet açar,
+- **Terminalde:** atomic-engine klasöründe `python polystrata.py --model <name>` kurulu bir modelle sohbet açar,
   `--list-models` hepsini listeler ([daha fazlası](docs/INSTALL.md#the-terminal)).
 - **Tarayıcıda:** `http://127.0.0.1:8080` adresinde modeli ve GPU/CPU/RAM kullanımını canlı
   gösteren **Monitor**, açıldıktan sonra [API istek izleyicisini](docs/DETAILS.md#api-request-monitor) kendi sekmesinde
@@ -313,8 +313,8 @@ Daha fazlası: [dosyaların nerede saklandığı](docs/INSTALL.md#where-things-a
 ### İsteğe bağlı: model RAM'e tamamen sığdığında tek kartta daha fazla hız
 
 İsteğe bağlı olarak açılan iki ayar (RubenTorney tarafından, #1904 ve #1905). Tek bir ekran kartı kullandığında ve
-RAM'in tüm uzmanları tutabildiğinde işe yararlar (PolyStrata'nın arena modu, örneğin 64 GB'lık bir bilgisayarda Q2_0
-veya IQ3_XXS). PolyStrata'nın `terminal` klasöründeki yapılandırma dosyan olan `strata-<model>.json` dosyasını aç
+RAM'in tüm uzmanları tutabildiğinde işe yararlar (atomic-engine'nın arena modu, örneğin 64 GB'lık bir bilgisayarda Q2_0
+veya IQ3_XXS). atomic-engine'nın `terminal` klasöründeki yapılandırma dosyan olan `strata-<model>.json` dosyasını aç
 ([nerede](docs/INSTALL.md#where-things-are-stored)) ve şunları ekle:
 
 - **Daha hızlı yanıt üretme (decode):** `"args"` listesine `"--adapt-async", "1"`. Uzman önbelleği böylece yanıtı
@@ -330,11 +330,11 @@ veya IQ3_XXS). PolyStrata'nın `terminal` klasöründeki yapılandırma dosyan o
 "env": { "STRATA_PIN_BY_NEED": "1" }
 ```
 
-Değişiklikten sonra PolyStrata'yı yeniden başlat (`START-HERE.bat` veya `./setup.sh`). Geri almak için iki girdiyi sil.
+Değişiklikten sonra atomic-engine'yı yeniden başlat (`START-HERE.bat` veya `./setup.sh`). Geri almak için iki girdiyi sil.
 
 ## Bir sorun mu çıktı?
 
-- **PolyStrata ilk kez başladığında bilgisayarım dondu.** Model yüklenirken bu normaldir. Bekle ve pencereyi kapatma.
+- **atomic-engine ilk kez başladığında bilgisayarım dondu.** Model yüklenirken bu normaldir. Bekle ve pencereyi kapatma.
   10 dakika sonra hâlâ donuk mu? Bilgisayarı yeniden başlat, diğer programları kapat ve tekrar dene ya da daha küçük
   bir boyut seç.
 - **İndirme ya da kurulum sırasında durdu.** `START-HERE.bat` dosyasını (ya da `./setup.sh` komutunu) yeniden
@@ -342,30 +342,30 @@ Değişiklikten sonra PolyStrata'yı yeniden başlat (`START-HERE.bat` veya `./s
 - **Çok yavaş ve disk ışığı sürekli yanıp sönüyor ya da "the engine stopped unexpectedly" (motor beklenmedik şekilde
   durdu) diyor.** Bilgisayarında yeterince boş RAM yok. Diğer programları kapat (tarayıcılar çok kullanır) ya da daha
   küçük bir boyut seç (Q2_0 veya IQ2_XS).
-- **8080 portunun zaten kullanımda olduğunu söylüyor.** PolyStrata zaten çalışıyor. Penceresini ara.
+- **8080 portunun zaten kullanımda olduğunu söylüyor.** atomic-engine zaten çalışıyor. Penceresini ara.
 
 Diğer sorunlar ve çözümleri: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Hâlâ takıldın mı? Bir
-[issue](https://github.com/simplexai-labs/PolyStrata/issues) aç ve `terminal` klasöründeki `strata-<model>.log` dosyasını ekle.
+[issue](https://github.com/AtomicBot-ai/Atomic-Chat/issues) aç ve `terminal` klasöründeki `strata-<model>.log` dosyasını ekle.
 Bir güvenlik sorunu mu buldun? Gizli olarak bildir: [SECURITY.md](SECURITY.md).
 
 ## Nasıl çalışıyor?
 
 Bu tür modeller genellikle yüzlerce gigabayt grafik belleği olan sunucularda çalışır. Senin ekran kartında 8-32 GB
-var. PolyStrata, **işi tüm bilgisayarına paylaştırarak** modeli sığdırır. Bir mutfak düşün: sürekli kullandığın
+var. atomic-engine, **işi tüm bilgisayarına paylaştırarak** modeli sığdırır. Bir mutfak düşün: sürekli kullandığın
 şeyler tezgâhta durur, geri kalanı kilerde bekler.
 
 Her modelin diyagramı ve nasıl çalıştığı: [docs/HOW_IT_WORKS_MODELS.md](docs/HOW_IT_WORKS_MODELS.md).
 
-## PolyStrata üzerine kurulanlar
+## atomic-engine üzerine kurulanlar
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img src="https://raw.githubusercontent.com/simplexai-labs/linger/main/assets/linger-story.webp" width="820" alt="28 saniyede Linger: yerel bir model kurar, uygulamalarını bağlar, e-postaları ve toplantıları hafızaya dönüştürür ve bir e-posta göndermeden önce sorar."></a><br>
 <sub>28 saniyede Linger: yerel bir model kurar, uygulamalarını bağlar, e-postaları ve toplantıları hafızaya dönüştürür ve bir e-posta göndermeden önce sorar.</sub></p>
 
 **[Linger](https://github.com/simplexai-labs/linger)**, tamamen kendi bilgisayarında çalışan açık kaynaklı kişisel bir ajandır; yerel modelleri
-PolyStrata üzerinde çalışır. Uygulamaların arasında ihtiyacın olanı bulur, önemli olanı hatırlar ve sen yokken
+atomic-engine üzerinde çalışır. Uygulamaların arasında ihtiyacın olanı bulur, önemli olanı hatırlar ve sen yokken
 işleri ilerletir. [Belgeler](https://docs.heylinger.com/) · [GitHub](https://github.com/simplexai-labs/linger)
 
-PolyStrata üzerine bir şey mi geliştirdin? Bir [issue](https://github.com/simplexai-labs/PolyStrata/issues) aç, buraya ekleyelim.
+atomic-engine üzerine bir şey mi geliştirdin? Bir [issue](https://github.com/AtomicBot-ai/Atomic-Chat/issues) aç, buraya ekleyelim.
 
 ## Emeği geçenler ve lisans
 
@@ -390,11 +390,11 @@ Ornith 1.5, ornith-ai tarafından geliştirildi;
 [mudler](https://huggingface.co/mudler/Ornith-1.5-35B-A3B-APEX-MTP-GGUF) tarafından yapılan APEX kuantizasyonuyla kullanılıyor.
 Tiel Coder 35B-A3B, Ornith 1.5 modelinin
 [peculiar-ragdoll](https://huggingface.co/peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP) tarafından kuantize edilmiş hâlidir;
-PolyStrata'da çalıştığını [u/Sensitive_Song4219](https://www.reddit.com/r/LocalLLM/comments/1x22inc/comment/pf3r111/) keşfetti.
+atomic-engine'da çalıştığını [u/Sensitive_Song4219](https://www.reddit.com/r/LocalLLM/comments/1x22inc/comment/pf3r111/) keşfetti.
 MiniCPM-V 4.7 35B-A3B, [OpenBMB](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) tarafından geliştirildi
-ve kendi kuantizasyonlarıyla kullanılıyor; PolyStrata'ya [iMilnb](https://github.com/iMilnb) getirdi.
+ve kendi kuantizasyonlarıyla kullanılıyor; atomic-engine'ya [iMilnb](https://github.com/iMilnb) getirdi.
 PolyStrata, Niko1221 ve katkıda bulunanların geliştirdiği
 [Strata](https://github.com/Niko1221/Strata) üzerine kurulmuştur ve
 [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) projesinin bazı parçalarını kullanır. Emeği geçenlerin tamamı:
-[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#credits). PolyStrata, [MIT Lisansı](LICENSE) altında açık kaynaktır.
+[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#credits). atomic-engine, [MIT Lisansı](LICENSE) altında açık kaynaktır.
 Birkaç parçanın ve tüm modellerin kendi lisansları vardır ([hangileri](docs/HOW_IT_WORKS.md#license)).

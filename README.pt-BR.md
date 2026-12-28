@@ -1,4 +1,4 @@
-<h1 align="center">PolyStrata</h1>
+<h1 align="center">atomic-engine</h1>
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · **Português** · [Türkçe](README.tr.md)
 
@@ -9,13 +9,13 @@ Qwen3.8-Flash-Next, Hy4-Flash, GLM 5.3 Flash, DeepSeek V4 Flash, LFM2.5, Flint, 
 
 <p align="center"><img src="docs/media/speed.svg" width="820" alt="Tokens por segundo ao escrever uma resposta: o Qwen3.6-35B-A3B escreve 106 em um notebook com placa de 8 GB e 374 em uma RTX 4090 D"></p>
 
-<p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="Claude Code em um terminal ao lado do API Monitor do PolyStrata"><br>
+<p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="Claude Code em um terminal ao lado do API Monitor do atomic-engine"><br>
 <sub>Claude Code com Qwen3.6-35B-A3B UD-Q3_K_M no notebook com a placa de 8 GB, em tempo real: ele adiciona uma opção <code>--json</code> a um programa pequeno, escreve um teste e roda os testes. O servidor tinha lido o prompt de sistema do Claude Code ao iniciar (<code>"warm_start": true</code>).</sub></p>
 
-<p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="Linger com o PolyStrata escrevendo uma vila em 3D"><br>
-<sub><a href="https://github.com/simplexai-labs/linger">Linger</a> com o PolyStrata: o Inkling 2 Mini UD-Q3_K_XL, no notebook com placa de 8 GB e a cerca de 33 tokens por segundo, escreve uma vila low-poly em um único arquivo three.js, e o Linger o abre.</sub></p>
+<p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="Linger com o atomic-engine escrevendo uma vila em 3D"><br>
+<sub><a href="https://github.com/simplexai-labs/linger">Linger</a> com o atomic-engine: o Inkling 2 Mini UD-Q3_K_XL, no notebook com placa de 8 GB e a cerca de 33 tokens por segundo, escreve uma vila low-poly em um único arquivo three.js, e o Linger o abre.</sub></p>
 
-O PolyStrata roda modelos de IA grandes num PC comum, modelos que normalmente precisam de um servidor.
+O atomic-engine roda modelos de IA grandes num PC comum, modelos que normalmente precisam de um servidor.
 Eles conversam, escrevem código e funcionam com seus apps e agentes de programação. Nada sai do seu PC.
 
 Ele roda catorze modelos, com dois motores:
@@ -24,7 +24,7 @@ Ele roda catorze modelos, com dois motores:
   12 GB ou mais, no Windows ou no Linux. Ele também entende imagens. O motor dele é o do
   [Strata](https://github.com/Niko1221/Strata), sem mudanças.
 
-Os outros treze usam um motor escrito para o PolyStrata, com uma placa NVIDIA ou [duas](docs/MULTI_GPU.md#the-strata-poly-models): os treze no Linux, e todos menos o GLM 5.3 Flash e o
+Os outros treze usam um motor escrito para o atomic-engine, com uma placa NVIDIA ou [duas](docs/MULTI_GPU.md#the-strata-poly-models): os treze no Linux, e todos menos o GLM 5.3 Flash e o
 DeepSeek V4 Flash também no Windows. São experimentais: só rodaram em um PC com uma placa de 32 GB, nove dos menores também em um
 notebook com uma placa de 8 GB, e o Groot num PC com uma RTX 5060 de 8 GB.
 
@@ -94,12 +94,12 @@ Notebook: RTX 4070 Laptop (8 GB), Core i7-14700HX, 32 GB de RAM. Estação de tr
 
 O Qwen3.8-Flash-Next e o Hy4-Flash rodam nos motores do projeto [Strata](https://github.com/Niko1221/Strata) e foram medidos por esse projeto. Qwen3.8-Flash-Next num PC com uma RTX 5070 (12 GB) e 64 GB de RAM: IQ2_XS escreve a 79 e lê um prompt de 32K a 2,090 ([todos os tamanhos](docs/models/qwen38.pt-BR.md)). Hy4-Flash numa RTX 5090: escreve entre 90 e 111 e lê um prompt de 128K a 1,694 ([a versão dele](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)).
 
-Os onze modelos do motor próprio do PolyStrata foram medidos com o benchmark dele, que você pode rodar no seu PC:
+Os onze modelos do motor próprio do atomic-engine foram medidos com o benchmark dele, que você pode rodar no seu PC:
 `python polystrata.py benchmark --model <name> --prompt-tokens 24000`
 ([o que ele envia e mostra](docs/BACKENDS.md#benchmark), em inglês).
 O que outras pessoas mediram nas próprias placas, e como comparar com o llama.cpp na sua:
 [resultados da comunidade](docs/COMMUNITY_BENCHMARKS.md#the-models-polystrata-adds) (em inglês).
-No notebook, o PolyStrata leu os prompts de 2.7 a 3.5 vezes mais rápido que o llama.cpp b11540 e escreveu de
+No notebook, o atomic-engine leu os prompts de 2.7 a 3.5 vezes mais rápido que o llama.cpp b11540 e escreveu de
 1.5 a 1.8 vezes mais rápido, com o Qwen3.6 e com o Tiel Coder ([as duas medições](docs/COMMUNITY_BENCHMARKS.md#comparing-with-llamacpp), em inglês).
 
 ## Quanta RAM ele ocupa
@@ -178,7 +178,7 @@ Como foi medido: [docs/BACKENDS.md](docs/BACKENDS.md#less-of-the-pcs-ram-and-vra
 | [Inkling 2 Mini](docs/models/inkling.md) (experimental) | NVIDIA, 8 GB ou mais; rodou numa RTX 4090 D e numa RTX 4070 Laptop (8 GB, UD-Q3_K_XL) | cerca de 21 GB ao lado de uma placa de 8 GB para UD-Q4_K_XL, estimativa do instalador | 9 a 18 GB | Windows, Linux, Mac (beta) |
 | [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18) (motor do projeto Strata) | NVIDIA V100 a RTX 50, 8 GB ou mais; AMD RX 6000 a 9000 e Strix Halo; Intel Arc | 64 GB ou mais para SQ-64, 96 GB para SQ-96, 128 GB para SQ-128 | 130 a 181 GB, num SSD | Windows, Linux, Mac |
 
-A RAM é a estimativa do instalador; uma placa maior precisa de menos. O instalador cuida de todo o resto: no Windows ele baixa o motor já compilado e só compila no seu PC num processador sem AVX2, para os modelos próprios do PolyStrata numa placa AMD, ou quando o motor da sua cópia é mais novo que a última versão, e oferece instalar as ferramentas que faltam. Duas ou três placas podem dividir um modelo ([multi-GPU](docs/MULTI_GPU.md)). Placas de vídeo mais antigas, Intel Arc, Macs com Apple Silicon (Qwen3.8-Flash-Next, e Qwen3.6, LFM2.5 e Inkling 2 Mini como beta), Strix Halo e processadores antigos sem AVX2: [a lista completa](docs/INSTALL.md#what-you-need). A placa, a RAM e os tamanhos de cada modelo em detalhe estão na página dele.
+A RAM é a estimativa do instalador; uma placa maior precisa de menos. O instalador cuida de todo o resto: no Windows ele baixa o motor já compilado e só compila no seu PC num processador sem AVX2, para os modelos próprios do atomic-engine numa placa AMD, ou quando o motor da sua cópia é mais novo que a última versão, e oferece instalar as ferramentas que faltam. Duas ou três placas podem dividir um modelo ([multi-GPU](docs/MULTI_GPU.md)). Placas de vídeo mais antigas, Intel Arc, Macs com Apple Silicon (Qwen3.8-Flash-Next, e Qwen3.6, LFM2.5 e Inkling 2 Mini como beta), Strix Halo e processadores antigos sem AVX2: [a lista completa](docs/INSTALL.md#what-you-need). A placa, a RAM e os tamanhos de cada modelo em detalhe estão na página dele.
 
 Do que cada um dos seis (Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder e MiniCPM-V) precisa e como foi conferido: [docs/BACKENDS.md](docs/BACKENDS.md#install) (em inglês).
 
@@ -189,19 +189,19 @@ Do que cada um dos seis (Qwen3.6, Clover, Ornith 1.5, Gemma 4, Tiel Coder e Mini
 Você usa um assistente de programação com IA (Claude Code, Cursor, Codex, GitHub Copilot, ...)? Cole isto nele:
 
 ```text
-Set up PolyStrata on this PC for me: https://github.com/simplexai-labs/PolyStrata - follow docs/AI_SETUP.md in that repository.
+Set up atomic-engine on this PC for me: https://github.com/AtomicBot-ai/atomic-engine - follow docs/AI_SETUP.md in that repository.
 ```
 
 Ele verifica sua placa de vídeo, RAM e disco e escolhe o modelo que cabe. Depois instala, inicia e explica como
-conectar seus apps. Ferramentas de IA também podem instalar, iniciar e parar o PolyStrata pelo
+conectar seus apps. Ferramentas de IA também podem instalar, iniciar e parar o atomic-engine pelo
 [servidor MCP](docs/MCP_SERVER.md) dele.
 
 ### Ou faça você mesmo
 
-[Baixe o PolyStrata](https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip) e descompacte (ou use `git clone`).
-**Windows:** clique duas vezes em **`START-HERE.bat`**. **Linux:** rode **`./setup.sh`** na pasta do PolyStrata.
+[Baixe o atomic-engine](https://github.com/AtomicBot-ai/atomic-engine/archive/refs/heads/main.zip) e descompacte (ou use `git clone`).
+**Windows:** clique duas vezes em **`START-HERE.bat`**. **Linux:** rode **`./setup.sh`** na pasta do atomic-engine.
 
-**Mac (Apple Silicon, M1 a M5, macOS 15 ou mais recente):** instale uma vez as Command Line Tools da Apple (`xcode-select --install` no Terminal; o Xcode em si não é necessário). Depois abra o Terminal na pasta do PolyStrata e rode **`./setup.sh`**. Ele compila o motor do Mac no seu Mac (uns 7 minutos), faz as mesmas perguntas, baixa o modelo e o inicia. Da próxima vez, `./setup.sh` inicia na hora. Qual tamanho cabe no seu Mac e qual a velocidade: [docs/MAC.md](docs/MAC.md). Por padrão ele instala o Qwen3.8-Flash-Next. `./setup.sh --family qwen36` ou `--family lfm25` instala em vez disso o Qwen3.6 ou o LFM2.5 no motor Metal do strata-poly, como beta: num M5 Ultra, o Qwen3.6 UD-Q2_K_XL escreveu 134 tokens/s num chat curto e leu um prompt de 3,768 tokens a 2,978 tokens/s. `--family inkling` instala o Inkling 2 Mini do mesmo jeito: no M5 Ultra, o UD-Q3_K_XL escreveu 105 tokens/s num chat curto, leu um prompt de 32,768 tokens a 2,442 tokens/s e escreveu 107 tokens/s depois; ele lê as imagens na CPU. O instalador também oferece GLM, DeepSeek, Ornith, Gemma 4, Tiel Coder e MiniCPM-V no Mac, mas eles ainda não rodaram lá com os pesos de verdade. Kolibri, Flint e Clover precisam de uma placa NVIDIA ou AMD.
+**Mac (Apple Silicon, M1 a M5, macOS 15 ou mais recente):** instale uma vez as Command Line Tools da Apple (`xcode-select --install` no Terminal; o Xcode em si não é necessário). Depois abra o Terminal na pasta do atomic-engine e rode **`./setup.sh`**. Ele compila o motor do Mac no seu Mac (uns 7 minutos), faz as mesmas perguntas, baixa o modelo e o inicia. Da próxima vez, `./setup.sh` inicia na hora. Qual tamanho cabe no seu Mac e qual a velocidade: [docs/MAC.md](docs/MAC.md). Por padrão ele instala o Qwen3.8-Flash-Next. `./setup.sh --family qwen36` ou `--family lfm25` instala em vez disso o Qwen3.6 ou o LFM2.5 no motor Metal do strata-poly, como beta: num M5 Ultra, o Qwen3.6 UD-Q2_K_XL escreveu 134 tokens/s num chat curto e leu um prompt de 3,768 tokens a 2,978 tokens/s. `--family inkling` instala o Inkling 2 Mini do mesmo jeito: no M5 Ultra, o UD-Q3_K_XL escreveu 105 tokens/s num chat curto, leu um prompt de 32,768 tokens a 2,442 tokens/s e escreveu 107 tokens/s depois; ele lê as imagens na CPU. O instalador também oferece GLM, DeepSeek, Ornith, Gemma 4, Tiel Coder e MiniCPM-V no Mac, mas eles ainda não rodaram lá com os pesos de verdade. Kolibri, Flint e Clover precisam de uma placa NVIDIA ou AMD.
 
 Os passos são os mesmos para NVIDIA e AMD. O instalador encontra sua placa e configura o engine certo para ela.
 Ele faz algumas perguntas:
@@ -220,11 +220,11 @@ Os catorze estão na lista de modelos do instalador. `./setup.sh --family glm`, 
 `gemma4`, `tiel`, `minicpmv`, `kolibri`, `groot` ou `inkling` vai direto para um deles ([o que ele pergunta e grava](docs/GLM.md#install), em inglês).
 
 > **Enquanto o modelo inicia, seu PC pode ficar lento ou parar de responder por 1-3 minutos** (mais na primeira vez).
-> O PolyStrata carrega 35-55 GB na sua RAM e reserva parte dela para a placa de vídeo. Isso é normal. Espere e não
-> feche a janela. A janela mostra o que o PolyStrata está fazendo.
+> O atomic-engine carrega 35-55 GB na sua RAM e reserva parte dela para a placa de vídeo. Isso é normal. Espere e não
+> feche a janela. A janela mostra o que o atomic-engine está fazendo.
 
 **Da próxima vez**, rode `START-HERE.bat` (ou `./setup.sh`) de novo. Ele inicia na hora e não baixa nada duas
-vezes. Feche a janela para parar o modelo. `UPDATE.bat` (`./setup.sh --update`) atualiza o PolyStrata sem iniciá-lo.
+vezes. Feche a janela para parar o modelo. `UPDATE.bat` (`./setup.sh --update`) atualiza o atomic-engine sem iniciá-lo.
 Vindo do 0.1.45-poly.10 ou anterior: os arquivos do setup agora ficam em `terminal/` ([o que mudar](docs/INSTALL.md#coming-from-0145-poly10-or-older)).
 Atualização, várias placas, onde ficam os arquivos e todas as opções: [docs/INSTALL.md](docs/INSTALL.md).
 
@@ -263,7 +263,7 @@ Os catorze modelos são usados do mesmo jeito, pela mesma API.
 
 - **Como seu agente pessoal:** recomendamos o [Linger](https://github.com/simplexai-labs/linger). Baixe para Mac (Apple Silicon), Windows ou Linux na
   [versão mais recente](https://github.com/simplexai-labs/linger/releases/latest).
-- **No terminal:** `python polystrata.py --model <name>` na pasta do PolyStrata abre um chat com um modelo instalado, e
+- **No terminal:** `python polystrata.py --model <name>` na pasta do atomic-engine abre um chat com um modelo instalado, e
   `--list-models` lista todos ([mais](docs/INSTALL.md#the-terminal)).
 - **No navegador:** `http://127.0.0.1:8080` tem um **Monitor** ao vivo do modelo e da sua
   GPU/CPU/RAM, o **Requests**, que abre o [monitor de requisições da API](docs/DETAILS.md#api-request-monitor) numa aba
@@ -285,15 +285,15 @@ Onde eles diferem:
 | | Qwen3.8-Flash-Next | GLM 5.3 Flash | DeepSeek V4 Flash | LFM2.5-24B-A2B | Flint 40B-A2.5B | Kolibri 1 | Qwen3.6-35B-A3B, Clover-35B-A3B-Preview, Ornith 1.5, Gemma 4 26B-A4B, Tiel Coder 35B-A3B, MiniCPM-V 4.7 35B-A3B |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **Imagens** | Responda sim para "Images?" na instalação. Depois anexe imagens no seu app. Com menos de 24 GB de memória de vídeo, o codificador de imagens roda no processador, tanto na NVIDIA quanto na AMD. | Ainda não. | Ele só lê texto. | Ele só lê texto. | Ele só lê texto. | Ele só lê texto. | Responda sim para "Images?" na instalação, e depois como no Qwen3.8-Flash-Next. Numa placa com menos de 16 GB, o codificador de imagens roda no processador, e uma imagem leva alguns segundos. O Clover só lê texto. |
-| **Uma requisição por vez** | Por padrão, o PolyStrata responde uma requisição e as outras esperam. Para responder várias ao mesmo tempo, defina `"parallel": 2` ([BATCHING.md](docs/BATCHING.md)). Numa placa de 12 GB, isso deixa cada resposta mais lenta. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. |
+| **Uma requisição por vez** | Por padrão, o atomic-engine responde uma requisição e as outras esperam. Para responder várias ao mesmo tempo, defina `"parallel": 2` ([BATCHING.md](docs/BATCHING.md)). Numa placa de 12 GB, isso deixa cada resposta mais lenta. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. | Uma por vez, as outras esperam. |
 | **Várias conversas** | Por padrão várias ficam na RAM enquanto houver espaço, então as mensagens seguintes e os agentes que se revezam começam em segundos ([detalhes](docs/DETAILS.md#conversation-cache)). | A última é mantida. A instalação pergunta se deve manter várias na RAM, para que um agente e seus subagentes se revezem sem que os prompts sejam lidos de novo ([como](docs/GLM.md#several-conversations-at-once)). | Como o GLM 5.3 Flash. | Como o GLM 5.3 Flash. | Como o GLM 5.3 Flash. | Como o GLM 5.3 Flash. | Como o GLM 5.3 Flash. |
-| **Prompts longos** | O PolyStrata lê a primeira mensagem de uma conversa inteira, cerca de 1 minuto a cada 30,000 tokens. As mensagens seguintes começam em segundos. | A primeira mensagem é lida inteira, cerca de 40 segundos a cada 30,000 tokens. | A primeira mensagem é lida inteira, cerca de 29 segundos a cada 30,000 tokens. | A primeira mensagem é lida inteira: 30,000 tokens levam 1,3 a 1,5 segundo na estação de trabalho e 8 a 10 segundos no notebook de 8 GB. | A primeira mensagem é lida inteira: 30,000 tokens levam cerca de 2,3 segundos na estação de trabalho e 15 a 22 segundos no notebook de 8 GB. | A primeira mensagem é lida inteira: 30,000 tokens levam com Q2_K cerca de 6 segundos na estação de trabalho e cerca de 40 segundos no notebook de 8 GB. | A primeira mensagem é lida por inteiro: 30,000 tokens levam 4 a 5 segundos na estação de trabalho e 14 a 27 segundos no notebook de 8 GB. |
+| **Prompts longos** | O atomic-engine lê a primeira mensagem de uma conversa inteira, cerca de 1 minuto a cada 30,000 tokens. As mensagens seguintes começam em segundos. | A primeira mensagem é lida inteira, cerca de 40 segundos a cada 30,000 tokens. | A primeira mensagem é lida inteira, cerca de 29 segundos a cada 30,000 tokens. | A primeira mensagem é lida inteira: 30,000 tokens levam 1,3 a 1,5 segundo na estação de trabalho e 8 a 10 segundos no notebook de 8 GB. | A primeira mensagem é lida inteira: 30,000 tokens levam cerca de 2,3 segundos na estação de trabalho e 15 a 22 segundos no notebook de 8 GB. | A primeira mensagem é lida inteira: 30,000 tokens levam com Q2_K cerca de 6 segundos na estação de trabalho e cerca de 40 segundos no notebook de 8 GB. | A primeira mensagem é lida por inteiro: 30,000 tokens levam 4 a 5 segundos na estação de trabalho e 14 a 27 segundos no notebook de 8 GB. |
 
 Mais: [onde os arquivos ficam salvos](docs/INSTALL.md#where-things-are-stored), [a API](docs/DETAILS.md#using-it).
 
 ### Opcional: mais velocidade com uma placa quando o modelo inteiro cabe na RAM
 
-Duas configurações opcionais (de RubenTorney, #1904 e #1905). Elas ajudam quando você usa uma placa de vídeo e sua RAM guarda todos os experts (o modo arena do PolyStrata, por exemplo Q2_0 ou IQ3_XXS num PC com 64 GB). Abra sua configuração `strata-<model>.json` na pasta `terminal` do PolyStrata ([onde](docs/INSTALL.md#where-things-are-stored)) e adicione:
+Duas configurações opcionais (de RubenTorney, #1904 e #1905). Elas ajudam quando você usa uma placa de vídeo e sua RAM guarda todos os experts (o modo arena do atomic-engine, por exemplo Q2_0 ou IQ3_XXS num PC com 64 GB). Abra sua configuração `strata-<model>.json` na pasta `terminal` do atomic-engine ([onde](docs/INSTALL.md#where-things-are-stored)) e adicione:
 
 - **Geração mais rápida:** `"--adapt-async", "1"` na lista `"args"`. O cache de experts passa a ser atualizado numa thread auxiliar em vez de pausar a resposta. Medido numa RTX 5070 (Windows, Q2_0): +4-5% de geração, +7-10% em código e documentos longos. As respostas podem diferir um pouco do padrão (ficam iguais de uma execução para outra).
 - **Leitura do prompt mais rápida no Windows:** `"STRATA_PIN_BY_NEED": "1"` no bloco `"env"`. O Windows só consegue travar cerca de metade da RAM para a placa; isto trava primeiro os experts de que a placa realmente precisa. Medido na RTX 5070: +4,4% na leitura do prompt.
@@ -303,11 +303,11 @@ Duas configurações opcionais (de RubenTorney, #1904 e #1905). Elas ajudam quan
 "env": { "STRATA_PIN_BY_NEED": "1" }
 ```
 
-Reinicie o PolyStrata (`START-HERE.bat` ou `./setup.sh`) depois da mudança. Para desfazer, remova as duas entradas.
+Reinicie o atomic-engine (`START-HERE.bat` ou `./setup.sh`) depois da mudança. Para desfazer, remova as duas entradas.
 
 ## Algo deu errado?
 
-- **Meu PC travou na primeira vez que o PolyStrata iniciou.** Isso é normal enquanto ele carrega o modelo. Espere e não
+- **Meu PC travou na primeira vez que o atomic-engine iniciou.** Isso é normal enquanto ele carrega o modelo. Espere e não
   feche a janela. Ainda travado depois de 10 minutos? Reinicie o PC, feche outros programas e tente de novo, ou
   escolha um tamanho menor.
 - **Parou durante o download ou a instalação.** Rode `START-HERE.bat` (ou `./setup.sh`) de novo. Ele continua de
@@ -315,30 +315,30 @@ Reinicie o PolyStrata (`START-HERE.bat` ou `./setup.sh`) depois da mudança. Par
 - **Está muito lento e a luz do disco não para de piscar, ou aparece "the engine stopped unexpectedly".** Seu PC
   não tem RAM livre suficiente. Feche outros programas (navegadores usam muita), ou escolha um tamanho menor (Q2_0
   ou IQ2_XS).
-- **Diz que a porta 8080 já está em uso.** O PolyStrata já está rodando. Procure a janela dele.
+- **Diz que a porta 8080 já está em uso.** O atomic-engine já está rodando. Procure a janela dele.
 
 Mais problemas e como resolver: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md). Ainda sem solução? Abra uma
-[issue](https://github.com/simplexai-labs/PolyStrata/issues) e anexe o `strata-<model>.log` da pasta `terminal`. Encontrou um
+[issue](https://github.com/AtomicBot-ai/Atomic-Chat/issues) e anexe o `strata-<model>.log` da pasta `terminal`. Encontrou um
 problema de segurança? Informe em particular: [SECURITY.md](SECURITY.md).
 
 ## Como funciona?
 
 Modelos como este normalmente rodam em servidores com centenas de gigabytes de memória de vídeo. Sua placa de vídeo
-tem 8-32 GB. O PolyStrata faz o modelo caber **dividindo o trabalho pelo PC inteiro**. Pense numa cozinha: o que você
+tem 8-32 GB. O atomic-engine faz o modelo caber **dividindo o trabalho pelo PC inteiro**. Pense numa cozinha: o que você
 usa o tempo todo fica na bancada, e o resto espera na despensa.
 
 O diagrama e a explicação de cada modelo: [docs/HOW_IT_WORKS_MODELS.pt-BR.md](docs/HOW_IT_WORKS_MODELS.pt-BR.md).
 
-## Construído sobre o PolyStrata
+## Construído sobre o atomic-engine
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img src="https://raw.githubusercontent.com/simplexai-labs/linger/main/assets/linger-story.webp" width="820" alt="O Linger em 28 segundos: ele instala um modelo local, conecta seus apps, transforma e-mails e reuniões em memória e pergunta antes de enviar um e-mail."></a><br>
 <sub>O Linger em 28 segundos: ele instala um modelo local, conecta seus apps, transforma e-mails e reuniões em memória e pergunta antes de enviar um e-mail.</sub></p>
 
 O **[Linger](https://github.com/simplexai-labs/linger)** é um agente pessoal de código aberto que roda inteiramente no seu PC, com os modelos
-locais no PolyStrata. Ele encontra o que você precisa nos seus apps, lembra o que importa e adianta o trabalho
+locais no atomic-engine. Ele encontra o que você precisa nos seus apps, lembra o que importa e adianta o trabalho
 enquanto você está fora. [Documentação](https://docs.heylinger.com/) · [GitHub](https://github.com/simplexai-labs/linger)
 
-Construiu algo sobre o PolyStrata? Abra uma [issue](https://github.com/simplexai-labs/PolyStrata/issues) e a gente adiciona aqui.
+Construiu algo sobre o atomic-engine? Abra uma [issue](https://github.com/AtomicBot-ai/Atomic-Chat/issues) e a gente adiciona aqui.
 
 ## Créditos e licença
 
@@ -352,8 +352,8 @@ Liquid AI. O Flint 40B-A2.5B é da [Recursive](https://huggingface.co/RecursiveS
 da Unsloth. O Inkling 2 Mini é da [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini), na quantização da Unsloth. O Groot 19B-A3B 261023 é do GrootTeam, na quantização do [bartowski](https://huggingface.co/bartowski/GrootTeam_Groot-19B-A3B-261023-GGUF). O Kolibri 1 é da [Aleph Alpha](https://huggingface.co/Aleph-Alpha/Kolibri-1), na conversão GGUF da [Hob-forge](https://huggingface.co/Hob-forge/Kolibri-1-GGUF). O Clover-35B-A3B-Preview é da [DiffuSpace](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview), na quantização de [maternion](https://huggingface.co/maternion/Clover-35B-A3B-Preview-GGUF) e no APEX de IsValorum. O Ornith 1.5 é da ornith-ai, na quantização APEX de
 [mudler](https://huggingface.co/mudler/Ornith-1.5-35B-A3B-APEX-MTP-GGUF). O Tiel Coder 35B-A3B é o Ornith 1.5 na quantização de
 [peculiar-ragdoll](https://huggingface.co/peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP);
-[u/Sensitive_Song4219](https://www.reddit.com/r/LocalLLM/comments/1x22inc/comment/pf3r111/) descobriu que ele roda no PolyStrata. O MiniCPM-V 4.7 35B-A3B é da [OpenBMB](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf),
+[u/Sensitive_Song4219](https://www.reddit.com/r/LocalLLM/comments/1x22inc/comment/pf3r111/) descobriu que ele roda no atomic-engine. O MiniCPM-V 4.7 35B-A3B é da [OpenBMB](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf),
 na quantização dela mesma; [iMilnb](https://github.com/iMilnb) o trouxe para o PolyStrata. O PolyStrata é feito sobre o [Strata](https://github.com/Niko1221/Strata) de Niko1221 e seus colaboradores,
 e usa partes do [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp). Todos os créditos:
-[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#credits). O PolyStrata é de código aberto sob a [MIT License](LICENSE).
+[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#credits). O atomic-engine é de código aberto sob a [MIT License](LICENSE).
 Algumas partes e todos os modelos têm licenças próprias ([quais](docs/HOW_IT_WORKS.md#license)).

@@ -904,7 +904,7 @@ class InstallQwen4OnStrataPoly(unittest.TestCase):
 
         # qwen4 is formally exposed as a Metal strata-poly family in --list-models
         self.assertIn("qwen4-unsloth", M.MAC_POLY_FAMILIES)
-        self.assertEqual(M.model_catalog()["qwen4"]["metal_engine"], "strata-poly")
+        self.assertEqual(M.model_catalog()["qwen4-unsloth"]["metal_engine"], "strata-poly")
         with mock.patch.dict(os.environ, {"STRATA_FEED_MODELS": "0"}):
             rc_list, out_list = quiet(M.main, ["--list-models"])
         self.assertEqual(rc_list, 0)
@@ -1128,7 +1128,7 @@ class Qwen4Nvfp4KvTests(unittest.TestCase):
                 verify_sha256=lambda *a, **k: None, run=fake_run, gpus=lambda: [c0, c1],
                 write_run_script=lambda tag, cfg, port, *_: t / f"run-{tag}.bat",
             ):
-                rc, out = quiet(setup.install_qwen4, a, "qwen4", c0, False, 13, [0, 1], 64.0, t / "data", [], 8080, None)
+                rc, out = quiet(setup.install_qwen4, a, a.family, c0, False, 13, [0, 1], 64.0, t / "data", [], 8080, None)
             self.assertEqual(rc, 0, out)
             self.assertIn("Ampere (SM80)", out)
             cfg = json.loads((t / "strata-qwen4-ud-iq2_xs.json").read_text(encoding="utf-8"))

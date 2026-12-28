@@ -35,13 +35,13 @@ V = r"(\d+\.\d+(?:\.\d+)*)"
 # an error, so rewording a line cannot quietly switch its check off.
 LINES = [
     ("AGENTS.md", r"^Version " + V + r", engine " + V + r"\.", ["product_version", "engine_version"]),
-    ("docs/AI_REFERENCE.md", r"PolyStrata on the Strata project's " + V + r", engine " + V + r"\)", ["product_version", "engine_version"]),
+    ("docs/AI_REFERENCE.md", r"Upstream release " + V + r", engine " + V + r"\.", ["product_version", "engine_version"]),
     ("tools/packaging/UPDATES.md", r'"control": \{"version": "' + V + '"', ["control_version"]),
     ("tools/packaging/UPDATES.md", r"pack-control <control folder> --version " + V, ["control_version"]),
     ("tools/packaging/UPDATES.md", r"VERSION file\s*\n\s*# \(" + V + r"\)", ["control_version"]),
     ("tools/packaging/UPDATES.md", r'"version": "' + V + r'", "platform": "linux-x86_64", "backend": "cuda"', ["engine_version"]),
     ("tools/packaging/UPDATES.md", r"engine/strata-engine-" + V + r"-linux-x86_64-cuda-cuda13", ["engine_version"]),
-    ("docs/MEDIA_KIT.md", r"for PolyStrata " + V + r"\.", ["product_version"]),
+    ("docs/MEDIA_KIT.md", r"Upstream release " + V + r"\.", ["product_version"]),
     ("tools/packaging/README.md", r"\(Terminal " + V + r", Control " + V + r", engines " + V + r"\)", ["product_version", "control_version", "engine_version"]),
     ("tools/packaging/ENGINE-COMPONENT.md", r'"name": "strata-engine", "version": "' + V + '"', ["engine_version"]),
     ("tools/packaging/ENGINE-COMPONENT.md", r"package_engine.py --src <build folder> --backend cuda --version " + V, ["engine_version"]),

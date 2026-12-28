@@ -1,0 +1,11 @@
+Nano Auto: experts=MXFP4 sm80_tc=1 budget_mib=22325 pin_room=1 context=8192 batch=256 cpu=10 fused=1 cache=1 mx=0 iq2s_tc=0 vnni=0 depth=0 draft=off
+Nano CPU experts: 10 threads, MXFP4 AVX2 Q8_1
+Nano expert cache: 46 slots per mapped bank (2785 MiB)
+NemoChonk CUDA: expert weights 14688 MiB resident, 31008 MiB mapped
+Nano split: cpu=2918 cached=2782 mixed=568 uploaded=0 fused_layers=285
+Nano split: cpu=28632 cached=19628 mixed=4598 uploaded=0 fused_layers=2413
+Nano split: cpu=28588 cached=19672 mixed=4584 uploaded=0 fused_layers=2413
+Nano split: cpu=23942 cached=24318 mixed=4604 uploaded=0 fused_layers=2413
+Nano split: cpu=29690 cached=18570 mixed=4570 uploaded=0 fused_layers=2413
+Nano split: cpu=27244 cached=21016 mixed=4616 uploaded=0 fused_layers=2413
+Nano split: cpu=27628 cached=20632 mixed=4570 uploaded=0 fused_layers=2413

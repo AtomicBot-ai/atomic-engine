@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B
 
 For Windows with 8 GB VRAM and 16 GB RAM, follow the
-[Qwen4 Poly setup](../../README.md#qwen4-on-windows-with-8-gb-vram-and-16-gb-ram).
+[Qwen4 Poly setup](../../README.md#quick-start).
 The `qwen4-poly` family supports automatic MTP on single-GPU CUDA with an embedded draft block.
 See [Poly engine settings](../QWEN4_POLY.md) for CUDA and Metal.
 

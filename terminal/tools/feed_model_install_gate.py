@@ -51,7 +51,7 @@ sys.path.insert(0, str(ROOT.parent / "tools" / "packaging"))
 
 REV = "0123456789abcdef0123456789abcdef01234567"
 REPO = "gate-test/Qwen4-Gate-GGUF"
-MODEL_ID = "qwen4-gate"
+MODEL_ID = "feed-gate"
 QUANT = "GATE-Q4"
 FILE_NAME = "Qwen4-Gate-GATE-Q4.gguf"
 SETUP_TIMEOUT = int(os.environ.get("STRATA_GATE_SETUP_TIMEOUT", "300"))   # seconds for one setup run (the 0.2 GB file takes about 6)
@@ -60,7 +60,7 @@ NO_DRAFT_LINE = "The model list says this model has no draft layer (MTP), so non
 
 # the shape of the small file: a q4_lite model cut down to 1 layer of 8 experts, so a run takes seconds and the file is 0.2 GB. --full: the case-B stand-in of the rehearsal
 # (4 layers of q4_lite, the shape a `-DSTRATA_GEOMETRY_FILE` engine of that rehearsal was built for)
-TINY = dict(layers=1, vocab=2048, set="n_expert=8,n_expert_used=2,n_ff=64")
+TINY = dict(layers=2, vocab=2048, set="n_expert=8,n_expert_used=2,n_ff=64")
 FULL = dict(layers=4, vocab=None, set="")
 
 

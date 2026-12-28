@@ -774,8 +774,8 @@ class TestLoadSavedPins(unittest.TestCase):
 class TestMetalPolySetupAndLauncher(unittest.TestCase):
     def setUp(self):
         H.no_feed(self)
-        self.qwen4_spec = H.M.S.family_models("qwen4")["UD-IQ2_XS"]
-        self.qwen4_q4_spec = H.M.S.family_models("qwen4")["UD-Q4_K_XL"]
+        self.qwen4_spec = H.M.S.family_models("qwen4-unsloth")["UD-IQ2_XS"]
+        self.qwen4_q4_spec = H.M.S.family_models("qwen4-unsloth")["UD-Q4_K_XL"]
 
     def test_16gb_and_24gb_qwen4_presets_and_48gb_lossless_preserved(self):
         # 16 GB Apple Silicon fast preset includes full Linger-safe flags + persistent shared-prefix dir
@@ -787,7 +787,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         plan_16 = P.apply_auto_profile(
             cfg_16, ns_fast, {},
             info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
-            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            family="qwen4-unsloth", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
             context=24576, parallel=1, draft=True,
         )
         args_16 = cfg_16["args"]
@@ -811,7 +811,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         P.apply_auto_profile(
             cfg_24, ns_ll, {},
             info={"chip": "Apple M4", "ram_gb": 24.0, "perf_cores": 4},
-            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            family="qwen4-unsloth", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
             context=16384, parallel=1, draft=True,
         )
         self.assertEqual(P.flag_value(cfg_24["args"], "--snap-dtype"), "fp16")
@@ -823,7 +823,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         P.apply_auto_profile(
             cfg_no_cache, ns_ll, {},
             info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
-            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            family="qwen4-unsloth", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
             context=16384, parallel=1, draft=True,
         )
         self.assertNotIn("--snap-dtype", cfg_no_cache["args"])
@@ -834,7 +834,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         plan_off = P.apply_auto_profile(
             cfg_off, ns_off, cfg_16,
             info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
-            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            family="qwen4-unsloth", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
             context=24576, parallel=1, draft=True,
         )
         done = {**cfg_16, **cfg_off}
@@ -849,7 +849,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         P.apply_auto_profile(
             cfg_rerun, ns_fast, edited_old,
             info={"chip": "Apple M4", "ram_gb": 16.0, "perf_cores": 4},
-            family="qwen4", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
+            family="qwen4-unsloth", model="UD-IQ2_XS", model_spec=self.qwen4_spec,
             context=24576, parallel=1, draft=True,
         )
         self.assertNotIn("effort_position", cfg_rerun)
@@ -860,7 +860,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
         for ram_gb, exp_conv in ((48.0, "2048"), (96.0, "8192"), (256.0, "8192")):
             plan_hi = P.recommend_poly_args(
                 {"chip": "Apple M5 Ultra" if ram_gb >= 96.0 else "Apple M4 Max", "ram_gb": ram_gb, "perf_cores": 12},
-                family="qwen4", model="UD-Q4_K_XL", model_spec=self.qwen4_q4_spec,
+                family="qwen4-unsloth", model="UD-Q4_K_XL", model_spec=self.qwen4_q4_spec,
                 context=16384, parallel=1, draft=True, profile="fast",
             )
             self.assertEqual(plan_hi["regime"], "all_cached")

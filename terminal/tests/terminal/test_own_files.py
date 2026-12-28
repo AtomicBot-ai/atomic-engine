@@ -353,7 +353,9 @@ class Table(unittest.TestCase):
                 if family not in row.get("families", ("qwen", "swift")):
                     continue
                 names = {setup.model_file(fam, model, i) for i in range(1, setup.model_shards(fam, model) + 1)}
-                key = f"{family}/{model}"
+                # The two launchers use identical files. File recognition has one
+                # canonical row per set of shards, independent of the launcher.
+                key = f"{'qwen4-poly' if family == 'qwen4' else family}/{model}"
                 have = {Path(n).name for n in (table.get(key) or {}).get("files", [])}
                 if key not in models.SUPPORTED_SELECTIONS or have != names:
                     missing.append(key)

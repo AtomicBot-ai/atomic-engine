@@ -1,7 +1,7 @@
-# PolyStrata in Docker
+# atomic-engine in Docker
 
 Run Qwen3.8-Flash-Next in a container. The image holds the Strata project's engine and its Terminal, built here from
-`tools/docker`; PolyStrata's own models (strata-poly) are not in it, so for them use `START-HERE.bat` or `./setup.sh`
+`tools/docker`; atomic-engine's own models (strata-poly) are not in it, so for them use `START-HERE.bat` or `./setup.sh`
 ([INSTALL.md](INSTALL.md)). Install Docker, the host GPU driver and the GPU-access requirements in the table below.
 NVIDIA and AMD images can download and prepare a model on first start; Intel Arc needs prepared model files. Keep the
 data volume to reuse downloads and settings.
@@ -29,13 +29,13 @@ Docker on a **Mac** has no access to the Mac's graphics chip (no Metal): run `./
 Not sure which NVIDIA image? Take `cuda13` when `nvidia-smi` shows driver 580 or newer and the card is an RTX; otherwise `cuda12`.
 A wrong pick does no harm: the container starts, says in plain words that the engine does not fit this card, and stops.
 
-PolyStrata does not publish ready-made images. Build the image for your card with [Build it yourself](#build-it-yourself)
+atomic-engine does not publish ready-made images. Build the image for your card with [Build it yourself](#build-it-yourself)
 first; the examples below use the tags in this table (`strata:cuda13` and so on), and you can give your image another
 name and use that in their place.
 
 ## One command per card
 
-Each command runs PolyStrata in the background, keeps your files in the volume `strata-data`, and listens only on this computer
+Each command runs atomic-engine in the background, keeps your files in the volume `strata-data`, and listens only on this computer
 (`127.0.0.1:8080`). Choose `FAMILY` and `MODEL`, and generate your own key. The examples select ISTA-DASLab originals explicitly. The first start downloads the model (tens of GB): watch it with
 `docker logs -f strata`. Already have the model's GGUF files? Add `-e MODEL_PATH=/models -v /your/folder:/models:ro` and nothing is
 downloaded for the model itself ([Files you already have](#files-you-already-have)).
@@ -70,7 +70,7 @@ docker run -d --name strata --device /dev/dri --group-add $(getent group render 
 
 What the options are for: `--ulimit memlock=-1:-1` lets the engine pin the RAM it uses for the model, `--shm-size 2g` gives
 it shared memory, and `--stop-timeout 120` gives the model two minutes to unload when you stop the container (Docker's
-default 10 seconds is too short for a big model). Do not put a memory limit on the container: PolyStrata plans from the whole
+default 10 seconds is too short for a big model). Do not put a memory limit on the container: atomic-engine plans from the whole
 computer's RAM and loads tens of GB.
 
 To print the key you made: `echo` it before you start (it is in your shell history otherwise), or ask the running container:
@@ -78,7 +78,7 @@ To print the key you made: `echo` it before you start (it is in your shell histo
 
 ### Intel Arc
 
-PolyStrata's downloader prepares NVIDIA and AMD cards. For an Arc card the container **uses prepared model files**: the model's
+atomic-engine's downloader prepares NVIDIA and AMD cards. For an Arc card the container **uses prepared model files**: the model's
 GGUF files in a folder you mount (`-v /srv/gguf/IQ3_S:/models:ro` and `-e MODEL_PATH=/models`), and the prepared pack and MTP
 layer in the data volume (`/data/PolyStrata-data/packs/<model>` and `/data/PolyStrata-data/mtp/rt`, made by the Intel installer on
 this or another computer, see [INTEL.md](INTEL.md)). Without them the container tells you which file is missing and stops.
@@ -97,7 +97,7 @@ docker compose -f docker-compose.nvidia.yml up -d
 docker compose -f docker-compose.nvidia.yml logs -f
 ```
 
-The files name the Strata project's images (`ghcr.io/niko1221/strata`) as their default. PolyStrata does not publish images
+The files name the Strata project's images (`ghcr.io/niko1221/strata`) as their default. atomic-engine does not publish images
 there, so set `STRATA_IMAGE` in `.env` to the image you built (for example `strata:cuda13`).
 
 They set what the commands above set: the GPU (`deploy.resources.reservations.devices` for NVIDIA, `/dev/kfd` and
@@ -112,7 +112,7 @@ screens; leave out what you do not care about.
 
 | Variable | What it does | Default |
 | --- | --- | --- |
-| `MODEL` | model size: `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `Q2_0`, `UD-Q4_K_XL`, ... ([MODELS.md](MODELS.md)) | PolyStrata picks what suits the card, and says so in the log |
+| `MODEL` | model size: `IQ2_XS`, `IQ3_XXS`, `IQ3_S`, `Q2_0`, `UD-Q4_K_XL`, ... ([MODELS.md](MODELS.md)) | atomic-engine picks what suits the card, and says so in the log |
 | `FAMILY` | `qwen`, `unsloth`, `gyro`, `coder`, `swift`, ...; use `qwen` for the original ISTA-DASLab packs | installer recommendation; may differ by hardware |
 | `MODEL_PATH` | GGUF files you already have: a folder or one `.gguf`, **inside the container** (mount it with `-v`, `:ro` is fine) | download |
 | `ALLOW_DOWNLOAD` | `1`: go on and download the model although model files of the older layout were left unread in `/data/models` | stop |
@@ -158,14 +158,14 @@ Mount the folder with the model's GGUF files read-only and name it: `-v /srv/ggu
   is 1.5 GB (the engine reads the experts from your GGUF files), the DFlash2 drafter 0.8 GB on disk (a 1.2 GB download, fetched once), and
   with `VISION=on` the picture reader 0.9 GB: 3.1 GB for the whole volume. With the MTP draft layer as the drafter instead (`DRAFTING=mtp`) the
   layer is about 6 GB, fetched once. `VISION=off` skips the picture reader.
-- Links to the files work when the links' targets are mounted too, and `MODEL` is set (without `MODEL`, PolyStrata identifies the files itself
+- Links to the files work when the links' targets are mounted too, and `MODEL` is set (without `MODEL`, atomic-engine identifies the files itself
   and does not follow links).
 - Without `MODEL_PATH`, files you put into the volume by hand (`/data/PolyStrata-data/models/<model folder>/`) are found as well, if they have the
   published names.
 
 ## The API key
 
-The server listens on every address **inside** the container (that is what lets the published port work), and PolyStrata does not
+The server listens on every address **inside** the container (that is what lets the published port work), and atomic-engine does not
 serve beyond this computer without a key. So a key is always on:
 
 - **You set it** with `API_KEY` (16 characters or more; `openssl rand -hex 24` makes one) or `API_KEY_FILE`.
@@ -173,7 +173,7 @@ serve beyond this computer without a key. So a key is always on:
   `docker exec strata strata launch --show-key --preset docker`.
 
 Publish the port as `-p 127.0.0.1:8080:8080` to keep it on this computer. Publish it as `-p 8080:8080` (or bind `0.0.0.0`) only
-when other computers should reach it, and then use a key you chose. PolyStrata warns in the log when the key is short. Every
+when other computers should reach it, and then use a key you chose. atomic-engine warns in the log when the key is short. Every
 request must send `Authorization: Bearer <key>`; `GET /health` answers without one.
 
 ## Connect your coding apps
@@ -240,7 +240,7 @@ docker run --rm --gpus all ubuntu nvidia-smi       # must list your card
 
 With Podman use CDI: `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, then `--device nvidia.com/gpu=all`. If Podman
 cannot read that file (Ubuntu 24.04's Podman 4.9), see [Podman](#podman-rootless-on-ubuntu) below.
-If `nvidia-smi` inside the container works but PolyStrata says the driver is too old, you picked `cuda13` with a driver below 580:
+If `nvidia-smi` inside the container works but atomic-engine says the driver is too old, you picked `cuda13` with a driver below 580:
 use the `cuda12` image or update the driver.
 
 **AMD: `Permission denied` on `/dev/kfd`, or no card found.** The container needs the device files and your user (or the
@@ -255,7 +255,7 @@ SELinux (Fedora, RHEL) that still refuses the device files, add `--security-opt 
 **SELinux (Fedora, RHEL, Rocky): `Permission denied` on a folder you mounted.** Add `:z` (shared) or `:Z` (private) to the
 mount: `-v /srv/gguf/IQ3_XXS:/models:ro,z`. A named volume like `strata-data` needs nothing.
 
-**The container is killed or the computer swaps.** PolyStrata loads tens of GB into RAM: leave the container without a memory
+**The container is killed or the computer swaps.** atomic-engine loads tens of GB into RAM: leave the container without a memory
 limit, close other big programs, and pick a smaller `MODEL` ([MODELS.md](MODELS.md)). The log prints a warning when it sees a
 memory limit.
 
@@ -268,7 +268,7 @@ memory limit.
 an interrupted download continues where it stopped when you start the container again. The volume needs the model's size free
 (the log names it).
 
-**"No MODEL was set"** warning: fine, PolyStrata chose a model for your card; set `MODEL` to choose yourself.
+**"No MODEL was set"** warning: fine, atomic-engine chose a model for your card; set `MODEL` to choose yourself.
 
 ### Podman (rootless, on Ubuntu)
 

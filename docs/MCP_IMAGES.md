@@ -8,7 +8,7 @@ MCP image results are cached by SHA-256 next to the run configuration, in `<conf
 
 When the server has a vision encoder, tool images enter its existing image preparation path. Later turns send `strata-tool-media:<basename>` references; the authenticated server resolves these only inside its cache. With no vision encoder, the model receives the existing text-only fallback. This adds image transport, not a vision model.
 
-Search and image generation are supplied by configured MCP servers. PolyStrata does not bundle a paid search provider or a ComfyUI installation. Machine-specific adapters and lifecycle hooks are not included in this change.
+Search and image generation are supplied by configured MCP servers. atomic-engine does not bundle a paid search provider or a ComfyUI installation. Machine-specific adapters and lifecycle hooks are not included in this change.
 
 ## Validation without a GPU
 

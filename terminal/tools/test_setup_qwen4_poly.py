@@ -12,6 +12,17 @@ import setup
 
 
 class Qwen4Poly(unittest.TestCase):
+    def test_saved_configs_keep_their_family_and_canonical_size(self):
+        with TemporaryDirectory() as tmp:
+            for family in ("qwen4", "qwen4-poly", *setup.QWEN4_FAMILIES):
+                catalog = setup.FAMILIES.get(family) or setup.QWEN4_FAMILIES[family]
+                for model in setup.family_models(family):
+                    with self.subTest(family=family, model=model):
+                        path = Path(tmp) / f"strata-{catalog['tag']}{model.lower()}.json"
+                        path.write_text('{"args": []}', encoding="utf-8")
+                        saved = setup.choices_from_config(path)
+                        self.assertEqual((saved["family"], saved["model"]), (family, model))
+
     def test_catalog(self):
         original = setup.FAMILIES["qwen4"]
         poly = setup.FAMILIES["qwen4-poly"]

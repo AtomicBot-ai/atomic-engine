@@ -293,7 +293,54 @@ available. `STRATA_POLY_Q8_TC=0` disables the dense optimization only.
 
 The prompt kernels change floating-point addition order. Even greedy
 answers can change. Omit `--mx-prefill` and use a batch of at most 256
-to return to the original path. This option is off by default.
+to return to the original path with MX streaming disabled. This option is off by default.
+
+### Experimental MXFP4_MOE streaming
+
+On CUDA, set `POLY_NANO_MX_STREAM=1` in the worker environment and use
+`--auto --no-draft`. Auto still prefers the MX prefill path above when it
+fits. When all offloaded banks are pinned, the fused CPU path can send
+some cache misses directly to the GPU during generation. The engine uses
+recent timings to choose how many experts to send. It starts routing before
+attention and keeps active experts in the cache across prompt batches.
+Look for `Nano MX decode: direct uploads from pinned banks` on standard error.
+This path requires a second upload buffer and early transfers. A manual
+limit on CPU experts per token or `--cpu-adaptive` disables it.
+
+If MX prefill does not fit, Auto can group up to 4,096 prompt tokens in one batch,
+transfer each selected expert once per projection and start copying weights
+during attention. Look for `Nano MX streaming` on standard error to confirm
+that the worker selected it. Unset the variable to disable it.
+
+With enough free host RAM, the GPU cache can cover parts of every layer.
+The [24 GB RTX 4090 run](bench-results/2026-12-28-nemochonk-vast/README.md)
+mapped 45,696 MiB of expert weights into the process. File-backed pages can
+be evicted under memory pressure. A cold first request can be slower, and
+larger batches increase the wait between cancellation checks. The split
+between CPU and GPU changes, so check output quality on your workload.
+
+### Experimental IQ2_M prefill and streaming
+
+For the [second round of CUDA measurements](bench-results/2026-12-28-nemochonk-vast/iteration-2/README.md),
+we set both `POLY_NANO_IQ_PREFILL=1` and `POLY_NANO_IQ_STREAM=1` in the worker
+environment with `--auto --no-draft`. The first switch enables batched Q8_0
+projections, grouped expert products and parallel recurrent updates.
+It requires wide MMA and the default reduction order. With all experts in
+VRAM, this path targets SM89 and Auto can raise the batch to 1,024.
+Look for `Nano IQ prefill` on standard error.
+
+For an IQ2_M model that needs partial CPU offload, try
+`POLY_NANO_IQ_STREAM=1` with `--auto --no-draft` on CUDA SM80 or newer.
+The up projections must use IQ2_S and the down projections must use IQ2_S
+or IQ3_S. With enough RAM, Auto can batch up to 2,048 prompt tokens,
+transfer each cold expert matrix once per batch and cache experts across
+layers. If at least 80% of the weights fit in the remaining VRAM, the
+engine keeps whole layers on the GPU and caches parts of the rest. This
+lets the GPU choose experts for complete layers during generation.
+Look for `Nano IQ streamed` on standard error.
+For the tested Nano file, allow 27,888 MiB for the expert weights and
+8 GiB of free RAM beyond that. Larger batches can delay cancellation.
+Unset both variables to use the original batch planner.
 
 ### Optional IQ2_S Tensor Cores
 
@@ -303,6 +350,12 @@ Groups of five to eight use INT8 Tensor Cores. Smaller groups and other
 weight types use the usual CUDA kernels. The two 16-value dot products
 retain the IQ2_S integer rounding steps and the order of the final sum.
 This flag affects prompt processing only.
+
+On an SM89 build, such as the RTX 4090 build, this also lets the dense
+Q8_0 layers process a whole batch in one launch. Auto selects this path
+for IQ2_M. It needs at least 32 tokens in a batch and a multiple of eight.
+Other batch sizes keep the previous path. Set `STRATA_POLY_WIDE_MMA=0`
+to turn off the wide kernels. MX prefill uses its own kernels.
 
 `Nano TC` reports how many IQ2_S projections used Tensor Cores (`grouped`)
 out of all IQ2_S projections in those batches (`eligible`). A token can

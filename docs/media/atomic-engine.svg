@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title description">
+  <title id="title">atomic-engine</title>
+  <desc id="description">Local inference on consumer hardware. Three layers of a chip with selected tiles lit in green.</desc>
+  <defs>
+    <style>
+      .compact { display: none }
+      @media (max-width: 550px) {
+        .wide { display: none }
+        .compact { display: inline }
+      }
+    </style>
+    <radialGradient id="backdrop" cx="78%" cy="52%" r="62%">
+      <stop stop-color="#104237"/>
+      <stop offset=".46" stop-color="#0a211f"/>
+      <stop offset="1" stop-color="#090e11"/>
+    </radialGradient>
+    <pattern id="dots" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#a5ffda" opacity=".14"/>
+    </pattern>
+    <pattern id="grid" width="96" height="48" patternUnits="userSpaceOnUse">
+      <path d="M0 24 48 0l48 24-48 24Z" fill="none" stroke="#73e8b5" stroke-opacity=".14"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop offset=".45" stop-color="black"/>
+      <stop offset=".77" stop-color="white"/>
+    </linearGradient>
+    <mask id="right">
+      <rect width="1200" height="300" fill="url(#fade)"/>
+    </mask>
+    <linearGradient id="edge">
+      <stop stop-color="#1b4e45"/>
+      <stop offset=".48" stop-color="#142f2d"/>
+      <stop offset=".5" stop-color="#378275"/>
+      <stop offset=".52" stop-color="#0a1c1c"/>
+      <stop offset="1" stop-color="#163c36"/>
+    </linearGradient>
+    <linearGradient id="plate" x2="0" y2="1">
+      <stop stop-color="#307565"/>
+      <stop offset="1" stop-color="#0b2725"/>
+    </linearGradient>
+    <linearGradient id="tile" x2=".6" y2="1">
+      <stop stop-color="#3c685f"/>
+      <stop offset="1" stop-color="#162e2c"/>
+    </linearGradient>
+    <linearGradient id="active" x2=".7" y2="1">
+      <stop stop-color="#b5ffd8"/>
+      <stop offset=".5" stop-color="#55f7a5"/>
+      <stop offset="1" stop-color="#16c77c"/>
+    </linearGradient>
+    <filter id="glow" x="-60%" y="-120%" width="220%" height="340%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <clipPath id="frame">
+      <rect width="1200" height="300" rx="18"/>
+    </clipPath>
+    <!-- Circuit traces run out from the bottom plate. -->
+    <g id="traces" fill="none" stroke="#42de98" stroke-width="1.25" stroke-linejoin="round">
+      <path opacity=".42" d="M-94 27-198 79h-41l-92 46M-61 44-141 84v17l-74 37M-133 4-202 38h-48l-104 52M-142-12-285-84h-102M-90-42-190-92v-30l-151-76"/>
+      <path opacity=".8" d="M-77 36-184 90h-45l-36 18M-114 19-194 59h-70M-125-30-271-103v-23l-62-31M-67-49-172-102v-41l-98-49"/>
+      <g fill="#65f9b5" stroke="none">
+        <circle cx="-264" cy="59" r="3"/><circle cx="-184" cy="90" r="3"/>
+        <circle cx="-271" cy="-126" r="3"/><circle cx="-172" cy="-143" r="3"/>
+        <circle cx="-202" cy="38" r="2"/><circle cx="-285" cy="-84" r="2"/>
+      </g>
+    </g>
+    <path id="face" d="M-158-4-9-78Q0-83 9-78L158-4Q167 0 158 4L9 78Q0 83-9 78L-158 4Q-167 0-158-4Z"/>
+    <g id="layer" stroke-linejoin="round">
+      <path fill="url(#edge)" stroke="#53988a" d="M-162.5 0v11q0 2 4.5 4l149 74q9 5 18 0l149-74q4.5-2 4.5-4V0Z"/>
+      <use xlink:href="#face" fill="url(#plate)" stroke="#a3e6cf" stroke-width="1.5"/>
+      <use xlink:href="#face" transform="scale(.915)" fill="#0b1c1e" stroke="#78b8a7"/>
+    </g>
+    <g id="lit-layer">
+      <use xlink:href="#face" filter="url(#glow)" fill="#1fff99" opacity=".72"/>
+      <use xlink:href="#layer"/>
+      <use xlink:href="#face" transform="scale(.91)" fill="#23ee91" opacity=".45"/>
+      <use xlink:href="#face" transform="scale(.77)" fill="#096956" stroke="#80ffc0" stroke-width="2"/>
+    </g>
+    <g id="block">
+      <path d="M-33 0v6L0 22.5 33 6V0Z" fill="#0d2422" stroke="#467369"/>
+      <path d="M-33 0 0-16.5 33 0 0 16.5Z" fill="url(#tile)" stroke="#83b9aa"/>
+    </g>
+    <g id="selected">
+      <path d="M-33 0v8L0 24.5 33 8V0Z" fill="#0eaf70" stroke="#57ffac"/>
+      <path d="M-33 0 0-16.5 33 0 0 16.5Z" fill="url(#active)" stroke="#c6ffdc" stroke-width="1.5"/>
+      <ellipse rx="34" ry="17" fill="#2aff95" opacity=".55" filter="url(#glow)"/>
+    </g>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="300" fill="url(#backdrop)"/>
+    <rect width="1200" height="300" fill="url(#dots)" opacity=".55"/>
+    <g mask="url(#right)">
+      <rect width="1200" height="300" fill="url(#grid)"/>
+      <g transform="translate(937 181)">
+        <use xlink:href="#traces"/>
+        <use xlink:href="#traces" transform="scale(-1 1)"/>
+      </g>
+    </g>
+    <g transform="translate(937 108)">
+      <use xlink:href="#lit-layer" y="84"/>
+      <use xlink:href="#lit-layer" y="42"/>
+      <use xlink:href="#layer"/>
+      <!-- Four by four array, painted back to front. -->
+      <use xlink:href="#block" y="-62"/>
+      <use xlink:href="#selected" x="-36" y="-46"/>
+      <use xlink:href="#block" x="36" y="-44"/>
+      <use xlink:href="#block" x="-72" y="-26"/>
+      <use xlink:href="#block" y="-26"/>
+      <use xlink:href="#block" x="72" y="-26"/>
+      <use xlink:href="#block" x="-108" y="-8"/>
+      <use xlink:href="#block" x="-36" y="-8"/>
+      <use xlink:href="#selected" x="36" y="-10"/>
+      <use xlink:href="#block" x="108" y="-8"/>
+      <use xlink:href="#selected" x="-72" y="8"/>
+      <use xlink:href="#block" y="10"/>
+      <use xlink:href="#block" x="72" y="10"/>
+      <use xlink:href="#block" x="-36" y="28"/>
+      <use xlink:href="#block" x="36" y="28"/>
+      <use xlink:href="#block" y="46"/>
+    </g>
+    <g transform="translate(103 129)" stroke="#55efa2" stroke-width="15" stroke-linecap="round">
+      <path d="M-34 0H34M0-34V34M-24-24 24 24M-24 24 24-24"/>
+    </g>
+    <g font-family="Arial, Helvetica, sans-serif">
+      <text x="169" y="155" font-size="82" font-weight="700" letter-spacing="-4" fill="#f5fbf8">atomic-engine</text>
+      <text class="wide" x="172" y="208" font-size="29" letter-spacing=".1" fill="#bed5ce">Local inference on consumer hardware</text>
+      <text class="compact" x="172" y="216" font-size="42" fill="#bed5ce">Local LLM inference</text>
+    </g>
+  </g>
+</svg>

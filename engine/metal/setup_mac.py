@@ -993,7 +993,7 @@ def main(argv=None) -> int:
     # with the same unreachable host (#2363).
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
-    S.say("PolyStrata on a Mac (Apple Silicon, Metal)")
+    S.say("atomic-engine on a Mac (Apple Silicon, Metal)")
     data, elsewhere = S.data_folder_for(a)
     roots = [data, *elsewhere]
     models_root = Path(a.models_dir) if a.models_dir else data / "models"
@@ -1076,7 +1076,7 @@ def main(argv=None) -> int:
     S.pip_install(S.requirement_lines() if S.REQUIREMENTS.exists() else S.PY_PACKAGES, "numpy, jinja2, ...")
 
     # ---- 4. the engine
-    S.step(4, "the PolyStrata engine (Metal)")
+    S.step(4, "atomic-engine (Metal)")
     llama = S.llama_override()                         # None: ggml is the vendored third_party/strata-ggml (STRATA_GGML_DIR overrides)
     S.ok(f"llama.cpp {S.LLAMA_CPP_COMMIT[:7]} (ggml, gguf-py)")
     if a.build:
@@ -1144,7 +1144,7 @@ def main(argv=None) -> int:
         vexe = build_vision(llama)
 
     # ---- 6. the pack and the MTP draft layer
-    S.step(6, "preparing the model for PolyStrata")
+    S.step(6, "preparing the model for atomic-engine")
     env = dict(os.environ, **S.gguf_py_env())
     if ready:
         pack = rp["pack"]
@@ -1163,7 +1163,7 @@ def main(argv=None) -> int:
         if work:
             running = engine_pids()
             if running:
-                S.fail(f"a PolyStrata engine is running (pid {running[0]}): preparing a model beside it can freeze this Mac",
+                S.fail(f"an atomic-engine process is running (pid {running[0]}): preparing a model beside it can freeze this Mac",
                        "stop the server (close its window), then run ./setup.sh --setup again")
             lock_dir.mkdir(parents=True, exist_ok=True)
             prep_lock.write_text(str(os.getpid()))

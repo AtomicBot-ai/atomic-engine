@@ -1,0 +1,34 @@
+Nano Auto: experts=MXFP4 sm80_tc=1 budget_mib=46660 pin_room=1 context=8192 batch=2048 cpu=16 fused=1 cache=1 mx=1 iq2s_tc=0 vnni=0 depth=0 draft=off
+Nano CPU experts: 16 threads, MXFP4 AVX2 Q8_1
+Nano expert cache: 173 slots per mapped bank (2481 MiB)
+NemoChonk CUDA: expert weights 38352 MiB resident, 7344 MiB mapped
+Nano MX decode: direct uploads from pinned banks
+Nano MX: 7344 MiB pinned, batch=2048
+Nano MX: h2d_MiB=3112 unique=13420 rows=71680
+Nano split: cpu=224 cached=1212 mixed=110 uploaded=64 fused_layers=75
+Nano adaptive: cpu_only=42 split=13 gpu_only=9 retained=64
+Nano GPU routes: 345
+Nano MX: h2d_MiB=1891 unique=16762 rows=286720
+Nano split: cpu=1168 cached=11021 mixed=860 uploaded=511 fused_layers=635
+Nano adaptive: cpu_only=221 split=209 gpu_only=13 retained=511
+Nano GPU routes: 2921
+Nano MX: h2d_MiB=2060 unique=16726 rows=286720
+Nano split: cpu=1068 cached=11259 mixed=866 uploaded=373 fused_layers=635
+Nano adaptive: cpu_only=244 split=189 gpu_only=4 retained=373
+Nano GPU routes: 2921
+Nano MX: h2d_MiB=2103 unique=16762 rows=286720
+Nano split: cpu=898 cached=11478 mixed=742 uploaded=324 fused_layers=635
+Nano adaptive: cpu_only=221 split=150 gpu_only=6 retained=324
+Nano GPU routes: 2921
+Nano MX: h2d_MiB=5898 unique=37806 rows=2293760
+Nano split: cpu=758 cached=11411 mixed=568 uploaded=531 fused_layers=635
+Nano adaptive: cpu_only=119 split=165 gpu_only=98 retained=531
+Nano GPU routes: 2921
+Nano MX: h2d_MiB=5869 unique=37534 rows=2293760
+Nano split: cpu=912 cached=11365 mixed=680 uploaded=423 fused_layers=635
+Nano adaptive: cpu_only=196 split=144 gpu_only=39 retained=423
+Nano GPU routes: 2921
+Nano MX: h2d_MiB=5901 unique=37698 rows=2293760
+Nano split: cpu=658 cached=11618 mixed=520 uploaded=424 fused_layers=635
+Nano adaptive: cpu_only=133 split=127 gpu_only=67 retained=424
+Nano GPU routes: 2921

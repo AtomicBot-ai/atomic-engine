@@ -1525,5 +1525,138 @@
     "43bdc1b0cb764b5531d320816fb6004245256a414bfd55f1fdb69e3db42eaa57"
    ]
   }
+ },
+ "qwen4-poly/AD-IQ2_XS": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen4exp"
+  ],
+  "files": [
+   "Qwen4-35B-A3B-AD-IQ2_XS.gguf"
+  ],
+  "repo": "AtomicChat/Qwen4-35B-A3B-GGUF",
+  "pins": {
+   "Qwen4-35B-A3B-AD-IQ2_XS.gguf": [
+    24229947680,
+    "25aeccd8ed49780348d9f926efc6c87090d09f29e73f61d256cbf6a2be580f52"
+   ]
+  }
+ },
+ "qwen4-poly/AD-IQ3_S": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen4exp"
+  ],
+  "files": [
+   "Qwen4-35B-A3B-AD-IQ3_S.gguf"
+  ],
+  "repo": "AtomicChat/Qwen4-35B-A3B-GGUF",
+  "pins": {
+   "Qwen4-35B-A3B-AD-IQ3_S.gguf": [
+    31088349472,
+    "662ef4b8404f8c6246d0bc491f6810bfdc85e517ffa1f7da06a454a3cbed93fc"
+   ]
+  }
+ },
+ "qwen4-poly/AD-IQ4_XS": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen4exp"
+  ],
+  "files": [
+   "Qwen4-35B-A3B-AD-IQ4_XS.gguf"
+  ],
+  "repo": "AtomicChat/Qwen4-35B-A3B-GGUF",
+  "pins": {
+   "Qwen4-35B-A3B-AD-IQ4_XS.gguf": [
+    35430220064,
+    "d9215ed75d57d8026d11fdd832b273faa050149658faa5571b17944f46854759"
+   ]
+  }
+ },
+ "qwen4-poly/AD-Q4_K_M-Compact": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen4exp"
+  ],
+  "files": [
+   "Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf"
+  ],
+  "repo": "AtomicChat/Qwen4-35B-A3B-GGUF",
+  "pins": {
+   "Qwen4-35B-A3B-AD-Q4_K_M-Compact.gguf": [
+    36016656672,
+    "26caec88e4c5435f0ba5c9faac93670b16fd5e7428f4372f8c597a1f4551a2e1"
+   ]
+  }
+ },
+ "qwen4-poly/AD-Q4_K_M": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen4exp"
+  ],
+  "files": [
+   "Qwen4-35B-A3B-AD-Q4_K_M.gguf"
+  ],
+  "repo": "AtomicChat/Qwen4-35B-A3B-GGUF",
+  "pins": {
+   "Qwen4-35B-A3B-AD-Q4_K_M.gguf": [
+    38576714016,
+    "9afff24ac4f94c61e651919bf5344e4a846a501410580dde046f3ab27a5fd3e4"
+   ]
+  }
+ },
+ "qwen4-poly/AD-Q5_K_M": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen4exp"
+  ],
+  "files": [
+   "Qwen4-35B-A3B-AD-Q5_K_M.gguf"
+  ],
+  "repo": "AtomicChat/Qwen4-35B-A3B-GGUF",
+  "pins": {
+   "Qwen4-35B-A3B-AD-Q5_K_M.gguf": [
+    43652587808,
+    "ca02d9d005a664aa796b5cabd14e87d782710d5f9c3f75c2ea21ef09ec770a07"
+   ]
+  }
+ },
+ "qwen4-poly/AD-Q6_K": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen4exp"
+  ],
+  "files": [
+   "Qwen4-35B-A3B-AD-Q6_K.gguf"
+  ],
+  "repo": "AtomicChat/Qwen4-35B-A3B-GGUF",
+  "pins": {
+   "Qwen4-35B-A3B-AD-Q6_K.gguf": [
+    54142177568,
+    "19b44b986064b65b1f0a50d46d64d6d686b4ff83f2774e8061be3adaa1234b0c"
+   ]
+  }
+ },
+ "qwen4-poly/Q8_0-Qwen4": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen4exp"
+  ],
+  "files": [
+   "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+   "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+  ],
+  "repo": "AtomicChat/Qwen4-35B-A3B-GGUF",
+  "pins": {
+   "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": [
+    38232744032,
+    "d2723a46a39ce2bedd3f047a9e368bc7607b3be661f12cd1949eb43e5f24536d"
+   ],
+   "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": [
+    21760487648,
+    "f1ff5ab69df9530bbb40f7a534550e861a1d7acc10c3358c06c486273bf069c6"
+   ]
+  }
  }
 }

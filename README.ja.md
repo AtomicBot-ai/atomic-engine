@@ -1,4 +1,4 @@
-<h1 align="center">PolyStrata</h1>
+<h1 align="center">atomic-engine</h1>
 
 [English](README.md) · [简体中文](README.zh-CN.md) · **日本語** · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Türkçe](README.tr.md)
 
@@ -9,13 +9,13 @@ Qwen3.8-Flash-Next、Hy4-Flash、GLM 5.3 Flash、DeepSeek V4 Flash、LFM2.5、Fl
 
 <p align="center"><img src="docs/media/speed.svg" width="820" alt="回答を書く速さ（トークン/秒）：Qwen3.6-35B-A3B は 8 GB のノート PC で 106、RTX 4090 D で 374"></p>
 
-<p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="ターミナルの Claude Code と、その横の PolyStrata の API Monitor"><br>
+<p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="ターミナルの Claude Code と、その横の atomic-engine の API Monitor"><br>
 <sub>Claude Code と Qwen3.6-35B-A3B UD-Q3_K_M、8 GB のカードのノート PC で、実時間：小さなプログラムに <code>--json</code> オプションを足し、テストを書いて実行します。サーバーは起動時に Claude Code のシステムプロンプトを読んであります（<code>"warm_start": true</code>）。</sub></p>
 
-<p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="PolyStrata 上の Linger が 3D の村を書く"><br>
-<sub>PolyStrata 上の <a href="https://github.com/simplexai-labs/linger">Linger</a>：8 GB カードのノート PC で Inkling 2 Mini UD-Q3_K_XL が毎秒約 33 トークンで three.js のローポリ村を 1 つの HTML に書き、Linger がそのまま開きます。</sub></p>
+<p align="center"><img src="docs/media/linger-inkling-3d.gif" width="820" alt="atomic-engine 上の Linger が 3D の村を書く"><br>
+<sub>atomic-engine 上の <a href="https://github.com/simplexai-labs/linger">Linger</a>：8 GB カードのノート PC で Inkling 2 Mini UD-Q3_K_XL が毎秒約 33 トークンで three.js のローポリ村を 1 つの HTML に書き、Linger がそのまま開きます。</sub></p>
 
-PolyStrata は、ふつうはサーバーが必要な大きな AI モデルを普通の PC で動かします。チャットをしたり、コードを書いたり、
+atomic-engine は、ふつうはサーバーが必要な大きな AI モデルを普通の PC で動かします。チャットをしたり、コードを書いたり、
 アプリやコーディングエージェントと連携したりできます。データが PC の外に出ることはありません。
 
 動かせるモデルは 14 個で、エンジンは 2 つです。
@@ -24,7 +24,7 @@ PolyStrata は、ふつうはサーバーが必要な大きな AI モデルを�
   グラフィックカード、Windows または Linux。画像も読めます。エンジンは
   [Strata](https://github.com/Niko1221/Strata) のものをそのまま使っています。
 
-残りの 13 個は PolyStrata のために書いたエンジンで動きます。NVIDIA カードが 1 枚必要です（[2 枚](docs/MULTI_GPU.md#the-strata-poly-models)でも動きます）。13 個とも Linux で動き、
+残りの 13 個は atomic-engine のために書いたエンジンで動きます。NVIDIA カードが 1 枚必要です（[2 枚](docs/MULTI_GPU.md#the-strata-poly-models)でも動きます）。13 個とも Linux で動き、
 GLM 5.3 Flash と DeepSeek V4 Flash 以外は Windows でも動きます。まだ実験的で、動かしたのは 32 GB のカードを載せた 1 台の PC と、
 小さい 9 つについては 8 GB のカードを載せたノート PC 1 台、Groot については 8 GB の RTX 5060 を載せた PC だけです。
 
@@ -82,12 +82,12 @@ PolyStrata は Niko1221 の [Strata](https://github.com/Niko1221/Strata) をも�
 
 Qwen3.8-Flash-Next と Hy4-Flash は [Strata](https://github.com/Niko1221/Strata) プロジェクトのエンジンで動き、そのプロジェクトが測りました。Qwen3.8-Flash-Next は RTX 5070（12 GB）、RAM 64 GB の PC で IQ2_XS の書き出し 79、32K プロンプトの読み込み 2,090（[全サイズ](docs/models/qwen38.ja.md)）。Hy4-Flash は RTX 5090 で書き出し 90〜111、128K プロンプトの読み込み 1,694（[リリースノート](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)）。
 
-PolyStrata 独自のエンジンで動く 11 個のモデルは、付属のベンチマークで測りました。あなたの PC でも実行できます：
+atomic-engine 独自のエンジンで動く 11 個のモデルは、付属のベンチマークで測りました。あなたの PC でも実行できます：
 `python polystrata.py benchmark --model <name> --prompt-tokens 24000`
 （[何を送り、何を表示するか](docs/BACKENDS.md#benchmark)、英語）。
 ほかの人が自分のカードで測った結果と、あなたの PC で llama.cpp と比べる方法：
 [コミュニティの測定結果](docs/COMMUNITY_BENCHMARKS.md#the-models-polystrata-adds)（英語）。
-ノート PC では Qwen3.6 でも Tiel Coder でも、PolyStrata はプロンプトを llama.cpp b11540 の 2.7〜3.5 倍の速さで読み、
+ノート PC では Qwen3.6 でも Tiel Coder でも、atomic-engine はプロンプトを llama.cpp b11540 の 2.7〜3.5 倍の速さで読み、
 1.5〜1.8 倍の速さで書きました（[2 回の測定](docs/COMMUNITY_BENCHMARKS.md#comparing-with-llamacpp)、英語）。
 
 ## RAM をどれだけ使うか
@@ -164,7 +164,7 @@ RTX PRO 6000、エンジンの RAM を 12 GB と 10 GB に制限（16 GB の PC 
 | [Inkling 2 Mini](docs/models/inkling.md)（実験的） | NVIDIA、8 GB 以上。RTX 4090 D と RTX 4070 Laptop（8 GB、UD-Q3_K_XL）で動作 | UD-Q4_K_XL で 8 GB のカードなら約 21 GB（インストーラーの見積もり） | 9〜18 GB | Windows、Linux、Mac（ベータ版） |
 | [Hy4-Flash](https://github.com/Niko1221/Strata/releases/tag/v0.2.18)（Strata プロジェクトのエンジン） | NVIDIA V100〜RTX 50、8 GB 以上。AMD RX 6000〜9000、Strix Halo。Intel Arc | SQ-64 は 64 GB 以上、SQ-96 は 96 GB、SQ-128 は 128 GB | 130〜181 GB、SSD に置く | Windows、Linux、Mac |
 
-RAM はインストーラーの見積もりで、カードが大きいほど少なくて済みます。ほかはすべてインストーラーが用意します。Windows ではビルド済みのエンジンをダウンロードし、AVX2 のないプロセッサー、AMD のカードで動かす PolyStrata 独自のモデル、手元のエンジンが最新リリースより新しいときだけ PC でコンパイルします（足りないツールは入れるか聞きます）。2〜3 枚のカードで 1 つのモデルを分担できます（[マルチ GPU](docs/MULTI_GPU.md)）。古いグラフィックカード、Intel Arc、Apple シリコンの Mac（Qwen3.8-Flash-Next、ベータ版として Qwen3.6、LFM2.5、Inkling 2 Mini）、Strix Halo、AVX2 のない古いプロセッサー：[詳しい一覧](docs/INSTALL.md#what-you-need)。各モデルのカード、RAM、サイズの詳細はそれぞれのページにあります。
+RAM はインストーラーの見積もりで、カードが大きいほど少なくて済みます。ほかはすべてインストーラーが用意します。Windows ではビルド済みのエンジンをダウンロードし、AVX2 のないプロセッサー、AMD のカードで動かす atomic-engine 独自のモデル、手元のエンジンが最新リリースより新しいときだけ PC でコンパイルします（足りないツールは入れるか聞きます）。2〜3 枚のカードで 1 つのモデルを分担できます（[マルチ GPU](docs/MULTI_GPU.md)）。古いグラフィックカード、Intel Arc、Apple シリコンの Mac（Qwen3.8-Flash-Next、ベータ版として Qwen3.6、LFM2.5、Inkling 2 Mini）、Strix Halo、AVX2 のない古いプロセッサー：[詳しい一覧](docs/INSTALL.md#what-you-need)。各モデルのカード、RAM、サイズの詳細はそれぞれのページにあります。
 
 Qwen3.6、Clover、Ornith 1.5、Gemma 4、Tiel Coder、MiniCPM-V の 6 つのモデルそれぞれに必要なものと確認の方法：[docs/BACKENDS.md](docs/BACKENDS.md#install)（英語）。
 
@@ -175,17 +175,17 @@ Qwen3.6、Clover、Ornith 1.5、Gemma 4、Tiel Coder、MiniCPM-V の 6 つのモ
 AI コーディングアシスタント（Claude Code、Cursor、Codex、GitHub Copilot など）を使っていますか？ これを貼り付けてください：
 
 ```text
-Set up PolyStrata on this PC for me: https://github.com/simplexai-labs/PolyStrata - follow docs/AI_SETUP.md in that repository.
+Set up atomic-engine on this PC for me: https://github.com/AtomicBot-ai/atomic-engine - follow docs/AI_SETUP.md in that repository.
 ```
 
 AI がグラフィックカード、RAM、ディスクを調べて、合うモデルを選びます。それからインストールして起動し、
-アプリのつなぎ方を教えてくれます。AI ツールは PolyStrata の [MCP サーバー](docs/MCP_SERVER.md) を通じて、
-PolyStrata のインストール、起動、停止もできます。
+アプリのつなぎ方を教えてくれます。AI ツールは atomic-engine の [MCP サーバー](docs/MCP_SERVER.md) を通じて、
+atomic-engine のインストール、起動、停止もできます。
 
 ### 自分でやる
 
-[PolyStrata をダウンロード](https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip)して展開します（または `git clone` します）。
-**Windows：** **`START-HERE.bat`** をダブルクリック。**Linux：** PolyStrata フォルダーで **`./setup.sh`** を実行します。
+[atomic-engine をダウンロード](https://github.com/AtomicBot-ai/atomic-engine/archive/refs/heads/main.zip)して展開します（または `git clone` します）。
+**Windows：** **`START-HERE.bat`** をダブルクリック。**Linux：** atomic-engine フォルダーで **`./setup.sh`** を実行します。
 
 手順は NVIDIA でも AMD でも同じです。インストーラーがカードを見つけて、それに合うエンジンを用意します。
 いくつか質問があります：
@@ -194,7 +194,7 @@ PolyStrata のインストール、起動、停止もできます。
 - コンテキストをどのくらいにするか（モデルが覚えておけるテキストの量）
 - 画像を読ませるかどうか（GLM 5.3 Flash、DeepSeek V4 Flash、LFM2.5、Flint、Clover、Kolibri 1 は画像を読めません）
 
-**Mac（Apple シリコン、M1〜M5、macOS 15 以降）：** まず一度だけ Apple の Command Line Tools をインストールします（ターミナルで `xcode-select --install`。Xcode 本体は不要です）。次に PolyStrata フォルダーでターミナルを開き、**`./setup.sh`** を実行します。Mac 用エンジンをお使いの Mac 上でビルドし（約 7 分）、同じ質問をしてからモデルをダウンロードして起動します。次回からは `./setup.sh` ですぐに起動します。どのサイズが Mac に合うかと速度：[docs/MAC.md](docs/MAC.md)。標準では Qwen3.8-Flash-Next をセットアップします。`./setup.sh --family qwen36` または `--family lfm25` を使うと、代わりに Qwen3.6 か LFM2.5 を strata-poly の Metal エンジンでセットアップします（ベータ版）。M5 Ultra では Qwen3.6 UD-Q2_K_XL が短いチャットで毎秒 134 トークンを書き、3,768 トークンのプロンプトを毎秒 2,978 トークンで読みました。`--family inkling` でも同じように Inkling 2 Mini をセットアップできます。M5 Ultra では UD-Q3_K_XL が短いチャットで毎秒 105 トークンを書き、32,768 トークンのプロンプトを毎秒 2,442 トークンで読み、そのあと毎秒 107 トークンで書きました。画像は CPU で読みます。GLM、DeepSeek、Ornith、Gemma 4、Tiel Coder、MiniCPM-V も Mac でセットアップできますが、Mac ではまだ実際の重みで動かしていません。Kolibri、Flint、Clover には NVIDIA か AMD のグラフィックカードが必要です。
+**Mac（Apple シリコン、M1〜M5、macOS 15 以降）：** まず一度だけ Apple の Command Line Tools をインストールします（ターミナルで `xcode-select --install`。Xcode 本体は不要です）。次に atomic-engine フォルダーでターミナルを開き、**`./setup.sh`** を実行します。Mac 用エンジンをお使いの Mac 上でビルドし（約 7 分）、同じ質問をしてからモデルをダウンロードして起動します。次回からは `./setup.sh` ですぐに起動します。どのサイズが Mac に合うかと速度：[docs/MAC.md](docs/MAC.md)。標準では Qwen3.8-Flash-Next をセットアップします。`./setup.sh --family qwen36` または `--family lfm25` を使うと、代わりに Qwen3.6 か LFM2.5 を strata-poly の Metal エンジンでセットアップします（ベータ版）。M5 Ultra では Qwen3.6 UD-Q2_K_XL が短いチャットで毎秒 134 トークンを書き、3,768 トークンのプロンプトを毎秒 2,978 トークンで読みました。`--family inkling` でも同じように Inkling 2 Mini をセットアップできます。M5 Ultra では UD-Q3_K_XL が短いチャットで毎秒 105 トークンを書き、32,768 トークンのプロンプトを毎秒 2,442 トークンで読み、そのあと毎秒 107 トークンで書きました。画像は CPU で読みます。GLM、DeepSeek、Ornith、Gemma 4、Tiel Coder、MiniCPM-V も Mac でセットアップできますが、Mac ではまだ実際の重みで動かしていません。Kolibri、Flint、Clover には NVIDIA か AMD のグラフィックカードが必要です。
 
 毎回 Enter を押せば、おすすめの答えになります。そのあとモデル（Qwen3.8-Flash-Next は約 70 GB、GLM 5.3 Flash は 79〜114 GB、DeepSeek V4 Flash は 91 GB、Kolibri 1 は 29〜48 GB、ほかの 8 つは 11〜42 GB）をダウンロードして起動します。
 ダウンロードが止まったら、もう一度実行してください。続きから再開します。準備ができると、API は
@@ -204,11 +204,11 @@ PolyStrata のインストール、起動、停止もできます。
 直接そこへ進みます（[何を尋ね、何を書き出すか](docs/GLM.md#install)、英語）。
 
 > **モデルの起動中、1-3 分ほど PC が重くなったり、反応しなくなったりすることがあります**（初回がいちばん長いです）。
-> PolyStrata は 35-55 GB を RAM に読み込み、その一部をグラフィックカード用に固定します。これは正常です。
-> ウィンドウを閉じずに待ってください。PolyStrata が何をしているかはウィンドウに表示されます。
+> atomic-engine は 35-55 GB を RAM に読み込み、その一部をグラフィックカード用に固定します。これは正常です。
+> ウィンドウを閉じずに待ってください。atomic-engine が何をしているかはウィンドウに表示されます。
 
 **次回からは** `START-HERE.bat`（または `./setup.sh`）をもう一度実行します。すぐに起動し、同じものを 2 回ダウンロードすることはありません。
-モデルを止めるときはウィンドウを閉じます。`UPDATE.bat`（`./setup.sh --update`）を使うと、PolyStrata を起動せずに更新できます。
+モデルを止めるときはウィンドウを閉じます。`UPDATE.bat`（`./setup.sh --update`）を使うと、atomic-engine を起動せずに更新できます。
 0.1.45-poly.10 以前から更新した場合、setup のファイルは `terminal/` に移りました（[変更点](docs/INSTALL.md#coming-from-0145-poly10-or-older)）。
 更新、複数のカード、ファイルの保存場所、すべてのオプションについて：[docs/INSTALL.md](docs/INSTALL.md)。
 
@@ -246,7 +246,7 @@ PolyStrata のインストール、起動、停止もできます。
 <sub><a href="https://github.com/simplexai-labs/linger">Linger</a>：複数のエージェントが 1 台のコンピューターと、ログイン済みのブラウザーを共有します。画像は Linger プロジェクトのものです。</sub></p>
 
 - **パーソナルエージェントとして：** [Linger](https://github.com/simplexai-labs/linger) がおすすめです。Mac（Apple シリコン）、Windows、Linux 版を[最新リリース](https://github.com/simplexai-labs/linger/releases/latest)からダウンロードできます。
-- **ターミナルで：** PolyStrata フォルダーで `python polystrata.py --model <name>` を実行すると、インストール済みのモデルと
+- **ターミナルで：** atomic-engine フォルダーで `python polystrata.py --model <name>` を実行すると、インストール済みのモデルと
   チャットできます。`--list-models` で一覧を出せます（[詳しく](docs/INSTALL.md#the-terminal)）。
 - **ブラウザーで：** `http://127.0.0.1:8080` には、モデルと GPU/CPU/RAM の様子をリアルタイムで見る **Monitor**、
   **Requests**（オンにした [API リクエストモニター](docs/DETAILS.md#api-request-monitor)を別のタブで開きます）、設定とアドレスが載った **About** があります。
@@ -267,15 +267,15 @@ PolyStrata のインストール、起動、停止もできます。
 | | Qwen3.8-Flash-Next | GLM 5.3 Flash | DeepSeek V4 Flash | LFM2.5-24B-A2B | Flint 40B-A2.5B | Kolibri 1 | Qwen3.6-35B-A3B、Clover-35B-A3B-Preview、Ornith 1.5、Gemma 4 26B-A4B、Tiel Coder 35B-A3B、MiniCPM-V 4.7 35B-A3B |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **画像** | セットアップで「Images?」に yes と答えます。そのあとアプリで画像を添付します。グラフィックメモリーが 24 GB 未満なら、画像エンコーダーはプロセッサーで動きます。NVIDIA でも AMD でも同じです。 | まだ読めません。 | テキストだけです。 | テキストだけです。 | テキストだけです。 | テキストだけです。 | セットアップで「Images?」に yes と答えます。あとは Qwen3.8-Flash-Next と同じです。16 GB 未満のカードでは画像エンコーダーがプロセッサーで動き、画像 1 枚に数秒かかります。Clover はテキストだけです。 |
-| **リクエストは 1 つずつ** | 初期設定では PolyStrata は 1 つのリクエストに答え、ほかは待ちます。複数に同時に答えるには`"parallel": 2` を設定します（[BATCHING.md](docs/BATCHING.md)）。12 GB のカードでは、それぞれの回答が遅くなります。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 |
+| **リクエストは 1 つずつ** | 初期設定では atomic-engine は 1 つのリクエストに答え、ほかは待ちます。複数に同時に答えるには`"parallel": 2` を設定します（[BATCHING.md](docs/BATCHING.md)）。12 GB のカードでは、それぞれの回答が遅くなります。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 | 1 つずつ答え、ほかは待ちます。 |
 | **複数の会話** | RAM に余裕があれば、標準で複数の会話を RAM に保持します。2 通目以降や、交代で話すエージェントは数秒で始まります（[詳細](docs/DETAILS.md#conversation-cache)）。 | 直前の会話は保持されます。セットアップで、複数の会話を RAM に保持するかどうかを尋ねます。保持すると、エージェントとサブエージェントが交互に使っても、プロンプトを読み直しません（[仕組み](docs/GLM.md#several-conversations-at-once)）。 | GLM 5.3 Flash と同じです。 | GLM 5.3 Flash と同じです。 | GLM 5.3 Flash と同じです。 | GLM 5.3 Flash と同じです。 | GLM 5.3 Flash と同じです。 |
-| **長いプロンプト** | PolyStrata はチャットの最初のメッセージをすべて読みます。30,000 トークンあたり約 1 分かかります。2 通目以降のメッセージは数秒で始まります。 | 最初のメッセージはすべて読みます。30,000 トークンあたり約 40 秒かかります。 | 最初のメッセージはすべて読みます。30,000 トークンあたり約 29 秒かかります。 | 最初のメッセージはすべて読みます。30,000 トークンにワークステーションで 1.3〜1.5 秒、8 GB のノート PC で 8〜10 秒かかります。 | 最初のメッセージはすべて読みます。30,000 トークンにワークステーションで約 2.3 秒、8 GB のノート PC で 15〜22 秒かかります。 | 最初のメッセージはすべて読みます。30,000 トークンに Q2_K でワークステーションは約 6 秒、8 GB のノート PC は約 40 秒かかります。 | 最初のメッセージは全部読みます。30,000 トークンで、ワークステーションは 4〜5 秒、8 GB のノート PC は 14〜27 秒です。 |
+| **長いプロンプト** | atomic-engine はチャットの最初のメッセージをすべて読みます。30,000 トークンあたり約 1 分かかります。2 通目以降のメッセージは数秒で始まります。 | 最初のメッセージはすべて読みます。30,000 トークンあたり約 40 秒かかります。 | 最初のメッセージはすべて読みます。30,000 トークンあたり約 29 秒かかります。 | 最初のメッセージはすべて読みます。30,000 トークンにワークステーションで 1.3〜1.5 秒、8 GB のノート PC で 8〜10 秒かかります。 | 最初のメッセージはすべて読みます。30,000 トークンにワークステーションで約 2.3 秒、8 GB のノート PC で 15〜22 秒かかります。 | 最初のメッセージはすべて読みます。30,000 トークンに Q2_K でワークステーションは約 6 秒、8 GB のノート PC は約 40 秒かかります。 | 最初のメッセージは全部読みます。30,000 トークンで、ワークステーションは 4〜5 秒、8 GB のノート PC は 14〜27 秒です。 |
 
 詳しくは：[ファイルの保存場所](docs/INSTALL.md#where-things-are-stored)、[API](docs/DETAILS.md#using-it)。
 
 ### オプション：モデル全体が RAM に収まる場合、GPU 1 枚でさらに高速化
 
-2 つのオプトイン設定です（RubenTorney 氏による #1904 と #1905）。GPU を 1 枚使い、RAM にすべてのエキスパートが収まる場合（PolyStrata の arena モード。例：64 GB の PC で Q2_0 や IQ3_XXS）に効果があります。PolyStrata の `terminal` フォルダーにある設定ファイル `strata-<model>.json`（[場所](docs/INSTALL.md#where-things-are-stored)）を開き、次を追加します：
+2 つのオプトイン設定です（RubenTorney 氏による #1904 と #1905）。GPU を 1 枚使い、RAM にすべてのエキスパートが収まる場合（atomic-engine の arena モード。例：64 GB の PC で Q2_0 や IQ3_XXS）に効果があります。atomic-engine の `terminal` フォルダーにある設定ファイル `strata-<model>.json`（[場所](docs/INSTALL.md#where-things-are-stored)）を開き、次を追加します：
 
 - **生成の高速化：** `"args"` リストに `"--adapt-async", "1"`。エキスパートキャッシュの更新が回答を止めずに補助スレッドで行われます。RTX 5070（Windows、Q2_0）での実測：生成 +4〜5%、コードや長文では +7〜10%。回答はデフォルトとわずかに異なる場合があります（実行ごとには同じです）。
 - **Windows でのプロンプト読み込みの高速化：** `"env"` ブロックに `"STRATA_PIN_BY_NEED": "1"`。Windows はGPU 用に RAM の約半分しか固定できないため、この設定で GPU が本当に必要とするエキスパートから先に固定します。RTX 5070 での実測：プロンプト読み込み +4.4%。
@@ -285,38 +285,38 @@ PolyStrata のインストール、起動、停止もできます。
 "env": { "STRATA_PIN_BY_NEED": "1" }
 ```
 
-変更後は PolyStrata を再起動してください（`START-HERE.bat` または `./setup.sh`）。元に戻すには、2 つの項目を削除します。
+変更後は atomic-engine を再起動してください（`START-HERE.bat` または `./setup.sh`）。元に戻すには、2 つの項目を削除します。
 
 ## うまくいかないとき
 
-- **PolyStrata の初回起動で PC が固まった。** モデルの読み込み中はよくあることです。ウィンドウを閉じずに待ってください。
+- **atomic-engine の初回起動で PC が固まった。** モデルの読み込み中はよくあることです。ウィンドウを閉じずに待ってください。
   10 分たっても固まったまま？ PC を再起動し、ほかのプログラムを閉じてもう一度試すか、小さいサイズを選んでください。
 - **ダウンロードやインストールの途中で止まった。** `START-HERE.bat`（または `./setup.sh`）をもう一度実行してください。
   止まったところから続きます。
 - **とても遅く、ディスクのランプが点滅し続ける。または「the engine stopped unexpectedly」と表示される。** PC の空き RAM が
   足りません。ほかのプログラムを閉じるか（ブラウザーは多く使います）、小さいサイズ（Q2_0 または IQ2_XS）を選んでください。
-- **ポート 8080 がすでに使われていると表示される。** PolyStrata はもう動いています。そのウィンドウを探してください。
+- **ポート 8080 がすでに使われていると表示される。** atomic-engine はもう動いています。そのウィンドウを探してください。
 
 ほかの問題と解決方法：[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。それでも解決しない場合は
-[issue](https://github.com/simplexai-labs/PolyStrata/issues) を作成し、`terminal` フォルダーにある `strata-<model>.log` を添付してください。
+[issue](https://github.com/AtomicBot-ai/Atomic-Chat/issues) を作成し、`terminal` フォルダーにある `strata-<model>.log` を添付してください。
 セキュリティの問題を見つけたら、非公開で報告してください：[SECURITY.md](SECURITY.md)。
 
 ## しくみ
 
 このようなモデルは、ふつう数百ギガバイトのグラフィックメモリを持つサーバーで動きます。あなたのグラフィックカードは
-8-32 GB です。PolyStrata は **PC 全体で作業を分担する** ことで、モデルを収めています。台所を思い浮かべてください。
+8-32 GB です。atomic-engine は **PC 全体で作業を分担する** ことで、モデルを収めています。台所を思い浮かべてください。
 いつも使う道具は調理台に置き、残りは食料庫にしまっておきます。
 
 各モデルの図と説明：[docs/HOW_IT_WORKS_MODELS.ja.md](docs/HOW_IT_WORKS_MODELS.ja.md)。
 
-## PolyStrata で作られたプロジェクト
+## atomic-engine で作られたプロジェクト
 
 <p align="center"><a href="https://github.com/simplexai-labs/linger"><img src="https://raw.githubusercontent.com/simplexai-labs/linger/main/assets/linger-story.webp" width="820" alt="28 秒でわかる Linger：ローカルモデルを用意し、アプリをつなぎ、メールや会議を記憶に変え、メールを送る前に確認します。"></a><br>
 <sub>28 秒でわかる Linger：ローカルモデルを用意し、アプリをつなぎ、メールや会議を記憶に変え、メールを送る前に確認します。</sub></p>
 
-**[Linger](https://github.com/simplexai-labs/linger)** は、PC の中だけで動くオープンソースのパーソナルエージェントです。ローカルモデルは PolyStrata で動きます。アプリをまたいで必要なものを見つけ、大事なことを覚え、あなたがいない間も作業を進めます。[ドキュメント](https://docs.heylinger.com/) · [GitHub](https://github.com/simplexai-labs/linger)
+**[Linger](https://github.com/simplexai-labs/linger)** は、PC の中だけで動くオープンソースのパーソナルエージェントです。ローカルモデルは atomic-engine で動きます。アプリをまたいで必要なものを見つけ、大事なことを覚え、あなたがいない間も作業を進めます。[ドキュメント](https://docs.heylinger.com/) · [GitHub](https://github.com/simplexai-labs/linger)
 
-PolyStrata で何か作りましたか？ [issue](https://github.com/simplexai-labs/PolyStrata/issues) を開いてください。ここに追加します。
+atomic-engine で何か作りましたか？ [issue](https://github.com/AtomicBot-ai/Atomic-Chat/issues) を開いてください。ここに追加します。
 
 ## クレジットとライセンス
 
@@ -327,5 +327,5 @@ patrickbdevaney のファイルで動きます。Qwen3.6-35B-A3B は Qwen チー
 3 つとも [Unsloth](https://huggingface.co/unsloth) の量子化を使っています。LFM2.5-24B-A2B は [Liquid AI](https://huggingface.co/LiquidAI/LFM2.5-24B-A2B) のモデルで、Unsloth の量子化と Liquid AI 自身の QAD-Q4_0 を使っています。Flint 40B-A2.5B は [Recursive](https://huggingface.co/RecursiveSI/flint) のモデルで、Unsloth の量子化を使っています。Inkling 2 Mini は [Thinking Machines](https://huggingface.co/thinkingmachines/Inkling-2-Mini) のモデルで、Unsloth の量子化を使っています。Groot 19B-A3B 261023 は GrootTeam のモデルで、[bartowski](https://huggingface.co/bartowski/GrootTeam_Groot-19B-A3B-261023-GGUF) の量子化を使っています。Kolibri 1 は [Aleph Alpha](https://huggingface.co/Aleph-Alpha/Kolibri-1) のモデルで、[Hob-forge](https://huggingface.co/Hob-forge/Kolibri-1-GGUF) による GGUF 変換を使っています。Clover-35B-A3B-Preview は [DiffuSpace](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview) のモデルで、[maternion](https://huggingface.co/maternion/Clover-35B-A3B-Preview-GGUF) の量子化と IsValorum の APEX を使っています。Ornith 1.5 は ornith-ai のモデルで、
 [mudler](https://huggingface.co/mudler/Ornith-1.5-35B-A3B-APEX-MTP-GGUF) の APEX 量子化を使っています。Tiel Coder 35B-A3B は [peculiar-ragdoll](https://huggingface.co/peculiar-ragdoll/Tiel-Coder-35B-A3B-GGUF-MTP) が量子化した Ornith 1.5 で、PolyStrata で動くことは [u/Sensitive_Song4219](https://www.reddit.com/r/LocalLLM/comments/1x22inc/comment/pf3r111/) が見つけました。MiniCPM-V 4.7 35B-A3B は [OpenBMB](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) のモデルで、OpenBMB 自身の量子化を使っています。PolyStrata に組み込んだのは [iMilnb](https://github.com/iMilnb) です。PolyStrata は Niko1221 とコントリビューターによる [Strata](https://github.com/Niko1221/Strata) をもとにしており、
 [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) の一部を使っています。すべてのクレジット：
-[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#credits)。PolyStrata は [MIT License](LICENSE) のオープンソースです。一部のパーツと
+[docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md#credits)。atomic-engine は [MIT License](LICENSE) のオープンソースです。一部のパーツと
 すべてのモデルには、それぞれ独自のライセンスがあります（[どれか](docs/HOW_IT_WORKS.md#license)）。

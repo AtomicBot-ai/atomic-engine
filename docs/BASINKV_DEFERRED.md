@@ -4,7 +4,7 @@
 
 Experimental and opt-in. Set `STRATA_BASINKV_DEFER=1` with `--basinkv --basinkv-index qsa --basinkv-kv-quant int8 --no-graphs --no-draft`. The existing single-sequence text restrictions apply. Leave the variable unset for the original path.
 
-The mode also selects the Qwen4 mixing, PLE, index and sparse attention arithmetic adapted from PolyStrata c297bf19. Small differences in pool scores can change the selected rows. Changing archive precision alone did not reproduce that reference in earlier experiments.
+The mode also selects the Qwen4 mixing, PLE, index and sparse attention arithmetic adapted from atomic-engine c297bf19. Small differences in pool scores can change the selected rows. Changing archive precision alone did not reproduce that reference in earlier experiments.
 
 Until the first logits request, attention reads FP16 through the final prompt row, even when that row arrives alone. The code and scale allocations are still unused and hold the beginning of each FP16 array. Additional pinned pages grow with the remaining rows. For each layer the transition restores both arrays into the existing GPU stage and synchronizes the stream before freeing pages or overwriting archive bytes. It then imports the rows in batches using the ordinary INT8 writer. Later decode reads use the normal archive and hot tail. This conversion adds first-token work. The original FP16 history cannot be recovered for another turn.
 

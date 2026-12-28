@@ -2583,7 +2583,7 @@ class GpuChoice(unittest.TestCase):
             "(gfx1200,gfx1201); y\ndevice 1: AMD Radeon RX 6800 XT\n  arch gfx1030, 16.0 GiB, wave32\n  cannot run: z compiled for (gfx1200,gfx1201); y\n")
         picked, problem = pick_hip_devices(nothing)
         self.assertIsNone(picked)
-        self.assertIn("none of this computer's graphics cards has code in this PolyStrata engine (it is built for gfx1200,gfx1201)", problem)
+        self.assertIn("none of this computer's graphics cards has code in this build of atomic-engine (it is built for gfx1200,gfx1201)", problem)
         self.assertIn("AMD Radeon RX 6800 XT (gfx1030)", problem)
         self.assertIn("760M Graphics (gfx1103, integrated)", problem)
         # through the engine's own program, and never over a card the config or the environment names

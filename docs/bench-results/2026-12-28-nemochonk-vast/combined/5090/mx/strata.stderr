@@ -1,0 +1,5 @@
+[nc] Loading Mistral 5 NemoChonk [native GGUF] (40 blocks: 32 GDP, 8 DSA, 28 MoE, 4 Dense, H=3072) on 1 GPU(s)...
+[nc]   GPU 0 PCIe H2D probe: 30.7 GB/s (CPU=15 thr) -> cold-expert GPU prefill OFF (CPU AVX2)
+[nc] Loaded in 12.01s | CPU=15 thr (mxfp4=avx2-fma, sk=avx2) | FP8=0 KQ_lin=401 KQ_exp=0 SK=0 | P2P=0 | overlap=1 | promote=3 | MTP=0 | eprof=0 | kv=bf16 | chunk=1024
+[nc]   GPU 0 (NVIDIA GeForce RTX 5090, sm_120 BF16-TC, blocks 0..39): dense=4.63 GiB, kv+scratch=0.44 GiB, experts=25.28 GiB (290/512 slots/MoE = 56.6%)
+[nc]   Total VRAM experts: 8120/14336 (56.6%, peer=0) | Host RAM experts: 44.62 GiB

@@ -98,6 +98,13 @@ struct ColdPool {
     const bool fused, vnni, skip_zero, adaptive;
     NanoBalance balance;
     bool demand_paged = false;
+    int promote_id = -1;
+    Byte* promote_buffer = nullptr;
+    // Fully pinned MX weights can travel straight to the GPU, concurrently
+    // with both the dense path and CPU experts. Borrow the second upload slot.
+    Byte* direct = nullptr;
+    cudaStream_t transfer = nullptr;
+    cudaEvent_t transferred = nullptr;
     Byte* staging = nullptr;
     size_t stage_stride = 0;
     void allocate_staging(size_t stride) {
@@ -187,6 +194,10 @@ struct ColdPool {
                 nano_k_avx2(Type, in, count, dst, out, w, a);
             } else if constexpr (Type == 39) {
                 nano_mxfp4_avx2(in, count, dst, out, w, a);
+                if constexpr (Fuse) {
+                    if (cold[first].id == promote_id)
+                        std::memcpy(promote_buffer + (down ? bank.stride : 0) + base*stride, w, tile*stride);
+                }
             } else if (dot) {
                 dot(in, count, dst, out, w, a, sparse[g] ? masks[g] : nullptr);
             } else if (count == 1) {
@@ -215,7 +226,7 @@ struct ColdPool {
     // One synchronization per routed layer. Copy the packed latent and
     // scores together, then let each device finish its own experts.
     void prepare(const float* latent, const float* skip, const float* router, int n,
-                 Byte* quant, Byte* scratch, float* probabilities) {
+                 Byte* quant, Byte* scratch, float* probabilities, cudaEvent_t ready = nullptr) {
         size_t bytes = n*(Latent/256)*sizeof(CpuBlock);
         static_assert((Latent/256)*sizeof(CpuBlock) + Experts*sizeof(float)
                       <= Top*(Wide/256)*sizeof(CpuBlock));
@@ -223,11 +234,18 @@ struct ColdPool {
         quantize_q8_1_rows(latent, n, Latent, quant, stream);
         pack_cpu_input<<<n*Latent/256,8,0,stream>>>(quant, reinterpret_cast<CpuBlock*>(scratch));
         check(cudaMemcpyAsync(inputs, scratch, bytes+n*Experts*sizeof(float), cudaMemcpyDeviceToHost, stream));
+        if (ready) check(cudaEventRecord(ready, stream));
+        else finish_prepare(n, probabilities, nullptr);
+    }
+
+    void finish_prepare(int n, float* probabilities, cudaEvent_t ready) {
+        size_t bytes = n*(Latent/256)*sizeof(CpuBlock);
         auto begin = profile ? Timer::now() : Timer::time_point{};
-        check(cudaStreamSynchronize(stream));
+        if (ready) check(cudaEventSynchronize(ready));
+        else check(cudaStreamSynchronize(stream));
         if (profile) wait_ms += std::chrono::duration<double, std::milli>(Timer::now()-begin).count();
         std::memcpy(probabilities, reinterpret_cast<const Byte*>(inputs)+bytes, n*Experts*sizeof(float));
-        if (adaptive) balance.finish();
+        if (adaptive || direct) balance.finish();
         ++joined;
     }
 
@@ -279,7 +297,7 @@ struct ColdPool {
                 order.row[c++] = job.row;
             }
         }
-        if (adaptive && n == 1) {
+        if ((adaptive || direct) && n == 1) {
             // Discount old prompt counts. Use the same ranking for both
             // projections, even if only one of the banks needs an upload.
             auto* rank = up.cache ? up.cache.get() : down.cache.get();
@@ -324,28 +342,38 @@ struct ColdPool {
                     auto job = hot[i];
                     const Byte* w = ready(bank, job.id);
                     if (!w) {
-                        // Up and down share device scratch in stream order. The
-                        // next prepare() fence protects both pinned host slices.
+                        // Staged copies reuse device scratch in stream order.
+                        // The next prepare fence protects both host slices.
                         Byte* dst = scratch + copies*bank.stride;
                         const Byte* src = bank.host + job.id*bank.stride;
                         if (adaptive) {
                             Byte* buf = staging + (int(second)*Top + copies)*stage_stride;
                             std::memcpy(buf, src, bank.stride);
                             src = buf;
-                            if (bank.cache) {
-                                if (auto* slot = promote(*bank.cache, job.id, selected)) {
-                                    dst = slot;
-                                    ++balance.retained;
-                                }
+                        } else if (direct) {
+                            // The preceding prepare fence retired the previous layer.
+                            // The two products can be in flight together, so give
+                            // them distinct temporary slots on a cache rejection.
+                            dst = direct + (int(second)*Top + copies)*bank.stride;
+                        }
+                        if ((adaptive || direct) && bank.cache) {
+                            if (auto* slot = promote(*bank.cache, job.id, selected)) {
+                                dst = slot;
+                                ++balance.retained;
                             }
                         }
                         ++copies;
-                        check(cudaMemcpyAsync(dst, src, bank.stride, cudaMemcpyHostToDevice, stream));
+                        check(cudaMemcpyAsync(dst, src, bank.stride, cudaMemcpyHostToDevice,
+                                              direct ? transfer : stream));
                         w = dst;
                     }
                     slots.w[j] = w;
                     slots.x[j] = quant + (second ? i : job.row/Top)*stride;
                     slots.y[j] = second ? output + job.row*Latent : hidden + i*Wide;
+                }
+                if (direct && copies) {
+                    check(cudaEventRecord(transferred, transfer));
+                    check(cudaStreamWaitEvent(stream, transferred, 0));
                 }
                 require(native_mmvq_slots(bank.type, slots, count, in, out, stream),
                         "unsupported fused Nano projection");
@@ -372,7 +400,7 @@ struct ColdPool {
             else compute<21, true>(down, cold, c, Wide, Latent, true);
             if (profile) cold_ms += std::chrono::duration<double, std::milli>(Timer::now()-begin).count();
         };
-        if (extra && c) {
+        if (extra && c && !direct) {
             const std::function<void()> task = run_cpu;
             aside->start(task);
             try { run_gpu(); }

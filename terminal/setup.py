@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PolyStrata one-click setup and start (Windows and Linux, NVIDIA or AMD GPUs).
+"""atomic-engine one-click setup and start (Windows and Linux, NVIDIA or AMD GPUs).
 
     START-HERE.bat  (Windows)   /   ./setup.sh  (Linux)      - they install Python if needed and run this file
 
@@ -13,11 +13,11 @@ What the first run does (each step is skipped when it is already done):
   1. checks your PC: NVIDIA or AMD GPU and driver, RAM, CPU, free disk space
   2. asks the questions
   3. installs the Python packages it needs into .venv (numpy, jinja2, ..., and NVIDIA's CUDA libraries)
-  4. gets the PolyStrata engine: a ready-made build for RTX 20/30/40/50 cards (no compiler needed); if none fits your PC,
+  4. gets atomic-engine: a ready-made build for RTX 20/30/40/50 cards (no compiler needed); if none fits your PC,
      it installs the missing build tools (asks first) and compiles the engine for your GPU.  AMD (--backend hip, chosen by
      itself on a PC with no usable NVIDIA card): the ready-made HIP engine on Windows, compiled here on Linux
   5. downloads the model from Hugging Face (resumable), and the vision encoder if you want images
-  6. prepares the model for PolyStrata and fetches the MTP draft layer (~5 GB, from the original Qwen checkpoint)
+  6. prepares the model for atomic-engine and fetches the MTP draft layer (~5 GB, from the original Qwen checkpoint)
   7. writes run-<model>.bat / run-<model>.sh and starts the model
 
 GLM 5.3 Flash (--family glm, docs/GLM.md) is a second model with an engine of its own, compiled here: Linux, one
@@ -100,9 +100,9 @@ def engine_src() -> Path:
 
 
 def strata_folder() -> Path:
-    """The folder a person sees as "PolyStrata" (the checkout, or the install): the data folder PolyStrata-data sits next to it."""
+    """The folder a person sees as "atomic-engine" (the checkout, or the install): the data folder PolyStrata-data sits next to it."""
     return ROOT.parent if engine_src() != ROOT else ROOT
-# The desktop app runs this installer under PolyStrata Control (its bundled Python, STRATA_CONTROL_INSTALL=1). The source
+# The desktop app runs this installer under atomic-engine Control (its bundled Python, STRATA_CONTROL_INSTALL=1). The source
 # (tools/, data/, serve/) stays in ROOT, inside the app; everything the install writes (run configs, logs, third_party,
 # the data folder beside it) goes to home(), a per-user folder (STRATA_INSTALL_DIR). In that mode it installs no Python
 # package and no engine and compiles nothing: it downloads the model files, prepares them with the bundled tools and
@@ -203,7 +203,7 @@ def file_pin(url: str):
 
 # ModelScope (www.modelscope.cn) hosts every repository above under the same name, with the same file paths and
 # sizes, and is reachable from mainland China where huggingface.co often is not.  It serves a repository's current
-# files (master, no pinned revision): pinned files (REPO_PINS) are still checked against PolyStrata's fixed SHA-256
+# files (master, no pinned revision): pinned files (REPO_PINS) are still checked against atomic-engine's fixed SHA-256
 # (and stopped before download if ModelScope's API hash already differs); unpinned files fall back to the SHA-256
 # ModelScope publishes for them, and the MTP tensors are checked against the pinned checkpoint's own hashes (tools/mtp_fetch.py).
 # --source / STRATA_SOURCE: huggingface (what auto means), or modelscope: only when asked for (a different host
@@ -270,7 +270,7 @@ def model_alias(name: str) -> str:
 
 
 def proxy_hint() -> str:
-    """The next step when a download cannot reach its server: behind a proxy, the variables below are what PolyStrata (and pip, git) read."""
+    """The next step when a download cannot reach its server: behind a proxy, the variables below are what atomic-engine (and pip, git) read."""
     names = ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
     if any(os.environ.get(n) for n in names):
         return "; a proxy is set in this terminal (HTTPS_PROXY): check that it is the right one and that it is running"
@@ -346,7 +346,7 @@ REQUIREMENTS = ROOT / "requirements.txt"   # the same packages and their depende
 BUILD_PACKAGES = ["cmake", "ninja"]
 BUILD_REQUIREMENTS = ROOT / "requirements-build.txt"
 
-# NVFP4 experts (MODEL-UPDATE Phase 4; the engine path is ported from sergqwer/strata-nvfp4, MIT).  Ready-made PolyStrata
+# NVFP4 experts (MODEL-UPDATE Phase 4; the engine path is ported from sergqwer/strata-nvfp4, MIT).  Ready-made atomic-engine
 # packs on Hugging Face by the fork's author: nothing is converted here.  Every file is pinned by its upload's commit,
 # size and SHA-256 (the fork's setup.py NVFP4_REPOS, checked against the Hub's LFS pointers 2026-10-12).  The FP8 n-gram
 # table and the BF16 token embedding are the same files in both repositories (a second install links them).  The
@@ -642,7 +642,7 @@ MODELS = {
                                 "License) with Qwen3.8-Flash-Next's Qwen Community License 1.0: "
                                 "https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4"},
     "NVFP4-QAD": {"about": "NVIDIA's FP4, trained for FP4 (NVIDIA's Qwen3.8-Flash-Next-FP4-Local) - slightly faster on short prompts; "
-                           "a 102 GB download that this PC turns into a PolyStrata pack once (about 20-40 minutes, 110 GB more disk); "
+                           "a 102 GB download that this PC turns into an atomic-engine pack once (about 20-40 minutes, 110 GB more disk); "
                            "RTX 50 cards have FP4 tensor cores, other NVIDIA cards run it at 8-bit precision. It reads pictures (the shared Qwen3.8-Flash-Next encoder)",
                   "download_gb": 102.2, "prepare_gb": 110.0, "ram_gb": 80, "arena_gb": 68.0,
                   "families": ("nvfp4",), "nvidia_only": True, "vision": True, "repo": NVFP4_FP4LOCAL_REPO,
@@ -1376,7 +1376,7 @@ FAMILIES = {
               "shards": 1, "tag": "qwen4-", "name": "qwen4-35b-a3b", "shape": "q4_lite", "vision": False,
               "drafter": "none", "pack_args": ["--compat-bf16"], "sha256": QWEN4_FILES, "license": "Apache-2.0"},
 }
-# Same published shards as Strata. Poly reads them directly and keeps its
+# Same published shards as the Strata project. Poly reads them directly and keeps its
 # tokenizer, profile and run configuration under a separate tag.
 FAMILIES["qwen4-poly"] = {
     **{k: FAMILIES["qwen4"][k] for k in ("title", "by", "hf", "file", "shards", "sha256", "license")},
@@ -1457,7 +1457,7 @@ QWEN36_FILES = {
     "Qwen3.6-35B-A3B-Q8_0.gguf": (37801097504, "c1283d8b80c3e38b2735ddbc9766d3b3126f44d6c484be419d4e101d09a76131"),
     "mmproj-F16.gguf": (899283584, "71f3cbc1f7cc0f30d09d41cfa924c0060827ebc33bf15ace7e86661e856f0160"),
 }
-# PolyStrata: FAMILIES has "qwen36" too (the strata-poly engine, smaller sizes for 8 GB cards), so this one is
+# atomic-engine: FAMILIES has "qwen36" too (the strata-poly engine, smaller sizes for 8 GB cards), so this one is
 # "qwen36-strata", with a tag of its own: choices_from_config() tells the two families' configs apart by the tag.
 OWN_PATH_FAMILIES = {
     "qwen36-strata": {"title": "Qwen3.6-35B-A3B", "by": "Qwen; GGUFs with the MTP layer by Unsloth", "arch": "qwen35moe",
@@ -1696,6 +1696,7 @@ QWEN4_FAMILIES = {
         "engine": "poly",
         "arch": "qwen4exp",
         "tag": "qwen4-gsq-swift-",
+        "profile": "expert-profile-qwen4.txt",
         "name": "swift-qwen4-35b-a3b-gsq-rco",
         "about": "35B mixture-of-experts (3B active, 40 layers + PLE n-gram table), UkisAI's Swift fine-tune, in "
                  "ISTA-DASLab's 2-3 bit GSQ-RCO builds; one model file plus a 21.8 GB n-gram table shared by every size",
@@ -1734,7 +1735,7 @@ QWEN4_FAMILIES = {
     },
 }
 
-# Every model file PolyStrata downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
+# Every model file atomic-engine downloads has a fixed size and SHA-256: (repository, file name) -> (bytes, sha256).  download()
 # checks the file against it as soon as it is whole (a wrong file is deleted and setup stops), and stops before the
 # download when the server's size is not the pinned one.  The files are fetched from the commits in HF_REVISIONS.
 REPO_PINS = {
@@ -2067,7 +2068,7 @@ def out(cmd):
 
 
 def _kept_mark(path: Path) -> Path | None:
-    """Where the finish mark of a file in a folder PolyStrata cannot write to is kept instead: marks/<hash>.done under PolyStrata's own folder.  The hash is of
+    """Where the finish mark of a file in a folder atomic-engine cannot write to is kept instead: marks/<hash>.done under atomic-engine's own folder.  The hash is of
     the file's full path, size and modification time, so a file that changed (or a different file at the same place) has no mark."""
     try:
         st = path.stat()
@@ -2129,7 +2130,7 @@ _OWN_DIRS: list = []                                   # --gguf-dir: folders of 
 
 
 def own_files_in(folder) -> None:
-    """PolyStrata writes nothing beside the person's own model files (lane NET item 5): their finish marks are kept in marks/ (_kept_mark)."""
+    """atomic-engine writes nothing beside the person's own model files (lane NET item 5): their finish marks are kept in marks/ (_kept_mark)."""
     try:
         p = Path(folder).expanduser().resolve()
         _OWN_DIRS.append(p.parent if p.is_file() else p)
@@ -2166,7 +2167,7 @@ def done(path: Path) -> bool:
 
 def mark(path: Path, text=""):
     """Write the finish mark.  A folder that cannot be written (--gguf-dir on a read-only share, #570, a read-only model disk) keeps the mark
-    in PolyStrata's own folder instead (marks/), so a 110 GB Engram is hashed once, not on every launch; only when that cannot be written either
+    in atomic-engine's own folder instead (marks/), so a 110 GB Engram is hashed once, not on every launch; only when that cannot be written either
     does setup say so and go on (the step is repeated on the next run), it does not stop."""
     text = text or time.strftime("%Y-%m-%d %H:%M")
     beside: BaseException | str = "a folder of the person's own model files"
@@ -2600,7 +2601,7 @@ def pool_workers_note(args, layout=None) -> list[str]:
            "more than its physical cores" if cores and asked + 1 > sum(cores) else
            "more than the cores of one CPU socket" if len(cores) > 1 and asked + 1 > cores[0] else
            "more than the memory bandwidth can feed")
-    return [f"the config asks for {asked} CPU expert workers, {why}: extra workers can make PolyStrata slower. Recommended: "
+    return [f"the config asks for {asked} CPU expert workers, {why}: extra workers can make atomic-engine slower. Recommended: "
             f"--pool-workers {rec} (or remove the setting: the engine picks that by itself). It stays as you set it."]
 
 
@@ -2611,7 +2612,7 @@ def vision_threads(logical: int | None = None) -> int:
 
 
 def cpu_info():
-    """(name, avx2, avx512): avx512 means everything PolyStrata's fast AVX-512 kernels use (F, BW, VL, VNNI, VBMI),
+    """(name, avx2, avx512): avx512 means everything atomic-engine's fast AVX-512 kernels use (F, BW, VL, VNNI, VBMI),
     the same test the engine makes (cpu_avx512_ok), not just AVX-512F."""
     name, avx2, avx512 = sysinfo.processor() or "unknown CPU", False, False
     if WIN:
@@ -2807,7 +2808,7 @@ def compute_mode_warning(index: int, mode: str) -> str | None:
     """#1445: the warning for a card that is not in the Default compute mode, or None.  In Exclusive_Process only one
     process may hold a CUDA context, so the engine, the vision encoder and the tuning run cannot share the card
     ("CUDA-capable device(s) is/are busy or unavailable"); Prohibited allows none.  A warning only: it is the
-    administrator's setting, PolyStrata never changes it."""
+    administrator's setting, atomic-engine never changes it."""
     if not mode or mode.lower() == "default" or mode.lower().startswith("n/a") or mode.lower().startswith("[n/a"):
         return None
     return (f"GPU {index} is in the compute mode {mode}, not Default: a second process cannot use the card while "
@@ -2890,7 +2891,7 @@ def maxwell_note(found) -> str:
     if not cards:
         return ""
     names = ", ".join(f"GPU {g['index']} ({g['name']})" for g in cards)
-    return (f"{names}: Maxwell (compute capability {cc(cards[0])}). No ready-made PolyStrata engine holds code for it, so "
+    return (f"{names}: Maxwell (compute capability {cc(cards[0])}). No ready-made build of atomic-engine holds code for it, so "
             "setup cannot install one. One reporter built the engine from source for two Quadro M6000 with a CUDA 12.x "
             "toolkit (cmake -B build -G Ninja -DSTRATA_EXPERIMENTAL_SM60=ON -DCMAKE_CUDA_ARCHITECTURES=52) and saw about "
             "22 tokens a second with a 1-bit Qwen3.8-Flash-Next; nobody has checked the answer text yet. Steps and "
@@ -3001,9 +3002,9 @@ def config_toolkit(cfg: dict) -> int:
 
 
 def gpu_problem(g, together=False):
-    """Why PolyStrata cannot use this card, in plain words (None: it can)."""
+    """Why atomic-engine cannot use this card, in plain words (None: it can)."""
     if int(g["arch"]) < 75 and not (sm60_card(g["arch"]) and experimental_sm60()):
-        return (f"not supported - older than the RTX 20 series (compute capability {cc(g)}; PolyStrata needs 7.5 or "
+        return (f"not supported - older than the RTX 20 series (compute capability {cc(g)}; atomic-engine needs 7.5 or "
                 "newer" + ("; experimental: choose it with --gpu " + str(g["index"]) + " (the CUDA 12 engine, "
                           "docs/OLDER_GPUS.md)" if sm60_card(g["arch"]) else
                           "; Maxwell only runs from a source build, docs/OLDER_GPUS.md" if maxwell_card(g["arch"]) else "") + ")")
@@ -3056,7 +3057,7 @@ def parse_gpus(text, found) -> list:
         sel = [g["index"] for g in together_ok(found)]
         if not sel:
             gpu_table(found)
-            fail("--gpus all: this PC does not have two GPUs PolyStrata can use together")
+            fail("--gpus all: this PC does not have two GPUs atomic-engine can use together")
         return sel
     try:
         sel = [int(x) for x in str(text).split(",") if x.strip()]
@@ -3077,7 +3078,7 @@ def check_gpus(sel, found, what="", yes=False, named=False) -> None:
         p = "not found on this PC" if g is None else gpu_problem(g, together)
         if p is None:
             continue
-        if named and g is not None and gpu_problem(g) is None:     # it runs PolyStrata; only its VRAM is small
+        if named and g is not None and gpu_problem(g) is None:     # it runs atomic-engine; only its VRAM is small
             confirm_risk(f"GPU {i} ({g['name']}) has {g['vram_gb']:.0f} GB of VRAM: a card sharing the model needs "
                          f"{SPLIT_MIN_VRAM_GB} GB or more (it holds the dense weights of its layers and its own prompt "
                          "buffers), so the model may not start, or run slower than without it", True, yes,
@@ -3092,7 +3093,7 @@ def check_gpus(sel, found, what="", yes=False, named=False) -> None:
         ones = " or ".join(f"--gpu {x['index']}" for x in single)
         both = "--gpus " + ",".join(str(x["index"]) for x in can) if can else ""
         hint = ((f"use these together: {both}" + (f" (or one card: {ones})" if not together else "")) if can else
-                f"use one card: {ones}" if single else "PolyStrata needs an NVIDIA RTX 20 series or newer card")
+                f"use one card: {ones}" if single else "atomic-engine needs an NVIDIA RTX 20 series or newer card")
         fail(f"GPU {i}{'' if g is None else ' (' + g['name'] + ')'} {what}cannot be used: {p}", hint)
 
 
@@ -3149,7 +3150,7 @@ def engine_runs_on(g, toolkit=13) -> bool:
 
 def start_gpus(text):
     """--gpus when starting an installed model: NVIDIA cards as nvidia-smi numbers them, or on a PC whose AMD cards
-    are the ones PolyStrata can use, AMD cards as setup lists them ("all": every supported AMD card)."""
+    are the ones atomic-engine can use, AMD cards as setup lists them ("all": every supported AMD card)."""
     if not text:
         return None
     found = gpus()
@@ -3177,7 +3178,7 @@ def choose_gpus(a, found) -> list:
     single = sorted([g for g in found if gpu_problem(g) is None], key=lambda x: (-round(x["vram_gb"]), x["index"]))
     if not single:
         gpu_table(found)
-        fail("none of your GPUs can run PolyStrata", "it needs an NVIDIA RTX 20 series or newer (compute capability 7.5+)")
+        fail("none of your GPUs can run atomic-engine", "it needs an NVIDIA RTX 20 series or newer (compute capability 7.5+)")
     can = together_ok(found)
     if not can:
         for g in found:                                # said, not asked: a card that works alone but cannot share a model beside a bigger one
@@ -3216,7 +3217,7 @@ def choose_roles(a, found) -> list:
     cards = roles_cards(found)
     roles = dict(gpu_roles.recommend(cards)["roles"])
     say()
-    say("  PolyStrata recommends a role for each graphics card. Main does the last steps of every answer; a Helper holds part of the model;")
+    say("  atomic-engine recommends a role for each graphics card. Main does the last steps of every answer; a Helper holds part of the model;")
     say("  Off leaves the card alone (a card with 8 GB or less starts Off beside a bigger card). Details: docs/MULTI_GPU.md.")
     by = {c["index"]: c for c in cards}
     for i in sorted(roles):
@@ -3443,7 +3444,7 @@ def offer_together(cfg_path: Path, cfg: dict, yes: bool) -> dict:
     # #642: the engines from RESIDENT_SPLIT_ENGINE keep it on both cards, so they are offered as for any config
     resident = "--resident-experts" in cfg.get("args", []) and not resident_split()
     say()
-    say("  This PC has " + " and ".join(gpu_name(g) for g in pair) + ": PolyStrata can share the model across both.")
+    say("  This PC has " + " and ".join(gpu_name(g) for g in pair) + ": atomic-engine can share the model across both.")
     say("  Together they hold about twice the model's experts and read prompts about 20% faster (docs/MULTI_GPU.md).")
     if resident:
         say("  This model runs in the low-RAM mode with its experts kept in RAM, on one GPU (recommended: steady RAM")
@@ -3480,7 +3481,7 @@ def offer_together(cfg_path: Path, cfg: dict, yes: bool) -> dict:
 
 
 def gpu_info(pick=None):
-    """The GPU PolyStrata runs on: `pick` (nvidia-smi's number) if given, else the one with the most VRAM (ties: the
+    """The GPU atomic-engine runs on: `pick` (nvidia-smi's number) if given, else the one with the most VRAM (ties: the
     lower number).  None when there is no NVIDIA GPU.  The dict also says how many there are ("count")."""
     found = gpus()
     if not found:
@@ -3673,7 +3674,7 @@ def disk_room_problem(models_dir, pack_dir, other_gb, copy_gb, other_note="", fr
     if free_packs < needs:
         return (f"not enough free disk space for the low-RAM copy of the experts in {pack_dir}: it needs about {needs:.0f} GB "
                 f"and {free_packs:.0f} GB are free there.",
-                "Free some space, move PolyStrata's data folder to a bigger drive (strata launch --data-dir), or set Low-RAM mode to Automatic to run without the copy.")
+                "Free some space, move atomic-engine's data folder to a bigger drive (strata launch --data-dir), or set Low-RAM mode to Automatic to run without the copy.")
     return None
 
 
@@ -4471,7 +4472,7 @@ def download(url, dst: Path, what=None):
             if e.code == 404 and hf_unpinned(url) != url:  # the pinned revision is gone from the repository
                 if not allow_unpinned():
                     fail(f"the pinned version of {what or dst.name} is no longer on Hugging Face",
-                         "update PolyStrata: a newer version pins the files that are there now")
+                         "update atomic-engine: a newer version pins the files that are there now")
                 warn(f"{what or dst.name}: not at the pinned revision any more; downloading the repository's "
                      "current file (not checked against a SHA-256)")
                 url = hf_unpinned(url)
@@ -4493,13 +4494,13 @@ def download(url, dst: Path, what=None):
         total = pin[0] if pin else (meta[0] if meta else 0)
     if ms is not None and pin and meta and meta[1] and meta[1].lower() != pin[1].lower():
         fail(f"{what or dst.name} on ModelScope master does not match the pinned SHA-256 "
-             f"(ModelScope publishes {meta[1].lower()}, PolyStrata expects {pin[1].lower()})",
-             "ModelScope serves the repository's current master revision rather than PolyStrata's pinned commit; "
-             "update PolyStrata (UPDATE.bat / git pull), or run setup with --source huggingface "
+             f"(ModelScope publishes {meta[1].lower()}, atomic-engine expects {pin[1].lower()})",
+             "ModelScope serves the repository's current master revision rather than atomic-engine's pinned commit; "
+             "update atomic-engine (UPDATE.bat / git pull), or run setup with --source huggingface "
              "(which resolves the pinned commit) or --gguf-dir")
     if pin and total and total != pin[0]:              # not the pinned file: stop before the download, not after
         fail(f"{what or dst.name} is {total:,} bytes on {url.split('/')[2]}, not the pinned {pin[0]:,}",
-             "update PolyStrata (the file there has changed since this version pinned it)")
+             "update atomic-engine (the file there has changed since this version pinned it)")
     label = what or dst.name
     if bad.is_file() and not dst.exists() and total:
         try:
@@ -4596,7 +4597,11 @@ SHARD_NAME = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 def custom_gguf_tag(shards: list[Path] | None, model: str) -> str:
     """Name for the config, start script and data folders: with --custom-gguf the GGUF's base name (shard suffix and
     extension stripped) so it won't collide with existing installs; otherwise the size name."""
-    return Path(SHARD_NAME.sub("", shards[0].name)).stem if shards else model
+    if not shards:
+        return model
+    # SHARD_NAME already consumes .gguf. A second stem would strip version dots.
+    name = shards[0].name
+    return SHARD_NAME.sub("", name) if SHARD_NAME.search(name) else shards[0].stem
 
 
 def gguf_dir_shards(folder: Path, fam: dict, model: str) -> list[Path]:
@@ -4628,16 +4633,16 @@ def gguf_dir_shards(folder: Path, fam: dict, model: str) -> list[Path]:
 # #444: the quantization in a GGUF's name (Unsloth's UD-IQ3_XXS, a K-quant's Q2_K_XL, a GSQ-RCO IQ3_S, ...)
 GGUF_QUANT = re.compile(r"(?<![A-Za-z0-9])((?:UD-)?(?:I?Q\d+(?:_[A-Za-z0-9]+)*|BF16|F16|F32))"
                         r"(?=-\d{5}-of-\d{5}\.gguf$|\.gguf$)", re.I)
-SUPPORTED_GGUFS = ("PolyStrata runs ISTA-DASLab's GSQ-RCO files (Qwen3.8-Flash-Next Q2_0, IQ2_XS, IQ3_XXS, IQ3_S; Swift "
+SUPPORTED_GGUFS = ("atomic-engine runs ISTA-DASLab's GSQ-RCO files (Qwen3.8-Flash-Next Q2_0, IQ2_XS, IQ3_XXS, IQ3_S; Swift "
                    "1.5's; the Coder's IQ1_M) and Unsloth's UD-IQ1_M, UD-Q2_0, UD-IQ2_XS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, "
                    "UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL and Q8_0 only: other GGUFs (Unsloth's UD-IQ1_S, other "
                    "K-quant files) cannot be used")
-# why a GGUF of a name PolyStrata knows is still refused (said beside SUPPORTED_GGUFS)
-UNSUPPORTED_WHY = {"UD-IQ1_S": "UD-IQ1_S mixes two expert formats in one layer, which PolyStrata cannot load; UD-IQ1_M is the 1-bit choice"}
+# why a GGUF of a name atomic-engine knows is still refused (said beside SUPPORTED_GGUFS)
+UNSUPPORTED_WHY = {"UD-IQ1_S": "UD-IQ1_S mixes two expert formats in one layer, which atomic-engine cannot load; UD-IQ1_M is the 1-bit choice"}
 
 
 def gguf_unsupported(name: str) -> str | None:
-    """#444: the quantization a GGUF's name says, when it is one PolyStrata cannot run (not a setup size); else None."""
+    """#444: the quantization a GGUF's name says, when it is one atomic-engine cannot run (not a setup size); else None."""
     if name in QWEN4_FILES:  # AD names can end in a quant also used by unrelated files.
         return None
     m = GGUF_QUANT.search(name)
@@ -4671,13 +4676,13 @@ def gguf_dir_choices(folder: Path, family: str | None = None, model: str | None 
 
 def gguf_dir_problem(folder: Path, first: Path, fam: dict, model: str) -> tuple | None:
     """#444: (message, hint) when --gguf-dir has no file setup can use for this choice: the chosen shard is a GGUF
-    PolyStrata cannot run (Unsloth's UD-IQ3_XXS taken for IQ3_XXS by its name), or it is missing and the folder holds
+    atomic-engine cannot run (Unsloth's UD-IQ3_XXS taken for IQ3_XXS by its name), or it is missing and the folder holds
     other GGUFs - then the hint names the --family/--model of the usable ones.  None otherwise (a missing shard in a
     folder without GGUFs stays check_shards' "missing")."""
     bad = gguf_unsupported(first.name) if first.exists() else None
     if bad:
         why = UNSUPPORTED_WHY.get(bad.upper())
-        return f"{first.name} is {bad}, a GGUF PolyStrata cannot run", SUPPORTED_GGUFS + (".\n       " + why if why else "")
+        return f"{first.name} is {bad}, a GGUF atomic-engine cannot run", SUPPORTED_GGUFS + (".\n       " + why if why else "")
     if first.exists():
         return None
     firsts = sorted(p.name for p in folder.glob("*.gguf")
@@ -4754,7 +4759,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
     so the ~5 minutes of hashing 111 GB happen once.  A wrong file is deleted, so the next run downloads it again.
     `repair` (a downloaded file's own re-reader, see repair_download): the wrong file is first compared with the server
     piece by piece and only the damaged pieces are written again, then it is checked a second time.
-    `also`: other SHA-256 values that are the same file for PolyStrata's purposes."""
+    `also`: other SHA-256 values that are the same file for atomic-engine's purposes."""
     m = s.with_name(s.name + ".done")
     kept = mark_text(s)
     if kept is not None and any(f"sha256 {x}" in kept for x in (sha, *also)):
@@ -4762,7 +4767,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
     have = s.stat().st_size if s.exists() else -1
     if own and have > 0 and have != size and own_gguf_is_whole(s):
         # a fine-tune or another build with the layout of the published file (#3777: 96 bytes apart): recommend, never refuse
-        warn(f"{s.name} is {have:,} bytes; the published file is {size:,}. It is a complete GGUF file, so PolyStrata uses it as it is; "
+        warn(f"{s.name} is {have:,} bytes; the published file is {size:,}. It is a complete GGUF file, so atomic-engine uses it as it is; "
              "it may be another version or a fine-tune, so check a few answers before you rely on it")
         return
     if have != size:
@@ -4789,7 +4794,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
     if digest != sha:
         if own and own_gguf_is_whole(s):
             warn(f"{s.name} is not the published file (SHA-256 {digest[:12]}..., expected {sha[:12]}...) but it is a complete GGUF file, so "
-                 "PolyStrata uses it as it is; it may be another version or a fine-tune, so check a few answers before you rely on it")
+                 "atomic-engine uses it as it is; it may be another version or a fine-tune, so check a few answers before you rely on it")
             return
         if own:
             fail(f"{s.name} does not match the published file (SHA-256 {digest}, expected {sha})",
@@ -4797,11 +4802,11 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
         keep_bad(s)                                    # kept as <name>.bad, not thrown away (see keep_bad)
         m.unlink(missing_ok=True)
         if server_same:
-            hint = ("the server sends exactly the bytes you have (every block was compared), so the file there is not the version this PolyStrata pins: "
-                    "update PolyStrata. Run setup again to check the kept file once more")
+            hint = ("the server sends exactly the bytes you have (every block was compared), so the file there is not the version atomic-engine pins: "
+                    "update atomic-engine. Run setup again to check the kept file once more")
         else:
             hint = "run setup again: the kept file is checked once more, and if it still differs it is downloaded again and the kept one is removed"
-        fail(f"{s.name} does not match the pinned SHA-256 (it is {digest}, PolyStrata expects {sha}); the file was kept as {s.name}.bad", hint)
+        fail(f"{s.name} does not match the pinned SHA-256 (it is {digest}, atomic-engine expects {sha}); the file was kept as {s.name}.bad", hint)
     mark(s, f"sha256 {sha}")
 
 
@@ -4822,7 +4827,7 @@ def sha256_matches(s: Path, size: int, sha: str) -> bool:
 
 # general.architecture of each strata-poly family's GGUFs, the name Engine::open() (src/poly/engine.cpp) picks its
 # code by; the families not listed are qwen35moe
-POLY_GGUF_ARCHS = {"glm": ("glm5-next", "glm5next"), "deepseek": ("deepseek4",), "lfm25": ("lfm2moe",),
+POLY_GGUF_ARCHS = {"qwen4-poly": ("qwen4exp",), "glm": ("glm5-next", "glm5next"), "deepseek": ("deepseek4",), "lfm25": ("lfm2moe",),
                    "gemma4": ("gemma4",), "flint": ("flint",), "kolibri": ("kolibri1",), "clover": ("clover_moe",),
                    "inkling": ("inkling2_loop", "inkling2")}
 
@@ -5376,7 +5381,7 @@ def pip_install(packages, what, extra=()):
     if CONTROL:                                        # the app ships these (hash-locked); nothing is installed here
         missing = control_missing_packages()
         if missing:
-            fail("this copy of PolyStrata Control lacks " + ", ".join(missing), "reinstall the PolyStrata app")
+            fail("this copy of atomic-engine Control lacks " + ", ".join(missing), "reinstall the atomic-engine app")
         ok(f"{what}: bundled with the app")
         return
     stamp = Path(sys.prefix) / ".strata-pip.json"
@@ -5421,7 +5426,7 @@ def ensure_nvfp4_local_packages() -> None:
              "install this model from the source download (START-HERE.bat --setup on Windows, ./setup.sh --setup on Linux), or pick another version in the app")
     pkgs = nvfp4_local_packages()
     if not pkgs:
-        fail("requirements-nvfp4-local.txt is missing", "update PolyStrata, or run: python -m pip install torch transformers safetensors")
+        fail("requirements-nvfp4-local.txt is missing", "update atomic-engine, or run: python -m pip install torch transformers safetensors")
     say("  Converting NVIDIA's checkpoint needs PyTorch, transformers and safetensors (a few hundred MB, installed once).")
     pip_install(pkgs, "PyTorch, transformers and safetensors (for the FP4-Local conversion)",
                 extra=[] if WIN else ["--extra-index-url", "https://download.pytorch.org/whl/cpu"])   # Linux: the CPU build, not 3 GB of CUDA libraries
@@ -5469,7 +5474,7 @@ ROCM_INDEXES = {"gfx1100": "https://rocm.nightlies.amd.com/v2/gfx110X-dgpu/",   
 # version for every card cannot work.  The wheel is chosen per index (the family): a preferred version, tried first; when
 # the index no longer offers it, the newest one of the same 7.x line, else of the same major, with a warning (rocm_pick).
 # STRATA_ROCM_VERSION still forces one exact version (no lookup).
-ROCM_VERSION_DEFAULT = "7.10.0a20251120"                 # what PolyStrata's HIP build was tested with (gfx120X, gfx110X)
+ROCM_VERSION_DEFAULT = "7.10.0a20251120"                 # what atomic-engine's HIP build was tested with (gfx120X, gfx110X)
 ROCM_FAMILY_PINS = {"gfx103X-all": "7.13.0a20260515",    # #1103: 7.13.0a20260515 runs; the 7.14 nightlies time out
                     "gfx110X-all": "7.10.0a20251121",    # the experimental gfx1103: this index has no ...20251120
                     "gfx1151": "7.14.0a20260608"}        # #1267: 7.14.0a20260529 to 20260608 run on kernel 7.2.8; the 7.10 wheel segfaults
@@ -5481,7 +5486,7 @@ ROCM_SYSTEM_MIN = (7, 0)       # an older system ROCm is passed over for the whe
 # ready-made (WIN_HIP_ASSET); only strata-poly is compiled here, for its card (build_engine_poly_hip_win).
 # STRATA_ROCM_WIN_VERSION forces one exact version of those wheels, and so does STRATA_ROCM_VERSION, the name
 # build_windows.bat reads for the same venv; the index stays ROCM_WIN_INDEX.
-ROCM_WIN_VERSION_DEFAULT = "10.2.0a20260930"               # what PolyStrata's Windows HIP build is tested with
+ROCM_WIN_VERSION_DEFAULT = "10.2.0a20260930"               # what atomic-engine's Windows HIP build is tested with
 ROCM_WIN_VERSION_OVERRIDE = os.environ.get("STRATA_ROCM_WIN_VERSION") or \
     os.environ.get("STRATA_ROCM_VERSION") or None
 ROCM_WIN_VERSION = ROCM_WIN_VERSION_OVERRIDE or ROCM_WIN_VERSION_DEFAULT
@@ -5643,7 +5648,7 @@ def is_rdna2(g) -> bool:
     return isinstance(g, dict) and any(gfx_arch_is(g.get("arch"), a) for a in RDNA2_ARCHS)
 
 
-RDNA2_PACKAGE_NOTE = ("RX 6000 series (RDNA2, {arch}): PolyStrata has a ready-made engine package for these cards, built, not tested on a real "
+RDNA2_PACKAGE_NOTE = ("RX 6000 series (RDNA2, {arch}): atomic-engine has a ready-made engine package for these cards, built, not tested on a real "
                       "RX 6000 card. It runs plain kernels (this chip has no matrix cores, so the RX 7000 / RX 9000 prompt paths stay off) "
                       "and plain hipBLAS (no hipBLASLt tuning table for it). If something goes wrong, open an issue with the end of "
                       "strata-<model>.log: docs/AMD_HIP.md, \"RDNA2\".")
@@ -6034,7 +6039,7 @@ def amd_gpus(sysfs="/sys"):
 
 def amd_problem(g):
     if g["arch"] not in AMD_ARCHS:
-        return (f"not supported - PolyStrata's AMD backend runs on {AMD_CARDS} only, this is {g['arch']}"
+        return (f"not supported - atomic-engine's AMD backend runs on {AMD_CARDS} only, this is {g['arch']}"
                 + (" (an integrated Radeon, not Strix Halo)" if g["arch"] in ("gfx1150", "gfx1152", "gfx1103") else ""))
     if g.get("cannot_run"):                            # Windows: the installed engine's own check (--list-devices)
         return g["cannot_run"]
@@ -6060,7 +6065,7 @@ def amd_gpus_win() -> list[dict]:
 
 def amd_parse_gpus(text, amd) -> list:
     """--gpus with AMD cards, numbered as HIP numbers them (setup's list): "1,0", or "all" (every supported card, the
-    most VRAM first).  Every chosen card must be one PolyStrata supports (AMD_ARCHS; they may be of different
+    most VRAM first).  Every chosen card must be one atomic-engine supports (AMD_ARCHS; they may be of different
     architectures: the engine is compiled for each).  Returns the cards, the main one first."""
     usable = [g for g in amd if amd_problem(g) is None]
     if str(text).strip().lower() == "all":
@@ -6079,7 +6084,7 @@ def amd_parse_gpus(text, amd) -> list:
             fail(f"--gpus takes AMD GPU numbers as setup lists them, e.g. --gpus 1,0 (or --gpus all), not {text!r}")
     if len(sel) < 2 or len(set(sel)) != len(sel):
         fail("--gpus takes two or more different GPUs, e.g. --gpus 1,0 (one GPU: --gpu 1)",
-             "this PC has " + (f"{len(usable)} AMD card{'s' if len(usable) != 1 else ''} PolyStrata can use"
+             "this PC has " + (f"{len(usable)} AMD card{'s' if len(usable) != 1 else ''} atomic-engine can use"
                                + (": " + ", ".join(f"GPU {g['index']} ({g['name']})" for g in usable) if usable else "")))
     byid = {g["index"]: g for g in amd}
     for i in sel:
@@ -6185,7 +6190,7 @@ def _pci_device_id(text: str) -> int | None:
 
 
 def win_amd_arch(device_id: int | None, name: str) -> str:
-    """A Windows AMD adapter's architecture from its PCI device id, else its name; "" when it is none PolyStrata knows
+    """A Windows AMD adapter's architecture from its PCI device id, else its name; "" when it is none atomic-engine knows
     (an integrated Radeon, an older card)."""
     if device_id in _WIN_AMD_DID:
         return _WIN_AMD_DID[device_id]
@@ -6194,7 +6199,7 @@ def win_amd_arch(device_id: int | None, name: str) -> str:
 
 def amd_gpus_windows(adapters=None, registry=None) -> list[dict]:
     """The AMD display adapters present, in display-adapter order (setup's numbering until the HIP engine is
-    installed), with the arch PolyStrata would run them as ("" = unknown: listed, not supported).  adapters / registry:
+    installed), with the arch atomic-engine would run them as ("" = unknown: listed, not supported).  adapters / registry:
     tools/test_setup_amd.py passes mocked ones."""
     adapters = _win_display_adapters() if adapters is None else adapters
     registry = _win_display_registry() if registry is None else registry
@@ -6358,7 +6363,7 @@ def hip_runtime_beside_exe(eng: Path) -> None:
                 shutil.copy2(src, dst)
             except OSError as e:                   # e.g. the engine is running and holds the old copy
                 warn(f"could not put {src.name} next to the AMD engine ({e}); if the engine stops on its first "
-                     "request, close PolyStrata and run START-HERE.bat again")
+                     "request, close atomic-engine and run START-HERE.bat again")
 
 
 def hip_match(card: dict, listed: list[dict], hip: list[dict]) -> dict | None:
@@ -6488,8 +6493,8 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
             if got is None:
                 warn(f"no ready-made AMD engine at {base} ({e})")
             return got
-    say("  Downloading the ready-made PolyStrata engine for AMD GPUs (with the ROCm libraries it uses) ...")
-    download(base + WIN_HIP_ASSET, z, "PolyStrata AMD engine")
+    say("  Downloading the ready-made build of atomic-engine for AMD GPUs (with the ROCm libraries it uses) ...")
+    download(base + WIN_HIP_ASSET, z, "atomic-engine AMD build")
     try:
         verify_engine_archive(z, WIN_HIP_ASSET, base)
     except UnverifiedEngine as e:
@@ -6514,7 +6519,7 @@ def get_prebuilt_hip(url_base, gpu, updating=False) -> Path | None:
                "for runs from a self-build of the engine: see docs/AMD_HIP.md (--build)")   # #881
         if is_strix_halo(gpu):                         # never a zip without gfx1151 code: say so, and what to do
             why = (f"it is built for {', '.join(arch_names(meta.get('archs'))) or 'other GPUs'} and has no gfx1151 code: your "
-                   f"{gpu['name']} (Strix Halo) needs a ready-made engine from PolyStrata 0.1.40 or newer, whose zip is "
+                   f"{gpu['name']} (Strix Halo) needs a ready-made engine from atomic-engine 0.1.40 or newer, whose zip is "
                    "built for gfx1151 too.  Until then: the Linux guide docs/STRIX_HALO.md, or compile the engine "
                    "here with terminal\\tools\\hip\\build_windows.bat (its default list has gfx1151) and start setup with "
                    "--prebuilt <its dist folder>")
@@ -6571,7 +6576,7 @@ def rocm_root(archs):
         if (ver is None or ver >= ROCM_SYSTEM_MIN) and not missing:
             return sysroot, [str(sysroot / "lib")]
         if ver is not None and ver < ROCM_SYSTEM_MIN:
-            warn(f"the ROCm in {sysroot} is {ver[0]}.{ver[1]}; PolyStrata needs {ROCM_SYSTEM_MIN[0]}.{ROCM_SYSTEM_MIN[1]} "
+            warn(f"the ROCm in {sysroot} is {ver[0]}.{ver[1]}; atomic-engine needs {ROCM_SYSTEM_MIN[0]}.{ROCM_SYSTEM_MIN[1]} "
                  "or newer: using AMD's wheels in .venv instead")
         else:                                          # #446: a runtime-only ROCm (no -dev packages): cmake would fail
             warn(f"the ROCm in {sysroot} has no HIP development files ({', '.join(missing)}): using AMD's wheels in "
@@ -6604,7 +6609,7 @@ def rocm_root(archs):
         run(pip + [f"rocm[libraries,devel]=={wheel}"])
         stamp.write_text(json.dumps({"version": wheel, "index": index}))
     # the module, not .venv/bin/rocm-sdk: pip's script names this venv's Python by its path, and stops working when the
-    # PolyStrata folder is moved (issue 78's cmake); the venv's Python itself still runs
+    # atomic-engine folder is moved (issue 78's cmake); the venv's Python itself still runs
     root = Path(out([sys.executable, "-m", "rocm_sdk", "path", "--root"]).strip())
     if not rocm_clang(root).exists():
         fail(f"ROCm was installed but its compiler is missing ({root})",
@@ -6758,7 +6763,7 @@ def build_engine_hip(gpu, llama, vision="none", portable=False) -> Path:
     os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
     say("  The engine's source changed: compiling it again (only what changed, a few minutes) ..."
         if meta.get("backend") == "hip" and (eng / EXE).exists() and has_archs
-        else f"  Compiling the PolyStrata engine for your AMD GPU{'s' if len(archs) > 1 else ''} ({', '.join(archs)}; "
+        else f"  Compiling atomic-engine for your AMD GPU{'s' if len(archs) > 1 else ''} ({', '.join(archs)}; "
              "10-20 minutes, once) ...")
     # Ubuntu's libamdhip64-dev puts other HIP headers in /usr/include, which clang searches before the ones of a
     # --rocm-path: name the chosen root's include folder first, so the headers match the compiler that is used.
@@ -6817,7 +6822,7 @@ def build_engine_hip_win(gpu, llama, portable=False) -> Path:
                                           os.environ.get("PATH", "")])
     say("  The engine's source changed: compiling it again (only what changed, a few minutes) ..."
         if meta.get("backend") == "hip" and (eng / EXE).exists()
-        else f"  Compiling the PolyStrata engine for your AMD GPU ({', '.join(archs)}; 10-20 minutes, once) ...")
+        else f"  Compiling atomic-engine for your AMD GPU ({', '.join(archs)}; 10-20 minutes, once) ...")
     bdir = ROOT / "build-hip-win"
     cmake_build(engine_src(), bdir, ["strata", "strata-device"],
                 ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
@@ -7024,7 +7029,7 @@ def apply_noise_generator(src: Path) -> None:
 
 
 def apply_vae_decoder(src: Path) -> None:
-    """OWN-5 step 2: PolyStrata's VAE decoder (src/image/vae via tools/image/sdcpp_vae) into the stable-diffusion.cpp
+    """OWN-5 step 2: atomic-engine's VAE decoder (src/image/vae via tools/image/sdcpp_vae) into the stable-diffusion.cpp
     source (idempotent; CUDA / HIP builds; sd-cli uses it only with --model-args strata_vae=1)."""
     import importlib.util
     QI = _qimage()
@@ -7036,7 +7041,7 @@ def apply_vae_decoder(src: Path) -> None:
 
 def build_image_engine(backend: str, gpu: dict, noise: bool = False, vae: bool = False) -> tuple[Path, list[str]]:
     """Compile sd-cli for `backend` into engine-image/ (again only when the pins or the backend changed, or, with
-    `noise`, the noise generator's sources) -> (its path, the library folders it runs with).  `noise`: PolyStrata's noise
+    `noise`, the noise generator's sources) -> (its path, the library folders it runs with).  `noise`: atomic-engine's noise
     generator is patched in (images "noise": "strata"); off, the build and its stamp are what they always were."""
     QI = _qimage()
     IMAGE_ENGINE.mkdir(exist_ok=True)
@@ -7053,11 +7058,11 @@ def build_image_engine(backend: str, gpu: dict, noise: bool = False, vae: bool =
         fail("compiling the image generator for HIP is supported on Linux only (not Windows)",
              "use --image-backend vulkan (or --backend vulkan in tools/image/install.py), or cpu")
     src = get_sd_cpp()
-    if backend in QI.NATIVE_BACKENDS:                 # PolyStrata's DiT runner (inert unless the config asks for it)
+    if backend in QI.NATIVE_BACKENDS:                 # atomic-engine's DiT runner (inert unless the config asks for it)
         apply_native_runner(src)
-    if noise:                                          # PolyStrata's noise generator (inert unless the config asks for it)
+    if noise:                                          # atomic-engine's noise generator (inert unless the config asks for it)
         apply_noise_generator(src)
-    if vae:                                            # PolyStrata's VAE decoder (inert unless the config asks for it)
+    if vae:                                            # atomic-engine's VAE decoder (inert unless the config asks for it)
         apply_vae_decoder(src)
     vcvars, lib_dirs = None, []
     if backend == "cuda":
@@ -7140,7 +7145,7 @@ def setup_images(a, gpu: dict, hip: bool, models_dir: Path) -> dict | None:
     noise = getattr(a, "image_noise", None) == "on"
     vae = getattr(a, "image_vae", None) == "on"
     if vae and backend not in QI.VAE_BACKENDS:         # the owner's wording, 11-11
-        warn(f"PolyStrata's own picture decoder runs with CUDA or ROCm only; image generation on {backend} keeps "
+        warn(f"atomic-engine's own picture decoder runs with CUDA or ROCm only; image generation on {backend} keeps "
              "stable-diffusion.cpp's decoder")
         vae = False
     exe, lib_dirs = build_image_engine(backend, gpu or {}, noise, vae)
@@ -7316,7 +7321,7 @@ def engine_refused(asset: str, e: Exception, updating: bool) -> None:
     catches what the download can throw.
     """
     if not updating:
-        fail(f"the downloaded PolyStrata engine does not match GitHub's checksum: {e}",
+        fail(f"the downloaded atomic-engine does not match GitHub's checksum: {e}",
              "the bad download has been deleted (corrupt or tampered), so the next run fetches the "
              "published file again. Set STRATA_SKIP_SHA256=1 only if you insist on installing it anyway")
         return
@@ -7491,8 +7496,8 @@ def get_prebuilt(url_base, gpu, vision, updating=False, toolkit=13) -> Path | No
                 return got
             warn(f"no ready-made engine at {base} ({e})" + ("" if updating else ": compiling instead"))
             return None
-    say("  Downloading the ready-made PolyStrata engine" + (" (CUDA 12, experimental)" if int(toolkit) == 12 else "") + " ...")
-    download(base + asset, z, "PolyStrata engine")
+    say("  Downloading the ready-made build of atomic-engine" + (" (CUDA 12, experimental)" if int(toolkit) == 12 else "") + " ...")
+    download(base + asset, z, "atomic-engine")
     try:
         verify_engine_archive(z, asset, base)
     except UnverifiedEngine as e:
@@ -7587,7 +7592,7 @@ def engine_update_note() -> None:
         else:
             old = ver < need
         if old:
-            warn(f"the installed engine ({meta.get('version') or 'unknown version'}) is older than this PolyStrata expects: "
+            warn(f"the installed engine ({meta.get('version') or 'unknown version'}) is older than atomic-engine expects: "
                  "starting it as it is. Starting never updates anything; run "
                  + ("START-HERE.bat --update" if WIN else "./setup.sh --update") + " (or `strata install --update`) to update it")
 
@@ -8011,7 +8016,7 @@ def cmake_build(src, bdir, target, defs, vcvars, bat_name):
     fresh_if_other_generator(bdir)
     fresh_if_stale_msvc_deps(bdir)
     defs = forward_slash_defs(defs)                    # #5694: CMake 3.26 stops on a back-slash path
-    # #6172: the vendored ggml wraps EVERY compile in ccache / sccache when one is on PATH (a global RULE_LAUNCH_COMPILE), PolyStrata's nvcc compiles
+    # #6172: the vendored ggml wraps EVERY compile in ccache / sccache when one is on PATH (a global RULE_LAUNCH_COMPILE), atomic-engine's nvcc compiles
     # too, and sccache stops them at the fatbinary step ("Could not open input file 'device.ptx'"). Off here; a -DGGML_CCACHE in defs wins.
     targets = [target] if isinstance(target, str) else list(target)
     conf = [cmake, "-G", "Ninja", *forward_slash_defs([f"-DCMAKE_MAKE_PROGRAM={ninja}"]), "-S", str(src), "-B", str(bdir),
@@ -8111,10 +8116,10 @@ def prebuilt_vision(meta: dict, gpu: dict, vision: str) -> str:
 
 
 def local_build_archs(archs, found) -> list:
-    """#4662: the architectures a compiled engine gets code for: the cards this install uses AND every other card PolyStrata can run on in the PC.
+    """#4662: the architectures a compiled engine gets code for: the cards this install uses AND every other card atomic-engine can run on in the PC.
     A PC with a TITAN RTX (sm_75) and an RTX 3080 (sm_86) was updated with archs [75] (the pair was not picked as a split by setup), and the
     layer-split run on both cards then launched kernels the sm_75 build holds only a trap for: "unspecified launch failure" on every long prompt.
-    One more architecture is a few more minutes of compile, once; a card PolyStrata cannot use (older than sm_75) is left out."""
+    One more architecture is a few more minutes of compile, once; a card atomic-engine cannot use (older than sm_75) is left out."""
     try:
         present = {int(g["arch"]) for g in found or [] if gpu_problem(g) is None}
     except (KeyError, TypeError, ValueError):
@@ -8169,7 +8174,7 @@ def build_engine(gpu, vision, yes, llama, toolkit=None, portable=False) -> Path:
         say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) + " (a card it had no code for; "
             "10-20 minutes, once) ..." if new_arch else
             "  The engine's source changed: compiling it again (only what changed, a few minutes) ..."
-            if local and (eng / EXE).exists() else "  Compiling the PolyStrata engine for your GPU (10-20 minutes, once) ...")
+            if local and (eng / EXE).exists() else "  Compiling atomic-engine for your GPU (10-20 minutes, once) ...")
         cmake_build(engine_src(), bdir, "strata",
                     ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_BUILD_TESTS=OFF", "-DSTRATA_Q6K_EXPERTS=ON",
                      f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
@@ -8210,9 +8215,9 @@ def build_engine(gpu, vision, yes, llama, toolkit=None, portable=False) -> Path:
 
 # ------------------------------------------------------------------------------------------------ the data folder
 # The model files - the GGUFs, the prepared packs and the MTP layer, 70-120 GB - live in a data folder NEXT TO the
-# PolyStrata folder (`PolyStrata-data`), not inside it: updating PolyStrata by unzipping a new copy used to give a new, empty
-# folder and a full download again.  Where it is, and which PolyStrata folders this user ran, is kept in a small
-# per-user file, so every PolyStrata folder on the PC finds the same files.
+# atomic-engine folder (`PolyStrata-data`), not inside it: updating atomic-engine by unzipping a new copy used to give a new, empty
+# folder and a full download again.  Where it is, and which atomic-engine folders this user ran, is kept in a small
+# per-user file, so every atomic-engine folder on the PC finds the same files.
 DATA_ITEMS = ("models", "packs", "mtp")
 
 
@@ -8509,13 +8514,13 @@ def ram_ctx(model, ram, low_ram=False) -> int:
 
 def app_settings_file() -> Path | None:
     """The desktop app keeps its own settings file (STRATA_SETTINGS_FILE, in the app's data folder) and never reads or writes the
-    one an older command-line PolyStrata uses, so an old install is never adopted or moved."""
+    one an older command-line atomic-engine uses, so an old install is never adopted or moved."""
     raw = os.environ.get("STRATA_SETTINGS_FILE")
     return Path(raw) if raw else None
 
 
 def settings_path() -> Path:
-    """The app's STRATA_SETTINGS_FILE, else PolyStrata's own settings file: the Terminal reads the same one (one definition)."""
+    """The app's STRATA_SETTINGS_FILE, else atomic-engine's own settings file: the Terminal reads the same one (one definition)."""
     from strata_control import discovery
     return discovery.own_settings_file(windows=WIN)
 
@@ -8548,7 +8553,7 @@ def has_data(folder: Path) -> bool:
 
 
 def other_installs(settings: dict) -> list:
-    """PolyStrata folders besides this one that may hold model files: the ones this user ran before, and PolyStrata* folders
+    """atomic-engine folders besides this one that may hold model files: the ones this user ran before, and PolyStrata* folders
     next to this one (a zip unpacked again lands in e.g. `PolyStrata-main (1)\\PolyStrata-main`)."""
     cands = [Path(p) for p in settings.get("installs", []) if not in_trash(p)]
     for base in dict.fromkeys(() if app_settings_file() else (home().parent, home().parent.parent)):
@@ -8654,7 +8659,7 @@ def data_folder(requested: str | None, move: bool = False, yes: bool = True, set
     the person is asked: keep them where they are and use the new folder for new downloads (the answer with --yes
     or when nobody can answer), or move them in (`move`, --move-data, or the answer "move").  Only a move, or
     --set-default-data-dir, or a PC with no model files anywhere, changes the remembered data folder.  Without
-    --data-dir the model files of this folder and of earlier PolyStrata folders on the same drive are gathered into the
+    --data-dir the model files of this folder and of earlier atomic-engine folders on the same drive are gathered into the
     remembered data folder and their configs point there (that is the data folder's own job)."""
     settings = load_settings()
     remembered = Path(settings["data_dir"]) if settings.get("data_dir") else (strata_folder() if home() == ROOT else home()).parent / "PolyStrata-data"
@@ -8669,7 +8674,7 @@ def data_folder(requested: str | None, move: bool = False, yes: bool = True, set
         settings = {k: v for k, v in settings.items() if k != "data_dir"}
     try:
         dest.mkdir(parents=True, exist_ok=True)
-    except OSError as e:                                # e.g. no write access next to the PolyStrata folder
+    except OSError as e:                                # e.g. no write access next to the atomic-engine folder
         warn(f"cannot use {dest} for the model files ({e}): keeping them in {home()}")
         dest = home()
     elsewhere = []
@@ -8734,7 +8739,7 @@ def data_folder(requested: str | None, move: bool = False, yes: bool = True, set
             elsewhere.append(folder)                    # in use, or a copy the data folder already has
             warn(f"some model files are still in {folder} (in use, or already in {dest})")
         else:
-            ok(f"model files from {folder} moved to {dest} (a new copy of PolyStrata finds them there)")
+            ok(f"model files from {folder} moved to {dest} (a new copy of atomic-engine finds them there)")
     installs = [str(home())] + [p for p in settings.get("installs", [])
                                 if p != str(home()) and Path(p).is_dir() and not in_trash(p)]
     save_settings({**settings, "data_dir": str(dest), "installs": installs[:20]})
@@ -8750,7 +8755,7 @@ def data_folder_for(a) -> tuple:
 def data_folder_in_place() -> tuple:
     """(the data folder, []) for a start: where settings.json says the model files are, or the default place.  Reads
     the settings and nothing else: no folder is created, nothing is moved or copied, no setting is saved.  The run
-    configs name their model files, so an install made by an earlier PolyStrata starts from where it is."""
+    configs name their model files, so an install made by an earlier atomic-engine starts from where it is."""
     settings = load_settings()
     dest = Path(settings["data_dir"]) if settings.get("data_dir") else (strata_folder() if home() == ROOT else home()).parent / "PolyStrata-data"
     from strata_control import folders
@@ -8854,7 +8859,7 @@ SETUP_CHOICE_FLAGS = frozenset({"--max-context", "--kv", "--vision", "--mtp", "-
 
 def setup_flags() -> frozenset:
     """Every engine option this file names (setup.py's own source): the options setup can write.  Used for a run config
-    that has no `args_written` (written by an earlier PolyStrata): an option in its args that is not in this set was added by hand."""
+    that has no `args_written` (written by an earlier atomic-engine): an option in its args that is not in this set was added by hand."""
     global _SETUP_FLAGS
     if _SETUP_FLAGS is None:
         try:
@@ -8947,7 +8952,7 @@ def args_dropped(old: dict, cfg: dict) -> list[str]:
     return list(dict.fromkeys(f for f in flags(old) if f not in new))
 
 
-SHAPE_ENGINE: dict = {}       # the model-shape engine the chosen model runs on: {"shape": "q4_lite"} (strata_control/shape_engine.py); empty: the PolyStrata engine
+SHAPE_ENGINE: dict = {}       # the model-shape engine the chosen model runs on: {"shape": "q4_lite"} (strata_control/shape_engine.py); empty: atomic-engine
 
 
 def engine_exe(eng: Path) -> str:
@@ -9026,7 +9031,7 @@ def model_config_files(folder: Path) -> list:
 
 
 def previous_config(elsewhere_first: list, settings: dict):
-    """The most recently used model config of another PolyStrata folder on this PC, for a folder that has none yet.  One
+    """The most recently used model config of another atomic-engine folder on this PC, for a folder that has none yet.  One
     that does not parse (an empty or cut-off file, #459) is skipped with a warning: the newest readable one is used,
     and with none this copy is set up as a fresh install."""
     cands = []
@@ -9047,22 +9052,32 @@ def choices_from_config(cfg_path: Path) -> dict:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     tag = cfg_path.stem[len("strata-"):]
     special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}
-    own = next((f for f, d in special_fams.items() if tag.startswith(d["tag"])), None)
+    # Tags overlap (qwen4-, qwen4-poly-, qwen4-gsq-swift-). The original
+    # qwen4- tag is shared by the AtomicChat and Unsloth size catalogs.
+    families = {**FAMILIES, **special_fams}
+    family = max((f for f, d in families.items() if tag.startswith(d["tag"])),
+                 key=lambda f: len(families[f]["tag"]), default="qwen")
+    if family == "qwen4":
+        suffix = tag[len(families[family]["tag"]):].casefold()
+        if not any(size.casefold() == suffix for size in family_models(family)):
+            family = "qwen4-unsloth"
+    own = family if family in special_fams else None
     if own is not None:                                # Qwen3.6 / Hy4-Flash: own sizes; no Flash-Next KV / projection settings
         d = special_fams[own]
         size = next((m for m in d["models"] if m.lower() == tag[len(d["tag"]):].lower()), None)
         a = cfg.get("args", [])
         ctx = a[a.index("--max-context") + 1] if "--max-context" in a and a.index("--max-context") + 1 < len(a) else None
         vis = cfg.get("vision")
-        return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": None,
+        kv = None
+        if own in QWEN4_FAMILIES and "--kv" in a and a.index("--kv") + 1 < len(a):
+            value = a[a.index("--kv") + 1]
+            if value in ("q8_0", "q4_0", "nvfp4", "fp4"):
+                kv = "nvfp4" if value == "fp4" else value
+        return {"family": own, "model": size, "context": int(ctx) if ctx and ctx.isdigit() else None, "kv": kv,
                 "vision": ("yes" if "--vision" in a else "none") if d.get("hy4") else (("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none"),
                 "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None}
-    family = next((f for f, d in FAMILIES.items() if d["tag"] and tag.startswith(d["tag"])), "qwen")
-    # The shorter qwen4- tag also matches the Poly worker's config.
-    if family == "qwen4" and tag.startswith(FAMILIES["qwen4-poly"]["tag"]):
-        family = "qwen4-poly"
     model = (tag[len(FAMILIES[family]["tag"]):] if tag.startswith(FAMILIES[family]["tag"]) else tag).upper()
     sizes = FAMILIES[family].get("models", MODELS)     # a family's own sizes, where it has them
     # Some published quant names are lowercase (MiniCPM-V's mix_q3gud_im).
@@ -9131,7 +9146,7 @@ def verify_shared_mmproj(path: Path, size: int, sha: str) -> None:
 
 def mmproj_beside(gguf_dir, name: str, size: int | None = None):
     """The picture file a person's own GGUF folder (--gguf-dir, "Use a local GGUF") already has: in the folder itself, or in the folder above it and that
-    folder's models/ (a PolyStrata data folder's layout: models/<size>/ shards, models/<picture file>; pictures.places() looks there too).  The two outer places are
+    folder's models/ (an atomic-engine data folder's layout: models/<size>/ shards, models/<picture file>; pictures.places() looks there too).  The two outer places are
     taken only at the pinned size (`size`), so a half-copied file is fetched again and not used.  None when there is none."""
     if not gguf_dir:
         return None
@@ -9172,7 +9187,7 @@ def alt_reader_places(pinned: str, models_dir, roots, gguf_dir) -> list:
 
 def accepted_alt_reader(pinned: str, places, *, start: bool = True):
     """The first file in `places` that is the alternative reader of `pinned` (name, size and SHA-256 all as pinned in ALT_READERS), else None. Anything
-    else with that name is ignored (never deleted, never renamed). The SHA-256 (0.9 GB, a few seconds) is remembered in a mark in PolyStrata's own
+    else with that name is ignored (never deleted, never renamed). The SHA-256 (0.9 GB, a few seconds) is remembered in a mark in atomic-engine's own
     marks/ folder, never beside the person's file; the mark is keyed by the real path, size, modification time and change time
     (_alt_reader_mark), so a file that was replaced, also in place with its size and modification time kept, is hashed again. start=True is
     the setup run (says what it does, writes the mark); start=False is the plan (the same answer, says nothing, writes nothing)."""
@@ -9197,7 +9212,7 @@ def accepted_alt_reader(pinned: str, places, *, start: bool = True):
 
 
 def _reader_digest(p: Path, size: int, start: bool) -> str:
-    """The SHA-256 of a picture-reader file, from the mark in PolyStrata's own marks/ folder when this very file (real path, size, modification time,
+    """The SHA-256 of a picture-reader file, from the mark in atomic-engine's own marks/ folder when this very file (real path, size, modification time,
     change time) was hashed before, else by hashing it (a few seconds); start=True says so and writes the mark, start=False says and writes nothing."""
     digest = None
     kept = _alt_reader_mark(p)
@@ -9312,12 +9327,12 @@ def model_config(path: Path) -> bool:
         why = e.strerror or str(e)
     except ValueError:
         why = "not valid JSON"
-    warn(f"skipped {path.name} ({why}): it is not a PolyStrata model config")
+    warn(f"skipped {path.name} ({why}): it is not an atomic-engine model config")
     return False
 
 
 def installed_configs():
-    """The model configs of this install, newest first; a DeepSeek one is not among them (this PolyStrata does not run, check, tune or rewrite it:
+    """The model configs of this install, newest first; a DeepSeek one is not among them (atomic-engine does not run, check, tune or rewrite it:
     retired_configs, strata_control/retired.py)."""
     from strata_control import retired
     return [p for p in sorted(model_config_files(home()), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -9478,7 +9493,7 @@ def hardware_key(cfg: dict) -> str:
 #: The tuning question at the end of a setup (P12). Its default is "n", like the Terminal's Tuning step on a first launch (FIX-TUI T5).
 #: F3 (0.2.16 retest): the old one ended "... with: START-HERE.bat --calibrate [n]: ", so the default marker read like part of the command.
 #: The command now stands alone on its line and the prompt names the default in words.
-TUNE_QUESTION = ("Tune PolyStrata for this PC now? It measures a few engine settings (about 15-30 minutes, longer on a slow card; the PC is busy "
+TUNE_QUESTION = ("Tune atomic-engine for this PC now? It measures a few engine settings (about 15-30 minutes, longer on a slow card; the PC is busy "
                  "meanwhile).\nIf you say no, you can start sooner and tune at any time later by running:  {again} --calibrate\n"
                  "Tune now? (y = yes, n = no)")
 TUNE_DEFAULT_SHOWN = "Enter = no"
@@ -9495,7 +9510,7 @@ def calibrate_config(cfg_path: Path) -> bool:
     import calibrate as CAL
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     say()
-    say("  Tuning PolyStrata for this PC: the output speed is measured with a few engine settings (the PCIe share, the")
+    say("  Tuning atomic-engine for this PC: the output speed is measured with a few engine settings (the PCIe share, the")
     say("  draft depth, the CPU threads, the expert cache; on two or more cards also the prompt chunks). It takes")
     say("  roughly 15-30 minutes (3 rounds of each value); the PC is busy meanwhile.")
     try:
@@ -9574,7 +9589,7 @@ PULLED_ENV = "STRATA_UPDATE_PULLED"             # set for the setup.py a pull st
 
 
 def source_checkout() -> Path | None:
-    """The git clone this PolyStrata's sources are in, or None (an installed Terminal, a zip download).  Before 0.2.16 the clone's root
+    """The git clone this atomic-engine's sources are in, or None (an installed Terminal, a zip download).  Before 0.2.16 the clone's root
     is ROOT; from 0.2.16 ROOT is the clone's terminal/ folder (the engine's sources are in ../engine)."""
     if (ROOT / ".git").exists():
         return ROOT
@@ -9667,8 +9682,8 @@ def update_pull(argv: list) -> int | None:
     repo = source_checkout()
     if repo is None:
         if source_download():
-            say("  This copy of PolyStrata was not made with git, so it cannot fetch new files itself. Download the newest one:")
-            say("    https://github.com/simplexai-labs/PolyStrata/archive/refs/heads/main.zip")
+            say("  This copy of atomic-engine was not made with git, so it cannot fetch new files itself. Download the newest one:")
+            say("    https://github.com/AtomicBot-ai/atomic-engine/archive/refs/heads/main.zip")
             say(f"  unzip it anywhere and run {'START-HERE.bat' if WIN else './setup.sh'} in it: it finds the model files in PolyStrata-data")
             say("  and sets itself up the same way - nothing big is downloaded again.")
             say("  Checking this copy's engine and settings meanwhile ...")
@@ -9685,13 +9700,13 @@ def update_pull(argv: list) -> int | None:
         say(f"  ({'START-HERE.bat --update' if WIN else './setup.sh --update'}). Nothing was updated.")
         return 1
     before = git_out(git, repo, "rev-parse", "HEAD")
-    say("  Getting the newest PolyStrata (git pull) ...")
+    say("  Getting the latest atomic-engine (git pull) ...")
     if quiet_pull(git, repo) != 0 and pull_onto_new_history(git, repo):
         return 1
     if git_out(git, repo, "rev-parse", "HEAD") == before:
-        say("  PolyStrata is up to date.")
+        say("  atomic-engine is up to date.")
         return None
-    say("  Got the newest PolyStrata" + pull_summary(git, repo, before) + ".")
+    say("  Got the latest atomic-engine" + pull_summary(git, repo, before) + ".")
     here = Path(__file__).resolve()
     new = here if here.is_file() else repo / "terminal" / "setup.py"
     return subprocess.call([sys.executable, str(new), *argv], cwd=str(new.parent), env={**os.environ, PULLED_ENV: "1"})
@@ -9766,7 +9781,7 @@ def move_over_old_layout() -> list:
                 dst.write_bytes(rebase(dst.read_bytes().decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape"))
             except OSError as e:
                 warn(f"{dst}: the paths in it could not be updated: {e}")
-    say(f"  PolyStrata's folders were rearranged in this version: your settings and engine moved from {old} into {ROOT}.")
+    say(f"  atomic-engine's folders were rearranged in this version: your settings and engine moved from {old} into {ROOT}.")
     return moved
 
 
@@ -9779,7 +9794,7 @@ def update_install(have: list, a) -> int:
     keeps its engine (update_installed_engine says to close it and run this again)."""
     have = [p for p in have if model_config(p)]        # #549: a strata-*.json that is no model config is skipped
     if not have:
-        say("  No model is installed in this PolyStrata folder yet: run START-HERE.bat (Linux: ./setup.sh) to set it up -")
+        say("  No model is installed in this atomic-engine folder yet: run START-HERE.bat (Linux: ./setup.sh) to set it up -")
         say("  it finds an earlier install's model files next to it and reuses them.")
         return 0
     pip_install(runtime_packages(),
@@ -9802,16 +9817,16 @@ def update_install(have: list, a) -> int:
     say()
     start = "START-HERE.bat" if WIN else "./setup.sh"
     if any(ver) and tuple(ver) < MIN_ENGINE:             # #3653: the engine step failed above; "updated" would be untrue
-        warn(f"PolyStrata's files are updated, but the engine was NOT: it is still {'.'.join(map(str, ver))} and this PolyStrata wants "
+        warn(f"atomic-engine's files are updated, but the engine was NOT: it is still {'.'.join(map(str, ver))} and atomic-engine requires "
              f"{'.'.join(map(str, MIN_ENGINE))} or newer. The model still starts with the old engine.")
         say(f"  Next step: check the internet connection (and that the model window is closed), then run {'START-HERE.bat --update' if WIN else './setup.sh --update'} again; "
             "the line above this one says why the engine was not fetched.")
         return 0
     if poly_missed:                                      # #516: do not say "updated" when strata-poly stayed on an older release
-        warn("PolyStrata's files are updated, but strata-poly was NOT updated (no ready-made build for this "
+        warn("atomic-engine's files are updated, but strata-poly was NOT updated (no ready-made build for this "
              "checkout's source yet); the previously installed engine still starts.")
         return 0
-    ok("PolyStrata is updated" + (f" (engine {'.'.join(map(str, ver))})" if any(ver) else "") +
+    ok("atomic-engine is updated" + (f" (engine {'.'.join(map(str, ver))})" if any(ver) else "") +
        f". Start the model with {start} when you want it.")
     return 0
 
@@ -10400,7 +10415,7 @@ def provide_dflash2_vocab(data: Path, choice: str = "cjk") -> None:
     in setup (--draft-vocab, saved in the model's config; the default file when none)."""
     from strata_control import drafting
     if drafting.provide_vocab(data, choice or "cjk") is None:
-        warn("the draft vocabulary file (data/draft_vocab.bin) is missing from this PolyStrata folder, so DFlash2 cannot start; update PolyStrata")
+        warn("the draft vocabulary file (data/draft_vocab.bin) is missing from this atomic-engine folder, so DFlash2 cannot start; update atomic-engine")
 
 
 def refresh_dflash2_vocab(data: Path | None, choice: str = "cjk") -> None:
@@ -10565,7 +10580,7 @@ def write_run_script(model, cfg_path, port, open_browser=True):
              "--port", str(port)] + (["--open"] if open_browser else [])
     if WIN:
         script = home() / f"run-{model.lower()}.bat"
-        script.write_bytes(("@echo off\r\ntitle PolyStrata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
+        script.write_bytes(("@echo off\r\ntitle atomic-engine " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
                             " ".join(f'"{x}"' for x in serve) + "\r\nif errorlevel 1 pause\r\n").encode("utf-8"))
         # bytes, not text: the \r\n is written here, and text mode on Windows would turn each one into \r\r\n (#1939)
     else:
@@ -10710,10 +10725,10 @@ FP8_KV_MIN_ARCH = 80   # --kv fp8 needs an NVIDIA card from Ampere on (docs/mode
 
 def poly_kv_card(kv, gpu, hip) -> bool:
     """FP8 and unrotated G16 need an Ampere or newer CUDA card."""
-    if kv not in ("fp8", "nvfp4"):
+    if kv not in ("fp8", "nvfp4", "fp4"):
         return True
     try:
-        return not hip and int(gpu["arch"]) >= FP8_KV_MIN_ARCH
+        return sys.platform != "darwin" and not hip and int(gpu["arch"]) >= FP8_KV_MIN_ARCH
     except (KeyError, TypeError, ValueError):
         return False
 STRATA_KV = ("int8", "q4_0", "k8v4")
@@ -11670,7 +11685,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         fail(f"{models_dir} has no {absent[0]}",
              "put the file there under that name, or leave out --gguf-dir and setup downloads it")
     if not a.gguf_dir and not all(s.exists() and done(s) for s in shards):
-        for r in elsewhere:                            # already downloaded in a PolyStrata folder on another drive
+        for r in elsewhere:                            # already downloaded in an atomic-engine folder on another drive
             cand = [r / "models" / tag / s.name for s in shards]
             if all(c.exists() and done(c) for c in cand):
                 models_dir, shards = cand[0].parent, cand
@@ -11795,7 +11810,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         ok(f"vision encoder: {mmproj}")
     ok("model file present")
 
-    step(6, "preparing the model for PolyStrata")
+    step(6, "preparing the model for atomic-engine")
     pack_tag = fam.get("pack_tag", fam["tag"]) + custom_gguf_tag(_sg, model)
     pack = find_in([data, *elsewhere], f"packs/{pack_tag.lower()}") or data / "packs" / pack_tag.lower()
     if not (pack / "tokenizer" / "vocab.json").exists():
@@ -12017,7 +12032,7 @@ def sycl_setup(argv) -> int:
             rest.append(x)
     script = engine_src() / "sycl" / "setup_intel.py"
     if not script.exists():
-        fail(f"{script} is missing", "use a full PolyStrata checkout (git clone) - docs/INTEL_ARC.md")
+        fail(f"{script} is missing", "use a full atomic-engine checkout (git clone) - docs/INTEL_ARC.md")
     return subprocess.call([sys.executable, str(script), *rest])
 
 
@@ -12068,7 +12083,7 @@ def intel_control_setup(a) -> int:
     (a source build with oneAPI, sycl/setup_intel.py) is sycl_setup(), for a checkout; the app's bundle has no sycl/ folder."""
     from strata_cli.launch import adopt
     from strata_control import intel_app
-    say("PolyStrata on an Intel Arc card (the SYCL engine)")
+    say("atomic-engine on an Intel Arc card (the SYCL engine)")
     step(1, "checking this computer")
     if not intel_app.supported_here():
         fail("the Intel Arc engine runs on Linux only", "there is no Windows or Mac Intel engine yet")
@@ -12076,7 +12091,7 @@ def intel_control_setup(a) -> int:
     if family in HY4_FAMILIES:
         cards = intel_app.arc_cards()
         if not cards:
-            fail("no Intel Arc card PolyStrata can use was found in this computer")
+            fail("no Intel Arc card atomic-engine can use was found in this computer")
         sel_cards = _select_sycl_cards(a, cards)
         main_gpu = {**sel_cards[-1], "count": len(cards)}
         multi = sel_cards if len(sel_cards) > 1 else []
@@ -12124,7 +12139,7 @@ def intel_control_setup(a) -> int:
                                model_name=f"{fam.get('name', family)}-{model.lower()}", family_def=fam, log=home() / f"strata-{tag.lower()}.log",
                                backend="sycl", vram_gb=vram, notes=notes, pack_name=tag.lower())
     if cfg is None:
-        fail("PolyStrata cannot start this model on the Intel Arc card yet: " + "; ".join(problems))
+        fail("atomic-engine cannot start this model on the Intel Arc card yet: " + "; ".join(problems))
     if isinstance(getattr(a, "_roles", None), dict) and cards:
         from strata_control import gpu_roles as GR
         cfg.update(GR.mirror(a._roles, getattr(a, "_roles_cards", None) or cards))
@@ -12198,7 +12213,7 @@ def control_engine_step(gpu, vision):
 
 def shape_engine_fetch(a):
     """The engine of the chosen model's shape (SHAPE_ENGINE), fetched through the signed feed (--feed, STRATA_UPDATE_FEED, the remembered feed, or the release's), checked, started
-    once and kept (strata_control/shape_engine.py); the PolyStrata engine is not touched. Returns its component (shape_engine.find), or None when there is none and the person said to
+    once and kept (strata_control/shape_engine.py); atomic-engine is not touched. Returns its component (shape_engine.find), or None when there is none and the person said to
     go on without it (STRATA_ALLOW_NO_ENGINE: the model is downloaded and prepared, and set up again later); otherwise it stops with the owner's lines."""
     from strata_control import engine_component as EC, shape_engine
     shape, title = SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title")
@@ -12265,7 +12280,7 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
 
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
-    separate component next to the PolyStrata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles the selected shape locally."""
+    separate component next to atomic-engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles the selected shape locally."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
     if getattr(a, "build", False) and not CONTROL:
@@ -12310,7 +12325,7 @@ def engine_step(a, gpu, hip, amd, cuda_tk, vision):
         else:
             eng = get_prebuilt_hip(a.prebuilt, gpu)
             if eng is None:
-                fail("no ready-made AMD engine for this PolyStrata version",
+                fail("no ready-made AMD engine for this atomic-engine version",
                      "compile it on this PC: START-HERE.bat --backend hip --build (Visual Studio 2022 Build Tools "
                      "with the C++ workload, git; docs/AMD_HIP.md), or run terminal\\tools\\hip\\build_windows.bat and start "
                      "setup with --prebuilt <its dist folder>")
@@ -12629,7 +12644,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     pip_install(runtime_packages(),
                 "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
 
-    step(4, "the PolyStrata engine")
+    step(4, "atomic-engine")
     llama, eng, meta, lib_dirs, gpu, vision = engine_step(a, gpu, hip, amd, cuda_tk, vision)
     reader = None
     if hip and vision != "none":
@@ -12645,7 +12660,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             warn(f"{fam['title']} is {FEED_UNAVAILABLE[family]['reason']}")
         else:
             fail(f"this engine ({meta.get('version')}) does not run {fam['title']} yet",
-                 "update PolyStrata, or compile the engine with --build, and run setup again")
+                 "update atomic-engine, or compile the engine with --build, and run setup again")
     ok("engine: the engine component (looked up when the model loads)" if CONTROL else f"engine: {eng / EXE}")
 
     step(5, f"downloading {fam['title']} {model}")
@@ -12690,7 +12705,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             verify_sha256(mmproj, *fam["sha256"][mmproj.name], own=bool(a.gguf_dir))
         ok(f"vision encoder: {mmproj}")
 
-    step(6, "preparing the model for PolyStrata")
+    step(6, "preparing the model for atomic-engine")
     data, _ = data_folder_for(a)
     pack = data / "packs" / tag.lower()            # only the tokenizer: the engine reads the GGUF itself
     if not (pack / "tokenizer" / "vocab.json").exists():
@@ -12851,7 +12866,7 @@ def hy4_verify(dst: Path, name: str, own: bool) -> None:
         return
     got = dst.stat().st_size if dst.exists() else -1
     if got != size:
-        fail(f"{name} is {got:,} bytes, not the {size:,} this PolyStrata expects", "download it again (the file there may have changed)")
+        fail(f"{name} is {got:,} bytes, not the {size:,} atomic-engine expects", "download it again (the file there may have changed)")
     if not done(dst):
         mark(dst)
     warn(f"{name}: checked by its size only (its SHA-256 is not published yet)")
@@ -13068,7 +13083,7 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     engram = paths[hy4_family.ENGRAM_FILE] if hy4_family.ENGRAM_FILE in paths else folder / hy4_family.ENGRAM_FILE
     ok(f"Engram file: {engram}")
 
-    step(6, "preparing the model for PolyStrata")
+    step(6, "preparing the model for atomic-engine")
     data, _ = data_folder_for(a)
     tokdir = hy4_tokenizer_dir(paths[files[0]], data / "packs" / tag.lower() / "tokenizer", engine_program, a=a, folder=folder, own=own, data=data)
     if tokdir is None:
@@ -13131,12 +13146,12 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
 def preview_family(a) -> int:
     """--family qwen36-strata: a family setup knows but the engine does not run yet (PREVIEW_FAMILIES).  Downloads the chosen
     size (pinned revision, size and SHA-256 checked) and, with --vision, the image encoder - and says plainly that
-    PolyStrata cannot start it yet.  Nothing is configured: no engine, no pack, no start script."""
+    atomic-engine cannot start it yet.  Nothing is configured: no engine, no pack, no start script."""
     fam = PREVIEW_FAMILIES[a.family]
     names = list(fam["models"])
     say()
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
-    warn(f"this PolyStrata version does not run {fam['title']} yet (support is in development): setup downloads its "
+    warn(f"this atomic-engine version does not run {fam['title']} yet (support is in development): setup downloads its "
          "files, and the engine refuses them with a message until a version that runs it")
     if a.model and a.model not in names:
         fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
@@ -13169,7 +13184,7 @@ def preview_family(a) -> int:
         verify_sha256(f, *fam["sha256"][f.name])
     ok(f"{fam['title']} {model}: {folder}")
     say()
-    say(f"{fam['title']} is downloaded, but this PolyStrata version cannot run it yet (its engine path is in "
+    say(f"{fam['title']} is downloaded, but this atomic-engine version cannot run it yet (its engine path is in "
         "development); nothing was configured. Run setup again without --family qwen36-strata to install a model it runs.")
     return 0
 
@@ -13483,7 +13498,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
             verify_sha256(dst, fsize, fsha)
         ok(f"DFlash2 drafter: {dflash2_dir}")
 
-    step(6, "preparing the model for PolyStrata")
+    step(6, "preparing the model for atomic-engine")
     pack = find_in([data, *elsewhere], f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     if not (pack / "tokenizer" / "vocab.json").exists():
         run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(shards[0]), "--out", str(pack)],
@@ -13646,7 +13661,7 @@ def resolve_custom_gguf(path_str: str, check: bool = False) -> tuple[str, str, l
         else:  # layout
             matches = [k for k, v in known.items() if v["expert_bytes"] == fp["expert_bytes"]]
         if len(matches) > 1:
-            say(f"PolyStrata: {sentence}")
+            say(f"atomic-engine: {sentence}")
             fail(f"this GGUF's header matches several entries ({', '.join(sorted(matches))})",
                  "use --inspect to read the full explanation, then pick explicitly with --family X --model Y")
         fam_model = matches[0].split("/")
@@ -13676,7 +13691,7 @@ def resolve_custom_gguf(path_str: str, check: bool = False) -> tuple[str, str, l
             if fam:
                 break
         if not fam:
-            say(f"PolyStrata: {sentence}")
+            say(f"atomic-engine: {sentence}")
             fail("cannot install this GGUF with --custom-gguf",
                  "use --inspect to read the full explanation, or give it to --gguf-dir")
         # derive the size from the filename's quant token (e.g. "Q4_K_M" in "...-Q4_K_M.gguf")
@@ -13705,12 +13720,12 @@ def resolve_custom_gguf(path_str: str, check: bool = False) -> tuple[str, str, l
                  f"size and the RAM estimate are read from its header, the VRAM before any expert is {near}'s")
         if not model:
             model = sorted(models_dict)[0]
-            warn(f"PolyStrata: {sentence}\n  your file's quant '{quant}' is not one setup offers "
+            warn(f"atomic-engine: {sentence}\n  your file's quant '{quant}' is not one setup offers "
                  f"{', '.join(sorted(models_dict))}: it will run as-is; the RAM and VRAM estimates are for "
                  f"{FAMILIES[fam]['title']}'s --model {model}")
         return fam, model, files
 
-    say(f"PolyStrata: {sentence}")
+    say(f"atomic-engine: {sentence}")
     fail("cannot install this GGUF with --custom-gguf",
          "use --inspect to read the full explanation, or give it to --gguf-dir")
 
@@ -13763,7 +13778,7 @@ def mac_reader(eng: Path, vision: str):
 
 def prepare_pack_only(a) -> int:
     """setup.py --prepare-pack PACK_DIR --gguf-dir DIR --family F --model M: the pack (index, dense weights, tokenizer) of a model whose GGUF files
-    are in DIR, for a card the built-in downloader does not set up (Intel Arc). The pack tool reads the GGUF files with PolyStrata's own reader
+    are in DIR, for a card the built-in downloader does not set up (Intel Arc). The pack tool reads the GGUF files with atomic-engine's own reader
     (tools/strata_gguf.py; llama.cpp's gguf-py only when the person names one with STRATA_GGUF_PY): nothing is downloaded, and the model's files
     are never changed."""
     if not a.gguf_dir:
@@ -13856,8 +13871,8 @@ def mac_prepare_lock(native: Path) -> Path:
     and never beside a running engine: an engine of 70-90 GB beside a repack froze the 128 GB M5 Max twice.  The caller removes the lock."""
     running = mac_engine_pids()
     if running:
-        fail(f"a PolyStrata engine is running (pid {running[0]}): preparing a model beside it can freeze this Mac",
-             "stop the model in PolyStrata (unload it), then install again")
+        fail(f"an atomic-engine process is running (pid {running[0]}): preparing a model beside it can freeze this Mac",
+             "stop the model in atomic-engine (unload it), then install again")
     native.parent.mkdir(parents=True, exist_ok=True)
     lock = native.parent / MAC_PREPARE_LOCK
     lock.write_text(str(os.getpid()))
@@ -13881,13 +13896,13 @@ def mac_control_setup(a) -> int:
     metal/setup_mac.py. Which sizes a Mac can run, whether one stays in memory or streams its experts from the SSD, and the
     Metal flags of the config are strata_control/mac_fit.py's, the module setup_mac.py and the model list use too."""
     from strata_control import mac_fit as MF
-    say("PolyStrata on a Mac (Apple Silicon, Metal)")
+    say("atomic-engine on a Mac (Apple Silicon, Metal)")
     step(1, "checking your Mac")
     info = MF.mac_info()
     ram = float(info["ram_gb"] or ram_gb())
     ok(f"{info['chip']}, {ram:.0f} GB unified memory, macOS {info['macos'] or '?'}")
     if info.get("rosetta_python"):
-        say("  (the Python that runs this is an Intel build running through Rosetta: PolyStrata works, and the Apple Silicon Python "
+        say("  (the Python that runs this is an Intel build running through Rosetta: atomic-engine works, and the Apple Silicon Python "
             "from python.org or Homebrew in /opt/homebrew is a little faster to start)")
     problems = MF.mac_problems(info, need_compiler=False)       # the app compiles nothing: no Command Line Tools needed
     for p in problems:
@@ -13928,7 +13943,7 @@ def mac_control_setup(a) -> int:
     tag = fam["tag"] + model
     stream = MF.streams(model, ram)
 
-    step(4, "the PolyStrata engine (Metal)")
+    step(4, "atomic-engine (Metal)")
     from strata_control import engine_component as EC
     reader = None
     try:
@@ -13965,7 +13980,7 @@ def mac_control_setup(a) -> int:
     files = gguf_dir_shards(models_dir, fam, model) if a.gguf_dir else \
         [models_dir / model_file(fam, model, i) for i in range(1, model_shards(fam, model) + 1)]
     problem = gguf_dir_problem(models_dir, files[0], fam, model) if a.gguf_dir else None
-    if problem:                                        # files PolyStrata cannot run, or another choice's files
+    if problem:                                        # files atomic-engine cannot run, or another choice's files
         fail(*problem)
     mark_whole_unless_pinned(files, model_hf(fam, model) if fam.get("hf") else None, bool(a.gguf_dir))     # a whole file copied in by hand has no finish mark
     repacked = family == "unsloth" and len(files) > 2           # Unsloth's many-shard set: one GGUF for the GPU (mac_repack), the n-gram table left in its shard
@@ -13999,7 +14014,7 @@ def mac_control_setup(a) -> int:
             verify_sha256(mmproj, *ISTA_FILES[fam["mmproj"]])
         ok(f"vision encoder: {mmproj}" + (" (Unsloth's mmproj-F16.gguf, SHA-256 checked)" if kind == "alt" else " (SHA-256 checked)" if kind == "renamed" else ""))
 
-    step(6, "preparing the model for PolyStrata")
+    step(6, "preparing the model for atomic-engine")
     pack = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     env = dict(os.environ, **gguf_py_env())
     shards = [files[0], files[0]] if family in ("gyro", "swift") else files      # Gyro (one file) and Swift (n-gram table in shard 1)
@@ -14091,7 +14106,7 @@ def mac_control_setup(a) -> int:
 def mac_hy4_setup(a) -> int:
     """Tencent Hy4-Flash on a Mac (Apple Silicon, Metal): unified memory, strata-hy4 Metal component, no Flash-Next repack."""
     from strata_control import mac_fit as MF
-    say("PolyStrata - Tencent Hy4-Flash 220B-A12B on a Mac (Apple Silicon, Metal)")
+    say("atomic-engine - Tencent Hy4-Flash 220B-A12B on a Mac (Apple Silicon, Metal)")
     step(1, "checking your Mac")
     info = MF.mac_info()
     ram = float(info["ram_gb"] or ram_gb())
@@ -14201,7 +14216,7 @@ def main() -> int:
     ap.add_argument("--gpu", help="one GPU, numbered as nvidia-smi numbers them (AMD: as setup lists them) (default: asked when several can be "
                                   "used; with --setup it is saved, when starting it is for that start only)")
     ap.add_argument("--gpus", help="several GPUs sharing one model, as nvidia-smi numbers them (AMD: as setup lists "
-                                   "them): \"0,2\", or \"all\" (every card that can); PolyStrata puts the faster card last, "
+                                   "them): \"0,2\", or \"all\" (every card that can); atomic-engine puts the faster card last, "
                                    "and the last card is the Main one. Saved, also when starting (see docs/MULTI_GPU.md)")
     ap.add_argument("--gpu-roles", metavar="LIST", help="a role for each GPU: main, helper or off, e.g. 1=main,0=helper (cards you do not "
                                                         "name are off). Main does the last steps of every answer. Saved (docs/MULTI_GPU.md)")
@@ -14220,7 +14235,7 @@ def main() -> int:
                     help="open the Monitor page in the browser when the model is ready (remembered for this model, also "
                          "in run-<model>.bat/.sh)")
     ap.add_argument("--data-dir", help="where the model files go (~70-120 GB): default PolyStrata-data next to this folder, "
-                                       "remembered for every PolyStrata folder on this PC")
+                                       "remembered for every atomic-engine folder on this PC")
     ap.add_argument("--move-data", action="store_true",
                     help="with --data-dir: move the model files already on this PC into the new folder (without it nothing "
                          "is moved: the old files stay usable and the new folder gets the new downloads)")
@@ -14251,13 +14266,13 @@ def main() -> int:
                          "CPU instructions")
     ap.add_argument("--source", choices=SOURCES, default=None,
                     help="where the model files come from: auto (default: Hugging Face), huggingface or modelscope "
-                         "(mainland China: the same files, checked against PolyStrata's pinned SHA-256 or "
+                         "(mainland China: the same files, checked against atomic-engine's pinned SHA-256 or "
                          "ModelScope's published SHA-256; STRATA_SOURCE)")
     ap.add_argument("--prepare-pack", metavar="PACK_DIR",
                     help="only build the pack of the GGUF files in --gguf-dir into PACK_DIR (what `strata launch` runs for an Intel Arc card): "
                          "fetches llama.cpp's gguf-py by itself, runs tools/iq_pack.py, changes nothing else")
     ap.add_argument("--inspect", nargs="+", metavar=("SOURCE", "VARIANT"),
-                    help="what a GGUF is and whether PolyStrata runs it, from its headers only (no download): a file, a "
+                    help="what a GGUF is and whether atomic-engine runs it, from its headers only (no download): a file, a "
                          "folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
     ap.add_argument("--custom-gguf", metavar="PATH",
                     help="a .gguf file or folder of shards you already have: setup inspects it, matches it to a family "
@@ -14277,7 +14292,7 @@ def main() -> int:
                          "and the Cyrillic script, fr = English, "
                          "code and French (French answers: 18%% more drafts accepted), latin = English, code and "
                          "the Latin-script languages (German, Spanish, French, Polish: 8-12%% more tokens a "
-                         "second). Without this setting PolyStrata picks cyrillic or latin by itself from the "
+                         "second). Without this setting atomic-engine picks cyrillic or latin by itself from the "
                          "languages of this computer, and keeps the default when one of them is Chinese, "
                          "Japanese or Korean")
     ap.add_argument("--low-ram", choices=["auto", "on", "off", "resident", "mmap"], default="auto",
@@ -14347,7 +14362,7 @@ def main() -> int:
                          "off (\"small_card\" in the run config) until --inkling-small-card on")
     ap.add_argument("--backend", choices=["cuda", "hip", "sycl"],
                     help="cuda = NVIDIA (default), hip = AMD RX 7900 / 7800 / 7700 XT, RX 9060 XT / 9070 / AI PRO R9700 on "
-                         "Linux or Windows (chosen by itself when the PC has no NVIDIA card PolyStrata can use), "
+                         "Linux or Windows (chosen by itself when the PC has no NVIDIA card atomic-engine can use), "
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
@@ -14362,7 +14377,7 @@ def main() -> int:
         pulled = update_pull(sys.argv[1:])
         if pulled is not None:
             return pulled
-    if getattr(a, "gguf_dir", None):                   # the person's own files: their finish marks go to PolyStrata's marks/, never beside them
+    if getattr(a, "gguf_dir", None):                   # the person's own files: their finish marks go to atomic-engine's marks/, never beside them
         own_files_in(a.gguf_dir)
     if getattr(a, "dsv41_package", None):              # DeepSeek's engine package: no longer offered (strata_control/retired.py)
         say("  " + retired.NOT_OFFERED)
@@ -14448,7 +14463,7 @@ def main() -> int:
             a.gpus = ",".join(str(i) for i in order)
         else:
             a.gpu = order[0]
-    say("PolyStrata - " + ({**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}.get(a.family) or {}).get("title",
+    say("atomic-engine - " + ({**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}.get(a.family) or {}).get("title",
                                                                                   "Qwen3.8-Flash-Next, GLM 5.3 Flash and smaller MoE models")
         + " on a normal PC (a GPU + system RAM + CPU)")
     have = installed_configs()
@@ -14475,7 +14490,7 @@ def main() -> int:
         return update_install(have, a)
     explicit = a.setup or a.model or a.family or a.check or a.no_start
     adopted = None                                     # #629: the earlier install this copy is set up like
-    if not have and not explicit:                      # a new copy of PolyStrata (an update unzipped elsewhere): set it
+    if not have and not explicit:                      # a new copy of atomic-engine (an update unzipped elsewhere): set it
         prev = previous_config(elsewhere, load_settings())   # up like the last one, from the files already here
         if prev is not None:
             ch = choices_from_config(prev)
@@ -14586,7 +14601,7 @@ def main() -> int:
     if a.backend is None and nv_ok and amd_ok:
         # both kinds of card: asked (a first run on such a PC used to take NVIDIA without mentioning the Radeon)
         say()
-        say("  This PC has NVIDIA and AMD cards PolyStrata can use:")
+        say("  This PC has NVIDIA and AMD cards atomic-engine can use:")
         say("  1) NVIDIA: " + ", ".join(f"{g['name']} ({g['vram_gb']:.0f} GB)" for g in found if gpu_problem(g) is None)
             + "   (recommended)")
         say("  2) AMD: " + ", ".join(f"{g['name']} ({g['vram_gb']:.0f} GB{', unified memory' if g.get('uma') else ''})"
@@ -14626,7 +14641,7 @@ def main() -> int:
                         "empty: ROCm cannot use it yet (docs/STRIX_HALO.md: the amdgpu driver and /dev/kfd access, "
                         "your user in the render and video groups)")
         if not usable:
-            fail("no AMD GPU PolyStrata can use", f"the AMD backend runs on {AMD_CARDS}")
+            fail("no AMD GPU atomic-engine can use", f"the AMD backend runs on {AMD_CARDS}")
         if a.gpus:                                     # a layer split / expert-parallel across these cards (roles: Main is last)
             chosen = amd_parse_gpus(a.gpus, amd)
             gpu = chosen[-1] if getattr(a, "_roles", None) else chosen[0]
@@ -14697,7 +14712,7 @@ def main() -> int:
                 warn(note)
     if gpu["vram_gb"] < 11:
         warn("less than 12 GB of " + ("GPU memory (this APU's carve-out + shared memory)" if gpu.get("uma") else "VRAM")
-             + ": PolyStrata will run, but most experts stay on the CPU and it will be slow")
+             + ": atomic-engine will run, but most experts stay on the CPU and it will be slow")
     ram = ram_gb()
     cpu, avx2, avx512 = cpu_info()
     need = min(d["ram_gb"] for d in MODELS.values() if not d.get("mem_total"))   # Gyro counts VRAM + RAM: not a RAM floor
@@ -14708,11 +14723,11 @@ def main() -> int:
         # every model keeps ALL its experts in RAM (23+ GB); VRAM only holds a copy of the most-used ones, so a
         # bigger GPU does not lower this.  The owner's rule: a stop by default, a risk the user can take (--model
         # with --yes, or y)
-        confirm_risk(f"RAM: {ram:.0f} GB - the smallest model (the Coder) needs about {need} GB: PolyStrata keeps all of "
+        confirm_risk(f"RAM: {ram:.0f} GB - the smallest model (the Coder) needs about {need} GB: atomic-engine keeps all of "
                      "the model's experts in RAM (23-50 GB, whatever the GPU), so the OS will page them from disk. "
                      "Expect it to be very slow, and it may not start at all.", bool(a.model), a.yes,
                      f"RAM: {ram:.0f} GB - the smallest model (the Coder) needs about {need} GB",
-                     "PolyStrata keeps all of the model's experts in RAM (23-50 GB, whatever the GPU) and the GPU holds a "
+                     "atomic-engine keeps all of the model's experts in RAM (23-50 GB, whatever the GPU) and the GPU holds a "
                      "copy of the most-used ones: it needs 32 GB of RAM or more (48 GB for the full model); --model "
                      "NAME --yes installs one anyway. Qwen3.6, Ornith 1.5 and Gemma 4 want less: --family qwen36, "
                      "ornith or gemma4")
@@ -14733,7 +14748,7 @@ def main() -> int:
             warn(problem)
     floor = cpu_floor(avx2)
     if floor == "unsupported":
-        fail("this CPU has neither AVX2 nor SSE4.2; PolyStrata needs at least SSE4.2 (Intel Nehalem, 2008, or newer)")
+        fail("this CPU has neither AVX2 nor SSE4.2; atomic-engine needs at least SSE4.2 (Intel Nehalem, 2008, or newer)")
     if is_arm64():
         # DGX Spark / GB10 (#3622): the engine is the linux-aarch64 package of the signed feed when the release has one, else compiled here
         # (spark/build_engine.sh). A warning, not a stop.
@@ -14744,7 +14759,7 @@ def main() -> int:
         # #394 #595 #623: the ready-made engine is AVX2; an older CPU gets one compiled here, whose CPU experts run on
         # ggml-cpu's kernels for this CPU.  Experimental: measured only on newer CPUs with the older path forced, and by
         # users on a few Xeons.  A warning, not a stop.
-        warn(f"this CPU has no AVX2: PolyStrata support for it is EXPERIMENTAL and slow. Setup compiles the engine on this "
+        warn(f"this CPU has no AVX2: atomic-engine support for it is EXPERIMENTAL and slow. Setup compiles the engine on this "
              f"PC for {'AVX' if floor == 'avx' else 'SSE4.2'} (STRATA_ISA_FLOOR={floor}; 10-20 minutes, once), and the "
              "CPU's share of the experts runs on ggml-cpu's kernels, a few times slower than on an AVX2 CPU. "
              "See \"Older CPUs\" in docs/INSTALL.md")
@@ -14773,10 +14788,10 @@ def main() -> int:
         if not any_fits:
             # #977: every size says "does not fit", so the verdict says so too (and the exit code, for scripts). It only
             # reports: --model NAME --yes still installs one anyway.
-            say(f"\nThis PC cannot run PolyStrata yet: no model size fits {ram:.0f} GB of RAM (the smallest needs about "
+            say(f"\nThis PC cannot run atomic-engine yet: no model size fits {ram:.0f} GB of RAM (the smallest needs about "
                 f"{need} GB). --model NAME --yes installs one anyway, slowly.")
             return 1
-        say("\nThis PC can run PolyStrata. Run it again without --check to install.")
+        say("\nThis PC can run atomic-engine. Run it again without --check to install.")
         return 0
 
     # ---- 2. the questions
@@ -14863,7 +14878,7 @@ def main() -> int:
     names = [m for m in MODELS if family in MODELS[m].get("families", ("qwen", "swift"))]
     names.sort(key=lambda m: bool(MODELS[m].get("experimental")))   # an experimental size last, never the default
     if a.model and a.model not in names:
-        # #444: say which family has that size, and (with --gguf-dir) which files PolyStrata can run at all
+        # #444: say which family has that size, and (with --gguf-dir) which files atomic-engine can run at all
         elsewhere_fams = [f for f in FAMILIES if a.model in family_models(f)]
         fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names)
              + (f" (or {a.model}: " + ", ".join(f"--family {f} --model {a.model}" for f in elsewhere_fams) + ")"
@@ -15112,7 +15127,7 @@ def main() -> int:
     ready = bool(fam.get("ready"))                     # NVFP4: ready-made packs (NVFP4_REPOS), no GGUF shards
     if ready:
         models_dir = Path(a.models_dir)
-        for r in elsewhere:                            # already downloaded and checked in a PolyStrata folder elsewhere
+        for r in elsewhere:                            # already downloaded and checked in an atomic-engine folder elsewhere
             if all(ready_verified(ready_where(r / "models", f), f[5]) for f in ready_needed(model, r / "models")):
                 models_dir = r / "models"
                 ok(f"model files found in {models_dir}")
@@ -15124,10 +15139,10 @@ def main() -> int:
                   else gguf_dir_shards(models_dir, fam, model)) if a.gguf_dir else \
             [models_dir / model_file(fam, model, i) for i in range(1, model_shards(fam, model) + 1)]
     problem = gguf_dir_problem(models_dir, shards[0], fam, model) if a.gguf_dir else None
-    if problem:                                        # #444: files PolyStrata cannot run, or another choice's files
+    if problem:                                        # #444: files atomic-engine cannot run, or another choice's files
         fail(*problem)
     if not ready and not a.gguf_dir and not all(sh.exists() and done(sh) for sh in shards):
-        for r in elsewhere:                            # already downloaded in a PolyStrata folder on another drive
+        for r in elsewhere:                            # already downloaded in an atomic-engine folder on another drive
             cand = [r / "models" / tag / sh.name for sh in shards]
             if all(c.exists() and done(c) for c in cand):
                 models_dir, shards = cand[0].parent, cand
@@ -15174,7 +15189,7 @@ def main() -> int:
                 "numpy, jinja2, regex, pyyaml, tqdm, requests, pillow, psutil, textual (the screens)")
 
     # ---- 4. the engine
-    step(4, "the PolyStrata engine")
+    step(4, "atomic-engine")
     llama, eng, meta, lib_dirs, gpu, vision = engine_step(a, gpu, hip, amd, cuda_tk, vision)
     reader = None
     if hip and vision != "none":                       # AMD: the engine folder's reader (GPU, else CPU), settled now the engine is known
@@ -15194,7 +15209,7 @@ def main() -> int:
     # checked before the 94-188 GB download
     if (MODELS[model].get("budget") or family == "gyro") and engine_ver < need_engine:
         fail(f"{model} needs engine {'.'.join(map(str, need_engine))} or newer; this one is {meta.get('version')}",
-             "update PolyStrata (or compile the engine with --build) and run setup again")
+             "update atomic-engine (or compile the engine with --build) and run setup again")
     ok("engine: the engine component (looked up when the model loads)" if CONTROL else f"engine: {eng / EXE}")
 
     # ---- 5. the model files
@@ -15213,7 +15228,7 @@ def main() -> int:
             if model_source() == "modelscope":
                 say(f"  Downloading from ModelScope ({ms_endpoint()}); --source huggingface downloads from Hugging Face")
                 warn("ModelScope serves the repositories' current files, not the pinned revisions: pinned files are "
-                     "checked against PolyStrata's fixed SHA-256 (unpinned files against the SHA-256 ModelScope "
+                     "checked against atomic-engine's fixed SHA-256 (unpinned files against the SHA-256 ModelScope "
                      "publishes); the MTP tensors against the pinned checkpoint's own hashes")
             elif hf_endpoint() != HF_DEFAULT:
                 say(f"  Downloading from {hf_endpoint()} (HF_ENDPOINT)")
@@ -15256,12 +15271,12 @@ def main() -> int:
                 "cosine 0.999 vs BF16); see 'A Q8_0 encoder' in docs/DETAILS.md")
 
     # ---- 6. the pack and the MTP draft layer
-    step(6, "preparing the model for PolyStrata")
+    step(6, "preparing the model for atomic-engine")
     pack = find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     env = dict(os.environ, **gguf_py_env())
     prepared = bool(ready and MODELS[model].get("prepare"))
     if prepared and not prepared_done(model, models_dir):
-        say("  NVIDIA's checkpoint is turned into a PolyStrata pack on this PC (once; 20-40 minutes, reads the 102 GB, writes about")
+        say("  NVIDIA's checkpoint is turned into an atomic-engine pack on this PC (once; 20-40 minutes, reads the 102 GB, writes about")
         say(f"  {MODELS[model]['prepare_gb']:.0f} GB). Nothing of NVIDIA's weights leaves this PC.")
         ensure_nvfp4_local_packages()
         run([sys.executable, str(ROOT / "tools" / "nvfp4_local_pack.py"), "prepare",

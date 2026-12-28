@@ -9,7 +9,7 @@ from strata_control import user_args
 from strata_control.mac_fit import parse_apple_chip
 from tools.gguf_reader import GGUFFile
 
-Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "qwen4", "inkling"})
+Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "qwen4", "qwen4-unsloth", "inkling"})
 Q4_FAMILIES = frozenset({"inkling"})
 BASINKV_FAMILIES = frozenset({"qwen4-poly", "qwen4-unsloth", "qwen4-gsq", "qwen4-gsq-swift", "qwen4", "qwen36", "ornith", "ornith122", "tiel", "clover"})
 GDN_FAMILIES = frozenset({"qwen4-poly", "qwen4-unsloth", "qwen4-gsq", "qwen4-gsq-swift", "qwen4", "qwen36", "ornith", "ornith122", "tiel"})
@@ -164,7 +164,8 @@ def kv_header_error(headers, kv) -> str | None:
     key_len = pos_int("attention.key_length")
     val_len = pos_int("attention.value_length")
     if kv == "q8_0":
-        if arch in ("qwen35moe", "qwen4exp"):
+        if (arch in ("qwen35moe", "qwen4exp") and pos_int("attention.head_count_kv")
+                and key_len and key_len % 32 == 0 and val_len == key_len):
             return None
         if arch in ("inkling2_loop", "inkling2") and key_len is not None and key_len % 32 == 0 and val_len == key_len:
             return None
@@ -189,9 +190,6 @@ def apply_options(args, a, old, *, family=None, ram_gb=None, parallel=1):
     strip_flag(args, "--metal-optimize", takes_value=False)
     strip_flag(args, "--no-metal-optimize", takes_value=False)
     args.append("--metal-optimize" if optimize else "--no-metal-optimize")
-    written = old.get("args_written", [])
-    if not isinstance(written, list) or not all(isinstance(x, str) for x in written):
-        written = []
     small_inkling = is_small_mac_inkling(family, ram_gb)
     for attr, flag, default in (
         ("metal_memory", "--metal-memory", "balanced"),
@@ -202,11 +200,8 @@ def apply_options(args, a, old, *, family=None, ram_gb=None, parallel=1):
     ):
         value = getattr(a, attr, None)
         if value is None:
-            if attr == "poly_kv" and old.get("poly_auto_kv") is True:
-                prev_kv = flag_value(previous, flag, None)
-                written_kv = flag_value(written, flag, None) if written else prev_kv
-                # Unmodified auto-generated --kv is ephemeral so reruns can upgrade to BasinKV or --poly-profile off.
-                value = default if prev_kv == written_kv else prev_kv
+            if attr == "poly_kv":
+                value = saved_kv(previous, old) or default
             else:
                 value = flag_value(previous, flag, default)
         if value is not None:
@@ -288,12 +283,14 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
             if n_layer <= 0 or loop_end > n_layer:
                 result["reason"] = "Inkling 2 KV geometry incomplete"
                 return result
-        if isinstance(heads_raw, int) and not isinstance(heads_raw, bool) and heads_raw > 0:
-            heads_per_layer = [heads_raw] * n_layer
-        elif (isinstance(heads_raw, list) and len(heads_raw) in (n_layer, total_visits) and
-              all(isinstance(h, int) and not isinstance(h, bool) and h > 0 for h in heads_raw)):
-            heads_per_layer = heads_raw
-        else:
+            if any(bool(pattern[i]) != bool(pattern[i + core])
+                   for i in range(loop_start, loop_start + core * (loop_count - 1))):
+                result["reason"] = "Inkling 2 sliding windows differ between visits"
+                return result
+        if (isinstance(heads_raw, list) and len(heads_raw) in (n_layer, total_visits)
+                and all(type(h) is int and h == heads_raw[0] for h in heads_raw)):
+            heads_raw = heads_raw[0]
+        if type(heads_raw) is not int or heads_raw <= 0:
             result["reason"] = "Inkling 2 KV geometry incomplete"
             return result
         kv_fmt = "fp16" if kv == "auto" else kv
@@ -309,39 +306,23 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
             return 2 * h * (dim // 2 + (dim // 32) * 2)
         swa_rows = min(context, window + prompt_batch)
         full_initial = min(context, 4096) if memory == "balanced" else context
-        full_max = context
-        init_bytes = 0
-        max_bytes = 0
-        visits = 0
-        for il in range(n_layer):
-            passes = loop_count if loop_start <= il < loop_end else 1
-            for p in range(passes):
-                if il < loop_start:
-                    visit_idx = il
-                elif il < loop_end:
-                    visit_idx = loop_start + p * core + (il - loop_start)
-                else:
-                    visit_idx = il + (loop_count - 1) * core
-                is_swa = bool(pattern[il]) if arch == "inkling2_loop" else bool(pattern[visit_idx])
-                h = heads_per_layer[il] if len(heads_per_layer) == n_layer else heads_per_layer[visit_idx]
-                row = row_bytes(h)
-                if is_swa:
-                    init_bytes += row * swa_rows
-                    max_bytes += row * swa_rows
-                else:
-                    init_bytes += row * full_initial
-                    max_bytes += row * full_max
-                visits += 1
+        # The original layout stores layers, Unsloth stores each visit to the loop.
+        if arch == "inkling2_loop":
+            pattern = pattern[:loop_start] + pattern[loop_start:loop_end] * loop_count + pattern[loop_end:]
+        sliding = sum(map(bool, pattern))
+        full = total_visits - sliding
+        fixed = sliding * swa_rows
         # Inkling2 enforces one_sequence with --kv q8_0/q4_0 (inkling2.cpp:149), and its DFlash2 drafter
         # lives in a separate SafeTensors file whose caches are not included in this GGUF KV total.
         ink_slots = 1 if kv_fmt in ("q8_0", "q4_0") else slots
-        result.update(kv_initial_bytes=init_bytes * ink_slots,
-                      kv_max_bytes=max_bytes * ink_slots,
-                      kv_format=kv_fmt,
-                      attention_layers=visits,
-                      sequence_count=ink_slots,
-                      draft_enabled=False,
-                      reason=None)
+        row = row_bytes(heads_raw) * ink_slots
+        result.update(kv_initial_bytes=(fixed + full * full_initial) * row,
+                      kv_max_bytes=(fixed + full * context) * row,
+                      kv_format=kv_fmt, attention_layers=total_visits, sliding_layers=sliding,
+                      sequence_count=ink_slots, draft_enabled=False, reason=None)
+        taps, embd = num("shortconv.l_cache"), num("embedding_length")
+        if taps and 2 <= taps <= 8 and embd:
+            result["recurrent_bytes"] = total_visits * (taps - 1) * (2 * heads_raw * dim + 2 * embd) * 4 * ink_slots
         return result
     names = {t.name for header in headers for t in header.tensors}
     def number(key, default=None):
@@ -369,6 +350,25 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
     has_ple = "per_layer_token_embd.weight" in names
     row = 2 * heads * (dim * 2 if kv == "fp16" else dim + (dim // 32) * 2)
     initial = min(context, 4096) if memory == "balanced" else context
+    if arch == "qwen4exp":
+        if draft and nextn and draft_name not in names:
+            result["reason"] = "Qwen4 draft tensors missing"
+            return result
+        # Each indexed attention layer stores one float vector per compressed block.
+        ratios = meta.get("qwen4exp.attention.compress_ratios")
+        if ratios is not None:
+            if not isinstance(ratios, list) or len(ratios) < base or any(type(r) is not int or r < 0 for r in ratios):
+                result["reason"] = "Qwen4 compression ratios incomplete"
+                return result
+            blocks = [ratios[i] for i in attn if i < len(ratios) and ratios[i]]
+            if blocks:
+                dim_idx = number("attention.indexer.key_length")
+                if not dim_idx or dim_idx % 32 or dim_idx > 256 or not number("attention.indexer.head_count"):
+                    result["reason"] = "Qwen4 index geometry incomplete"
+                    return result
+                def index_bytes(rows):
+                    return sum((rows + r - 1) // r for r in blocks) * dim_idx * 4 * slots
+                result.update(index_initial_bytes=index_bytes(initial), index_max_bytes=index_bytes(context))
     result.update(kv_initial_bytes=len(attn) * row * initial * slots,
                   kv_max_bytes=len(attn) * row * context * slots,
                   attention_layers=len(attn), sequence_count=slots, draft_enabled=enabled,
@@ -378,6 +378,13 @@ def estimate(headers, context, *, kv="fp16", memory="legacy", parallel=1, batch=
         result["recurrent_bytes"] = 0
     elif all(v is not None and v > 0 for v in (state, groups, rank, inner)):
         result["recurrent_bytes"] = len(gdn) * (3 * (2 * groups * state + inner) + rank * state * state) * 4 * slots
+        if arch == "qwen4exp" and has_ple and meta.get("qwen4exp.ple.layers"):
+            kernel, ngram = number("ple.conv_kernel"), number("ple.ngram_size")
+            width, hc = number("embedding_length"), number("hyper_connection.count")
+            if kernel and ngram and width and hc:
+                result["recurrent_bytes"] += (kernel - 1) * ngram * width * hc * 4 * slots
+            else:
+                result["recurrent_bytes"] = None
     return result
 
 
@@ -386,9 +393,15 @@ def report(result, say):
         return "unknown" if value is None else f"{value / (1 << 30):.3f} GiB"
     say(f"  KV allocation estimate: initially {size(result['kv_initial_bytes'])}; "
         f"at maximum context {size(result['kv_max_bytes'])}")
+    if "index_max_bytes" in result:
+        say(f"  additional QSA index pool: initially {size(result['index_initial_bytes'])}, "
+            f"at maximum context {size(result['index_max_bytes'])}")
     if result.get("kv_format"):
         say(f"  effective KV format: {result['kv_format']}")
-    if result.get("sequence_count"):
+    if "sliding_layers" in result:
+        say(f"  {result['sequence_count']} sequence buffer(s), {result['sliding_layers']} sliding-window "
+            f"visits out of {result['attention_layers']}. Separate drafter caches excluded.")
+    elif result.get("sequence_count"):
         say(f"  includes {result['sequence_count']} sequence buffer(s) and "
             f"{'an enabled' if result['draft_enabled'] else 'no'} draft block")
     say(f"  recurrent sequence state: {size(result['recurrent_bytes'])}; "

@@ -1,12 +1,12 @@
 # Strix Halo (Ryzen AI Max, gfx1151) on Windows: install, what you get, what to know
 
-This page is for a Windows PC with a Ryzen AI Max "Strix Halo" chip (Radeon 8060S / 8050S, `gfx1151`). It says what PolyStrata does there out
+This page is for a Windows PC with a Ryzen AI Max "Strix Halo" chip (Radeon 8060S / 8050S, `gfx1151`). It says what atomic-engine does there out
 of the box, what speed to expect with Qwen3.8-Flash-Next IQ3_S, and the traps on this hardware. The Linux
 build, the toolchain and the opt-in switches are on [STRIX_HALO.md](STRIX_HALO.md).
 
 The structure of this page comes from the first Windows guide for this PC, written by HaiYunChuang (pull request #3029). It measured
 engines 0.1.41 to 0.1.47 with a hand-made configuration (`--mmap-experts`, a list of switches, a batch file). The numbers below were
-measured again by the Strata project on its 0.2.7 release, installed with its Terminal (`strata launch`). PolyStrata runs the same
+measured again by the Strata project on its 0.2.7 release, installed with its Terminal (`strata launch`). atomic-engine runs the same
 Qwen3.8-Flash-Next engine and installs it with setup ([3. Install](#3-install)).
 
 ## 1. What this PC reaches

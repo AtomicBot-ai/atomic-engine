@@ -1,14 +1,15 @@
-# PolyStrata guides
+# atomic-engine guides
 
-**New here? Start with [Installing PolyStrata](INSTALL.md).** Download PolyStrata and run `START-HERE.bat` (Windows) or `./setup.sh` (Linux, Mac): it installs the model and the engine and starts it. The models themselves are in the [README](../README.md#which-model-should-i-pick).
+Start with the [Qwen4 quick start](../README.md#quick-start) to run a local server.
+For a different model, see the [model list](../README.md#models) and [installation guide](INSTALL.md).
 
-## Use PolyStrata
+## Use atomic-engine
 
 | I want to… | Guide |
 | --- | --- |
-| Install or update | [Installing PolyStrata](INSTALL.md) |
-| Choose a model and check memory | [The README](../README.md#which-model-should-i-pick), each model's page and, for Qwen3.8-Flash-Next, [MODELS.md](MODELS.md) |
-| See what each model needs | [The README](../README.md#what-you-need) and [BACKENDS.md](BACKENDS.md#install) |
+| Install or update | [Installing atomic-engine](INSTALL.md) |
+| Choose a model and check memory | [The README](../README.md#models), each model's page and, for Qwen3.8-Flash-Next, [MODELS.md](MODELS.md) |
+| See what each model needs | [The README](../README.md#quick-start) and [BACKENDS.md](BACKENDS.md#install) |
 | Chat or benchmark from the command line | [The terminal](INSTALL.md#the-terminal) |
 | Connect a coding tool | [Connecting apps](DETAILS.md#connecting-apps) |
 | Fix an install or startup problem | [Troubleshooting](TROUBLESHOOTING.md) |
@@ -48,7 +49,7 @@ Use the guide for your GPU and operating system. Model and feature support can d
 
 ## Which instructions apply?
 
-`START-HERE.bat`, `UPDATE.bat` and `setup.sh` are PolyStrata's setup; raw engine options in a model's run config are a
+`START-HERE.bat`, `UPDATE.bat` and `setup.sh` are atomic-engine's setup; raw engine options in a model's run config are a
 second interface. `strata launch` and the other `strata` commands belong to the Strata project's Terminal, which this
 repository carries in `terminal/` ([TERMINAL_LAUNCH.md](TERMINAL_LAUNCH.md)); it sets up Qwen3.8-Flash-Next only. Their
 flags are not interchangeable: the Terminal uses `--gpu` and `--vision on|off`, setup uses `--gpus` and `--vision yes|no`.
@@ -76,4 +77,4 @@ Every guide page has this shape:
 
 Label every measurement the same way, directly above the number or table:
 
-> **Measured on:** hardware (GPU, CPU, RAM), model or set, PolyStrata version, workload.
+> **Measured on:** hardware (GPU, CPU, RAM), model or set, atomic-engine version, workload.

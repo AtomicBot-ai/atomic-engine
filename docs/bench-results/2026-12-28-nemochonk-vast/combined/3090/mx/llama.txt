@@ -1,0 +1,4 @@
+0.00.234.513 I cmn  common_param:   - CUDA0   : NVIDIA GeForce RTX 3090 (24126 MiB, 23861 MiB free)
+0.04.251.384 I load_tensors: offloaded 41/41 layers to GPU
+0.04.251.400 I load_tensors:        CUDA0 model buffer size = 21502.48 MiB
+0.08.352.338 I cmn          init: llama threadpool init, n_threads = 10

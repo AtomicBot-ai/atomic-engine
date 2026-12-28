@@ -1322,7 +1322,7 @@ class ConvCacheLog:
 
 
 def poly_engine(cfg: dict) -> bool:
-    """The run config starts strata-poly (the engine of the models PolyStrata adds), not the Strata project's."""
+    """The run config starts strata-poly (the engine of the models atomic-engine adds), not the Strata project's."""
     return Path(str(cfg.get("exe") or "")).stem.lower() in ("strata-poly", "strata-glm")   # its name before 10-05
 
 
@@ -1862,7 +1862,7 @@ class StrataEngine:
         # retry_vram_args: the same start with no drafter (nodraft_retry_args), used instead when the engine ended because a card ran out of memory: swapping DFlash2 for
         # the MTP takes MORE memory from a card that is already short, so that direction is never taken then
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
-        # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than PolyStrata's engine (tests/split/test_split_gen_keys.py pins them)
+        # the all-cards split engine (sFNX, strata-split-N[-arch]): its GEN parser accepts fewer keys than atomic-engine's engine (tests/split/test_split_gen_keys.py pins them)
         self.split_engine = os.path.basename(str(exe)).startswith("strata-split")
         self.hy4_engine = hy4_kind.is_hy4_exe(exe)     # the Hy4-Flash engine (serve/hy4_kind.py): one request at a time, no logprobs, no logit bias
         self.session_save_reclaim = '--session-save-reclaim' in args
@@ -1941,7 +1941,7 @@ class StrataEngine:
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
         try:
-            self.proc = popen("the PolyStrata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            self.proc = popen("atomic-engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
                               bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
@@ -2338,10 +2338,10 @@ class StrataEngine:
         for line in reversed(wide.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
-                        "line: " + line.strip() + " - please report it at github.com/simplexai-labs/PolyStrata/issues.")
+                        "line: " + line.strip() + " - please report it at github.com/AtomicBot-ai/Atomic-Chat/issues.")
         if (self.last_err or "").startswith("fatal GPU error"):    # #4350: the engine ended itself; the next request starts it again
             return ("The graphics card reported a fatal error (" + self.last_err[len("fatal GPU error:"):].strip()[:160] + "), so the engine "
-                    "ended. The next request starts it again. If this repeats, please report it at github.com/simplexai-labs/PolyStrata/issues "
+                    "ended. The next request starts it again. If this repeats, please report it at github.com/AtomicBot-ai/Atomic-Chat/issues "
                     "with the log.")
         rc = self.exit_code()
         card = next((x.strip() for x in reversed(tail.splitlines())
@@ -2360,14 +2360,14 @@ class StrataEngine:
                 sig = f"signal {-rc}"
             line = next((x.strip() for x in reversed(tail.splitlines()) if x.strip()), "(none)")
             return (f"The engine was ended by {sig}: a crash, or a signal from another program. Its last log line: "
-                    f"{line} - please report it at github.com/simplexai-labs/PolyStrata/issues with the log.")
+                    f"{line} - please report it at github.com/AtomicBot-ai/Atomic-Chat/issues with the log.")
         if rc is not None and rc >= 0 and self.last_err:  # its own last words on stdout: they say why
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
-                    "github.com/simplexai-labs/PolyStrata/issues with the log.")
+                    "github.com/AtomicBot-ai/Atomic-Chat/issues with the log.")
         last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
         if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
-                    "report it at github.com/simplexai-labs/PolyStrata/issues with the log.")
+                    "report it at github.com/AtomicBot-ai/Atomic-Chat/issues with the log.")
         rt_note = rttime_limit_note() if rc == -9 else ""
         if rt_note:                                       # #3238: the kernel killed it, but not for RAM
             return ("The engine was ended by signal 9. " + rt_note + " If dmesg (sudo dmesg | grep -i -E 'killed "
@@ -2843,7 +2843,7 @@ class StrataEngine:
                     return False, s[4:].strip() or "GCOMP error", 0.0
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
-        """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, PolyStrata's penalty window start. The all-cards split engine
+        """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, atomic-engine's penalty window start. The all-cards split engine
         (sFNX) counts its penalty window over the last penalty_last_n tokens of the whole context, so the continued prompt gives it the same window and the engine refuses the
         key (GEN: unknown key pen_from): it is not sent.  Hy4-Flash (`strata-hy4`) refuses it too."""
         if self.split_engine or getattr(self, "hy4_engine", False) or prompt_len <= orig_len:
@@ -5510,7 +5510,7 @@ class StrataEngine:
         sends), so the next request starts it again: killed now, its GPU and RAM go back with the process."""
         self.silent_note = ("The engine and the server lost step (the Strata project's issue #481; a very slow PC can raise "
                             "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please report it with "
-                            "the end of the engine log at github.com/simplexai-labs/PolyStrata/issues.")
+                            "the end of the engine log at github.com/AtomicBot-ai/Atomic-Chat/issues.")
         self.ended = True                               # not alive from now: the next request restarts it
         proc = self.proc
         try:
@@ -5767,7 +5767,7 @@ class StrataEngine:
             try:
                 self.proc.wait(timeout=ENGINE_KILL_WAIT_S)
             except subprocess.TimeoutExpired:
-                raise EngineStuck("PolyStrata is still releasing GPU/RAM; retry unloading after it exits") from None
+                raise EngineStuck("atomic-engine is still releasing GPU/RAM; retry unloading after it exits") from None
         except OSError:
             pass
         finally:
@@ -5851,7 +5851,7 @@ class Vision:
         self.on_cpu = False                             # the CPU reader is what runs (the GPU one did not start, or there was no room)
         self.cpu_only = not cfg.get("gpu")              # a CPU reader by choice: an on-demand start asks the expert cache for nothing
         self.cpu_note = None                            # why, in words for the person (strata_control/reader_room.py), when the card had no room
-        self.reader = None                              # "own" (PolyStrata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
+        self.reader = None                              # "own" (atomic-engine's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
         self.caps: set[str] = set()
         self.supports_shm = False
         self._in_shm: VisionShmIn | None = None
@@ -6030,7 +6030,7 @@ class Vision:
             room = reader_room.find((line + chr(10) + chr(10).join(strays) + chr(10) + vision_log_tail(log, since=since)).splitlines())
             raise (VisionNoRoom(message, room) if room else RuntimeError(message))
         self.stopped = False
-        # "READY <n_embd> <reader>": the reader that runs (own: PolyStrata's; an older strata-vision says only "READY <n_embd>", or "mtmd" for llama.cpp's).
+        # "READY <n_embd> <reader>": the reader that runs (own: atomic-engine's; an older strata-vision says only "READY <n_embd>", or "mtmd" for llama.cpp's).
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
@@ -7696,7 +7696,7 @@ def budget_tokens(value) -> int | None:
     return value if value > 0 else None
 
 
-def diagnose_bottleneck(live: dict, hardware: dict, engine: dict) -> dict:
+def diagnose_bottleneck(live: dict, hardware: dict, engine: dict | None = None) -> dict:
     """Deterministic single-line bottleneck diagnosis for GET /metrics and GET /status.
 
     Precedence: unloaded -> swap_pressure -> queue_wait -> idle -> ssd_cold_experts -> cold_prefill -> healthy."""
@@ -7890,7 +7890,7 @@ class Service:
         # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
         # matters); empty = no CORS headers at all, as before
         self.cors_origins: list[str] = []
-        # #321: origins that count as PolyStrata's own page for /settings and MCP tools, e.g. the web app reached through a
+        # #321: origins that count as atomic-engine's own page for /settings and MCP tools, e.g. the web app reached through a
         # reverse proxy or tunnel whose Host differs ("https://strata.example.com"); never a wildcard
         self.trusted_origins: list[str] = []
         # DNS rebinding: extra Host names this server answers to (the config's allowed_hosts, $STRATA_ALLOWED_HOSTS;
@@ -9103,7 +9103,7 @@ class Service:
     )
 
     def check_model(self, req) -> dict | None:
-        """#6621: reject mismatched PolyStrata catalog model IDs (e.g. requesting `inkling-2-mini-sq-10` while Qwen is
+        """#6621: reject mismatched atomic-engine catalog model IDs (e.g. requesting `inkling-2-mini-sq-10` while Qwen is
         loaded) and, when strict_model is enabled (--strict-model / strict_model: true / STRATA_STRICT_MODEL=1), any
         unrecognized model ID.  Generic client placeholders ('gpt-4', 'x', etc.) stay accepted by default (#297)."""
         asked = req.get("model") if isinstance(req, dict) else None
@@ -9225,7 +9225,7 @@ class Service:
         return None if self._is_poly_engine() else 0
 
     def _engine_has_vram_command(self) -> bool:
-        """Does the running engine know the VRAM command?  The PolyStrata engine says so in its INFO line (vram_elastic=0 or 1, every engine
+        """Does the running engine know the VRAM command?  atomic-engine reports it in its INFO line (vram_elastic=0 or 1, every engine
         since 0.1.39; 0 refuses the command with its reason).  The Qwen3.6 engine path (src/qwen35/q36_engine.cu) reports no such key and
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
@@ -11169,7 +11169,7 @@ class Service:
                 self.forget_prompt(encoded_ids)
                 raise ContextOverflow("request exceeds the context window: "
                                       f"the prompt ({len(ids)} tokens) leaves {max(0, room)} of the {ctx}-token "
-                                      f"context, fewer than the {floor} an answer needs; PolyStrata never truncates "
+                                      f"context, fewer than the {floor} an answer needs; atomic-engine never truncates "
                                       f"requests. Shorten the conversation, or send max_tokens {max(0, room)} or less",
                                       prompt=len(ids), context=ctx, max_new=max_new, min_room=floor)
             if not fit:
@@ -13730,7 +13730,7 @@ def make_handler(svc: Service):
                   f"answers to (add it to \"allowed_hosts\" in the config or STRATA_ALLOWED_HOSTS, or set an API key)",
                   flush=True)
             self._json(403, {"error": {"type": "forbidden", "message":
-                             f"Host {host!r} is not allowed (DNS rebinding protection). Reaching PolyStrata under this "
+                             f"Host {host!r} is not allowed (DNS rebinding protection). Reaching atomic-engine under this "
                              f"name on purpose? Add it to \"allowed_hosts\" in the config (strata-<model>.json) or to "
                              f"the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which "
                              f"turns this check off"}})
@@ -14328,7 +14328,7 @@ def make_handler(svc: Service):
                 return
             if path in ("/unload", "/load") and not self._control_body():
                 return
-            # JSON from PolyStrata's own page only, as /settings: else a plain form POST from any site unloads the model
+            # JSON from atomic-engine's own page only, as /settings: else a plain form POST from any site unloads the model
             if path in ("/unload", "/load") and not self._own_page("the model can be loaded or unloaded"):
                 return
             # the same for the slot files: else any site could overwrite a saved conversation or replace the live one
@@ -14710,7 +14710,7 @@ def make_handler(svc: Service):
                 self._json(415, {"error": {"message": "send application/json"}})
                 return False
             if self._foreign_origin():
-                self._json(403, {"error": {"message": f"{what} only from PolyStrata's own page (or an origin in the "
+                self._json(403, {"error": {"message": f"{what} only from atomic-engine's own page (or an origin in the "
                                                       f"config's trusted_origins)"}})
                 return False
             return True
@@ -14727,7 +14727,7 @@ def make_handler(svc: Service):
             self._json(200, runconfig.view(cfg, svc.config_path))
 
         def _config_post(self):
-            """#564: change a few documented keys of the run config - JSON from PolyStrata's own page only, as
+            """#564: change a few documented keys of the run config - JSON from atomic-engine's own page only, as
             /settings (the key is checked before); every other key of the file stays as it is."""
             body = self._body()
             if not self._own_page("the run config can be changed"):
@@ -14765,7 +14765,7 @@ def make_handler(svc: Service):
             """A web page of another origin must not have a file on this computer read as an image.  Without an
             api_key, _foreign_page refuses such a page unless cors_origins lets it in - and a page cors_origins lets
             in (["*"]: every page) could name any file and, CORS allowing, read what the model says about it.  data:
-            and http(s) images are the page's own to send; files come from PolyStrata's own page, a trusted origin or a
+            and http(s) images are the page's own to send; files come from atomic-engine's own page, a trusted origin or a
             client that is no browser.  ValueError (a 400)."""
             if self._foreign_origin() and any(not src.startswith(("data:", "http://", "https://"))
                                               for src in images_of(messages)):
@@ -15399,7 +15399,7 @@ def make_handler(svc: Service):
                     anthropic_req=req, cache_marks_out=cache_marks,
                 )
             except ContextOverflow as e:
-                raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, PolyStrata's sentence after it
+                raise ValueError(e.anthropic_text()) from None       # #4838: Anthropic's own wording first, atomic-engine's sentence after it
             # #6460: Claude Code's auto-compaction summary omits `thinking` and runs near the context limit. Under the
             # default `"anthropic_thinking": "model"`, unasked thinking can burn the little remaining output room and
             # produce an empty summary ("summarization produced empty response"). Disable unasked thinking when the
@@ -16039,7 +16039,7 @@ def start_model(cfg: dict, tok, lazy: bool = False):
 
 def shutdown(svc: Service, httpd, hub=None) -> None:
     """Ctrl+C / SIGTERM: stop serving, then end the engine and the vision encoder that run now - after a switch not the
-    ones the server started with (#37) - and the MCP servers PolyStrata started."""
+    ones the server started with (#37) - and the MCP servers atomic-engine started."""
     engine, vision = svc.engine, svc.vision
     svc.idle_stop.set()                                 # no idle unload of an engine that is being closed
     closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
@@ -16356,7 +16356,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     split_joined_args(cfg)
     from strata_control import retired
     _ds = retired.config_reason(cfg) if a.config else None
-    if _ds:                                             # DeepSeek: this PolyStrata no longer runs it; stop before the engine starts (retired.py)
+    if _ds:                                             # DeepSeek: atomic-engine no longer runs it; stop before the engine starts (retired.py)
         print(retired.server_line(_ds), flush=True)
         return 2
     if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg):     # (the Hy4-Flash engine has no tuning knobs)
@@ -16792,7 +16792,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(f"[strata] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for requests with "
               f"\"strata_mcp\": true: {', '.join(hub.servers)}", flush=True)
         hub.start()
-        atexit.register(hub.close)                      # the servers PolyStrata started end with it
+        atexit.register(hub.close)                      # the servers atomic-engine started end with it
     svc.apply_settings(settings)                        # #37: the model's own settings last, as a switch to it applies them
     svc.start_warm()                                    # before serve(): a first request finds its stop event
     httpd = serve(svc, host=a.host, port=a.port)
