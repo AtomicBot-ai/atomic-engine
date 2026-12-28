@@ -1282,16 +1282,21 @@ void MuseGlimmer::load_block_drafter() {
         const char* fast = std::getenv("STRATA_MUSE_FAST_PREFILL");
         const bool auto_prefill = fast && !std::strcmp(fast, "auto");
         const bool requested = fast && (auto_prefill || !std::strcmp(fast, "1")) &&
-                               df_iq2_warps_ == 8 && prompt_mm_;
+                               (df_iq2_warps_ == 8 || df_iq2_warps_ == 2) && prompt_mm_;
         auto status = cudaGetDevice(&device);
         if (status == cudaSuccess) status = cudaGetDeviceProperties(&prop, device);
         if (requested) ck(status, "Muse prefill device");
         if (status == cudaSuccess) {
-            if (requested && prop.major == 12 && prop.minor == 0 &&
-                muse::fast_prefill_profile(prop.name, opt_.max_context, opt_.prompt_batch)) {
-                fast_prefill_min_ = auto_prefill ? int(muse::wide_threshold) : 0;
-                fast_swa_ = muse::prepare_swa(prop.sharedMemPerBlockOptin);
-                fast_xxs_ = muse::prepare_xxs(prop.sharedMemPerBlockOptin);
+            if (requested && muse::fast_prefill_profile(prop.name, opt_.max_context, opt_.prompt_batch)) {
+                if (prop.major == 12 && prop.minor == 0 && df_iq2_warps_ == 8) {
+                    fast_prefill_min_ = auto_prefill ? int(muse::wide_threshold) : 0;
+                    fast_swa_ = muse::prepare_swa(prop.sharedMemPerBlockOptin);
+                    fast_xxs_ = muse::prepare_xxs(prop.sharedMemPerBlockOptin);
+                } else if (prop.major == 8 && prop.minor == 6 && df_iq2_warps_ == 2) {
+                    // RTX 3090 uses only dense IQ2_XXS tiles, even with explicit opt-in.
+                    fast_prefill_min_ = int(muse::wide_threshold);
+                    fast_xxs_ = muse::prepare_xxs(prop.sharedMemPerBlockOptin, 86);
+                }
             }
             const char* graph = std::getenv("STRATA_MUSE_FULL_GRAPH");
             // Pair FFN outputs only with the measured IQ2 attention block size.

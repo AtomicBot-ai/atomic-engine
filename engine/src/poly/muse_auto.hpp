@@ -81,7 +81,8 @@ constexpr int graph_last_position(std::string_view gpu, std::string_view mode) {
 }
 
 constexpr bool fast_prefill_profile(std::string_view gpu, int context, int batch) {
-    return gpu == "NVIDIA GeForce RTX 5090" && context == 16384 && batch == 512;
+    return (gpu == "NVIDIA GeForce RTX 5090" || gpu == "NVIDIA GeForce RTX 3090") &&
+           context == 16384 && batch == 512;
 }
 
 // Server weights and upload slots are fixed for the worker lifetime.

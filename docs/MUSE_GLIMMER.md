@@ -128,11 +128,16 @@ The default server context is 4096 including prompt and reply.
   Set `STRATA_MUSE_FULL_GRAPH=0` to disable replay. Setting it to `1`
   also allows the long path outside the Auto ranges on these five GPUs
   where the shared prefix kernel is available.
+  On Linux with an RTX 3090 (SM 86) and a 16,384-token context, Auto uses
+  128 × 128 tiles for dense IQ2_XXS feed-forward layers when processing
+  at least 8,192 input tokens in batches of 512. Sliding-window attention
+  stays on the standard path. The log shows `SWA=0 IQ2_XXS 128x128 gate/up=1 down=1`.
+  Set `STRATA_MUSE_FAST_PREFILL=0` to disable this path.
   On the Linux RTX 5090 with a native SM 120 build and a 16,384-token context,
   Auto uses Flash Attention for
   the sliding window and a 128 × 128 IQ2_XXS tile for the feed-forward
   layers when at least 8,192 input tokens need processing. Both use full
-  batches of 512 tokens. Other shapes and devices keep the ordinary kernels.
+  batches of 512 tokens. Other shapes keep the ordinary kernels.
   Set `STRATA_MUSE_FAST_PREFILL=0` to disable both kernels or `1` to allow
   shorter prompts in the same profile. This choice is independent of graph
   replay. Look for `Muse fast prefill used SWA=1 IQ2_XXS 128x128 gate/up=1 down=1`

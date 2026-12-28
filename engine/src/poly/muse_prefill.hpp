@@ -14,10 +14,10 @@ inline void prefill_check(cudaError_t err, const char* op) {
 }
 
 template<class Kernel>
-bool prefill_ready(Kernel kernel, int threads, int bytes, size_t limit) {
+bool prefill_ready(Kernel kernel, int threads, int bytes, size_t limit, int min_ptx = 120) {
     cudaFuncAttributes a{};
     prefill_check(cudaFuncGetAttributes(&a, kernel), "Muse prefill kernel attributes");
-    if (a.ptxVersion < 120 || a.maxThreadsPerBlock < threads || a.sharedSizeBytes + bytes > limit)
+    if (a.ptxVersion < min_ptx || a.maxThreadsPerBlock < threads || a.sharedSizeBytes + bytes > limit)
         return false;
     prefill_check(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes),
                   "Muse prefill shared memory");
@@ -25,7 +25,7 @@ bool prefill_ready(Kernel kernel, int threads, int bytes, size_t limit) {
 }
 
 bool prepare_swa(size_t limit);
-bool prepare_xxs(size_t limit);
+bool prepare_xxs(size_t limit, int min_ptx = 120);
 void prefill_swa(const float* q, const uint16_t* k, const uint16_t* v, float* out,
                  int64_t pos, float scale, void* stream);
 void prefill_xxs(const void* w, const void* x, int width, float* y, void* stream);
