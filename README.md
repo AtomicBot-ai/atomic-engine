@@ -19,6 +19,8 @@
 
 **atomic-engine** uses GPU memory, system RAM and SSD storage to run large mixture-of-experts models locally. Connect chat apps and coding agents through OpenAI- and Anthropic-compatible APIs.
 
+Prefer a desktop app? **[Try Atomic Chat →](https://github.com/AtomicBot-ai/Atomic-Chat)**
+
 <a id="qwen4-cuda-results"></a>
 <a id="qwen4-35b-a3b--nvidia-cuda"></a>
 <a id="qwen4-35b-a3b--apple-silicon-metal"></a>
@@ -137,7 +139,7 @@ Look for `4` in `choices[0].message.content`. PowerShell prints the answer direc
 
 Keep the server on localhost unless you configure `--api-key`. The Responses API is stateless, so send the full conversation with each request. See [API settings](docs/DETAILS.md#using-it) and [network access](docs/SAFETY.md).
 
-In **Atomic Chat**, select **atomic-engine** for a supported model. Check the [platform manifest](https://github.com/AtomicBot-ai/atomic-chat-conf/blob/main/backends/atomic-engine-manifest.json) for the exact models and builds available in the app.
+In [Atomic Chat](https://atomic.chat/), select **atomic-engine** for a supported model. Check the [platform manifest](https://github.com/AtomicBot-ai/atomic-chat-conf/blob/main/backends/atomic-engine-manifest.json) for the exact models and builds available in the app.
 
 <a id="how-fast-is-it"></a>
 
