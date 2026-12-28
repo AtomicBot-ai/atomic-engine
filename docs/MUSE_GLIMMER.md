@@ -6,6 +6,11 @@ the worker and the small selectors. Get the model files separately from the
 Keep the original file names. Put the files in a folder named `models`
 beside the executable or use `--models PATH`. No model is downloaded at startup.
 
+For a source build, download the [RC1 selectors and draft vocabulary](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF/tree/2c196a1998a5cc4555840d64655386d1014014ea/muse-assets).
+Put `selector.bin` and `vocab.bin` on Metal or `muse-rep.bin` on CUDA in
+the `muse-assets` directory beside the worker. The packaging helper checks
+their SHA-256 hashes.
+
 | Package | Model | Tested hardware and runtime |
 | --- | --- | --- |
 | macOS arm64 | `Muse-Glimmer-1.5-30B-IQ4_XS.gguf`, optional `dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf` | M4 Max, 48 GiB. Built for macOS 15 or newer |
@@ -73,19 +78,28 @@ The default server context is 4096 including prompt and reply.
 
 ## Scope of the measurements
 
-The Auto checks used two prompts per backend. On the M4 Max, all 195
-generated IDs and both stop reasons matched the previous fixed Metal preset.
-The packaged local API returned 391 for 23 times 17 and rejected JSON mode.
-On RTX 3070 the 256 IDs matched the earlier scalar reference at batch 32.
-On the Legion the 256 IDs and two stop reasons matched a fresh single-token
-control at batch 8. Both outputs differed from the earlier batch 32 run.
-Both CUDA workers also processed a 1,490-token input at the 4K setting.
-This does not establish parity up to the last context position.
+RC1 used greedy text generation, one request at a time and a 4,096-token
+context. Rates divide all output tokens after the first token of each reply
+by total decode time. They exclude loading, warm-up and prompt processing.
+The workloads and quantizations differ between devices.
 
-Earlier Metal research with a shared prefix measured 101.35 tokens/s on
-repeated short tasks and 96.68 over the last two rounds. This is not a
-sustained rate or a measurement of this package. Neither a full quality run
-nor a long stability test was performed on this release candidate.
+| Device | Quantization | Workload | Decode tokens/s |
+| --- | --- | --- | --- |
+| M4 Max, 48 GiB | IQ4_XS + DFlash2 Q4_0 | Ten prompts repeated eight times, 128 shared prefix tokens | 101.65 first round after warm-up, 81.06 overall, 62.06 last round |
+| RTX 3070, 8 GiB, Linux | GSQ-RCO 7460M (IQ2_XXS_XS), no drafter | Ten short requests and two 1,024-token replies | 54.80 overall |
+| RTX 4070 Laptop, 8 GiB, Windows | GSQ-RCO 7460M (IQ2_XXS_XS), no drafter | Two 128-token replies, prompt batch 8 | 35.08 with Auto, 26.58 with `--no-draft` |
+
+On Metal the worker used `--prompt-cache-every 128 --conversation-cache-mib 0`.
+The GPU clock fell from 1,543 to 900 MHz across the eight rounds. Another
+run with background GPU activity averaged 74.58 tokens/s. Each run matched
+all 8,816 output IDs and 80 stop reasons from the earlier Metal benchmark.
+The local API returned 391 for 23 times 17 and rejected JSON mode.
+
+On Linux all 3,197 output IDs matched the single-token reference at prompt
+batch 32. On Windows both stop reasons and 256 IDs matched single-token
+decoding at batch 8. Both replies differed from the previous batch 32 run.
+Both CUDA workers also processed a 1,490-token input. Full-context parity,
+a full quality run and long-term stability remain unverified.
 
 ## Rebuild and advanced Metal options
 
