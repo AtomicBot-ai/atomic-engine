@@ -7,6 +7,20 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
+// Both nibbles of each packed byte are consumed by the same lane.
+#define MUSE_PAIR(i,j) half2(kvalues_iq4nl_f[i], kvalues_iq4nl_f[j])
+#define MUSE_ROW(j) MUSE_PAIR(0,j), MUSE_PAIR(1,j), MUSE_PAIR(2,j), MUSE_PAIR(3,j), \
+                    MUSE_PAIR(4,j), MUSE_PAIR(5,j), MUSE_PAIR(6,j), MUSE_PAIR(7,j), \
+                    MUSE_PAIR(8,j), MUSE_PAIR(9,j), MUSE_PAIR(10,j), MUSE_PAIR(11,j), \
+                    MUSE_PAIR(12,j), MUSE_PAIR(13,j), MUSE_PAIR(14,j), MUSE_PAIR(15,j)
+constant half2 muse_lut[256] = {
+    MUSE_ROW(0), MUSE_ROW(1), MUSE_ROW(2), MUSE_ROW(3), MUSE_ROW(4), MUSE_ROW(5), MUSE_ROW(6), MUSE_ROW(7),
+    MUSE_ROW(8), MUSE_ROW(9), MUSE_ROW(10), MUSE_ROW(11), MUSE_ROW(12), MUSE_ROW(13), MUSE_ROW(14), MUSE_ROW(15)
+};
+#undef MUSE_PAIR
+#undef MUSE_ROW
+
+
 struct MmArgs {
     device void* p[7];   // the first matrix, the rows' fp16 activations, y, ids (or null), bounds (or null), from (or null), at (or null)
     ulong stride;        // bytes from one matrix to the next
@@ -15,7 +29,7 @@ struct MmArgs {
     int ni, no, total;   // a row's values, the matrices' rows, the call's rows
 };
 
-template<typename Block,int QK,void Deq(device const Block*,short,thread half4x4&),int TM,int TN,int TK,int SG,bool BY_IDX=false>
+template<typename Block,int QK,void Deq(device const Block*,short,thread half4x4&),int TM,int TN,int TK,int SG,bool BY_IDX=false,bool MusePair=false>
 kernel void poly_mm(constant MmArgs& a [[buffer(0)]],uint3 tg [[threadgroup_position_in_grid]],
                     ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int NTH=SG*32;
@@ -44,6 +58,25 @@ kernel void poly_mm(constant MmArgs& a [[buffer(0)]],uint3 tg [[threadgroup_posi
                                                           __tensor_ops_detail::__remove_addrspace_t<decltype(tW)>,float>();
     for(uint16_t i=0;i<acc.get_capacity();++i) if(acc.is_valid_element(i)) acc[i]=0.0f;
     for(int k0=0;k0<a.ni;k0+=TK) {
+        // Muse dispatches only complete 64-output tiles. A lane decodes
+        // both nibbles of each byte with the same scale and FP16 rounding.
+        if (MusePair) {
+            for (int it=tid;it<TN*(TK/32);it+=NTH) {
+                int n=it/(TK/32), k=k0+it%(TK/32)*32;
+                device const block_iq4_xs& b=reinterpret_cast<device const block_iq4_xs*>(w0+ulong(n)*a.row_bytes)[k/256];
+                uint j=(k/32)%8;
+                int sc=((b.scales_l[j/2]>>(4*(j%2)))&15)|(((b.scales_h>>(2*j))&3)<<4);
+                float d=float(b.d)*(sc-32);
+                device const uchar4* q=reinterpret_cast<device const uchar4*>(b.qs)+4*j;
+                threadgroup half4* dst=reinterpret_cast<threadgroup half4*>(wb+n*TK+(it%(TK/32))*32);
+                for (int t=0;t<4;t++) {
+                    uchar4 v=q[t];
+                    half2 A=muse_lut[v.x],B=muse_lut[v.y],C=muse_lut[v.z],D=muse_lut[v.w];
+                    dst[t]=half4(d*float4(A.x,B.x,C.x,D.x));
+                    dst[t+4]=half4(d*float4(A.y,B.y,C.y,D.y));
+                }
+            }
+        } else
         for(int it=tid;it<TN*(TK/16);it+=NTH) {
             const int n=it/(TK/16),k=k0+(it%(TK/16))*16;
             half4x4 v=half4x4(0.0h);
@@ -787,3 +820,9 @@ MM(q2_K,256) MM(q3_K,256) MM(q4_K,256) MM(q5_K,256) MM(q6_K,256)
 MM(iq2_xxs,256) MM(iq2_xs,256) MM(iq3_xxs,256) MM(iq1_s,256) MM(iq4_nl,32)
 MM(iq3_s,256) MM(iq2_s,256) MM(iq4_xs,256) MM(iq1_m,256)
 MM_TRY(iq3_xxs,256) MM_TRY(iq4_xs,256) MM_TRY(iq2_xs,256)
+
+template [[host_name("muse_prompt_iq4_64")]] kernel decltype(poly_mm<block_iq4_xs,256,dequantize_iq4_xs<half4x4>,64,64,64,4,false,true>) poly_mm<block_iq4_xs,256,dequantize_iq4_xs<half4x4>,64,64,64,4,false,true>;
+
+template [[host_name("muse_prompt_iq4_32")]] kernel decltype(poly_mm<block_iq4_xs,256,dequantize_iq4_xs<half4x4>,32,64,64,2,false,true>) poly_mm<block_iq4_xs,256,dequantize_iq4_xs<half4x4>,32,64,64,2,false,true>;
+
+template [[host_name("muse_prompt_iq4_16")]] kernel decltype(poly_mm<block_iq4_xs,256,dequantize_iq4_xs<half4x4>,16,64,64,2,false,true>) poly_mm<block_iq4_xs,256,dequantize_iq4_xs<half4x4>,16,64,64,2,false,true>;

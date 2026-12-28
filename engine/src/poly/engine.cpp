@@ -14,6 +14,9 @@
 
 #include "deepseek4.hpp"
 #include "gemma4.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "muse_glimmer.hpp"
+#endif
 #include "glm5next.hpp"
 #include "kolibri1.hpp"
 #include "lfm2moe.hpp"
@@ -4944,6 +4947,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (qwen35) return std::make_unique<Qwen35>();
         if (name == "gemma4") return std::make_unique<Gemma4>();
+#if defined(STRATA_GPU_METAL)
+        if (name == "muse-glimmer") return std::make_unique<MuseGlimmer>();
+#endif
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
@@ -9346,7 +9352,14 @@ void Engine::load(const Options& o) {
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");
-    if (!te || te->shape.size() != 2 || (int64_t) te->shape[0] != n_embd_ || (int64_t) te->shape[1] != n_vocab_ ||
+    bool token_matrix = te && te->shape.size() == 2;
+#if defined(STRATA_GPU_METAL)
+    // AtomicChat Muse GGUFs retain singleton GGML dimensions after the vocabulary.
+    if (te && te->shape.size() > 2 && gg_->get("general.architecture") &&
+        gg_->get("general.architecture")->s == "muse-glimmer")
+        token_matrix = std::all_of(te->shape.begin() + 2, te->shape.end(), [](uint64_t d) { return d == 1; });
+#endif
+    if (!token_matrix || (int64_t) te->shape[0] != n_embd_ || (int64_t) te->shape[1] != n_vocab_ ||
         type_block_values(te->type) <= 0 || n_embd_ % type_block_values(te->type) != 0 ||
         (te->type != kTypeF32 && !type_converts(te->type)))
         throw std::runtime_error("token_embd.weight must be [" + std::to_string(n_embd_) + ", " +

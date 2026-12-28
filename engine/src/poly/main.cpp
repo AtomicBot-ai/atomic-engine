@@ -13,6 +13,9 @@
 #include "batch_df2_buckets.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
+#ifdef STRATA_GPU_METAL
+#include "muse_glimmer.hpp"
+#endif
 #include "runtime.hpp"
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
@@ -1853,6 +1856,18 @@ struct Session {
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
             const bool use_dcut = engine.guesses_at_once() && !engine.is_dmtp_active() && !use_leviathan &&
                                   Guesses::dcut_enabled();
+            // The Muse Metal verifier computes one eight-row tile even for a short draft.
+            // The usual time-based confidence cut can spend a second pass on those same rows.
+#if defined(STRATA_GPU_METAL)
+            auto* muse_net = dynamic_cast<strata::poly::MuseGlimmer*>(&engine);
+            if (muse_net && !muse_net->neural_tree()) muse_net = nullptr;
+            const bool full_muse_block = use_dcut && most == 8 && s.temperature <= 0.f && !grammar &&
+                engine.meta_u("muse-glimmer.embedding_length", 0) == 6656 &&
+                engine.meta_u("muse-glimmer.feed_forward_length", 0) == 19968 &&
+                !std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
+#else
+            constexpr bool full_muse_block = false;
+#endif
             static const bool chain_cascade_on = [] {
                 const char* v = std::getenv("STRATA_POLY_CHAIN_CASCADE");
                 return !(v != nullptr && v[0] == '0');
@@ -2289,6 +2304,13 @@ struct Session {
                             }
                         } else {
                             const Clock::time_point asked_at = Clock::now();
+#if defined(STRATA_GPU_METAL)
+                            if (muse_net && max_d == 7 && !follow && !wide.active() && !external_probe &&
+                                s.temperature <= 0.f && !(grammar && grammar->active()) && policy.fixed() &&
+                                r.produced > 0 && r.produced <= int64_t(history.size())) {
+                                muse_net->stage_tree_prefix(history.data(), int(history.size()), int(r.produced), t);
+                            }
+#endif
                             d[0] = engine.draft(t, 0, &dp[0]);
                             ++drafts_called;
                             ask_ms = ms_since(asked_at);
@@ -2307,7 +2329,7 @@ struct Session {
                         if (price_text && learn && !engine.block_tree()) text_available = usable;
                         n_d = guesses.choose_block(dp, usable, ask_ms, verify_base, extend_p,
                                                    local_window ? &pricing : nullptr,
-                                                   text_available ? &text_calibration : nullptr);
+                                                   text_available ? &text_calibration : nullptr, full_muse_block);
                         if (trace_tail && draft_trace.size() < 256) {
                             DraftTrace row{r.produced - 1, avail, n_d, {}, {}};
                             double joint = 1.0;
@@ -2523,6 +2545,18 @@ struct Session {
                 } else {
                     strata::poly::dflash2_draw_context().clear();
                 }
+#ifdef STRATA_GPU_METAL
+                if (muse_net && ask && !use.lookup && !active_tree && use.t == 8 && !use_leviathan &&
+                    !follow && !wide.active() && !external_probe && s.temperature <= 0.f &&
+                    !(grammar && grammar->active()) && policy.fixed() && engine.block_drafts() == 7) {
+                    if (r.produced < 1 || r.produced > int64_t(history.size()))
+                        throw std::logic_error("Muse tree generation history");
+                    muse_net->select_tree(history.data() + history.size() - r.produced, int(r.produced),
+                                          t, pruned_tree, d);
+                    if (!pruned_tree.is_linear) active_tree = &pruned_tree;
+                    dcut_sent = 0;
+                }
+#endif
                 if (use.t > 1) {
                     w[0] = t;
                     if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
@@ -2728,6 +2762,9 @@ struct Session {
                         const bool is_oom = msg.find("out of memory") != std::string::npos ||
                                             msg.find("Out of memory") != std::string::npos ||
                                             msg.find("no VRAM") != std::string::npos;
+#ifdef STRATA_GPU_METAL
+                        if (muse_net && active_tree) throw; // A fork cannot be retried as a linear prefix.
+#endif
                         if (!engine.has_own_blocks() || !is_oom || use.t <= 1) throw;
                         active_tree = nullptr;
                         --use.t;

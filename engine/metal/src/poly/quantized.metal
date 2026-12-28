@@ -5634,3 +5634,40 @@ kernel void q36_embed_bf16(constant QArgs& a [[buffer(0)]],uint2 group [[threadg
     device const ushort* w=reinterpret_cast<device const ushort*>(static_cast<device uchar*>(a.p[0])+ulong(id)*a.stride);
     static_cast<device float*>(a.p[2])[ulong(group.y)*a.ni+col]=as_type<float>(uint(w[col])<<16);
 }
+
+// Each of the 13 SIMD groups computes one 512-value stripe of a
+// 6656-wide K or V projection. Reduce the 13 partial dots in the same
+// order as poly_mulr2 before simd_sum. One launch covers 8 rows in pairs
+// of four, with 256 output channels and Q8_1 inputs.
+template<typename Block, typename Split,uint R,uint NS>
+kernel void muse_kv_split(constant QArgs& a [[buffer(0)]],uint3 g [[threadgroup_position_in_grid]],
+  uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[R*13*32];
+    device const Block* w=static_cast<device const Block*>(a.p[0])+g.x*26;
+    device const uchar* x=static_cast<device const uchar*>(a.p[1])+g.y*R*208*36;
+    device float* out=static_cast<device float*>(a.p[2])+g.x+g.y*R*256;
+    for(uint j=sg;j<13;j+=NS) {
+        float weight[16],k;
+        Split::decode(w+j*2+lane/16,short(lane%16),weight,k);
+        for(uint t=0;t<R;t++) {
+            device const uchar* block=x+(t*208+j*16+lane/2)*36;
+            float scale=float(*reinterpret_cast<device const half*>(block));
+            device const char4* q=reinterpret_cast<device const char4*>(block+4+(lane%2)*16);
+            float values[16];
+            for(uint i=0;i<4;i++) {
+                float4 v=scale*float4(q[i]);
+                for(uint z=0;z<4;z++)values[i*4+z]=v[z];
+            }
+            part[(t*13+j)*32+lane]=Split::apply(weight,k,values,0);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint t=sg;t<R;t+=NS) {
+        float acc=0;
+        for(uint j=0;j<13;j++)acc+=part[(t*13+j)*32+lane];
+        float sum=simd_sum(acc);
+        if(!lane)out[t*256]=sum;
+    }
+}
+template [[host_name("muse_kv_k")]] kernel decltype(muse_kv_split<block_iq4_xs,split_iq4_xs,4,13>) muse_kv_split<block_iq4_xs,split_iq4_xs,4,13>;
+template [[host_name("muse_kv_v")]] kernel decltype(muse_kv_split<block_q5_K,split_q5_K_fast,4,13>) muse_kv_split<block_q5_K,split_q5_K_fast,4,13>;
