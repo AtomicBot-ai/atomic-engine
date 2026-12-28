@@ -147,7 +147,7 @@ In [Atomic Chat](https://atomic.chat/), select **atomic-engine** for a supported
 
 ## Benchmarks
 
-[Qwen4 vs. llama.cpp](#qwen4-35b-on-seven-nvidia-gpus) · [Nano 95B](#nemochonk-nano-95b-on-seven-nvidia-gpus) · [Auto 3](#auto-3-results) · [Code, long prompts and DeepSeek](#more-measurements)
+[Qwen4 vs. llama.cpp](#qwen4-35b-on-seven-nvidia-gpus) · [Muse Glimmer](#muse-glimmer-15-on-eight-devices) · [Nano 95B](#nemochonk-nano-95b-on-seven-nvidia-gpus) · [Auto 3](#auto-3-results) · [Code, long prompts and DeepSeek](#more-measurements)
 
 <a id="qwen4-35b-a3b-on-7-nvidia-gpus--atomic-engine-vs-llamacpp-vs-strata"></a>
 
@@ -158,6 +158,27 @@ On the four 8–12 GB cards, atomic-engine generated **2.37–3.12×** as many t
 <img src="docs/media/qwen4-35b-decode.svg" width="100%" alt="Qwen4 generation speed. On the RTX 4060 Ti 8 GB, atomic-engine generated 74.2 TPS and llama.cpp 31.3 TPS. On the RTX 5090 the rates were 417.2 and 291.6 TPS.">
 
 Each configuration ran one warm request with an 80-token prompt, 512 output tokens, temperature zero and thinking off. [Full report including Strata and commands at `d4e2ec90f`](docs/bench-results/2026-12-05-qwen4-35b-7-nvidia/README.md) · [Raw CSV](docs/bench-results/2026-12-05-qwen4-35b-7-nvidia/results.csv)
+
+### Muse Glimmer 1.5 on eight devices
+
+The [Muse Glimmer 1.5 30B worker](docs/MUSE_GLIMMER.md) selects a decoding strategy with `--auto`. On the 8 GB RTX 3070, it starts copying two feed-forward layers from RAM while the GPU computes earlier layers. That cut the time for the longer request from **32.78 to 23.50 seconds**. On the M4 Max, vectorized attention raised generation from **40.80 to 51.93 tokens/s** on the 8,192-token prompt.
+
+Rates show **prompt processing / generation** in tokens per second. Each request produced 500 tokens without prompt reuse. The two prompts are different coding tasks.
+
+| Device | 494 input tokens | Longer input | Longer prompt / generation |
+| --- | ---: | ---: | ---: |
+| RTX 3060 · 12 GB | 349.64 / 32.34 | 8,192 | 355.09 / 24.25 |
+| RTX 3070 · 8 GB | 307.85 / 53.02 | **3,584** | 329.41 / 39.55 |
+| RTX 3090 · 24 GB | 1045.72 / 115.46 | 8,192 | 1177.71 / 66.56 |
+| RTX 4090 · 24 GB | 2193.61 / 229.36 | 8,192 | 2395.88 / 138.02 |
+| RTX 5060 Ti · 16 GB | 797.16 / 62.46 | 8,192 | 843.13 / 51.06 |
+| RTX 5090 · 32 GB | 3122.63 / 183.13 | 8,192 | 3600.09 / 148.84 |
+| NVIDIA GB10 · 128 GB shared | 724.13 / 57.57 | 8,192 | 796.28 / 41.77 |
+| M4 Max · 48 GiB shared | 205.23 / 114.70 | 8,192 | 198.10 / 51.93 |
+
+These are individual measurements of the selected profiles from development builds. Linux CUDA used GSQ-RCO IQ2 and Metal used IQ4_XS. The 3070 used a 4,096-token context. Outputs can differ even at temperature zero.
+
+[Compare with llama.cpp, Strata, Magnitude and Basalt](docs/bench-results/2026-12-28-muse-glimmer/MATRIX.md) · [Rates and total time (CSV)](docs/bench-results/2026-12-28-muse-glimmer/overview.csv) · [Multi-prompt results and methodology](docs/bench-results/2026-12-28-muse-glimmer/README.md)
 
 <a id="nemochonk-nano-95b-on-816-gb-gpus"></a>
 
@@ -217,6 +238,7 @@ Each build ran three 8,192-token prompts three times per GPU with 129 output tok
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** | Measured · Windows and Linux | Measured · M4 Max | [HTTP setup](#quick-start) |
 | **NemoChonk Nano 95B-A7B Preview** | Experimental · measured | Experimental | [Native worker and CLI](docs/NEMOCHONK.md) |
+| **Muse Glimmer 1.5 30B** | Experimental · Linux and Windows | Experimental · M4 Max | [Auto setup and model files](docs/MUSE_GLIMMER.md) |
 | **DeepSeek V4.1 Flash 1214** | Maya · CUDA 13 · tested with weights on Linux | No Maya build | [Maya and Atomic Chat Core](tools/maya/README.md) |
 | Qwen3.6-35B-A3B | Measured | Measured · M5 Ultra | [Model guide](docs/models/qwen36.md) |
 | LFM2.5-24B-A2B | Measured | [Smoke test](docs/MAC.md#lfm25-real-weight-smoke-test) · M5 Ultra | [Model guide](docs/models/lfm25.md) |

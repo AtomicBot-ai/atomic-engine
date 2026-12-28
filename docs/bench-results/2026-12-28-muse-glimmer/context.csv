@@ -1,0 +1,21 @@
+engine,gpu,context,profile,selector,batch,mmq,min_free_mib,task,prompt,output,stop,reuse,hits,offered,pp_ms,tg_ms,prefill,decode,total_s
+atomic-engine,RTX 5090,16384,base,DFlash2 linear,128,0,22698,BigCodeBench/760,8192,500,length,0,293,1445,20976.4,6037.6,390.53,82.65,27.014
+atomic-engine,RTX 5090,16384,packed,DFlash2 tree,512,1,22166,BigCodeBench/760,8192,500,length,0,346,1078,2520.4,4734.9,3250.28,105.39,7.2553
+atomic-engine,RTX 5090,16384,shared,DFlash2 tree,512,1,22166,BigCodeBench/760,8192,500,length,0,346,1078,2516.5,3657.7,3255.31,136.42,6.1742
+atomic-engine,RTX 4090,16384,base,DFlash2 linear,128,0,14781,BigCodeBench/760,8192,500,length,0,307,1329,25481.6,6250.1,321.49,79.84,31.7317
+atomic-engine,RTX 4090,16384,packed,DFlash2 tree,512,1,14249,BigCodeBench/760,8192,500,length,0,354,1022,3385.0,4561.2,2420.09,109.4,7.9462
+atomic-engine,RTX 4090,16384,shared,DFlash2 tree,512,1,14249,BigCodeBench/760,8192,500,length,0,354,1022,3384.7,3929.4,2420.3,126.99,7.3141
+atomic-engine,RTX 3090,16384,base,DFlash2 linear,128,0,14955,BigCodeBench/760,8192,500,length,0,293,1445,56173.4,12959.9,145.83,38.5,69.1333
+atomic-engine,RTX 3090,16384,packed,DFlash2 tree,512,1,14423,BigCodeBench/760,8192,500,length,0,354,1022,7724.2,8504.9,1060.56,58.67,16.2291
+atomic-engine,RTX 3090,16384,shared,DFlash2 tree,512,1,14423,BigCodeBench/760,8192,500,length,0,354,1022,7739.3,7862.5,1058.49,63.47,15.6018
+atomic-engine,RTX 5060 Ti,16384,base,DFlash2 linear,128,0,6805,BigCodeBench/760,8192,500,length,0,300,1400,77538.4,16403.2,105.65,30.42,93.9416
+atomic-engine,RTX 5060 Ti,16384,packed,DFlash2 tree,512,1,6273,BigCodeBench/760,8192,500,length,0,346,1078,9827.2,12099.8,833.6,41.24,21.927
+atomic-engine,RTX 5060 Ti,16384,shared,DFlash2 tree,512,1,6273,BigCodeBench/760,8192,500,length,0,346,1078,9826.4,11021.5,833.67,45.28,20.8479
+atomic-engine,RTX 3060,16384,base,DFlash2 linear,128,0,2784,BigCodeBench/760,8192,500,length,0,293,1445,164299.2,36339.6,49.86,13.73,200.6388
+atomic-engine,RTX 3060,16384,packed,MUSERP01,128,1,4460,BigCodeBench/760,8192,500,length,0,53,290,23052.7,21260.8,355.36,23.47,44.3135
+atomic-engine,NVIDIA GB10,16384,base,DFlash2 linear,128,0,,BigCodeBench/760,8192,500,length,0,300,1396,72034.5,17657.2,113.72,28.26,89.6917
+atomic-engine,NVIDIA GB10,16384,packed,DFlash2 tree,512,1,,BigCodeBench/760,8192,500,length,0,327,1211,10289.7,13727.8,796.14,36.35,24.0175
+atomic-engine,NVIDIA GB10,16384,shared,DFlash2 tree,512,1,,BigCodeBench/760,8192,500,length,0,327,1211,10251.8,12599.1,799.08,39.61,22.8509
+atomic-engine,RTX 5090,32768,base,DFlash2 linear,128,0,22490,BigCodeBench/760,32000,492,stop,0,358,842,84012.8,4354.2,380.89,112.76,88.367
+atomic-engine,RTX 5090,32768,packed,DFlash2 tree,512,1,21958,BigCodeBench/760,32000,468,stop,0,368,693,10450.0,4106.5,3062.2,113.72,14.5565
+atomic-engine,RTX 5090,32768,shared,DFlash2 tree,512,1,21958,BigCodeBench/760,32000,468,stop,0,368,693,10393.5,2936.8,3078.85,159.02,13.3303
