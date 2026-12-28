@@ -143,8 +143,11 @@ class Options(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ex:
                     M.main(argv)
                 self.assertEqual(ex.exception.code, 2)
-        for family in P.Q8_FAMILIES:
+        # The dedicated qwen4 launcher is outside the Mac strata-poly catalog.
+        for family in P.Q8_FAMILIES - {'qwen4'}:
             P.validate(args('--family', family, '--poly-kv', 'q8_0'), M.MAC_POLY_FAMILIES)
+        with self.assertRaises(ValueError):
+            P.validate(args('--family', 'qwen4', '--poly-kv', 'q8_0'), M.MAC_POLY_FAMILIES)
         P.validate(args('--family', 'lfm25', '--poly-kv', 'fp16'), M.MAC_POLY_FAMILIES)
 
     def test_broken_existing_config_is_ignored(self):
@@ -159,22 +162,23 @@ class Options(unittest.TestCase):
     def test_actual_setup_defaults_and_estimate_policy(self):
         captured = []
         original_apply = P.apply_options
-        def apply(command, a, old):
-            original_apply(command, a, {})
-            captured.append(command.copy())
+        def apply(command, a, old, **kwargs):
+            original_apply(command, a, {}, **kwargs)
+            captured.append((a.family, command.copy()))
         with mock.patch.object(P, 'apply_options', side_effect=apply), \
                 mock.patch.object(P, 'read_headers', return_value=([header()], None)), \
                 mock.patch.object(P, 'estimate', wraps=P.estimate) as estimate:
             H.SmallerModelSetup('test_existing_files_keep_shared_server_features').test_existing_files_keep_shared_server_features()
         self.assertTrue(captured)
-        for command in captured:
+        self.assertEqual(len(estimate.call_args_list), len(captured))
+        for (family, command), call in zip(captured, estimate.call_args_list):
+            # qwen4_poly_args pins fp16 on Metal. The remaining families choose at load.
+            expected = 'fp16' if family == 'qwen4-poly' else None
             self.assertIn('--metal-optimize', command)
             self.assertEqual(P.flag_value(command, '--metal-memory'), 'balanced')
-            self.assertIsNone(P.flag_value(command, '--kv'))
-        self.assertTrue(estimate.call_args_list)
-        for call in estimate.call_args_list:
+            self.assertEqual(P.flag_value(command, '--kv'), expected, family)
             self.assertEqual(call.kwargs['memory'], 'balanced')
-            self.assertEqual(call.kwargs['kv'], 'auto')
+            self.assertEqual(call.kwargs['kv'], expected or 'auto', family)
 
     def test_actual_setup_forwards_options(self):
         # Reuse the no-download installer harness over every poly family, with legal options.
@@ -186,8 +190,8 @@ class Options(unittest.TestCase):
             extra = ['--metal-optimize', '--metal-memory', 'balanced', '--poly-kv', kv]
             return original(argv + extra)
         original_apply = P.apply_options
-        def apply(command, a, old):
-            original_apply(command, a, old)
+        def apply(command, a, old, **kwargs):
+            original_apply(command, a, old, **kwargs)
             captured.append(command.copy())
         with mock.patch.object(M, 'main', side_effect=run), mock.patch.object(P, 'apply_options', side_effect=apply), \
                 mock.patch.object(P, 'read_headers', return_value=([header()], None)):
@@ -234,29 +238,19 @@ def inkling_header(arch='inkling2_loop', *, key_length=128, value_length=None, h
     return SimpleNamespace(metadata=meta, tensors=[])
 
 
-def qwen4_header():
-    meta = {
-        'general.architecture': 'qwen4exp',
-        'qwen4exp.block_count': 41,
-        'qwen4exp.nextn_predict_layers': 1,
+def indexed_qwen4_header():
+    h = qwen4_header()
+    h.metadata.update({
         'qwen4exp.embedding_length': 2048,
+        'qwen4exp.hyper_connection.count': 4,
+        'qwen4exp.ple.layers': [0],
+        'qwen4exp.ple.conv_kernel': 4,
+        'qwen4exp.ple.ngram_size': 3,
         'qwen4exp.attention.indexer.head_count': 4,
         'qwen4exp.attention.indexer.key_length': 128,
-        'qwen4exp.attention.head_count_kv': 2,
-        'qwen4exp.attention.key_length': 256,
-        'qwen4exp.attention.value_length': 256,
-        'qwen4exp.ssm.state_size': 128,
-        'qwen4exp.ssm.group_count': 16,
-        'qwen4exp.ssm.time_step_rank': 32,
-        'qwen4exp.ssm.inner_size': 4096,
-    }
-    names = [
-        f'blk.{i}.attn_k.weight' if i % 4 == 3 or i == 40 else f'blk.{i}.attn_qkv_gate.weight'
-        for i in range(41)
-    ]
-    names.append('blk.40.nextn.eh_proj.weight')
-    names.append('per_layer_token_embd.weight')
-    return SimpleNamespace(metadata=meta, tensors=[SimpleNamespace(name=n) for n in names])
+        'qwen4exp.attention.compress_ratios': [0, 0, 0, 4] * 10 + [4],
+    })
+    return h
 
 
 class Estimates(unittest.TestCase):
@@ -291,26 +285,26 @@ class Estimates(unittest.TestCase):
         self.assertIsNone(P.estimate([inkling_header()], 8192, prompt_batch=0)['kv_max_bytes'])
 
     def test_qwen4_index_and_ple_with_embedded_mtp(self):
-        h = qwen4_header()
+        h = indexed_qwen4_header()
         auto = P.estimate([h], 16384, kv='auto', memory='balanced')
         self.assertEqual(auto['kv_format'], 'fp16')
         self.assertTrue(auto['draft_enabled'])
         self.assertEqual(auto['kv_initial_bytes'], 11 * 2048 * 4096)
         self.assertEqual(auto['kv_max_bytes'], 11 * 2048 * 16384)
-        self.assertEqual(auto['index_initial_bytes'], 11 * 1024 * 4096)
-        self.assertEqual(auto['index_max_bytes'], 11 * 1024 * 16384)
-        self.assertEqual(auto['recurrent_bytes'], (30 * (3 * 8192 + 32 * 128 * 128) + 9 * 8192 + 2) * 4)
+        self.assertEqual(auto['index_initial_bytes'], 11 * (4096 // 4) * 128 * 4)
+        self.assertEqual(auto['index_max_bytes'], 11 * (16384 // 4) * 128 * 4)
+        self.assertEqual(auto['recurrent_bytes'], (30 * (3 * 8192 + 32 * 128 * 128) + 9 * 8192) * 4)
         lines = []
         P.report(auto, lines.append)
         self.assertIn('additional QSA index', lines[1])
 
     def test_qwen4_no_draft_and_incomplete_shards(self):
-        h = qwen4_header()
+        h = indexed_qwen4_header()
         h.tensors = [t for t in h.tensors if not t.name.startswith('blk.40.')]
         self.assertIsNone(P.estimate([h], 8192, draft=True)['kv_max_bytes'])
         e = P.estimate([h], 8192, kv='q8_0', draft=False, parallel=2)
         self.assertEqual(e['kv_initial_bytes'], 10 * 1088 * 8192 * 3)
-        self.assertEqual(e['index_max_bytes'], 10 * 1024 * 8192 * 3)
+        self.assertEqual(e['index_max_bytes'], 10 * (8192 // 4) * 128 * 4 * 3)
         del h.metadata['qwen4exp.attention.indexer.key_length']
         self.assertIsNone(P.estimate([h], 8192, draft=False)['kv_max_bytes'])
 
