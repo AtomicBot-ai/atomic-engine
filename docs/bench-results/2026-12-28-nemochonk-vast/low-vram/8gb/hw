@@ -1,0 +1,10 @@
+name, driver_version, memory.total [MiB], power.limit [W], pcie.link.gen.max, pcie.link.width.max
+NVIDIA GeForce RTX 3070, 610.57.04, 8192 MiB, 175.00 W, 4, 16
+CPU(s):                                  64
+Model name:                              AMD EPYC 7D12 32-Core Processor
+Socket(s):                               1
+CPU(s) scaling MHz:                      58%
+NUMA node(s):                            1
+3071999
+100000
+183350853632

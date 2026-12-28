@@ -3,6 +3,7 @@
 #include "nemochonk.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 
@@ -57,6 +58,8 @@ struct Inputs {
     int cores = 0, max_context = 0;
     bool mx = true, iq2s = false, cpu_supported = false;
     bool tc = false, avx2 = false, vnni = false, pin_room = false;
+    bool iq_streamable = false;
+    bool iq_large = false;
 #ifdef STRATA_GPU_METAL
     int staged_layers = 0;
 #endif
@@ -94,6 +97,28 @@ inline size_t overhead(const Inputs& hw, int ctx, int batch, int depth, bool df)
     return hw.fixed + extra + 64*MiB + kv + recurrent + uploads + size_t(batch)*432*1024 + draft;
 }
 
+// Optional large-batch MMVQ for MXFP4 banks that exceed the pin budget.
+// Keep all routing, recurrent and projection kernels on the ordinary path.
+constexpr int stream_batch = 4096;
+inline bool iq_prefill_enabled() {
+    const char* value = std::getenv("POLY_NANO_IQ_PREFILL");
+    return value && value[0] == '1' && !value[1];
+}
+inline bool stream_mx() {
+#ifdef STRATA_GPU_METAL
+    return false;
+#else
+    const char* value = std::getenv("POLY_NANO_MX_STREAM");
+    return value && value[0] == '1' && !value[1];
+#endif
+}
+
+// Opt in to wider IQ2 batches only for an offloaded, draft-free model.
+inline bool stream_iq() {
+    const char* value = std::getenv("POLY_NANO_IQ_STREAM");
+    return value && value[0] == '1' && !value[1];
+}
+
 inline Plan choose(const Inputs& hw, const Request& r) {
     if (!hw.largest || !hw.experts) throw std::invalid_argument("Nano Auto: missing expert weights");
     if (hw.max_context > NemoChonk::max_context || hw.max_context < 2 ||
@@ -114,9 +139,20 @@ inline Plan choose(const Inputs& hw, const Request& r) {
             if (!depth && r.explicit_draft) continue;
             for (bool mx : {true,false}) {
                 if (mx ? !try_mx : r.force_mx) continue;
-                const int cap = mx ? NemoChonk::max_batch : 256;
+                const bool stream = !mx && hw.mx && !depth && !r.dflash && stream_mx();
+                // Preserve the 256-row plan on RAM-constrained hosts. The
+                // overhead check below can still halve the batch for VRAM.
+                const bool iq = hw.iq_streamable && hw.iq2s && hw.tc && hw.pin_room &&
+                    r.no_draft && !r.dflash && !mx && hw.available > hw.fixed &&
+                    hw.experts > hw.available-hw.fixed && stream_iq();
+                const int cap = stream && ctx >= stream_batch ?
+                    stream_batch : (mx || stream || iq) ? NemoChonk::max_batch : 256;
                 if (r.batch > cap) continue;
-                const int start = r.batch ? r.batch : std::min(ctx,cap);
+                // Reuse resident IQ weights across more tokens only when all
+                // experts still fit. Keep explicit batches and draft plans intact.
+                const bool big = hw.iq_large && r.no_draft && !r.dflash && !r.batch && !mx && ctx >= 1024 &&
+                    overhead(hw,ctx,1024,0,false) + hw.experts <= hw.available;
+                const int start = big ? 1024 : r.batch ? r.batch : std::min(ctx,cap);
                 for (int batch = start; batch; batch = r.batch ? 0 : batch/2) {
                     const int rows = std::max(batch,depth+1);
                     const size_t base = overhead(hw,ctx,rows,depth,r.dflash);

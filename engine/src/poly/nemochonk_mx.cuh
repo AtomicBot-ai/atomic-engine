@@ -89,3 +89,82 @@ __global__ void nano_mx_tc(MxTiles tiles, const block_q8_1* input, float* output
     }
 #endif
 }
+
+// Four routed columns reuse a weight decode. Match the MMVQ layout:
+// two lanes per 32 codes, each lane accumulates blocks b and b+64,
+// then reduce warps in order and lanes by xor 16, 8, 4, 2, 1.
+struct StreamTiles {
+    static constexpr int Count = 144;
+    struct Tile {
+        const block_mxfp4* w;
+        uint16_t row[4];
+        int cols;
+    } tiles[Count];
+};
+static_assert(sizeof(StreamTiles) <= 4000 && StreamBatch*Top <= 65536);
+
+template<int K>
+__global__ void mx_stream_mmvq(StreamTiles tiles, const block_q8_1* input, float* output) {
+    constexpr int Rows = K == Wide ? Latent : Wide;
+    constexpr int Warps = K == Wide ? 4 : 2;
+    constexpr int M = 4;
+    const auto& tile = tiles.tiles[blockIdx.y];
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    const int row = blockIdx.x*M;
+    const int offset = (lane%2)*2;
+    float sum[M][4] = {};
+#pragma unroll
+    for (int step = 0; step < K/32; step += 64) {
+        const int b = step + 16*warp + lane/2;
+        if (b >= K/32) continue;
+        int w[M][4];
+        float scale[M];
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+            const auto& block = tile.w[(row+r)*(K/32)+b];
+            const int shift = (b+1)&3;
+            const auto* words = reinterpret_cast<const unsigned*>(block.qs + offset*4 - shift);
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                unsigned v = __funnelshift_r(words[i], words[i+(shift!=0)], shift*8);
+                unsigned a = mx_codes(v), h = mx_codes(v>>16);
+                w[r][i] = __byte_perm(a, h, 0x6420);
+                w[r][i+2] = __byte_perm(a, h, 0x7531);
+            }
+            scale[r] = __uint_as_float(block.e ? unsigned(block.e)<<23 : 0x00400000u)*0.5f;
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int j = tile.row[c];
+            const auto& x = input[(K == Wide ? j : j/Top)*(K/32) + b];
+            const auto* q = reinterpret_cast<const int*>(x.qs) + offset;
+#pragma unroll
+            for (int r = 0; r < M; ++r) {
+                int d = __dp4a(w[r][0], q[0], 0);
+                d = __dp4a(w[r][1], q[1], d);
+                d = __dp4a(w[r][2], q[4], d);
+                d = __dp4a(w[r][3], q[5], d);
+                sum[r][c] += (scale[r]*__low2float(x.ds))*d;
+            }
+        }
+    }
+    __shared__ float partial[Warps][4][M][32];
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+#pragma unroll
+        for (int r = 0; r < M; ++r) partial[warp][c][r][lane] = sum[r][c];
+    __syncthreads();
+#pragma unroll
+    for (int c = warp; c < 4; c += Warps) {
+        if (c >= tile.cols) continue;
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+            float v = partial[0][c][r][lane];
+#pragma unroll
+            for (int j = 1; j < Warps; ++j) v += partial[j][c][r][lane];
+            if constexpr (Warps == 2) v = (v + 0.f) + 0.f;
+            v = warp_sum(v);
+            if (lane == r) output[tile.row[c]*Rows + row + r] = v;
+        }
+    }
+}

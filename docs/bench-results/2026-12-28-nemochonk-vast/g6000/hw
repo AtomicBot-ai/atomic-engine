@@ -1,0 +1,9 @@
+name, driver_version, memory.total [MiB], power.limit [W], pcie.link.gen.max, pcie.link.width.max
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 620.70.06, 97887 MiB, 600.00 W, 5, 16
+CPU(s):                                  128
+Model name:                              AMD Ryzen Threadripper PRO 9985WX 64-Cores
+Socket(s):                               1
+CPU(s) scaling MHz:                      11%
+NUMA node(s):                            1
+3071999 100000
+259243638784

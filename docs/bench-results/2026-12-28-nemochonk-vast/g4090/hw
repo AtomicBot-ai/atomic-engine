@@ -1,0 +1,9 @@
+name, driver_version, memory.total [MiB], power.limit [W], pcie.link.gen.max, pcie.link.width.max
+NVIDIA GeForce RTX 4090, 615.71.09, 49140 MiB, 450.00 W, 4, 16
+CPU(s):                                  128
+Model name:                              AMD Eng Sample: 100-000000897-03
+Socket(s):                               2
+CPU(s) scaling MHz:                      73%
+NUMA node(s):                            2
+3071999 100000
+194592636928

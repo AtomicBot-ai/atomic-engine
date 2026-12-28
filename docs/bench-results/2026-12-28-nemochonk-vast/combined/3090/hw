@@ -1,0 +1,9 @@
+name, driver_version, memory.total [MiB], power.limit [W], pcie.link.gen.max, pcie.link.width.max
+NVIDIA GeForce RTX 3090, 595.91.07, 24576 MiB, 300.00 W, 4, 16
+CPU(s):                                  32
+Model name:                              AMD Ryzen Threadripper PRO 5955WX 16-Cores
+Socket(s):                               1
+CPU(s) scaling MHz:                      33%
+NUMA node(s):                            1
+1024000 100000
+112207069184
