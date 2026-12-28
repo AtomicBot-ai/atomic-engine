@@ -1,0 +1,4 @@
+0.00.398.056 I cmn  common_param:   - CUDA0   : NVIDIA GeForce RTX 5090 (32202 MiB, 31695 MiB free)
+0.05.301.684 I load_tensors: offloaded 41/41 layers to GPU
+0.05.301.694 I load_tensors:        CUDA0 model buffer size = 29794.48 MiB
+0.08.640.504 I cmn          init: llama threadpool init, n_threads = 15

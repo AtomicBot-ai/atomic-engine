@@ -1,0 +1,19 @@
+Nano Auto: experts=MXFP4 sm80_tc=1 budget_mib=22151 pin_room=1 context=8192 batch=4096 cpu=15 fused=1 cache=1 mx=0 iq2s_tc=0 vnni=0 depth=0 draft=off
+Nano CPU experts: 15 threads, MXFP4 AVX2 Q8_1
+Nano expert cache: 175 slots per mapped bank (15618 MiB)
+NemoChonk CUDA: expert weights 0 MiB resident, 45696 MiB mapped
+Nano MX streaming: batch=4096 early_slots=80
+Nano MX streamed: h2d_MiB=21340
+Nano split: cpu=1930 cached=6470 mixed=678 uploaded=166 fused_layers=420
+Nano MX streamed: h2d_MiB=11567
+Nano split: cpu=13114 cached=58006 mixed=5158 uploaded=1624 fused_layers=3556
+Nano MX streamed: h2d_MiB=12020
+Nano split: cpu=12244 cached=58876 mixed=4922 uploaded=1558 fused_layers=3556
+Nano MX streamed: h2d_MiB=11981
+Nano split: cpu=9270 cached=61850 mixed=4208 uploaded=1028 fused_layers=3556
+Nano MX streamed: h2d_MiB=18136
+Nano split: cpu=16058 cached=55062 mixed=5684 uploaded=1924 fused_layers=3556
+Nano MX streamed: h2d_MiB=18309
+Nano split: cpu=14130 cached=56990 mixed=5282 uploaded=1788 fused_layers=3556
+Nano MX streamed: h2d_MiB=18184
+Nano split: cpu=14574 cached=56546 mixed=5340 uploaded=1766 fused_layers=3556

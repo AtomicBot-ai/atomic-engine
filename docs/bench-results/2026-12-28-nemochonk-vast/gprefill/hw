@@ -1,0 +1,9 @@
+name, driver_version, memory.total [MiB], power.limit [W], pcie.link.gen.max, pcie.link.width.max
+NVIDIA GeForce RTX 4090, 615.71.09, 49140 MiB, 450.00 W, 4, 16
+CPU(s):                                  128
+Model name:                              AMD EPYC 7B13 64-Core Processor
+Socket(s):                               1
+CPU(s) scaling MHz:                      61%
+NUMA node(s):                            4
+3071999 100000
+259605397504

@@ -1,0 +1,34 @@
+Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=22325 pin_room=1 context=8192 batch=2048 cpu=10 fused=1 cache=1 mx=0 iq2s_tc=1 vnni=0 depth=0 draft=off
+Nano CPU experts: 10 threads, IQ2_S AVX2 Q8_1, skip_zero=1
+Nano Q8_0 prefill: wide MMA
+Nano expert cache: 308 slots per mapped bank (16776 MiB)
+NemoChonk CUDA: expert weights 0 MiB resident, 27888 MiB mapped
+Nano IQ prefill: streamed, exact reductions
+Nano IQ streamed: h2d_MiB=11997
+Nano TC: grouped=71680 eligible=71680
+Nano split: cpu=1210 cached=7190 mixed=610 uploaded=0 fused_layers=420
+Nano IQ2_S: vnni_rows=0 skipped8=87125 total8=272384
+Nano IQ streamed: h2d_MiB=4210
+Nano TC: grouped=286720 eligible=286720
+Nano split: cpu=9432 cached=61688 mixed=4494 uploaded=0 fused_layers=3556
+Nano IQ2_S: vnni_rows=0 skipped8=510287 total8=2065408
+Nano IQ streamed: h2d_MiB=1632
+Nano TC: grouped=286720 eligible=286720
+Nano split: cpu=7426 cached=63694 mixed=3932 uploaded=0 fused_layers=3556
+Nano IQ2_S: vnni_rows=0 skipped8=424906 total8=1633792
+Nano IQ streamed: h2d_MiB=1393
+Nano TC: grouped=286720 eligible=286720
+Nano split: cpu=5134 cached=65986 mixed=2828 uploaded=0 fused_layers=3556
+Nano IQ2_S: vnni_rows=0 skipped8=283793 total8=1072640
+Nano IQ streamed: h2d_MiB=5953
+Nano TC: grouped=2293760 eligible=2293760
+Nano split: cpu=8298 cached=62822 mixed=4062 uploaded=0 fused_layers=3556
+Nano IQ2_S: vnni_rows=0 skipped8=444103 total8=1764352
+Nano IQ streamed: h2d_MiB=5091
+Nano TC: grouped=2293760 eligible=2293760
+Nano split: cpu=8334 cached=62786 mixed=4064 uploaded=0 fused_layers=3556
+Nano IQ2_S: vnni_rows=0 skipped8=463594 total8=1777664
+Nano IQ streamed: h2d_MiB=4934
+Nano TC: grouped=2293760 eligible=2293760
+Nano split: cpu=8178 cached=62942 mixed=4000 uploaded=0 fused_layers=3556
+Nano IQ2_S: vnni_rows=0 skipped8=464449 total8=1742336

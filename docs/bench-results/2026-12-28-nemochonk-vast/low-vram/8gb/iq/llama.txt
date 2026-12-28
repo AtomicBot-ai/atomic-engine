@@ -1,0 +1,3 @@
+0.10.610.400 I load_tensors: offloaded 41/41 layers to GPU
+0.10.610.443 I load_tensors:        CUDA0 model buffer size =  4858.48 MiB
+0.11.400.687 I cmn          init: llama threadpool init, n_threads = 16

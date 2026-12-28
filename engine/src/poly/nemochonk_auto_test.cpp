@@ -6,7 +6,19 @@
 
 using namespace strata::poly::nano_auto;
 
+static void set_streaming(const char* name, bool enabled) {
+#ifdef _WIN32
+    assert(_putenv_s(name, enabled ? "1" : "") == 0);
+#else
+    assert(setenv(name, enabled ? "1" : "0", 1) == 0);
+#endif
+}
+
 int main() {
+    constexpr auto mx_stream = "POLY_NANO_MX_STREAM";
+    constexpr auto iq_stream = "POLY_NANO_IQ_STREAM";
+    set_streaming(mx_stream, false);
+    set_streaming(iq_stream, false);
     constexpr int million = 1 << 20;
     static_assert(strata::poly::NemoChonk::max_context > million);
     for (int ctx : {32768, 40961, 131072, 262144, million}) {
@@ -66,6 +78,62 @@ int main() {
     hw.available = 30106*MiB;
     hw.pin_room = false;
     assert(!choose(hw,r).mx && choose(hw,r).batch == 256);
+#ifndef STRATA_GPU_METAL
+    // Test with the 24 GiB pin budget exceeded and no draft.
+    {
+        auto small = hw;
+        small.available = 22*GiB;
+        small.pin_room = true;
+        auto req = r;
+        req.context = 8192;
+        assert(choose(small,req).batch == 256);
+        set_streaming(mx_stream, true);
+        auto stream = choose(small,req);
+        assert(stream.cache && !stream.mx && stream.batch == 4096);
+        assert(choose(hw,req).batch == 4096);
+        req.batch = 128;
+        assert(choose(small,req).batch == 128);
+        req.batch = 0;
+        req.no_draft = false;
+        assert(choose(small,req).batch == 256);
+        req.no_draft = true;
+        small.available = 46*GiB;
+        assert(choose(small,req).mx && choose(small,req).batch == 2048);
+        small.mx = false;
+        assert(choose(small,req).batch == 256);
+        set_streaming(mx_stream, false);
+
+        small.iq2s = small.iq_streamable = true;
+        small.experts = 27888*MiB;
+        small.available = 22*GiB;
+        assert(choose(small,req).batch == 256);
+        set_streaming(iq_stream, true);
+        assert(choose(small,req).batch == 2048);
+        small.pin_room = false;
+        assert(choose(small,req).batch == 256);
+        small.pin_room = true;
+        small.iq_streamable = false;
+        assert(choose(small,req).batch == 256);
+        small.iq_streamable = true;
+        req.no_draft = false;
+        assert(choose(small,req).batch == 256);
+        req.no_draft = true;
+        small.available = 46*GiB;
+        assert(choose(small,req).batch == 256);
+        set_streaming(iq_stream, false);
+        small.iq_large = true;
+        auto resident = choose(small,req);
+        assert(!resident.cache && resident.batch == 1024);
+        req.batch = 128;
+        assert(choose(small,req).batch == 128);
+        req.batch = 0;
+        req.no_draft = false;
+        assert(choose(small,req).batch == 256);
+        req.no_draft = true;
+        small.available = overhead(small,req.context,1024,0,false) + small.experts - 1;
+        assert(choose(small,req).batch == 256);
+    }
+#endif
     hw.tc = false;
     r.force_mx = true;
     try {
