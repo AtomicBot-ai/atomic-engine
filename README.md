@@ -19,7 +19,7 @@
 
 **atomic-engine** uses GPU memory, system RAM and SSD storage to run large mixture-of-experts models locally. Connect chat apps and coding agents through OpenAI- and Anthropic-compatible APIs.
 
-**[Try Atomic Chat →](https://github.com/AtomicBot-ai/Atomic-Chat)** Run supported models with atomic-engine from a desktop app.
+Prefer a desktop app? **[Try Atomic Chat →](https://github.com/AtomicBot-ai/Atomic-Chat)**
 
 <a id="qwen4-cuda-results"></a>
 <a id="qwen4-35b-a3b--nvidia-cuda"></a>
