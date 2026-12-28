@@ -14,6 +14,11 @@
 
 #include "deepseek4.hpp"
 #include "gemma4.hpp"
+#if defined(STRATA_GPU_METAL)
+#include "muse_glimmer.hpp"
+#elif defined(STRATA_MUSE_CUDA)
+#include "muse_cuda.hpp"
+#endif
 #include "glm5next.hpp"
 #include "kolibri1.hpp"
 #include "lfm2moe.hpp"
@@ -4944,6 +4949,9 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
         if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (qwen35) return std::make_unique<Qwen35>();
         if (name == "gemma4") return std::make_unique<Gemma4>();
+#if defined(STRATA_GPU_METAL) || defined(STRATA_MUSE_CUDA)
+        if (name == "muse-glimmer") return std::make_unique<MuseGlimmer>();
+#endif
         if (name == "deepseek4") return std::make_unique<DeepSeek4>();
         if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
         if (name == "flint") return std::make_unique<Flint>();
@@ -9346,7 +9354,14 @@ void Engine::load(const Options& o) {
 
     // the token table stays in the file, a row a token, and embed() reads a row in whatever type it has
     const TensorInfo* te = gg_->find("token_embd.weight");
-    if (!te || te->shape.size() != 2 || (int64_t) te->shape[0] != n_embd_ || (int64_t) te->shape[1] != n_vocab_ ||
+    bool token_matrix = te && te->shape.size() == 2;
+#if defined(STRATA_GPU_METAL) || defined(STRATA_MUSE_CUDA)
+    // AtomicChat Muse GGUFs retain singleton GGML dimensions after the vocabulary.
+    if (te && te->shape.size() > 2 && gg_->get("general.architecture") &&
+        gg_->get("general.architecture")->s == "muse-glimmer")
+        token_matrix = std::all_of(te->shape.begin() + 2, te->shape.end(), [](uint64_t d) { return d == 1; });
+#endif
+    if (!token_matrix || (int64_t) te->shape[0] != n_embd_ || (int64_t) te->shape[1] != n_vocab_ ||
         type_block_values(te->type) <= 0 || n_embd_ % type_block_values(te->type) != 0 ||
         (te->type != kTypeF32 && !type_converts(te->type)))
         throw std::runtime_error("token_embd.weight must be [" + std::to_string(n_embd_) + ", " +
@@ -20147,6 +20162,11 @@ void Engine::run(const int32_t* tokens, int n) {
         }
         copy2(h_at_, at_, n * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
     }
+#if defined(STRATA_MUSE_CUDA)
+    // Embedding and selection are per request. Only the dense layer loop is replayable.
+    if (n == 8 && windowed_ && !replay && !prompt_scratch_ && !pass_ && !next_ && !halves_ && !block_pass_)
+        if (auto* muse = dynamic_cast<MuseGlimmer*>(this); muse && muse->launch_verify_graph()) return;
+#endif
     // A layer's launches around its routed experts.  up(): to its router's copy, with the shared expert behind it.
     // tail(): what the layer does with the experts' sum.  `rec` numbers the recording of m tokens' launches: a
     // call's tokens together are [0, window) by their number, and a half of a window comes after those, by the

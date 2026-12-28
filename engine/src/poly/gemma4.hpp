@@ -16,7 +16,11 @@
 
 namespace strata::poly {
 
+#if defined(STRATA_GPU_METAL) || defined(STRATA_MUSE_CUDA)
+class Gemma4 : public Engine {
+#else
 class Gemma4 final : public Engine {
+#endif
 public:
     ~Gemma4() override;
     size_t card_row_bytes() const override;
@@ -56,6 +60,10 @@ protected:
     bool batch_heads() const override { return true; }
 
 private:
+#if defined(STRATA_GPU_METAL) || defined(STRATA_MUSE_CUDA)
+    // Muse uses the same sliding rings, full KV rows and state snapshots.
+    friend class MuseGlimmer;
+#endif
     void mlp(const Layer& L, int il, int n, float* out);
 
     /// A layer's weights beside the ones every architecture has (Layer), and its caches.

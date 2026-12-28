@@ -1,0 +1,25 @@
+engine,gpu,experiment,variant,task,prompt,output,stop,reuse,hits,offered,steps,pp_ms,tg_ms,total_ms,ms_per_step,prefill_tps,decode_tps
+atomic-engine,RTX 5060 Ti,paired FFN,base,code-115,494,500,length,0,351,1036,148,618.7,9021.1,9639.8,60.953,798.45,55.31
+atomic-engine,RTX 5060 Ti,paired FFN,candidate,code-115,494,500,length,0,351,1036,148,622.0,8341.5,8963.5,56.361,794.21,59.82
+atomic-engine,RTX 5060 Ti,paired FFN,base,BigCodeBench/760,8192,500,length,0,346,1078,154,9778.1,11007.7,20785.8,71.479,837.79,45.33
+atomic-engine,RTX 5060 Ti,paired FFN,candidate,BigCodeBench/760,8192,500,length,0,346,1078,154,9814.7,10269.6,20084.3,66.686,834.67,48.59
+atomic-engine,RTX 5090,paired FFN,base,code-115,494,500,length,0,351,1036,148,157.9,3085.3,3243.2,20.847,3128.56,161.73
+atomic-engine,RTX 5090,paired FFN,candidate,code-115,494,500,length,0,351,1036,148,158.0,2956.0,3114.0,19.973,3126.58,168.81
+atomic-engine,RTX 5090,paired FFN,base,BigCodeBench/760,8192,500,length,0,346,1078,154,2512.4,3655.0,6167.4,23.734,3260.63,136.53
+atomic-engine,RTX 5090,paired FFN,candidate,BigCodeBench/760,8192,500,length,0,346,1078,154,2510.2,3499.2,6009.4,22.722,3263.48,142.6
+atomic-engine,RTX 4090,FFN graphs,base,code-115,494,500,length,0,399,707,101,223.6,2456.3,2679.9,24.32,2209.3,203.15
+atomic-engine,RTX 4090,FFN graphs,candidate,code-115,494,500,length,0,399,707,101,223.8,2447.9,2671.7,24.237,2207.33,203.85
+atomic-engine,RTX 4090,FFN graphs,base,BigCodeBench/760,8192,500,length,0,354,1022,146,3411.7,3937.0,7348.7,26.966,2401.15,126.75
+atomic-engine,RTX 4090,FFN graphs,candidate,BigCodeBench/760,8192,500,length,0,354,1022,146,3406.2,3897.5,7303.7,26.695,2405.03,128.03
+atomic-engine,RTX 4090,52-layer graph,base,code-115,494,500,length,0,399,707,101,223.6,2456.3,2679.9,24.32,2209.3,203.15
+atomic-engine,RTX 4090,52-layer graph,candidate,code-115,494,500,length,0,399,707,101,222.0,2296.2,2518.2,22.735,2225.23,217.32
+atomic-engine,RTX 4090,52-layer graph,base,BigCodeBench/760,8192,500,length,0,354,1022,146,3411.7,3937.0,7348.7,26.966,2401.15,126.75
+atomic-engine,RTX 4090,52-layer graph,candidate,BigCodeBench/760,8192,500,length,0,354,1022,146,3402.6,3797.5,7200.1,26.01,2407.57,131.4
+atomic-engine,RTX 5090,52-layer graph with paired FFN,base,code-115,494,500,length,0,351,1036,148,158.0,2956.5,3114.5,19.976,3126.58,168.78
+atomic-engine,RTX 5090,52-layer graph with paired FFN,candidate,code-115,494,500,length,0,351,1036,148,158.2,2724.9,2883.1,18.411,3122.63,183.13
+atomic-engine,RTX 5090,52-layer graph with paired FFN,base,BigCodeBench/760,8192,500,length,0,346,1078,154,2511.8,3499.8,6011.6,22.726,3261.41,142.58
+atomic-engine,RTX 5090,52-layer graph with paired FFN,candidate,BigCodeBench/760,8192,500,length,0,346,1078,154,2517.9,3323.6,5841.5,21.582,3253.5,150.14
+atomic-engine,RTX 5090,16 positions,base,code-115,494,500,length,0,351,1036,148,157.9,3085.3,3243.2,20.847,3128.56,161.73
+atomic-engine,RTX 5090,16 positions,candidate,code-115,494,500,length,0,353,2189,147,158.2,5216.7,5374.9,35.488,3122.63,95.65
+atomic-engine,RTX 5090,16 positions,base,BigCodeBench/760,8192,500,length,0,346,1078,154,2512.4,3655.0,6167.4,23.734,3260.63,136.53
+atomic-engine,RTX 5090,16 positions,candidate,BigCodeBench/760,8192,500,length,0,357,2113,143,2517.5,5845.2,8362.7,40.876,3254.02,85.37

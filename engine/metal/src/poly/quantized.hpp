@@ -10,6 +10,28 @@ bool native_mmvq_decode_rows(int type, const void* w, const void* x, float* y, i
 bool native_mmvq_ids(int type, const MmvqIds& a, int count, int ni, int no, void* stream, int picks_per_seq);
 }
 namespace strata::poly {
+// The packed tile stores 32 Q8 codes and one half scale per input row.
+inline size_t muse_tile_bytes(int ni) { return size_t(ni / 32) * 8 * (32 + 2); }
+bool muse_prompt_iq4(const void* w, const void* x, float* y, int ni, int no, int rows, void* stream);
+void muse_remap_top16(int32_t* ids, const int32_t* map, int count, int rows, void* stream);
+void muse_kv8(const void* wk, const void* wv, const void* xq, float* k, float* v, void* stream);
+bool muse_direct_type(int type);
+void muse_direct(int type, const void* w, const float* x, float* y, int ni, int no, int rows, void* stream);
+void muse_qkv8(const float* q, const float* qw, float* out, const float* k, const float* kw, const float* v,
+               uint16_t* keys, uint16_t* vals, int rot, float theta, int64_t pos, float eps,
+               const int8_t* depth, void* stream);
+void muse_post8(const float* x, const float* w, float* r, const float* next, float* y, float eps, void* stream);
+// Eight integer Q8 codes per lane are exactly representable in half.
+inline size_t muse_fragment_bytes(int ni) { return size_t(ni/32)*528; }
+enum class MuseInput8 { Float, Sigmoid, SwiGLU, Q8_1 };
+void muse_fragments8(const void* x, const float* aux, MuseInput8 mode, void* tiles,
+                         const void* w, float* y, int ni, int no, void* stream,
+                         const void* w2=nullptr, float* y2=nullptr, bool draft=false, void* shared_q8=nullptr);
+void muse_pair8(const void* w, const void* w2, const void* tiles, float* y, float* y2, int ni, int no, void* stream);
+void muse_pack8(const float* x, const float* up, void* tiles, int ni, void* stream, bool sigmoid=false);
+void muse_pack(const void* xq, void* tiles, int ni, int rows, void* stream, bool whole_iq2_xxs = false);
+void muse_product(int type, const void* w, const void* tiles, float* y, int ni, int no, int rows, void* stream,
+                  bool split_k = false);
 /// Alias-safe epoch guard for reusing X_i8 + Xs inside dq_store across SameX dense INT8 prefill calls.
 /// Epoch 0 disables caching / never reuses. Active epoch is thread_local so concurrent threads never clobber
 /// each other and restoring epoch 0 never wipes a cached entry until invalidated or overwritten.

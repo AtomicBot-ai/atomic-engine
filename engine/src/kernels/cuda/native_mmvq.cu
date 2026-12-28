@@ -4738,6 +4738,44 @@ static int dense_i8_tc_min_t() {
     return v;
 }
 
+#if !defined(__HIPCC__)
+// Muse dense FFNs have even row counts. Schedule gate and up in one grid,
+// keeping the native four-warp summation order for every output. Limit the
+// live accumulators at long windows to avoid spilling two rows per block.
+template<class F, int N>
+static void muse_k_launch(const void* w, const void* w2, const void* x, float* y, float* y2,
+                          int width, int channels, cudaStream_t s) {
+    constexpr int rows = N <= 4 ? 2 : 1;
+    const dim3 grid((channels / rows) * (w2 ? 2 : 1)), block(WARP, WARPS);
+    native_mmvq_multi_kernel<F, N, WARPS, rows, false, true><<<grid,block,0,s>>>(
+        static_cast<const typename F::Block*>(w), static_cast<const Q81Block*>(x), y,
+        width, channels, static_cast<const typename F::Block*>(w2), y2, 0);
+    launch_check();
+}
+
+template<class F>
+static void muse_k_columns(const void* w, const void* w2, const void* x, float* y, float* y2,
+                           int width, int channels, int n, void* stream) {
+    switch (n) {
+#define MUSE_COLS(N) case N: return muse_k_launch<F,N>(w, w2, x, y, y2, width, channels, static_cast<cudaStream_t>(stream))
+        MUSE_COLS(1); MUSE_COLS(2); MUSE_COLS(3); MUSE_COLS(4);
+        MUSE_COLS(5); MUSE_COLS(6); MUSE_COLS(7); MUSE_COLS(8);
+#undef MUSE_COLS
+        default: throw std::invalid_argument("Muse K window");
+    }
+}
+
+void muse_k_mmvq(int type, const void* w, const void* w2, const void* x, float* y, float* y2,
+                 int width, int channels, int n, void* stream) {
+    switch (type) {
+#define MUSE_K(T,F) case T: return muse_k_columns<F>(w, w2, x, y, y2, width, channels, n, stream)
+        MUSE_K(10,Q2KTraits); MUSE_K(12,Q4KTraits); MUSE_K(13,Q5KTraits); MUSE_K(14,Q6KTraits); MUSE_K(23,IQ4XSTraits);
+#undef MUSE_K
+        default: throw std::invalid_argument("Muse K type");
+    }
+}
+#endif
+
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
@@ -5332,3 +5370,39 @@ void native_mmvq_il_pf(int) {}
 #endif  // !__HIPCC__
 
 } // namespace strata::kernels
+
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+namespace strata::kernels {
+// One warp per neuron. Both projections share the same decision. Branch
+// before fetching IQ4_XS blocks and clear every skipped output on reuse.
+__global__ void muse_pi_pair_kernel(const IQ4XSBlock* gate, const IQ4XSBlock* up,
+                                    const Q81Block* x, const uint32_t* mask, float* g, float* u) {
+    constexpr int K = 6656 / 256, N = 19968;
+    const int r = blockIdx.x * 4 + threadIdx.y, lane = threadIdx.x;
+    auto* y = blockIdx.y ? u : g;
+    if ((mask[r/32] >> (r%32)) & 1u) {
+        if (lane < 8) y[lane*N + r] = 0;
+        return;
+    }
+    auto* w = (blockIdx.y ? up : gate) + r*K;
+    float acc[8] = {};
+    for (int k = lane/8; k < K; k += 4) {
+#pragma unroll
+        for (int t = 0; t < 8; ++t)
+            acc[t] += iq4_xs_q8_dot(w+k, x + (t*K+k)*8, 4*(lane%8));
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (!lane) y[t*N+r] = v;
+    }
+}
+void muse_pi_pair(const void* gate, const void* up, const void* q, const uint32_t* mask,
+                  float* g, float* u, void* stream) {
+    muse_pi_pair_kernel<<<dim3(19968/4,2),dim3(32,4),0,static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const IQ4XSBlock*>(gate), static_cast<const IQ4XSBlock*>(up),
+        static_cast<const Q81Block*>(q), mask, g, u);
+    launch_check();
+}
+} // namespace strata::kernels
+#endif

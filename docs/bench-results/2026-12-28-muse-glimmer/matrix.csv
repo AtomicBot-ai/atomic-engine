@@ -1,0 +1,127 @@
+device,task,prompt,engine,configuration,prefill_tok_s,decode_tok_s,output,source,notes
+RTX 5090,code-115,494,atomic-engine,base,3128.56,161.73,500,cuda-pairs.csv,paired FFN base
+RTX 5090,code-115,494,atomic-engine,ffn,3126.58,168.81,500,cuda-pairs.csv,paired FFN candidate
+RTX 5090,code-115,494,atomic-engine,graph,3122.63,174.04,500,high,"Auto DFlash2, attention 8 warp(s), regular FFN, full graph 52 layers, fallback 0"
+RTX 5090,code-115,494,atomic-engine,both,3122.63,183.13,500,cuda-pairs.csv,52-layer graph with paired FFN candidate
+RTX 5090,code-115,494,llama.cpp,default,3926.96,136.58,500,short-requests.csv,default
+RTX 5090,code-115,494,Strata,default,5560.08,142.06,500,short-requests.csv,default
+RTX 5090,code-115,494,Magnitude,default,3682.21,159.42,500,short-requests.csv,default
+RTX 5090,code-115,494,Basalt,default,2721.76,466.51,500,short-requests.csv,default
+RTX 4090,code-115,494,atomic-engine,base,2209.3,203.15,500,cuda-pairs.csv,52-layer graph base
+RTX 4090,code-115,494,atomic-engine,ffn,2212.27,213.17,500,high,"Auto DFlash2, attention 1 warp(s), paired FFN 4 warps, graph disabled"
+RTX 4090,code-115,494,atomic-engine,graph,2225.23,217.32,500,cuda-pairs.csv,52-layer graph candidate
+RTX 4090,code-115,494,atomic-engine,both,2193.61,229.36,500,high,"Auto DFlash2, attention 1 warp(s), paired FFN 4 warps, full graph 52 layers, fallback 0"
+RTX 4090,code-115,494,llama.cpp,default,2421.92,95.67,500,short-requests.csv,default
+RTX 4090,code-115,494,Strata,default,3335.79,80.51,500,short-requests.csv,default
+RTX 4090,code-115,494,Magnitude,default,2592.39,144.73,500,short-requests.csv,default
+RTX 3090,code-115,494,atomic-engine,base,1048.16,104.4,500,other,"Auto, IQ2_XXS 2 warp. Короткий префикс без общих ключей."
+RTX 3090,code-115,494,atomic-engine,ffn,1048.39,110.44,500,other,"Auto, IQ2_XXS 2 warp. Парное FFN 4 warp. Короткий префикс без общих ключей."
+RTX 3090,code-115,494,atomic-engine,graph,1044.18,108.87,500,other,"Auto, IQ2_XXS 2 warp. Вместе с графом включены общие ключи короткого префикса."
+RTX 3090,code-115,494,atomic-engine,both,1045.72,115.46,500,other,"Auto, IQ2_XXS 2 warp. Парное FFN 4 warp. Вместе с графом включены общие ключи короткого префикса."
+RTX 3090,code-115,494,llama.cpp,default,1473.03,98.09,500,short-requests.csv,default
+RTX 3090,code-115,494,Strata,default,1254.5,62.43,500,short-requests.csv,default
+RTX 3090,code-115,494,Magnitude,default,1226.96,90.36,500,short-requests.csv,default
+RTX 5060 Ti,code-115,494,atomic-engine,base,798.45,55.31,500,cuda-pairs.csv,paired FFN base
+RTX 5060 Ti,code-115,494,atomic-engine,ffn,794.21,59.82,500,cuda-pairs.csv,paired FFN candidate
+RTX 5060 Ti,code-115,494,atomic-engine,graph,798.32,56.63,500,high,"Auto DFlash2, attention 8 warp(s), regular FFN, full graph 52 layers, fallback 0"
+RTX 5060 Ti,code-115,494,atomic-engine,both,793.45,61.45,500,high,"Auto DFlash2, attention 8 warp(s), paired FFN 4 warps, full graph 52 layers, fallback 0"
+RTX 5060 Ti,code-115,494,atomic-engine,paired attention,797.16,62.46,500,dec-5060,"Paired FFN, full graph and paired IQ2_XXS attention"
+RTX 5060 Ti,code-115,494,llama.cpp,default,1042.63,35.71,500,short-requests.csv,default
+RTX 5060 Ti,code-115,494,Strata,default,1677.41,55.87,500,short-requests.csv,default
+RTX 5060 Ti,code-115,494,Magnitude,default,958.86,59.46,500,short-requests.csv,default
+RTX 5060 Ti,code-115,494,Basalt,default,1170.62,179.3,500,short-requests.csv,default
+RTX 3070,code-115,494,atomic-engine,base,261.6,34.34,500,repeat,"MUSERP01, context 4096, 50/52 GPU FFN, 2 streamed outside graphs, N1..4=[170, 74, 21, 48], paired launches=0, tail replays=0, fallback=0, min free 852 MiB"
+RTX 3070,code-115,494,atomic-engine,ffn,260.69,34.5,500,repeat,"MUSERP01, context 4096, 50/52 GPU FFN, 2 streamed outside graphs, N1..4=[170, 74, 21, 48], paired launches=30048, tail replays=0, fallback=0, min free 852 MiB"
+RTX 3070,code-115,494,atomic-engine,graph,260.47,34.51,500,repeat,"MUSERP01, context 4096, 50/52 GPU FFN, 2 streamed outside graphs, N1..4=[170, 74, 21, 48], paired launches=0, tail replays=15650, fallback=0, min free 820 MiB"
+RTX 3070,code-115,494,atomic-engine,both,260.59,34.73,500,repeat,"MUSERP01, context 4096, 50/52 GPU FFN, 2 streamed outside graphs, N1..4=[170, 74, 21, 48], paired launches=30048, tail replays=15650, fallback=0, min free 820 MiB"
+RTX 3070,code-115,494,atomic-engine,spread,307.85,53.02,500,fast-auto3070,"Auto, early FFN copies in GGUF order"
+RTX 3070,code-115,494,atomic-engine,repacked,308.15,51.04,500,auto-3070,Earlier staging with layer 25 repacked
+RTX 3070,code-115,494,llama.cpp,default,839.35,36.89,500,short-requests.csv,default
+RTX 3070,code-115,494,Strata,default,7.81,1.95,500,short-requests.csv,default
+RTX 3070,code-115,494,Magnitude,default,723.19,28.35,500,short-requests.csv,default
+RTX 3060,code-115,494,atomic-engine,base,349.46,31.04,500,repeat,"MUSERP01, context 4096, 52/52 GPU FFN, N1..4=[186, 109, 42, 26], paired launches=0, tail replays=0, fallback=0, min free 4616 MiB"
+RTX 3060,code-115,494,atomic-engine,ffn,349.64,32.34,500,repeat,"MUSERP01, context 4096, 52/52 GPU FFN, N1..4=[186, 109, 42, 26], paired launches=35937, tail replays=0, fallback=0, min free 4616 MiB"
+RTX 3060,code-115,494,atomic-engine,graph,348.45,31.01,500,repeat,"MUSERP01, context 4096, 52/52 GPU FFN, N1..4=[186, 109, 42, 26], paired launches=0, tail replays=18876, fallback=0, min free 4584 MiB"
+RTX 3060,code-115,494,atomic-engine,both,348.89,32.37,500,repeat,"MUSERP01, context 4096, 52/52 GPU FFN, N1..4=[186, 109, 42, 26], paired launches=35937, tail replays=18876, fallback=0, min free 4584 MiB"
+RTX 3060,code-115,494,atomic-engine,resident GGUF,350.73,36.86,500,fast-auto3060,Test with two resident layers in GGUF order
+RTX 3060,code-115,494,atomic-engine,staged GGUF,333.56,22.71,500,fast-load3060,Test with two layers in RAM
+RTX 3060,code-115,494,llama.cpp,default,507.77,18.56,500,short-requests.csv,default
+RTX 3060,code-115,494,Strata,default,317.68,17.64,500,short-requests.csv,default
+RTX 3060,code-115,494,Magnitude,default,430.94,30.99,500,short-requests.csv,default
+NVIDIA GB10,code-115,494,atomic-engine,base,730.99,53.52,500,other,"Auto, IQ2_XXS 2 warp. Короткий префикс без общих ключей."
+NVIDIA GB10,code-115,494,atomic-engine,ffn,727.75,54.29,500,other,"Auto, IQ2_XXS 2 warp. Парное FFN 4 warp. Короткий префикс без общих ключей."
+NVIDIA GB10,code-115,494,atomic-engine,graph,734.79,56.53,500,other,"Auto, IQ2_XXS 2 warp. Вместе с графом включены общие ключи короткого префикса."
+NVIDIA GB10,code-115,494,atomic-engine,both,724.13,57.57,500,other,"Auto, IQ2_XXS 2 warp. Парное FFN 4 warp. Вместе с графом включены общие ключи короткого префикса."
+NVIDIA GB10,code-115,494,llama.cpp,default,1048.63,40.3,500,short-requests.csv,default
+NVIDIA GB10,code-115,494,Strata,default,648.92,26.51,500,short-requests.csv,default
+NVIDIA GB10,code-115,494,Magnitude,default,1039.57,68.58,500,short-requests.csv,default
+NVIDIA GB10,code-115,494,Basalt,default,842.0,126.82,500,short-requests.csv,default
+M4 Max,code-115,494,atomic-engine,base,205.23,114.7,500,short-requests.csv,original Auto
+M4 Max,code-115,494,llama.cpp,default,223.98,17.85,500,short-requests.csv,default
+M4 Max,code-115,494,Strata,default,228.47,42.95,500,short-requests.csv,default
+M4 Max,code-115,494,Magnitude,default,334.78,56.26,500,short-requests.csv,default
+RTX 5090,BigCodeBench/760,8192,atomic-engine,base,3260.63,136.53,500,cuda-pairs.csv,paired FFN base
+RTX 5090,BigCodeBench/760,8192,atomic-engine,ffn,3263.48,142.6,500,cuda-pairs.csv,paired FFN candidate
+RTX 5090,BigCodeBench/760,8192,atomic-engine,graph,3256.61,143.85,500,high,"Auto DFlash2, attention 8 warp(s), regular FFN, full graph 52 layers, fallback 0"
+RTX 5090,BigCodeBench/760,8192,atomic-engine,both,3253.5,150.14,500,cuda-pairs.csv,52-layer graph with paired FFN candidate
+RTX 5090,BigCodeBench/760,8192,atomic-engine,fast prefill,3600.09,148.84,500,auto-switch,"Auto, paired FFN, full graph, SWA, FFN 128x128"
+RTX 5090,BigCodeBench/760,8192,llama.cpp,default,4275.78,125.35,500,peers,"ID и возвращённый текст совпали. DFlash2 Q4_0, максимум 7, предложено 1344. Исходный stop_type=limit."
+RTX 5090,BigCodeBench/760,8192,Strata,default,11706.22,103.56,500,peers,"Исходные ID, DFlash2 Q4_0, автоматическое размещение. Остановка определена по последнему ID и длине."
+RTX 5090,BigCodeBench/760,8192,Magnitude,default,4042.66,176.95,500,peers,"Тексты обоих шаблонов совпали. Сервер не раскрывает входные ID. Auto, предложено 1286."
+RTX 5090,BigCodeBench/760,8192,Basalt,default,4969.97,217.06,500,peers,"STQ-2.00bpw-Attn2.50, исходные ID, DFlash 2 spec=16, INT8 KV. Декодирование между первым и последним T."
+RTX 4090,BigCodeBench/760,8192,atomic-engine,base,2401.15,126.75,500,cuda-pairs.csv,52-layer graph base
+RTX 4090,BigCodeBench/760,8192,atomic-engine,ffn,2385.42,132.61,500,high,"Auto DFlash2, attention 1 warp(s), paired FFN 4 warps, graph disabled"
+RTX 4090,BigCodeBench/760,8192,atomic-engine,graph,2407.57,131.4,500,cuda-pairs.csv,52-layer graph candidate
+RTX 4090,BigCodeBench/760,8192,atomic-engine,both,2395.88,138.02,500,high,"Auto DFlash2, attention 1 warp(s), paired FFN 4 warps, full graph 52 layers, fallback 0"
+RTX 4090,BigCodeBench/760,8192,llama.cpp,default,3413.25,92.45,500,peers,"ID и возвращённый текст совпали. DFlash2 Q4_0, максимум 7, предложено 1452. Исходный stop_type=limit."
+RTX 4090,BigCodeBench/760,8192,Strata,default,4237.34,64.64,500,peers,"Исходные ID, DFlash2 Q4_0, автоматическое размещение. Остановка определена по последнему ID и длине."
+RTX 4090,BigCodeBench/760,8192,Magnitude,default,2980.96,126.38,500,peers,"Тексты обоих шаблонов совпали. Сервер не раскрывает входные ID. Auto, предложено 1184."
+RTX 3090,BigCodeBench/760,8192,atomic-engine,base,1061.88,63.44,500,other,"Auto, IQ2_XXS 2 warp. Общие ключи длинного префикса во всех режимах."
+RTX 3090,BigCodeBench/760,8192,atomic-engine,ffn,1060.33,66.5,500,other,"Auto, IQ2_XXS 2 warp. Парное FFN 4 warp. Общие ключи длинного префикса во всех режимах."
+RTX 3090,BigCodeBench/760,8192,atomic-engine,graph,1060.11,63.14,500,other,"Auto, IQ2_XXS 2 warp. Общие ключи длинного префикса во всех режимах."
+RTX 3090,BigCodeBench/760,8192,atomic-engine,both,1060.37,66.15,500,other,"Auto, IQ2_XXS 2 warp. Парное FFN 4 warp. Общие ключи длинного префикса во всех режимах."
+RTX 3090,BigCodeBench/760,8192,atomic-engine,fast prefill,1177.71,66.56,500,end3090,"Auto, paired FFN and dense IQ2_XXS 128x128 prompt tiles"
+RTX 3090,BigCodeBench/760,8192,llama.cpp,default,1573.03,54.23,500,peers,"ID и возвращённый текст совпали. DFlash2 Q4_0, максимум 7, предложено 1363. Исходный stop_type=limit."
+RTX 3090,BigCodeBench/760,8192,Strata,default,1742.73,57.29,500,peers,"Исходные ID, DFlash2 Q4_0, автоматическое размещение. Остановка определена по последнему ID и длине."
+RTX 3090,BigCodeBench/760,8192,Magnitude,default,1320.48,81.33,500,peers,"Тексты обоих шаблонов совпали. Сервер не раскрывает входные ID. Auto, предложено 1228."
+RTX 5060 Ti,BigCodeBench/760,8192,atomic-engine,base,837.79,45.33,500,cuda-pairs.csv,paired FFN base
+RTX 5060 Ti,BigCodeBench/760,8192,atomic-engine,ffn,834.67,48.59,500,cuda-pairs.csv,paired FFN candidate
+RTX 5060 Ti,BigCodeBench/760,8192,atomic-engine,graph,839.26,45.47,500,high,"Auto DFlash2, attention 8 warp(s), regular FFN, full graph 52 layers, fallback 0"
+RTX 5060 Ti,BigCodeBench/760,8192,atomic-engine,both,836.67,48.63,500,high,"Auto DFlash2, attention 8 warp(s), paired FFN 4 warps, full graph 52 layers, fallback 0"
+RTX 5060 Ti,BigCodeBench/760,8192,atomic-engine,paired values,843.13,51.06,500,end5060,"Auto, paired FFN, graph, paired projections and paired values"
+RTX 5060 Ti,BigCodeBench/760,8192,atomic-engine,paired attention,840.33,49.43,500,dec-5060,"Paired FFN, full graph and paired IQ2_XXS attention"
+RTX 5060 Ti,BigCodeBench/760,8192,llama.cpp,default,1123.67,38.03,500,peers,"ID и возвращённый текст совпали. DFlash2 Q4_0, максимум 7, предложено 1300. Исходный stop_type=limit."
+RTX 5060 Ti,BigCodeBench/760,8192,Strata,default,2630.69,31.72,500,peers,"Исходные ID, DFlash2 Q4_0, автоматическое размещение. Остановка определена по последнему ID и длине."
+RTX 5060 Ti,BigCodeBench/760,8192,Magnitude,default,969.68,56.99,500,peers,"Тексты обоих шаблонов совпали. Сервер не раскрывает входные ID. Auto, предложено 1189."
+RTX 5060 Ti,BigCodeBench/760,8192,Basalt,default,1328.06,82.82,500,peers,"STQ-2.00bpw-Attn2.50, исходные ID, DFlash 2 spec=16, INT8 KV. Декодирование между первым и последним T."
+RTX 3060,BigCodeBench/760,8192,atomic-engine,base,355.13,23.46,500,repeat,"MUSERP01, context 16384, 52/52 GPU FFN, N1..4=[249, 122, 57, 18], paired launches=0, tail replays=0, fallback=0, min free 4460 MiB"
+RTX 3060,BigCodeBench/760,8192,atomic-engine,ffn,355.09,24.25,500,repeat,"MUSERP01, context 16384, 52/52 GPU FFN, N1..4=[249, 122, 57, 18], paired launches=44154, tail replays=0, fallback=0, min free 4460 MiB"
+RTX 3060,BigCodeBench/760,8192,atomic-engine,graph,354.61,23.48,500,repeat,"MUSERP01, context 16384, 52/52 GPU FFN, N1..4=[249, 122, 57, 18], paired launches=0, tail replays=23192, fallback=0, min free 4428 MiB"
+RTX 3060,BigCodeBench/760,8192,atomic-engine,both,355.02,24.4,500,repeat,"MUSERP01, context 16384, 52/52 GPU FFN, N1..4=[249, 122, 57, 18], paired launches=44154, tail replays=23192, fallback=0, min free 4428 MiB"
+RTX 3060,BigCodeBench/760,8192,atomic-engine,resident GGUF,354.23,24.38,500,fast-auto3060,Test with two resident layers in GGUF order
+RTX 3060,BigCodeBench/760,8192,atomic-engine,staged GGUF,350.44,15.63,500,fast-load3060,Test with two layers in RAM
+RTX 3060,BigCodeBench/760,8192,llama.cpp,default,543.72,19.67,500,peers,"ID и возвращённый текст совпали. DFlash2 Q4_0, максимум 7, предложено 1282. Исходный stop_type=limit."
+RTX 3060,BigCodeBench/760,8192,Strata,default,317.51,17.87,500,peers,"Исходные ID, DFlash2 Q4_0, автоматическое размещение. Остановка определена по последнему ID и длине."
+RTX 3060,BigCodeBench/760,8192,Magnitude,default,417.78,29.16,500,peers,"Тексты обоих шаблонов совпали. Сервер не раскрывает входные ID. Auto, предложено 1252."
+NVIDIA GB10,BigCodeBench/760,8192,atomic-engine,base,798.61,39.42,500,other,"Auto, IQ2_XXS 2 warp. Общие ключи длинного префикса во всех режимах."
+NVIDIA GB10,BigCodeBench/760,8192,atomic-engine,ffn,795.29,39.85,500,other,"Auto, IQ2_XXS 2 warp. Парное FFN 4 warp. Общие ключи длинного префикса во всех режимах."
+NVIDIA GB10,BigCodeBench/760,8192,atomic-engine,graph,796.41,41.03,500,other,"Auto, IQ2_XXS 2 warp. Общие ключи длинного префикса во всех режимах."
+NVIDIA GB10,BigCodeBench/760,8192,atomic-engine,both,796.28,41.77,500,other,"Auto, IQ2_XXS 2 warp. Парное FFN 4 warp. Общие ключи длинного префикса во всех режимах."
+NVIDIA GB10,BigCodeBench/760,8192,llama.cpp,default,1153.66,40.2,500,peers,"ID и возвращённый текст совпали. DFlash2 Q4_0, максимум 7, предложено 1268. Исходный stop_type=limit."
+NVIDIA GB10,BigCodeBench/760,8192,Strata,default,1559.45,24.2,500,peers,"Исходные ID, DFlash2 Q4_0, автоматическое размещение. Остановка определена по последнему ID и длине."
+NVIDIA GB10,BigCodeBench/760,8192,Magnitude,default,1063.94,42.41,500,peers,"Тексты обоих шаблонов совпали. Сервер не раскрывает входные ID. Auto, предложено 1352."
+NVIDIA GB10,BigCodeBench/760,8192,Basalt,default,1269.68,58.26,500,peers,"STQ-2.00bpw-Attn2.50, исходные ID, DFlash 2 spec=16, INT8 KV. Декодирование между первым и последним T."
+M4 Max,BigCodeBench/760,8192,atomic-engine,base,201.13,40.8,500,metal-speed,"M4 Max, IQ4_XS"
+M4 Max,BigCodeBench/760,8192,atomic-engine,ring4,198.1,51.93,500,metal-speed,"M4 Max, IQ4_XS"
+M4 Max,BigCodeBench/760,8192,llama.cpp,default,224.34,8.91,500,macpeers,"Входные ID и возвращённый текст совпали. DFlash2 Q4_0, максимум 7, предложено 1099, принято 342. Исходный stop_type=limit."
+M4 Max,BigCodeBench/760,8192,Strata,default,216.32,13.23,500,macpeers,"Исходные ID, DFlash2 Q4_0, GLIMMER_IQ_REPACK=0 как в v500, раундов 163. Остановка определена по последнему ID и длине."
+M4 Max,BigCodeBench/760,8192,Magnitude,default,257.17,27.12,500,macpeers,"Тексты обоих шаблонов совпали. Сервер не раскрывает входные ID. Auto, DFlash2 Q4_0, предложено 999, принято 311."
+RTX 3070,BigCodeBench/760,3584,atomic-engine,base,277.77,25.1,500,repeat,"MUSERP01, context 4096, 50/52 GPU FFN, 2 streamed outside graphs, v500 3584/4096, N1..4=[275, 98, 37, 17], paired launches=0, tail replays=0, fallback=0, min free 852 MiB"
+RTX 3070,BigCodeBench/760,3584,atomic-engine,ffn,277.37,25.05,500,repeat,"MUSERP01, context 4096, 50/52 GPU FFN, 2 streamed outside graphs, v500 3584/4096, N1..4=[275, 98, 37, 17], paired launches=40992, tail replays=0, fallback=0, min free 852 MiB"
+RTX 3070,BigCodeBench/760,3584,atomic-engine,graph,276.79,25.27,500,repeat,"MUSERP01, context 4096, 50/52 GPU FFN, 2 streamed outside graphs, v500 3584/4096, N1..4=[275, 98, 37, 17], paired launches=0, tail replays=21350, fallback=0, min free 820 MiB"
+RTX 3070,BigCodeBench/760,3584,atomic-engine,both,277.06,25.23,500,repeat,"MUSERP01, context 4096, 50/52 GPU FFN, 2 streamed outside graphs, v500 3584/4096, N1..4=[275, 98, 37, 17], paired launches=40992, tail replays=21350, fallback=0, min free 820 MiB"
+RTX 3070,BigCodeBench/760,3584,atomic-engine,spread,329.41,39.55,500,fast-auto3070,"Auto, early FFN copies in GGUF order"
+RTX 3070,BigCodeBench/760,3584,atomic-engine,repacked,329.66,37.32,500,auto-3070,Earlier staging with layer 25 repacked
+RTX 3070,BigCodeBench/760,3584,llama.cpp,default,909.91,33.69,500,requests.csv,"version: 1.2.0-dev (build 13368, commit 7b923e60a)"
+RTX 3070,BigCodeBench/760,3584,Strata,default,8.04,1.26,500,requests.csv,0.1.94 (20026432573c)
+RTX 3070,BigCodeBench/760,3584,Magnitude,default,729.06,28.16,500,requests.csv,0.3.56 / 0.1.0+src.b934094688f0e155da615819

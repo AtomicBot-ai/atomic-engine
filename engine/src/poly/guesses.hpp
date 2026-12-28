@@ -268,7 +268,7 @@ public:
     // A nonzero base_rows restricts D-cut to the short window (anchor included). A negative
     // extend_p disables growth. Longer candidates come from the same draft already computed.
     int choose_block(const float* p, int n, double ask_ms, int base_rows = 0, double extend_p = -1.0,
-                     const BlockPricing* pricing = nullptr, TextCalibration* text = nullptr) {
+                     const BlockPricing* pricing = nullptr, TextCalibration* text = nullptr, bool full_block = false) {
         n = std::clamp(n, 0, kMaxD);
         round_ask_ms_ += ask_ms;
         if (!fixed_) {
@@ -288,7 +288,7 @@ public:
             return v && v[0] == '1';
         }();
         const int base = base_rows > 0 ? std::min(n, base_rows - 1) : n;
-        if (force_max) return base;
+        if (force_max || full_block) return base;
 
         // A wide cold-cache sample can block the same width for most of a short answer.
         // In split mode, relearn idle multi-row prices after eight rounds. Preserve the

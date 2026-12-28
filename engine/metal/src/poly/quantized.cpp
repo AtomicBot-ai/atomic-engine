@@ -1549,6 +1549,185 @@ void native_mmvq_many_rows(int t,const NativeMmvqMany& m,int ni,int rows,void* s
 }
 namespace strata::poly {
 using namespace metal_detail;
+namespace {
+struct MuseArgs {
+    const void* p[4];
+    uint32_t blocks, outputs, rows;
+};
+const std::string& muse_source() {
+    static const std::string src = block_source() + read_source(STRATA_POLY_MUSE_SOURCE);
+    return src;
+}
+} // namespace
+
+void muse_remap_top16(int32_t* ids, const int32_t* map, int count, int rows, void* stream) {
+    const MuseArgs a{{ids,map},uint32_t(count),uint32_t(16*rows),uint32_t(rows)};
+    using A = gpu::metal::Access;
+    const A mode[]{A::RW,A::R};
+    const size_t size[]{16 * size_t(rows) * sizeof(int32_t),size_t(count) * sizeof(int32_t)};
+    dispatch("poly_muse",muse_source(),"muse_remap_top16",a,stream,{1,1,1},128,
+             {a.p,2,true,nullptr,mode,size,true});
+}
+
+void muse_kv8(const void* wk, const void* wv, const void* xq, float* k, float* v, void* stream) {
+    constexpr int ni=6656, no=256, rows=8;
+    static const auto source=quant_source();
+    auto run = [&](const char* name, quant::Type type, const void* w, float* out) {
+        QArgs a;
+        a.p[0]=w; a.p[1]=xq; a.p[2]=out;
+        a.ni=ni; a.no=no; a.rows=rows; a.xstride=(ni/32)*36; a.ystride=no;
+        using A=gpu::metal::Access;
+        const A modes[]{A::R,A::R,A::W};
+        const size_t sizes[]{size_t(quant::row_bytes(int(type),ni))*no,
+                             kernels::native_q8_1_bytes(ni,rows),sizeof(float)*no*rows};
+        dispatch("poly_quantized",source,name,a,stream,{no,rows/4,1},13*32,
+                 {a.p,3,true,nullptr,modes,sizes,true},0,metal_fast_math_enabled());
+    };
+    run("muse_kv_k",quant::Type::IQ4_XS,wk,k);
+    run("muse_kv_v",quant::Type::Q5_K,wv,v);
+}
+
+bool muse_direct_type(int type) {
+    using T=quant::Type;
+    switch (T(type)) {
+        case T::IQ2_XXS: case T::IQ2_XS: case T::IQ2_S: case T::IQ3_S: case T::IQ4_XS:
+        case T::Q4_0: case T::Q4_K: case T::Q5_K: case T::Q6_K: return true;
+        default: return false;
+    }
+}
+
+void muse_direct(int type, const void* w, const float* x, float* y, int ni, int no, int rows, void* stream) {
+    if (!w || !x || !y || ni<=0 || ni%256 || no<=0 || no%16 || rows<2 || rows>8)
+        throw std::invalid_argument("Muse direct MMA shape");
+    const MuseArgs a{{w,x,y},uint32_t(ni/256),uint32_t(no),uint32_t(rows)};
+    using A=gpu::metal::Access;
+    const A modes[]{A::R,A::R,A::W};
+    const size_t sizes[]{size_t(quant::row_bytes(type,ni))*no,sizeof(float)*ni*rows,sizeof(float)*no*rows};
+    const bool wide=no>=6144;
+    const char* name=nullptr;
+#define DIRECT(T,S) case quant::Type::T: name=wide ? "muse_mma_" #S "_2" : "muse_mma_" #S "_1"; break
+    switch (quant::Type(type)) {
+        DIRECT(IQ2_XXS,iq2_xxs); DIRECT(IQ2_XS,iq2_xs); DIRECT(IQ2_S,iq2_s);
+        DIRECT(IQ3_S,iq3_s); DIRECT(IQ4_XS,iq4_xs); DIRECT(Q4_0,q4_0);
+        DIRECT(Q4_K,q4_K); DIRECT(Q5_K,q5_K); DIRECT(Q6_K,q6_K);
+        default: throw std::invalid_argument("Muse direct MMA type");
+    }
+#undef DIRECT
+    const int groups=std::min(ni/64,wide?8:16);
+    if (gpu::metal::prof_level()>0)
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode,sizes[0]+sizes[1]+sizes[2],2ULL*ni*no*rows});
+    dispatch("poly_muse",muse_source(),name,a,stream,{uint32_t(no/(wide?16:8)),1,1},32*groups,
+             {a.p,3,true,nullptr,modes,sizes,true});
+}
+
+void muse_fragments8(const void* x, const float* aux, MuseInput8 mode, void* tiles,
+                         const void* w, float* y, int ni, int no, void* stream,
+                         const void* w2, float* y2, bool draft, void* shared_q8) {
+    const bool gated = mode==MuseInput8::Sigmoid || mode==MuseInput8::SwiGLU;
+    if (ni<=0 || ni%256 || no<=0 || no%16 || gated!=bool(aux) || bool(w2)!=bool(y2) ||
+        (shared_q8 && (draft || mode!=MuseInput8::Float)))
+        throw std::invalid_argument("Muse fragment shape");
+    using A=gpu::metal::Access;
+    const size_t bytes=muse_fragment_bytes(ni), input=8*ni*sizeof(float);
+    const MuseArgs pack{{x,aux,tiles,shared_q8},uint32_t(ni/32),uint32_t(mode),8};
+    const A access[]{A::R,A::R,A::W,A::W};
+    const size_t qbytes=kernels::native_q8_1_bytes(ni,8);
+    const size_t ranges[]{mode==MuseInput8::Q8_1?qbytes:input,aux?input:0,bytes,qbytes};
+    const char* pack_name=shared_q8?"muse_pack_shared":draft?"muse_pack_draft":"muse_pack_fragments";
+    dispatch("poly_muse",muse_source(),pack_name,pack,stream,{uint32_t(ni/32),4,1},32,
+             {pack.p,shared_q8?4u:3u,true,nullptr,access,ranges,true});
+
+    struct PairArgs { const void* p[5]; uint32_t blocks, outputs, rows; };
+    const PairArgs a{{w,tiles,y,w2,y2},uint32_t(ni/256),uint32_t(no),8};
+    const auto type=draft?quant::Type::Q4_0:quant::Type::IQ4_XS;
+    const size_t weights=size_t(quant::row_bytes(int(type),ni))*no;
+    const size_t out=8*sizeof(float)*no;
+    const A modes[]{A::R,A::R,A::W,A::R,A::W};
+    const size_t sizes[]{weights,bytes,out,weights,out};
+    const char* kernel=w2?"muse_fragments_pair":"muse_fragments_single";
+    const bool narrow=draft && no<=4096;
+    if (draft) kernel=narrow ? (w2?"muse_draft_pair1":"muse_draft_single1")
+                             : (w2?"muse_draft_pair2":"muse_draft_single2");
+    const int groups=no/(narrow?8:16)*(w2?2:1);
+    dispatch("poly_muse",muse_source(),kernel,a,stream,{uint32_t(groups),1,1},256,
+             {a.p,w2?5u:3u,true,nullptr,modes,sizes,true});
+}
+
+void muse_pair8(const void* w, const void* w2, const void* tiles, float* y, float* y2, int ni, int no, void* stream) {
+    if (ni<=0 || ni%256 || no<=0 || no%16) throw std::invalid_argument("Muse pair8 shape");
+    struct PairArgs { const void* p[5]; uint32_t blocks, outputs, rows; };
+    const PairArgs a{{w,tiles,y,w2,y2},uint32_t(ni/256),uint32_t(no),8};
+    using A=gpu::metal::Access;
+    const size_t weights=size_t(quant::row_bytes(int(quant::Type::IQ4_XS),ni))*no;
+    const size_t out=8*sizeof(float)*no;
+    const A modes[]{A::R,A::R,A::W,A::R,A::W};
+    const size_t sizes[]{weights,muse_tile_bytes(ni),out,weights,out};
+    dispatch("poly_muse",muse_source(),"muse_pair8",a,stream,{uint32_t(no/8),1,1},256,
+             {a.p,5,true,nullptr,modes,sizes,true});
+}
+
+void muse_pack8(const float* x, const float* up, void* tiles, int ni, void* stream, bool sigmoid) {
+    if (ni<=0 || ni%32) throw std::invalid_argument("Muse pack8 width");
+    const MuseArgs a{{x,up,tiles},uint32_t(ni/32),uint32_t(sigmoid),8};
+    using A=gpu::metal::Access;
+    const A modes[]{A::R,A::R,A::W};
+    const size_t bytes=sizeof(float)*8*ni;
+    const size_t sizes[]{bytes,up?bytes:0,muse_tile_bytes(ni)};
+    dispatch("poly_muse",muse_source(),"muse_pack8",a,stream,{uint32_t(ni/32),4,1},32,
+             {a.p,3,true,nullptr,modes,sizes,true});
+}
+
+void muse_pack(const void* xq, void* tiles, int ni, int rows, void* stream, bool whole_iq2_xxs) {
+    if (ni <= 0 || ni % 256 || rows < 1 || rows > 8) throw std::invalid_argument("Muse input shape");
+    const MuseArgs a{{xq, tiles, nullptr}, uint32_t(ni / 256), uint32_t(whole_iq2_xxs), uint32_t(rows)};
+    using A = gpu::metal::Access;
+    const A modes[]{A::R, A::W};
+    const size_t sizes[]{kernels::native_q8_1_bytes(ni, rows), muse_tile_bytes(ni)};
+    dispatch("poly_muse", muse_source(), "muse_pack", a, stream, {uint32_t(ni/32),1,1}, 32,
+             {a.p,2,true,nullptr,modes,sizes,true});
+}
+
+void muse_product(int type, const void* w, const void* tiles, float* y, int ni, int no, int rows, void* stream,
+                  bool split_k) {
+    const bool draft = type == int(quant::Type::Q4_0);
+    const bool iq2 = (type == int(quant::Type::IQ2_XXS) || type == int(quant::Type::IQ2_XS) ||
+                              type == int(quant::Type::IQ2_S) || type == int(quant::Type::IQ3_S));
+    if ((!draft && !iq2 && type != int(quant::Type::IQ4_XS)) ||
+        ni <= 0 || ni % 256 ||
+        no <= 0 || no % 64 || rows < 2 || rows > 8)
+        throw std::invalid_argument("Muse product shape");
+    const MuseArgs a{{w, tiles, y}, uint32_t(ni/256), uint32_t(no), uint32_t(rows)};
+    using A = gpu::metal::Access;
+    const A modes[]{A::R, A::R, A::W};
+    const size_t sizes[]{size_t(quant::row_bytes(type, ni))*no,
+                         muse_tile_bytes(ni), sizeof(float)*no*rows};
+    const bool split = split_k && ni>=2048 &&
+                       ((draft && no>=1024) || (type==int(quant::Type::IQ4_XS) && no>=4096));
+    // K/V and convolution projections have fewer rows to distribute.
+    const bool wide = (split && no>=4096) || no>=16384;
+    const int active = no;
+    if (gpu::metal::prof_level() > 0) {
+        const uint64_t logical = sizes[0] / no * active + sizes[1] + sizes[2];
+        gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemvDecode, logical, 2ULL*ni*active*rows});
+    }
+    const char* name;
+    if (split && draft) name = wide ? "muse_draft_split_wide" : "muse_draft_split";
+    else if (split) name = "muse_iq4_split8";
+    else if (iq2 && type == int(quant::Type::IQ2_XS))
+        name = wide ? "muse_iq2_xs_wide" : "muse_iq2_xs";
+    else if (iq2 && type == int(quant::Type::IQ2_S))
+        name = wide ? "muse_iq2_s_wide" : "muse_iq2_s";
+    else if (iq2 && type == int(quant::Type::IQ3_S))
+        name = wide ? "muse_iq3_s_wide" : "muse_iq3_s";
+    else if (iq2)
+        name = wide ? "muse_iq2_xxs_wide" : "muse_iq2_xxs";
+    else
+        name = draft ? (wide ? "muse_draft_wide" : "muse_draft") : (wide ? "muse_iq4_wide" : "muse_iq4");
+    dispatch("poly_muse", muse_source(), name, a, stream,
+             {uint32_t(active / (wide ? 16 : 8)), 1, 1}, split ? 256 : 32,
+             {a.p,3u,true,nullptr,modes,sizes,true});
+}
+
 template <typename R>
 concept HasIndirectTable2 = requires(R& r) { r.indirect_table2; };
 bool native_mmvq_ids_gu_swiglu_q8_supported(int t) {
@@ -2112,6 +2291,40 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     return true;
 }
 }
+bool muse_prompt_iq4(const void* w, const void* x, float* y, int ni, int no, int rows, void* stream) {
+    static const bool enabled=[] {
+        const char* v=std::getenv("STRATA_MUSE_PREFILL");
+        return v && std::string_view(v)=="1";
+    }();
+    if (!enabled || !mm_rows(ni) || mm_tile_forced || env_mm_tile().set ||
+        env_mm_tile_16().set || env_mm_tile_32().set || dense_i8_active_config().mode!=DenseI8Mode::Off ||
+        rows<=8 || !((ni==6656 && no==19968) || (ni==19968 && no==6656))) return false;
+    auto launch=[&](int first,int count) {
+        const unsigned tm=count<=16 ? 16 : count<=32 ? 32 : 64;
+        MArgs m;
+        m.p[0]=w;
+        m.p[1]=static_cast<const uint16_t*>(x)+size_t(first)*ni;
+        m.p[2]=y+size_t(first)*no;
+        m.ni=ni; m.no=no; m.ld=no; m.total=count;
+        m.row_bytes=quant::row_bytes(int(quant::Type::IQ4_XS),ni);
+        using A=gpu::metal::Access;
+        const A modes[]{A::R,A::R,A::W};
+        const size_t sizes[]{size_t(m.row_bytes)*no,2ULL*ni*count,4ULL*no*count};
+        if (gpu::metal::prof_level()>0)
+            gpu::metal::prof_push_hint({gpu::metal::ProfCat::GemmPrefill,sizes[0]+sizes[1]+sizes[2],2ULL*ni*no*count});
+        const char* name=tm==64 ? "muse_prompt_iq4_64" : tm==32 ? "muse_prompt_iq4_32" : "muse_prompt_iq4_16";
+        dispatch("poly_mm",mm_source(),name,m,stream,{unsigned(no/64),(count+tm-1)/tm,1},tm==64?128:64,
+                 {m.p,3,true,nullptr,modes,sizes});
+    };
+    // Keep full tiles together. A short tail needs fewer matrix operations.
+    const int tail=rows%64;
+    if (rows>64 && tail>0 && tail<=32) {
+        launch(0,rows-tail);
+        launch(rows-tail,tail);
+    } else launch(0,rows);
+    return true;
+}
+
 void Mmq::mul(const void* w,int type,int64_t nr,int64_t nc,size_t stride,int n,const void* x,
               const int32_t* bounds,const int32_t* ids,int64_t total,int64_t max_rows,float* y,int64_t ld,void* s,
               const int32_t* from) {

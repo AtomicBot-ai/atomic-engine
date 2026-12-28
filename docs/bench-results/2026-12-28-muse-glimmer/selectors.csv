@@ -1,0 +1,61 @@
+engine,device,network,learned,task,prompt,output,reuse,stop,pp_ms,tg_ms,rounds,hits,offered
+atomic-engine,RTX 5090,DFlash2 selector,off,code-115,494,500,0,length,158.3,3427.6,166,334,1162
+atomic-engine,RTX 5090,DFlash2 selector,off,mmlu-11927,245,110,0,stop,104.5,510.6,25,84,175
+atomic-engine,RTX 5090,DFlash2 selector,off,gsm-268,208,97,0,stop,95.7,329.8,16,81,112
+atomic-engine,RTX 5090,DFlash2 selector,off,dialog-0,218,139,0,stop,97.9,694.3,34,105,238
+atomic-engine,RTX 5090,DFlash2 selector,off,json-0,197,138,0,stop,94.6,496.0,24,114,168
+atomic-engine,RTX 5090,DFlash2 selector,off,code-52,250,201,0,stop,104.5,949.0,46,154,322
+atomic-engine,RTX 5090,DFlash2 selector,off,mmlu-374,274,95,0,stop,113.2,366.0,18,77,126
+atomic-engine,RTX 5090,DFlash2 selector,off,gsm-704,193,79,0,stop,91.8,325.0,16,63,112
+atomic-engine,RTX 5090,DFlash2 selector,off,dialog-3,210,167,0,stop,96.5,713.0,35,132,245
+atomic-engine,RTX 5090,DFlash2 selector,off,json-6,199,137,0,stop,94.7,593.3,29,107,203
+atomic-engine,RTX 5090,DFlash2 selector,on,code-115,494,500,0,length,157.9,3078.3,148,351,1036
+atomic-engine,RTX 5090,DFlash2 selector,on,mmlu-11927,245,110,0,stop,103.3,569.6,27,83,189
+atomic-engine,RTX 5090,DFlash2 selector,on,gsm-268,208,97,0,stop,95.8,301.8,14,82,98
+atomic-engine,RTX 5090,DFlash2 selector,on,dialog-0,218,139,0,stop,97.9,685.0,33,106,231
+atomic-engine,RTX 5090,DFlash2 selector,on,json-0,197,138,0,stop,94.4,512.4,24,114,168
+atomic-engine,RTX 5090,DFlash2 selector,on,code-52,250,201,0,stop,104.3,855.8,41,160,287
+atomic-engine,RTX 5090,DFlash2 selector,on,mmlu-374,274,95,0,stop,113.0,341.0,16,78,112
+atomic-engine,RTX 5090,DFlash2 selector,on,gsm-704,193,79,0,stop,91.7,293.2,14,65,98
+atomic-engine,RTX 5090,DFlash2 selector,on,dialog-3,210,167,0,stop,96.8,715.1,34,133,238
+atomic-engine,RTX 5090,DFlash2 selector,on,json-6,199,137,0,stop,94.7,585.7,28,108,196
+atomic-engine,RTX 3060,MUSERP01,off,code-115,494,500,0,length,1415.2,16253.3,356,143,312
+atomic-engine,RTX 3060,MUSERP01,off,mmlu-11927,245,110,0,stop,762.6,3300.3,74,35,58
+atomic-engine,RTX 3060,MUSERP01,off,gsm-268,208,97,0,stop,696.9,2395.0,49,47,64
+atomic-engine,RTX 3060,MUSERP01,off,dialog-0,218,139,0,stop,717.0,4637.7,108,30,63
+atomic-engine,RTX 3060,MUSERP01,off,json-0,197,138,0,stop,683.1,3730.1,80,57,84
+atomic-engine,RTX 3060,MUSERP01,off,code-52,250,190,0,stop,771.0,5336.5,116,73,113
+atomic-engine,RTX 3060,MUSERP01,off,mmlu-374,274,95,0,stop,1145.6,2982.2,64,30,68
+atomic-engine,RTX 3060,MUSERP01,off,gsm-704,193,79,0,stop,633.2,2232.8,49,29,46
+atomic-engine,RTX 3060,MUSERP01,off,dialog-3,210,167,0,stop,703.6,5231.3,115,51,106
+atomic-engine,RTX 3060,MUSERP01,off,json-6,199,140,0,stop,682.4,5043.1,120,19,60
+atomic-engine,RTX 3060,MUSERP01,on,code-115,494,500,0,length,1412.9,16157.3,363,136,271
+atomic-engine,RTX 3060,MUSERP01,on,mmlu-11927,245,110,0,stop,762.7,3349.3,76,33,55
+atomic-engine,RTX 3060,MUSERP01,on,gsm-268,208,97,0,stop,697.5,2388.7,49,47,63
+atomic-engine,RTX 3060,MUSERP01,on,dialog-0,218,139,0,stop,717.6,4622.9,110,28,51
+atomic-engine,RTX 3060,MUSERP01,on,json-0,197,138,0,stop,683.2,3665.0,80,57,75
+atomic-engine,RTX 3060,MUSERP01,on,code-52,250,190,0,stop,771.6,5520.7,121,68,109
+atomic-engine,RTX 3060,MUSERP01,on,mmlu-374,274,95,0,stop,1146.7,2827.2,64,30,48
+atomic-engine,RTX 3060,MUSERP01,on,gsm-704,193,79,0,stop,633.4,2196.2,47,31,50
+atomic-engine,RTX 3060,MUSERP01,on,dialog-3,210,167,0,stop,705.0,5120.8,115,51,92
+atomic-engine,RTX 3060,MUSERP01,on,json-6,199,140,0,stop,684.7,5162.0,121,18,68
+atomic-engine,RTX 3070,MUSERP01,off,code-115,494,500,0,length,1901.8,14266.9,302,197,296
+atomic-engine,RTX 3070,MUSERP01,off,mmlu-11927,245,110,0,stop,1119.1,3399.3,74,35,58
+atomic-engine,RTX 3070,MUSERP01,off,gsm-268,208,97,0,stop,949.4,2366.9,49,47,64
+atomic-engine,RTX 3070,MUSERP01,off,dialog-0,218,172,0,stop,1082.9,5922.9,131,40,82
+atomic-engine,RTX 3070,MUSERP01,off,json-0,197,138,0,stop,815.8,3763.6,80,57,84
+atomic-engine,RTX 3070,MUSERP01,off,code-52,250,190,0,stop,1191.9,5426.3,116,73,113
+atomic-engine,RTX 3070,MUSERP01,off,mmlu-374,274,95,0,stop,1203.2,3011.1,64,30,68
+atomic-engine,RTX 3070,MUSERP01,off,gsm-704,193,79,0,stop,749.4,2278.5,49,29,46
+atomic-engine,RTX 3070,MUSERP01,off,dialog-3,210,189,0,stop,988.4,6168.3,133,55,116
+atomic-engine,RTX 3070,MUSERP01,off,json-6,199,140,0,stop,829.0,5363.0,120,19,60
+atomic-engine,RTX 3070,MUSERP01,on,code-115,494,500,0,length,1875.9,14458.6,313,186,260
+atomic-engine,RTX 3070,MUSERP01,on,mmlu-11927,245,110,0,stop,1111.4,3449.0,76,33,55
+atomic-engine,RTX 3070,MUSERP01,on,gsm-268,208,97,0,stop,942.1,2339.8,49,47,63
+atomic-engine,RTX 3070,MUSERP01,on,dialog-0,218,172,0,stop,1073.0,5932.9,133,38,71
+atomic-engine,RTX 3070,MUSERP01,on,json-0,197,138,0,stop,809.4,3709.9,80,57,75
+atomic-engine,RTX 3070,MUSERP01,on,code-52,250,190,0,stop,1183.6,5638.7,121,68,109
+atomic-engine,RTX 3070,MUSERP01,on,mmlu-374,274,95,0,stop,1202.1,2930.0,64,30,48
+atomic-engine,RTX 3070,MUSERP01,on,gsm-704,193,79,0,stop,745.1,2206.3,47,31,50
+atomic-engine,RTX 3070,MUSERP01,on,dialog-3,210,185,0,stop,984.1,6244.0,137,47,100
+atomic-engine,RTX 3070,MUSERP01,on,json-6,199,140,0,stop,825.4,5422.4,121,18,68

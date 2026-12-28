@@ -1,5 +1,8 @@
 #include "strata/poly/kernels.hpp"
 #include "launch.hpp"
+#include "../../../src/poly/poly_tree.hpp"
+#include <cstring>
+#include <cmath>
 #include <algorithm>
 #include <cstdlib>
 namespace strata::poly {
@@ -9,8 +12,9 @@ struct Args {
     int64_t pos=0;
     int dim=0,heads=0,kv=0,rows=0,window=0,ring=0,whole=0,stride=0,rot=0,sections=1,kind=0;
     float scale=0,eps=0;
+    int8_t depth[8]{},anc[8][8]{}; // Inline topology for Muse, copied with the launch.
 };
-static_assert(sizeof(Args)==152);
+static_assert(sizeof(Args)==224);
 void run(const char* name,const Args& a,void* stream,gpu::metal::Grid groups,gpu::metal::Resources res={},uint32_t threads=32,size_t shared=0) {
     static const auto source=metal_detail::read_source(STRATA_POLY_ATTENTION_SOURCE);
     metal_detail::dispatch("poly_attention",source,name,a,stream,groups,threads,res,shared);
@@ -27,6 +31,28 @@ void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long 
     const size_t sizes[4]={4ULL*size_t(n)*size_t(rows),0,0,at?16ULL*size_t(rows):0};
     run("poly_store",a,s,{uint32_t((uint64_t(n)*rows+31)/32),1,1},{a.p,4,true,nullptr,modes,sizes});
 }
+}
+void muse_select_q4(const int32_t* ids, const float* values, const float* gate, const void* prev, const void* next,
+                    int anchor, int steps, int vocab, Likeliest* picks, void* stream) {
+    Args a;
+    a.p[0] = ids; a.p[1] = values; a.p[2] = gate; a.p[3] = prev; a.p[4] = next; a.p[5] = picks;
+    a.rows = steps; a.dim = vocab; a.pos = anchor;
+    using A = gpu::metal::Access;
+    const A modes[] = {A::R, A::R, A::R, A::R, A::R, A::W};
+    const size_t n = steps, codes = size_t(vocab) * 8 * 18;
+    const size_t sizes[] = {64*n, 64*n, 1024*n, codes, codes, n*sizeof(Likeliest)};
+    run("poly_muse_select_q4", a, stream, {1, 1, 1}, {a.p, 6, true, nullptr, modes, sizes}, 512);
+}
+
+void muse_head_norm(const float* x, const float* w, float* y, int dim, int heads, int rot, float theta,
+                    int64_t pos, int rows, float eps, void* stream) {
+    Args a;
+    a.p[0] = x; a.p[1] = w; a.p[2] = y;
+    a.dim = dim; a.heads = heads; a.rot = rot; a.scale = theta; a.pos = pos; a.eps = eps;
+    const size_t bytes = sizeof(float) * size_t(dim) * heads * rows;
+    const gpu::metal::Access modes[] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[] = {bytes, sizeof(float) * size_t(dim), bytes};
+    run("poly_muse_head_norm", a, stream, {uint32_t(rows * heads), 1, 1}, {a.p, 3, true, nullptr, modes, sizes});
 }
 void head_norm_rope(const float* x,int stride,const float* w,float* y,int dim,int heads,int rot,float theta,
                     int64_t pos,int rows,float eps,void* s,const float* freq,const int32_t* axes,int sections,const long long* at) {
@@ -116,9 +142,9 @@ void merge_attn_piece(float* acc_out,float* acc_ml,const float* piece_out,const 
     const uint32_t th=uint32_t(std::clamp((dim+31)/32*32,32,256));
     run("poly_merge_attn_piece",a,s,{uint32_t(row_cnt),1,1},{a.p,4,true,nullptr,modes,sizes},th);
 }
-void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int rows,float*,int,float* out,
+static void attend_impl(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int rows,float*,int,float* out,
             int dim,int heads,int kv,float scale,void* s,int window,int ring,bool whole,const long long* at,int room,size_t,
-            Kvq8 kq,Kvq8 vq,const float* sinks,size_t,float* ml_out) {
+            Kvq8 kq,Kvq8 vq,const float* sinks,size_t,float* ml_out,const PolyTreeSpec* tree,bool stable=false,bool muse_fast=false) {
     if(dim<=0 || dim>1024 || dim%4 || kv<=0 || heads%kv) throw std::invalid_argument("Metal attention shape");
     if((kq.rs && kq.rs!=size_t(kv)*dim) || (vq.rs && vq.rs!=size_t(kv)*dim))
         throw std::invalid_argument("Metal q8 cache rows are kv_heads * dim codes apart");
@@ -132,6 +158,10 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     // group to each 128 of them or more, up to 16 (512 threads) and 16 KiB of threadgroup memory for the merge (16
     // for a head of 256, 8 for 512, 4 for 1024).  A prompt batch's rows give the card threadgroups enough: one SIMD
     // group each.
+    if (tree) {
+        std::memcpy(a.depth, tree->depth, sizeof(a.depth));
+        std::memcpy(a.anc, tree->anc, sizeof(a.anc));
+    }
     int64_t keys=at?std::max<int64_t>(room/2,rows):pos+rows;
     if(window>0) keys=std::min<int64_t>(keys,int64_t(window)+rows);
     // A token's keys among up to 32 threadgroups of 4 SIMD groups, about 16 keys a group, when there are 64 or
@@ -141,17 +171,42 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
     static bool tried=false;
     constexpr size_t kSplitFloats=size_t(4)<<20;
     int splits=1;
-    if(rows<32 && keys>=64) {
+    if(rows<32 && (keys>=64 || stable)) {
         if(!tried) { tried=true; if(gpu::malloc_device_raw(&scratch,kSplitFloats*4)!=gpu::kSuccess) scratch=nullptr; }
         if(scratch) {
             splits=int(std::min<int64_t>((keys+127)/128,32));
+            if (stable) {
+                a.kind=2;
+                splits=std::max(splits,2);
+            }
             splits=int(std::min<size_t>(size_t(splits),kSplitFloats/(size_t(rows)*heads*(dim+2))));
         }
     }
     const int per=heads/kv;
     const bool use_256_q8_g4 = (dim==256 && kq.codes!=nullptr && vq.codes!=nullptr && per>=4 && gpu::metal::optimize());
     const int g_max=(dim<=128 || use_256_q8_g4)?4:1;
-    const char* kname=use_256_q8_g4 ? "poly_attention_256_q8_g4" :
+    // Direct indexing needs fully occupied four-group splits.
+    // An eight-position tree uses physical slots pos..pos+7.
+    static const bool direct_slots=[] {
+        const char* v=std::getenv("STRATA_MUSE_DIRECT_SLOTS");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    const bool contiguous=muse_fast && direct_slots && stable && splits>1 && pos>=64 &&
+                          pos<=65536 && (!ring || pos+8<=ring) && (!window || window>=64);
+    static const bool vector_heads=[] {
+        const char* v=std::getenv("STRATA_MUSE_ATTN_VEC4");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    // At a full Muse window even the suffix of a fork fits in one
+    // revolution, including the seven spare physical DFS rows.
+    static const bool m4_max = [] {
+        gpu::DeviceProp p{};
+        return gpu::get_device_properties(&p,0)==gpu::kSuccess && !std::strcmp(p.name,"Apple M4 Max");
+    }();
+    const bool ring4 = m4_max && muse_fast && direct_slots && vector_heads && stable && splits>1 &&
+                       window==2048 && ring>=window+7 && pos>=window && pos+8>ring && pos<=65536;
+    if (ring4) a.rot=int((pos-window+1)%ring); // root's first key in the ring
+    const char* kname=ring4 ? "poly_muse_ring4" : contiguous ? (vector_heads ? "poly_muse_vec4" : "poly_muse_contiguous") : muse_fast ? "poly_muse_tree_fast" : tree ? "poly_muse_tree_attention" : use_256_q8_g4 ? "poly_attention_256_q8_g4" :
                       ((dim<=128)?"poly_attention_128":((dim<=256)?"poly_attention_256":"poly_attention"));
     const int nh_tile=std::min(per,g_max),n_gqa=(per+g_max-1)/g_max;
     int groups=1;
@@ -191,6 +246,93 @@ void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int r
             {a.p,11,true,nullptr,m1,s1},uint32_t(32*groups),shared);
     }
 }
+void attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int rows,float*,int,float* out,
+            int dim,int heads,int kv,float scale,void* s,int window,int ring,bool whole,const long long* at,int room,size_t,
+            Kvq8 kq,Kvq8 vq,const float* sinks,size_t,float* ml_out) {
+    attend_impl(q,k,v,pos,rows,nullptr,0,out,dim,heads,kv,scale,s,window,ring,whole,at,room,0,kq,vq,sinks,0,ml_out,nullptr);
+}
+
+void muse_qkv8(const float* q, const float* qw, float* out, const float* k, const float* kw, const float* v,
+               uint16_t* keys, uint16_t* vals, int rot, float theta, int64_t pos, float eps,
+               const int8_t* depth, void* stream) {
+    Args a;
+    a.p[0]=q; a.p[1]=qw; a.p[2]=out; a.p[3]=k; a.p[4]=kw; a.p[5]=v;
+    a.p[6]=keys+pos*256; a.p[7]=vals+pos*256;
+    a.dim=128; a.rot=rot; a.scale=theta; a.pos=pos; a.eps=eps;
+    for (int i=0;i<8;i++) a.depth[i]=depth ? depth[i] : int8_t(i);
+    using A=gpu::metal::Access;
+    const A modes[]{A::R,A::R,A::W,A::R,A::R,A::R,A::W,A::W};
+    constexpr size_t qbytes=8*4096*sizeof(float), kvbytes=8*256*sizeof(float);
+    const size_t sizes[]{qbytes,512,qbytes,kvbytes,512,kvbytes,kvbytes/2,kvbytes/2};
+    run("muse_qkv8",a,stream,{8*34,1,1},{a.p,8,true,nullptr,modes,sizes});
+}
+
+void muse_post8(const float* x, const float* w, float* r, const float* next, float* y, float eps, void* stream) {
+    Args a;
+    a.p[0]=x; a.p[1]=w; a.p[2]=r; a.p[3]=next; a.p[4]=y;
+    a.scale=1e-8f; a.eps=eps;
+    using A=gpu::metal::Access;
+    constexpr size_t width=6656*sizeof(float);
+    const A access[]{A::R,A::R,A::RW,A::R,A::W};
+    const size_t sizes[]{8*width,width,8*width,next?width:0,next?8*width:0};
+    run("muse_post",a,stream,{8,1,1},{a.p,5,true,nullptr,access,sizes},1024);
+}
+
+void muse_tree_attend(const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,float* out,
+                      int window,int ring,const PolyTreeSpec& tree,bool stable,bool fast,void* s) {
+    attend_impl(q,k,v,pos,8,nullptr,0,out,128,32,2,1.f/std::sqrt(128.f),s,window,ring,false,nullptr,
+                0,0,{}, {},nullptr,0,nullptr,&tree,stable,fast);
+}
+
+void muse_tree_norm(const float* x,const float* w,float* y,int heads,int rot,float theta,int64_t pos,
+                    float eps,const PolyTreeSpec& tree,void* s) {
+    Args a;
+    a.p[0]=x; a.p[1]=w; a.p[2]=y;
+    a.dim=128; a.heads=heads; a.rot=rot; a.scale=theta; a.pos=pos; a.eps=eps; a.kind=1;
+    std::memcpy(a.depth,tree.depth,sizeof(a.depth));
+    const size_t bytes=8*128*sizeof(float)*heads;
+    using A=gpu::metal::Access;
+    const A modes[]={A::R,A::R,A::W};
+    const size_t sizes[]={bytes,512,bytes};
+    run("poly_muse_head_norm",a,s,{uint32_t(8*heads),1,1},{a.p,3,true,nullptr,modes,sizes});
+}
+
+void muse_tree_commit(uint16_t* keys,uint16_t* vals,int64_t pos,int ring,float* features,int width,
+                      int n,const PolyCommitPath& path,void* s) {
+    Args a;
+    a.p[0]=keys; a.p[1]=vals; a.p[2]=width?features:nullptr;
+    a.pos=pos; a.ring=ring; a.rows=n; a.dim=width;
+    std::memcpy(a.depth,path.idx,sizeof(a.depth));
+    using A=gpu::metal::Access;
+    const A modes[]={A::RW,A::RW,A::RW};
+    const size_t sizes[]={0,0,8*sizeof(float)*size_t(width)};
+    run("poly_muse_tree_commit",a,s,{uint32_t(std::max(width,256)/128),1,1},
+        {a.p,width?3u:2u,true,nullptr,modes,sizes},128);
+}
+
+void muse_tree_select(const int* ids,const float* logits,const float* gate,const void* prev,const void* next,
+                      float* edges,const float* weights,const int* hist,int n,int vocab,void* out,void* s) {
+    using A=gpu::metal::Access;
+    Args a;
+    a.p[0]=ids; a.p[1]=logits; a.p[2]=gate; a.p[3]=prev; a.p[4]=next; a.p[5]=hist; a.p[6]=edges;
+    a.rows=n;
+    const size_t codes=size_t(vocab)*144;
+    const A modes[]={A::R,A::R,A::R,A::R,A::R,A::R,A::W};
+    const size_t sizes[]={448,448,7168,codes,codes,size_t(n)*4,97*64};
+    run("poly_muse_tree_edges",a,s,{97,1,1},{a.p,7,true,nullptr,modes,sizes},512);
+    Args b;
+    b.p[0]=ids; b.p[1]=logits; b.p[2]=edges; b.p[3]=weights; b.p[4]=hist; b.p[5]=out;
+    static const bool repeat=[] {
+        const char* v=std::getenv("STRATA_MUSE_TREE_REPEAT");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    b.kind=repeat ? 1 : 0;
+    b.rows=n;
+    const A access[]={A::R,A::R,A::R,A::R,A::R,A::W};
+    const size_t lengths[]={448,448,97*64,1634*4,size_t(n)*4,40};
+    run("poly_muse_tree_mlp",b,s,{1,1,1},{b.p,6,true,nullptr,access,lengths},512);
+}
+
 size_t attend_split_floats(int,int,int,int) { return 0; } // online softmax has no score workspace
 void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64_t pos,int rows,float* score,
                   size_t score_n,float*,float* out,int dim,int heads,int kv,float scale,void* s,int window,int ring,

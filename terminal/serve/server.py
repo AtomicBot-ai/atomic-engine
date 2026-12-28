@@ -346,7 +346,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
     openai_collect,
 )
 from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, LFM2_CALL, THINK_END,  # noqa: E402
-                            ChatTemplate, Event, OutputParser,
+                            ChatTemplate, Event, OutputParser, MuseOutputParser,
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
                             parser_for_template, anthropic_cache_breakpoints, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
@@ -714,7 +714,7 @@ QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep
 # The tokens that open a chat turn in each call format's template.  The last one in a prompt begins the reply's
 # turn: strata-poly keeps a checkpoint there (turn_at), which the chat's next request goes on from.  The second one
 # ends the first turn: the system prompt with the tools, which "warm_start" keeps.
-TURN_OPENERS = {"function": ("<|im_start|>",), "gemma": ("<|turn>",),
+TURN_OPENERS = {"muse": ("<|start|>",), "function": ("<|im_start|>",), "gemma": ("<|turn>",),
                 "glm": ("<|system|>", "<|developer|>", "<|user|>", "<|assistant|>", "<|observation|>"),
                 "dsml": ("<｜User｜>", "<｜Assistant｜>"), "lfm2": ("<|im_start|>",),
                 "inkling": ("<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>")}
@@ -8055,6 +8055,9 @@ class Service:
         self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
             "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
             "inkling" if pre == "inkling2" else "function"
+        if pre == "llama4" and "<|start|>assistant to=" in (getattr(self.template, "source", "") or ""):
+            self.call_format = "muse"
+            self.parser_cls = MuseOutputParser
         self.text_open_ids = []
         if self.call_format == "inkling":       # its replies are typed blocks, whatever its template says of tools
             self.parser_cls = InklingOutputParser
@@ -10741,6 +10744,15 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if not messages:                               # Qwen's template says so; Gemma 4's and GLM's render a prompt
             raise ValueError("No messages provided.")
+        if self.call_format == "muse":
+            from datetime import date
+            if tools:
+                raise ValueError("Muse currently supports text requests without tools")
+            effort = kwargs.get("reasoning_effort") or "low"
+            if effort in ("none", "off"):
+                effort = "low"
+            return self.template.render(messages, **self.template_tokens, current_date=date.today().isoformat(),
+                                        reasoning_effort=effort, add_generation_prompt=kwargs.get("add_generation_prompt", True))
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
@@ -10968,6 +10980,10 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        if self.call_format == "muse":
+            fmt = (req or {}).get("response_format") or {}
+            if tools or force or not isinstance(fmt, dict) or fmt.get("type", "text") != "text":
+                raise ValueError("Muse supports plain text only, without tool calls or structured output")
         # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
         # between pictures and raise ClientGone
         # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.

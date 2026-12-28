@@ -30,14 +30,16 @@ inline std::string beside_program(const std::string& name) {
 // A kernel's source at the path compiled in (the source tree an engine is built in, as setup builds it), else the file
 // of the same name in metal/ beside the program: a packaged engine keeps its sources there.
 inline std::string read_source(const char* path) {
-    std::ifstream f(path);
+    const std::string p(path);
+    const bool bundled = p.rfind("@executable_path/metal/", 0) == 0;
+    std::ifstream f;
+    if (!bundled) f.open(path);
     std::string other;
-    if (!f) {
-        const std::string p(path);
+    if (bundled || !f) {
         other = beside_program(p.substr(p.find_last_of('/') + 1));
         if (!other.empty()) f.open(other);
     }
-    if (!f)
+    if (!f.is_open() || !f)
         throw std::runtime_error(std::string("cannot read Metal kernel: ") + path + (other.empty() ? "" : " or " + other));
     return std::string(std::istreambuf_iterator<char>(f), {});
 }

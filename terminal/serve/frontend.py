@@ -4154,6 +4154,54 @@ def _find_all(s: str, tag: str):
         i = s.find(tag, i + 1)
 
 
+class MuseOutputParser(OutputParser):
+    """Stream only Muse's user block. The prompt already supplied the assistant role."""
+    _user = " to=user<|message|>"
+    _next = "<|eom|><|start|>assistant"
+    _ends = ("<|eot|>", "<|eom|>", "<|end_of_text|>", "<|start|>")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.state = "header"
+
+    def fast_path_ok(self, field: str) -> bool:
+        # Even a fragment that looks like plain text may be part of a role header.
+        return False
+
+    def feed(self, delta: str) -> list[Event]:
+        if self.state == "done":
+            return []
+        self.buf += delta
+        while self.state != "content":
+            if self.state == "header":
+                if self._user.startswith(self.buf) and self.buf != self._user:
+                    return []
+                if self.buf.startswith(self._user):
+                    self.buf = self.buf[len(self._user):]
+                    self.state = "content"
+                    break
+                self.state = "hidden"
+            # Drop non-user text as it arrives, retaining only a possible boundary.
+            at = self.buf.find(self._next)
+            if at < 0:
+                keep = _held_tail(self.buf, (self._next,))
+                self.buf = self.buf[-keep:] if keep else ""
+                return []
+            self.buf = self.buf[at + len(self._next):]
+            self.state = "header"
+        stop = min((i for tag in self._ends if (i := self.buf.find(tag)) >= 0), default=-1)
+        if stop >= 0:
+            text, self.buf, self.state = self.buf[:stop], "", "done"
+        else:
+            cut = len(self.buf) - _held_tail(self.buf, self._ends)
+            text, self.buf = self.buf[:cut], self.buf[cut:]
+        return [Event("content", text)] if text else []
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        self.buf, self.state = "", "done"
+        return []
+
+
 class InklingOutputParser(OutputParser):
     """The parser for Inkling 2's replies (Thinking Machines; the tokenizer's pre-tokenizer `inkling2`).  A reply is a
     list of blocks, each a message of the model's that ends with <|end_message|>:

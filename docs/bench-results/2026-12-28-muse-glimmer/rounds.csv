@@ -1,0 +1,15 @@
+device,engine,decode_tokens,decode_ms,rounds,tokens_per_round,ms_per_round,aggregate_tok_s
+RTX 5090,atomic-engine Auto DFlash2,1497,8784.7,385,3.888,22.82,170.41
+RTX 5090,Magnitude Auto,1497,8225.18,554,2.702,14.85,182.0
+RTX 4090,atomic-engine Auto DFlash2,1497,11573.1,453,3.305,25.55,129.35
+RTX 4090,Magnitude Auto,1497,11428.09,476,3.145,24.01,130.99
+RTX 3090,atomic-engine Auto DFlash2,1497,23073.3,453,3.305,50.93,64.88
+RTX 3090,Magnitude Auto,1497,18926.45,562,2.664,33.68,79.1
+RTX 5060 Ti,atomic-engine Auto DFlash2,1497,25948.5,385,3.888,67.4,57.69
+RTX 5060 Ti,Magnitude Auto,1497,22455.81,452,3.312,49.68,66.66
+RTX 3060,atomic-engine Auto DFlash2,1497,57296.2,381,3.929,150.38,26.13
+RTX 3060,Magnitude Auto,1497,46190.2,540,2.772,85.54,32.41
+GB10,atomic-engine Auto DFlash2,1497,26326.3,385,3.888,68.38,56.86
+GB10,Magnitude Auto,1497,30493.47,498,3.006,61.23,49.09
+M4 Max,atomic-engine Auto DFlash2,1445,36486.9,401,3.603,90.99,39.6
+M4 Max,Magnitude Auto,1497,54587.87,552,2.712,98.89,27.42
