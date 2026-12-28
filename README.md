@@ -161,7 +161,16 @@ Each configuration ran one warm request with an 80-token prompt, 512 output toke
 
 ### Muse Glimmer 1.5 on eight devices
 
-The [Muse Glimmer 1.5 30B worker](docs/MUSE_GLIMMER.md) selects a decoding strategy with `--auto`. On the 8 GB RTX 3070, it starts copying two feed-forward layers from RAM while the GPU computes earlier layers. That cut the time for the longer request from **32.78 to 23.50 seconds**. On the M4 Max, vectorized attention raised generation from **40.80 to 51.93 tokens/s** on the 8,192-token prompt.
+On the same 494-token coding prompt, [Muse Glimmer 1.5 30B](docs/MUSE_GLIMMER.md) with `--auto` generated **53.02 tokens/s** on the 8 GB RTX 3070, compared with **36.89 tokens/s** for llama.cpp. On the M4 Max, the rates were **114.70** and **17.85 tokens/s**.
+
+<img src="docs/media/muse-glimmer-15-decode.svg" width="100%" alt="Muse Glimmer 1.5 30B generation speed on eight devices. On code-115, atomic-engine generated 1.18–2.40 times as many tokens per second as llama.cpp on NVIDIA and 6.43 times as many on the M4 Max.">
+
+Each engine generated 500 tokens on a single `code-115` request per device without prompt reuse. Both used GSQ-RCO IQ2 on NVIDIA and IQ4_XS on the Mac. We compared development builds of atomic-engine with llama.cpp b13368 on Linux and b10809 on macOS. Outputs can differ even at temperature zero.
+
+<details>
+<summary>Prompt processing and generation on short and long inputs with atomic-engine</summary>
+
+On the 8 GB RTX 3070, atomic-engine starts copying two feed-forward layers from RAM while the GPU computes earlier layers. That cut the time for the longer request from **32.78 to 23.50 seconds**. On the M4 Max, vectorized attention raised generation from **40.80 to 51.93 tokens/s** on the 8,192-token prompt.
 
 Rates show **prompt processing / generation** in tokens per second. Each request produced 500 tokens without prompt reuse. The two prompts are different coding tasks.
 
@@ -176,7 +185,9 @@ Rates show **prompt processing / generation** in tokens per second. Each request
 | NVIDIA GB10 · 128 GB shared | 724.13 / 57.57 | 8,192 | 796.28 / 41.77 |
 | M4 Max · 48 GiB shared | 205.23 / 114.70 | 8,192 | 198.10 / 51.93 |
 
-These are individual measurements of the selected profiles from development builds. Linux CUDA used GSQ-RCO IQ2 and Metal used IQ4_XS. The 3070 used a 4,096-token context. Outputs can differ even at temperature zero.
+The RTX 3070 used a 4,096-token context, so its longer prompt contained 3,584 tokens. The GB10 and M4 Max use shared memory.
+
+</details>
 
 [Compare with llama.cpp, Strata, Magnitude and Basalt](docs/bench-results/2026-12-28-muse-glimmer/MATRIX.md) · [Rates and total time (CSV)](docs/bench-results/2026-12-28-muse-glimmer/overview.csv) · [Multi-prompt results and methodology](docs/bench-results/2026-12-28-muse-glimmer/README.md)
 

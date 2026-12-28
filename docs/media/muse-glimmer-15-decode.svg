@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="562" viewBox="0 0 960 562" role="img" aria-labelledby="title description">
+  <title id="title">Muse Glimmer 1.5 30B · Generation speed</title>
+  <desc id="description">One code-115 request per device and engine, with 494 input tokens and 500 output tokens. Speedup compares generation rates for atomic-engine Auto and llama.cpp on the same device. All bars start at zero and use the same scale.</desc>
+  <!-- Source: docs/bench-results/2026-12-28-muse-glimmer/overview.csv (code-115) -->
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #f0faf6; font-size: 19px }
+    .note { fill: #adc3bf; font-size: 17px }
+    .gpu { font-size: 17px; font-weight: bold }
+    .value, .delta { text-anchor: end; font-variant-numeric: tabular-nums }
+    .delta { fill: #5af5ab; font-weight: bold }
+  </style>
+  <rect width="960" height="562" rx="18" fill="#0c1618"/>
+  <text x="30" y="46" style="font-size:30px;font-weight:bold;letter-spacing:-.7px">Muse Glimmer 1.5 <tspan fill="#5af5ab">· 30B</tspan></text>
+  <text x="30" y="78" class="note">494 input tokens · 500 output tokens · One coding request</text>
+  <text x="930" y="46" text-anchor="end" font-weight="bold">Generation speed</text>
+  <text x="930" y="78" text-anchor="end" class="note">TPS · Higher is better</text>
+  <path d="M30 100H930" stroke="#304142"/>
+  <text x="30" y="134" class="note">Device</text>
+  <text x="190" y="134" class="note">Memory</text>
+  <text x="294" y="134" font-weight="bold">atomic-engine</text>
+  <text x="560" y="134" font-weight="bold">llama.cpp</text>
+  <text x="930" y="134" class="note" text-anchor="end">Speedup</text>
+  <g transform="translate(0 172)">
+    <rect x="16" y="-24" width="928" height="48" rx="6" fill="#142326"/>
+    <text class="gpu" x="30" y="6">RTX 3060</text><text x="190" y="6" class="note">12 GB</text>
+    <rect x="294" y="-5" width="22.31" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">32.34</text>
+    <rect x="560" y="-5" width="12.81" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">18.56</text>
+    <text class="delta" x="930" y="6">1.74×</text>
+  </g>
+  <g transform="translate(0 222)">
+    <text class="gpu" x="30" y="6">RTX 3070</text><text x="190" y="6" class="note">8 GB</text>
+    <rect x="294" y="-5" width="36.58" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">53.02</text>
+    <rect x="560" y="-5" width="25.45" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">36.89</text>
+    <text class="delta" x="930" y="6">1.44×</text>
+  </g>
+  <g transform="translate(0 272)">
+    <rect x="16" y="-24" width="928" height="48" rx="6" fill="#142326"/>
+    <text class="gpu" x="30" y="6">RTX 3090</text><text x="190" y="6" class="note">24 GB</text>
+    <rect x="294" y="-5" width="79.67" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">115.46</text>
+    <rect x="560" y="-5" width="67.68" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">98.09</text>
+    <text class="delta" x="930" y="6">1.18×</text>
+  </g>
+  <g transform="translate(0 322)">
+    <text class="gpu" x="30" y="6">RTX 4090</text><text x="190" y="6" class="note">24 GB</text>
+    <rect x="294" y="-5" width="158.26" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">229.36</text>
+    <rect x="560" y="-5" width="66.01" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">95.67</text>
+    <text class="delta" x="930" y="6">2.40×</text>
+  </g>
+  <g transform="translate(0 372)">
+    <rect x="16" y="-24" width="928" height="48" rx="6" fill="#142326"/>
+    <text class="gpu" x="30" y="6">RTX 5060 Ti</text><text x="190" y="6" class="note">16 GB</text>
+    <rect x="294" y="-5" width="43.10" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">62.46</text>
+    <rect x="560" y="-5" width="24.64" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">35.71</text>
+    <text class="delta" x="930" y="6">1.75×</text>
+  </g>
+  <g transform="translate(0 422)">
+    <text class="gpu" x="30" y="6">RTX 5090</text><text x="190" y="6" class="note">32 GB</text>
+    <rect x="294" y="-5" width="126.36" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">183.13</text>
+    <rect x="560" y="-5" width="94.24" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">136.58</text>
+    <text class="delta" x="930" y="6">1.34×</text>
+  </g>
+  <g transform="translate(0 472)">
+    <rect x="16" y="-24" width="928" height="48" rx="6" fill="#142326"/>
+    <text class="gpu" x="30" y="6">NVIDIA GB10</text><text x="190" y="6" class="note">128 GB</text>
+    <rect x="294" y="-5" width="39.72" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">57.57</text>
+    <rect x="560" y="-5" width="27.81" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">40.30</text>
+    <text class="delta" x="930" y="6">1.43×</text>
+  </g>
+  <g transform="translate(0 522)">
+    <text class="gpu" x="30" y="6">M4 Max</text><text x="190" y="6" class="note">48 GiB</text>
+    <rect x="294" y="-5" width="79.14" height="10" rx="2" fill="#5af5ab"/><text class="value" x="523" y="6">114.70</text>
+    <rect x="560" y="-5" width="12.32" height="10" rx="2" fill="#87a8ac"/><text class="value" x="789" y="6">17.85</text>
+    <text class="delta" x="930" y="6">6.43×</text>
+  </g>
+</svg>
