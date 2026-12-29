@@ -1,6 +1,9 @@
 #include "strata/poly/kernels.hpp"
 #include "launch.hpp"
+#include "hw_topo.hpp"
+#include "muse_ring.hpp"
 #include "../../../src/poly/poly_tree.hpp"
+#include <Metal/Metal.hpp>
 #include <cstring>
 #include <cmath>
 #include <algorithm>
@@ -15,9 +18,91 @@ struct Args {
     int8_t depth[8]{},anc[8][8]{}; // Inline topology for Muse, copied with the launch.
 };
 static_assert(sizeof(Args)==224);
-void run(const char* name,const Args& a,void* stream,gpu::metal::Grid groups,gpu::metal::Resources res={},uint32_t threads=32,size_t shared=0) {
+const std::string& attention_source() {
     static const auto source=metal_detail::read_source(STRATA_POLY_ATTENTION_SOURCE);
-    metal_detail::dispatch("poly_attention",source,name,a,stream,groups,threads,res,shared);
+    return source;
+}
+void run(const char* name,const Args& a,void* stream,gpu::metal::Grid groups,gpu::metal::Resources res={},uint32_t threads=32,size_t shared=0) {
+    metal_detail::dispatch("poly_attention",attention_source(),name,a,stream,groups,threads,res,shared);
+}
+
+// Keep the trial independent of the caller's pending commands, graph capture and KV data.
+metal_detail::MuseRingTrial measure_muse_ring() {
+    auto pool = NS::TransferPtr(NS::AutoreleasePool::alloc()->init());
+    auto* dev = gpu::metal::device();
+    if (!dev || !dev->supportsFamily(MTL::GPUFamilyApple1)) return {};
+    constexpr size_t shared = (4 * 4 * 130 * sizeof(float) + 31) / 16 * 16;
+    std::string err;
+    auto pipeline = [&](const char* name) {
+        return gpu::metal::pipeline("poly_attention", attention_source().c_str(), name, err);
+    };
+    auto* tree = pipeline("poly_muse_tree_fast");
+    auto* ring = pipeline("poly_muse_ring4");
+    for (auto* p : {tree, ring}) {
+        if (!p || p->threadExecutionWidth() != 32 || p->maxTotalThreadsPerThreadgroup() < 128 ||
+            p->staticThreadgroupMemoryLength() + shared > dev->maxThreadgroupMemoryLength()) return {};
+    }
+
+    // Same launch as a full window (16 live splits and one empty tail). The last
+    // branch reads a non-linear suffix across the end of the smallest valid ring.
+    constexpr int slots = 2048 + 7, splits = 17;
+    constexpr size_t q = 8 * 32 * 128 * sizeof(float), kv = slots * 256 * sizeof(__fp16);
+    constexpr size_t runs = 8 * 32 * splits * 130 * sizeof(float);
+    auto queue = NS::TransferPtr(dev->newCommandQueue());
+    auto buf = NS::TransferPtr(dev->newBuffer(q + 2 * kv + 2 * runs, MTL::ResourceStorageModeShared));
+    if (!queue || !buf || !buf->contents() || !buf->gpuAddress()) return {};
+    auto* data = static_cast<unsigned char*>(buf->contents());
+    uint32_t seed = 1;
+    auto sample = [&] { seed = seed * 1664525u + 1013904223u; return int(seed >> 16) / 32768.f - 1.f; };
+    for (size_t i = 0; i < q / sizeof(float); ++i) reinterpret_cast<float*>(data)[i] = sample();
+    for (size_t i = 0; i < 2 * kv / sizeof(__fp16); ++i) reinterpret_cast<__fp16*>(data + q)[i] = sample();
+    auto* result = data + q + 2 * kv;
+    std::memset(result, 0, 2 * runs); // Empty splits write only the max and sum.
+    Args a;
+    const auto base = buf->gpuAddress();
+    a.p[0] = reinterpret_cast<void*>(base);
+    a.p[1] = reinterpret_cast<void*>(base + q);
+    a.p[2] = reinterpret_cast<void*>(base + q + kv);
+    a.pos = slots - 3; a.window = 2048; a.ring = slots; a.rot = int(a.pos - a.window + 1);
+    a.dim = 128; a.heads = 32; a.kv = 2; a.rows = 8; a.stride = splits; a.kind = 2;
+    a.scale = 1.f / std::sqrt(128.f);
+    PolyTreeSpec fork{};
+    const int8_t parents[] = {-1, 0, 1, 2, 1, 4, 5, 6};
+    rebuild_poly_tree_dfs(8, parents, nullptr, nullptr, fork, nullptr);
+    std::memcpy(a.depth, fork.depth, sizeof(a.depth));
+    std::memcpy(a.anc, fork.anc, sizeof(a.anc));
+
+    auto time = [&](MTL::ComputePipelineState* p) {
+        auto* cb = queue->commandBuffer();
+        if (!cb) return 0.;
+        auto* enc = cb->computeCommandEncoder();
+        if (!enc) return 0.;
+        a.p[9] = reinterpret_cast<void*>(base + q + 2 * kv + (p == ring ? runs : 0));
+        enc->setComputePipelineState(p);
+        enc->useResource(buf.get(), MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+        enc->setBytes(&a, sizeof(a), 0);
+        enc->setThreadgroupMemoryLength(shared, 0);
+        for (int i = 0; i < 3; ++i)
+            enc->dispatchThreadgroups({8, 8, splits}, {128, 1, 1});
+        enc->endEncoding();
+        cb->commit();
+        cb->waitUntilCompleted();
+        return cb->status() == MTL::CommandBufferStatusCompleted ? cb->GPUEndTime() - cb->GPUStartTime() : 0.;
+    };
+    metal_detail::MuseRingTrial trial;
+    if (!(time(tree) > 0) || !(time(ring) > 0) || std::memcmp(result, result + runs, runs)) return {};
+    if (!(reinterpret_cast<float*>(result)[1] > 0)) return {}; // First live split has a positive sum.
+    trial.matched = true;
+    for (int i = 0; i < 4; ++i) {
+        // Alternate the order to balance GPU clock ramp-up.
+        for (int j = 0; j < 2; ++j) {
+            const bool candidate = (i + j) % 2;
+            const double seconds = time(candidate ? ring : tree);
+            if (!(seconds > 0)) return {};
+            (candidate ? trial.ring : trial.tree)[i] = seconds;
+        }
+    }
+    return trial;
 }
 void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long long* at,int rows,int ring,int kind,void* s) {
     if(n<=0 || rows<=0) return;
@@ -32,6 +117,20 @@ void store(const float* x,void* cache,void* scales,int n,int64_t pos,const long 
     run("poly_store",a,s,{uint32_t((uint64_t(n)*rows+31)/32),1,1},{a.p,4,true,nullptr,modes,sizes});
 }
 }
+const metal_detail::MuseRingTrial& metal_detail::muse_ring_trial() {
+    // The Metal runtime has one device for the process. Cache failures too.
+    static const MuseRingTrial trial = [] {
+        try { return measure_muse_ring(); }
+        catch (const std::exception&) { return MuseRingTrial{}; }
+    }();
+    return trial;
+}
+
+static bool use_muse_ring() {
+    static const bool enabled = metal_detail::muse_ring_trial().use_ring();
+    return enabled;
+}
+
 void muse_select_q4(const int32_t* ids, const float* values, const float* gate, const void* prev, const void* next,
                     int anchor, int steps, int vocab, Likeliest* picks, void* stream) {
     Args a;
@@ -197,14 +296,9 @@ static void attend_impl(const float* q,const uint16_t* k,const uint16_t* v,int64
         const char* v=std::getenv("STRATA_MUSE_ATTN_VEC4");
         return v && std::strcmp(v,"1")==0;
     }();
-    // At a full Muse window even the suffix of a fork fits in one
-    // revolution, including the seven spare physical DFS rows.
-    static const bool m4_max = [] {
-        gpu::DeviceProp p{};
-        return gpu::get_device_properties(&p,0)==gpu::kSuccess && !std::strcmp(p.name,"Apple M4 Max");
-    }();
-    const bool ring4 = m4_max && muse_fast && direct_slots && vector_heads && stable && splits>1 &&
-                       window==2048 && ring>=window+7 && pos>=window && pos+8>ring && pos<=65536;
+    const bool ring4 = metal_detail::muse_ring_shape(muse_fast, direct_slots, vector_heads, stable,
+                                                     splits, window, ring, pos) &&
+                       metal_detail::metal_autotune_enabled() && use_muse_ring();
     if (ring4) a.rot=int((pos-window+1)%ring); // root's first key in the ring
     const char* kname=ring4 ? "poly_muse_ring4" : contiguous ? (vector_heads ? "poly_muse_vec4" : "poly_muse_contiguous") : muse_fast ? "poly_muse_tree_fast" : tree ? "poly_muse_tree_attention" : use_256_q8_g4 ? "poly_attention_256_q8_g4" :
                       ((dim<=128)?"poly_attention_128":((dim<=256)?"poly_attention_256":"poly_attention"));

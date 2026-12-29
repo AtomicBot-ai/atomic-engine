@@ -11,7 +11,9 @@ are replaced by Metal ones (`engine/metal/`), and the host code and the server a
 
 Install Apple's Command Line Tools once (`xcode-select --install`; Xcode itself is not needed), then run `./setup.sh` in the
 atomic-engine folder. It sets things up the way `START-HERE.bat` does on Windows and builds the engine on your Mac (about 1 to
-15 minutes); there is no ready-made Mac engine in this repository's releases. `./setup.sh --list-models` lists every model
+15 minutes). The [release archives](https://github.com/AtomicBot-ai/atomic-engine/releases/latest)
+also include a standalone macOS arm64 Metal worker for models such as
+[Muse Glimmer](MUSE_GLIMMER.md#wrapped-windows-on-apple-silicon). `./setup.sh --list-models` lists every model
 and size.
 
 Pictures are on by default ([Limits](#limits-this-version)). The NVIDIA, AMD and Intel engines are unchanged.

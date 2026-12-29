@@ -61,8 +61,8 @@ The default server context is 4096 including prompt and reply.
   memory allows, it uses window 8, split IQ4 kernels, shared input,
   vectorized attention and the draft fragment kernels. The selector picks
   seven nodes. A list of 70,659 draft IDs is augmented with recent history.
-  On M4 Max, the source build also uses vectorized attention when
-  the 2,048-token sliding window wraps in the KV cache.
+  When the 2,048-token sliding window wraps in the KV cache, Auto
+  [checks both attention kernels on your Mac](#wrapped-windows-on-apple-silicon).
   Muse verifies against the full vocabulary. Without the vocabulary file
   the draft head uses the full vocabulary. Without the selector it uses
   linear draft verification. Without the assistant it uses the target alone.
@@ -214,6 +214,30 @@ python3 tools/muse_prompt.py build/muse/strata-poly "$target" "What is 23 times 
 The helper renders the GGUF chat template and prints the final message to the user.
 It uses greedy decoding, low reasoning effort, a 4,096-token context and up to 256
 new tokens. Increase `--max-new` if the model runs out of space before it answers.
+
+### Wrapped windows on Apple Silicon
+
+Starting with r17, any Apple Silicon Mac, including a MacBook Air, can
+qualify. Auto needs the matching IQ4_XS and Q4_0 files above, FP16 KV
+and an eight-token verification block. It checks available memory for
+both files, the context and at least 4 GiB of reserve. At the default
+4,096-token context this takes about 19.8 GiB of available memory.
+A 16 GiB Mac cannot select this pair automatically. Auto can still use
+the target alone if it fits.
+
+On the first eligible wrap, the worker checks that Metal can run four
+32-thread SIMD groups and fit their shared memory. It compares the
+ordinary and vectorized kernels on a small, separate set of synthetic
+data. It uses the vectorized kernel only if the split results agree
+byte for byte and GPU time falls by at least 5% in three of four pairs.
+The worker remembers the choice until it exits. This check measures
+attention alone. Generation speed on other Macs remains untested.
+
+The optimization requires direct slots, stable split attention, a ring
+with room for seven extra rows and a starting position from 2,048 through
+65,536 where the eight rows no longer fit before the ring ends. A failed
+check or `STRATA_METAL_AUTOTUNE=0` keeps ordinary wrapped attention.
+Earlier positions and layers without a sliding window keep their existing paths.
 
 ### What the Metal engine does
 
