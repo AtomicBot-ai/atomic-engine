@@ -128,6 +128,9 @@ struct Options {
     int cvec_mode = 1;                    ///< 0 = project, 1 = add
     int cvec_single = -1;                 ///< --cvec-dir single:L
 
+    // LoRA adapters (llama.cpp GGUF, Qwen4 qwen4exp): --lora FILE[:SCALE], repeatable (stacked)
+    std::vector<std::pair<std::string, float>> lora_files;
+
     int max_context = 8192;
     int threads = 0;              ///< 0: the CPUs this process may use
     std::string pin_workers;      ///< the CPU threads' CPUs: "" or "off" none (the system places them), "auto"
@@ -1607,7 +1610,46 @@ protected:
     void lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x = 0);
     /// lin(w1 -> y1) and lin(w2 -> y2) of one input, in one launch where the two are Q8_0 of one shape.
     void lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
+    void lin_pair_impl(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq);
+    /// Adds the LoRA deltas attached to matrix `w`, after its product, to y.
     void lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half = false);
+    /// A LoRA delta attached to one quantized matrix: lin() adds scale * B (A x) to the product after lin_raw().
+    struct LoraTarget {
+        const float* a = nullptr;   ///< device: rank rows of n_in floats
+        const float* b = nullptr;   ///< device: n_out rows of rank floats
+        int n_in = 0, n_out = 0, rank = 0;
+        float scale = 1.0f;
+    };
+    /// Attach a LoRA delta to the matrix whose dev pointer is `w` (host A and B copied to the card).  Several
+    /// adapters may stack on the same weight; the default path (no --lora) never enters the map.
+    void lora_attach(const void* w, const float* a_host, const float* b_host, int n_in, int n_out, int rank,
+                     float scale);
+    /// Drop the deltas attached to one weight so a layer reload can reattach all adapters without duplicating them.
+    void lora_reset_weight(const void* w);
+    bool lora_covers(const void* w) const noexcept { return !lora_targets_.empty() && lora_targets_.find(w) != lora_targets_.end(); }
+    void lora_apply(const Dev& w, const float* x, float* y, int n, const void* xq);
+    /// Routed-expert LoRA delta attached to one layer's ffn_down_exps (loRA adapter in host and device half).
+    struct LoraExpsLayer {
+        struct Adapter {
+            int n_in = 0, n_out = 0, rank = 0, n_expert = 0;
+            float scale = 1.0f;
+            std::vector<float> a, b;      ///< host copies: A [n_expert][rank][n_in], B [n_expert][n_out][rank]
+            uint16_t* da = nullptr;       ///< device half A, same order
+            uint16_t* db = nullptr;       ///< device half B, same order
+        };
+        std::vector<Adapter> ads;
+        std::vector<ExpertLoraCpu> cpu;   ///< host views for cpu_experts()
+        void* d_ads = nullptr;            ///< device array of LoraExpsDev
+        int rank_max = 0;
+    };
+    /// Attach one routed-expert LoRA adapter to layer il (host arrays copied; device half buffers allocated).
+    void lora_exps_attach(int il, const float* a_host, const float* b_host, int n_in, int n_out, int rank,
+                          int n_expert, float scale);
+    const LoraExpsLayer* lora_exps_layer(int il) const noexcept;
+    bool lora_has_exps(int il) const noexcept { return lora_exps_layer(il) != nullptr; }
+    bool lora_has_any_exps() const noexcept { return !lora_exps_layers_.empty(); }
+    /// Tag a CPU expert with its layer's routed-expert LoRA adapters (no-op without them).
+    void cpu_lora_tag(CpuExpert& c, int il, int e) const noexcept;
     /// Products of one x, nothing writing x between them: in the scope a prompt's lin() quantizes x once for the
     /// products of one type (SYCL: Mmq::quantize() writes the same halves each time, so the same bits).  Scopes nest.
     /// STRATA_SYCL_QUANTIZE_ONCE=0: each product quantizes x, as before.
@@ -2452,6 +2494,8 @@ protected:
     float* wf_ = nullptr;      ///< the largest BF16 matrix as floats: lin() multiplies a prompt batch by cuBLAS
     size_t bf16_max_ = 0;      ///< that matrix's values
     std::vector<Dev> mats_;    ///< the quantized matrices upload() put in VRAM, lin()'s (alloc() makes room for them)
+    std::unordered_map<const void*, std::vector<LoraTarget>> lora_targets_;   ///< LoRA deltas by weight pointer
+    std::vector<LoraExpsLayer> lora_exps_layers_;   ///< routed-expert LoRA deltas by layer (empty without one)
     float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *d_ = nullptr, *rl_ = nullptr,
           *logits_ = nullptr;
     void *xq_ = nullptr, *q8_ = nullptr;

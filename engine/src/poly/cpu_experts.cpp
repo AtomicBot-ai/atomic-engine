@@ -883,6 +883,63 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
     });
 
+    // Routed-expert LoRA: precompute r[i][ad][q] = A_e[q] . h_i once per use i, then each down task adds
+    // weight * scale * sum_q B_e[o][q] * r[i][ad][q] to its output columns.
+    bool has_lora = false;
+    int lmax = 0, max_lora_n = 0;
+    for (int i = 0; i < n; ++i) {
+        const CpuExpert& e = experts[i];
+        if (!e.lora || e.lora_n <= 0) continue;
+        max_lora_n = std::max(max_lora_n, e.lora_n);
+        for (int ad = 0; ad < e.lora_n; ++ad)
+            if (e.lora[ad].n_in == n_ff && e.lora[ad].rank > 0) {
+                has_lora = true;
+                lmax = std::max(lmax, e.lora[ad].rank);
+            }
+    }
+    std::vector<float> lora_r;
+    if (has_lora) {
+        lora_r.assign((size_t) n * (size_t) max_lora_n * (size_t) lmax, 0.f);
+        float* const lrp_mut = lora_r.data();   // workers.run() runs on other threads: share the pointer, not the object
+        workers.run(n, [&](int i) {
+            const CpuExpert& e = experts[i];
+            if (!e.lora) return;
+            const float* hj = hp + (size_t) i * n_ff;
+            for (int ad = 0; ad < e.lora_n; ++ad) {
+                const ExpertLoraCpu& la = e.lora[ad];
+                if (la.n_in != n_ff || la.rank <= 0 || e.lora_expert >= la.n_expert) continue;
+                const float* ae = la.a + (size_t) e.lora_expert * (size_t) la.rank * (size_t) la.n_in;
+                float* dst = lrp_mut + ((size_t) i * max_lora_n + ad) * lmax;
+                for (int q = 0; q < la.rank; ++q) {
+                    const float* ar = ae + (size_t) q * (size_t) la.n_in;
+                    double s = 0.0;
+                    for (int k = 0; k < la.n_in; ++k) s += (double) ar[k] * (double) hj[k];
+                    dst[q] = (float) s;
+                }
+            }
+        });
+    }
+    const float* lrp = has_lora ? lora_r.data() : nullptr;
+    const auto lora_col = [&](int column, int jb, int je) -> float {
+        if (!has_lora) return 0.f;
+        float d = 0.f;
+        for (int j = jb; j < je; ++j) {
+            const CpuExpert& e = experts[j];
+            if (!e.lora) continue;
+            for (int ad = 0; ad < e.lora_n; ++ad) {
+                const ExpertLoraCpu& la = e.lora[ad];
+                if (la.n_in != n_ff || la.rank <= 0 || la.rank > lmax || e.lora_expert >= la.n_expert ||
+                    column >= la.n_out)
+                    continue;
+                const float* bb = la.b + ((size_t) e.lora_expert * (size_t) la.n_out + column) * (size_t) la.rank;
+                const float* rr = lrp + ((size_t) j * max_lora_n + ad) * lmax;
+                float s = 0.f;
+                for (int q = 0; q < la.rank; ++q) s += bb[q] * rr[q];
+                d += e.weight * la.scale * s;
+            }
+        }
+        return d;
+    };
     static const bool multirow_down = [] {
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
         return !(v && v[0] == '0');
@@ -963,9 +1020,10 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 const float* s = tile_one.data() + (size_t) q * n;
                 int j = 0;
                 for (int row = 0; row < rows; ++row) {
+                    const int jb = j;
                     float acc = 0.f;
                     for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
-                    out[(size_t) row * n_embd + r0 + q] = acc;
+                    out[(size_t) row * n_embd + r0 + q] = acc + lora_col(r0 + q, jb, j);
                 }
             }
             return;
@@ -1038,9 +1096,10 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             const float* s = one.data() + (size_t) q * n;
             int j = 0;
             for (int row = 0; row < rows; ++row) {
+                const int jb = j;
                 float acc = 0.f;
                 for (; j < n && experts[j].row == row; ++j) acc += experts[j].weight * s[j];
-                out[(size_t) row * n_embd + r0 + q] = acc;
+                out[(size_t) row * n_embd + r0 + q] = acc + lora_col(r0 + q, jb, j);
             }
         }
     });

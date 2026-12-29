@@ -14,6 +14,7 @@
 #include "dmtp_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "lora.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "qwen4_loop.hpp"
@@ -268,6 +269,8 @@ protected:
     size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
     size_t extra_file_bytes() const override { return ple_gg_bytes_; }
     bool moe_sum_later(int n) const override {
+        // Routed-expert LoRA adds its delta to fo_ after moe_card()'s sum; a deferred combined sum would drop it.
+        if (lora_ && lora_->exps_tensors > 0) return false;
 #if defined(STRATA_GPU_METAL)
         return q4_metal_fused_epilogue_enabled() && opt_.metal_optimize && all_layers_moe_combine_ok_ &&
                whole_rec_ && !bell_ && all_cached() && !rows_of_ && !in_step_ && !opt_.dump && !basinkv_on() &&
@@ -982,6 +985,7 @@ private:
 
     // Opt-in Looped Qwen4 state (--loop-adapter)
     std::unique_ptr<Qwen4LoopHostWeights> loop_host_;
+    std::unique_ptr<LoraSet> lora_;        ///< --lora adapters (llama.cpp GGUF), null without one
     LoopDev loop_dev_;
     int loop_core_start_ = 0;
     int loop_core_end_ = 0;

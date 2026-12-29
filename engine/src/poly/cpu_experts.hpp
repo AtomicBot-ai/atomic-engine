@@ -105,6 +105,15 @@ private:
     std::thread th_;   ///< last: the constructor starts it, and loop() reads the members above
 };
 
+/// One routed-expert LoRA adapter in host memory (ffn_down_exps).  a is [n_expert][rank][n_in], b is
+/// [n_expert][n_out][rank]; the delta for expert e on output row o is scale * sum_q b[e][o][q] * (A_e[q] . h).
+struct ExpertLoraCpu {
+    const float* a = nullptr;
+    const float* b = nullptr;
+    int n_in = 0, n_out = 0, rank = 0, n_expert = 0;
+    float scale = 1.0f;
+};
+
 /// One routed expert of a token: its three matrices in the GGUF, its router weight, and which of the call's tokens
 /// it is for.
 struct CpuExpert {
@@ -121,6 +130,10 @@ struct CpuExpert {
     strata::quant::TmacFormat tmac_gu_fmt{};
     strata::quant::TmacFormat tmac_u_fmt{};
     strata::quant::TmacFormat tmac_d_fmt{};
+    // Optional routed-expert LoRA adapters of this expert's layer, and which expert this is.
+    const ExpertLoraCpu* lora = nullptr;
+    int lora_n = 0;
+    int lora_expert = 0;
 };
 
 /// Checks that ggml-cpu has a dot product for both types.  Call once per layer format at load.

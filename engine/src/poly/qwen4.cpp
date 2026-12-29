@@ -714,6 +714,31 @@ void Qwen4::load_geometry() {
                          loop_cd_per_stream_ ? "per_stream" : "global");
         }
     }
+    // Opt-in LoRA adapters (--lora): llama.cpp-format GGUF, dense targets (ssm_out, attn_output, ffn_down_shexp)
+    // and routed experts (ffn_down_exps).  Dense deltas attach to the matrices in load_layer(); expert deltas attach
+    // to the MoE paths through Engine::lora_exps_attach().
+    lora_.reset();
+    if (!opt_.lora_files.empty()) {
+        lora_ = std::make_unique<LoraSet>(LoraSet::load(opt_.lora_files, (int) n_layer_));
+        if (lora_->tensors == 0 && lora_->exps_tensors == 0)
+            throw std::runtime_error(
+                "--lora: no LoRA target (ssm_out, attn_output, ffn_down_shexp, attn_q, attn_k, attn_v, "
+                "ffn_gate_shexp, ffn_up_shexp, attn_qkv_gate, ssm_beta_alpha, ffn_down_exps) in the adapter");
+        int layers_with = 0;
+        for (const auto& ls : lora_->layers) {
+            int n = 0;
+            for (const auto& v : ls)
+                if (!v.empty()) ++n;
+            if (n) ++layers_with;
+        }
+        int layers_exps = 0;
+        for (const auto& ls : lora_->layers_exps)
+            if (!ls.empty()) ++layers_exps;
+        std::fprintf(stderr, "strata-poly: LoRA: %d dense target matrices on %d layers, %d routed-expert pairs\n",
+                     lora_->tensors, layers_with, lora_->exps_tensors);
+        if (layers_exps)
+            std::fprintf(stderr, "strata-poly: LoRA: routed-expert ffn_down_exps on %d layers\n", layers_exps);
+    }
     validate_draft_head_options();
 #if !defined(STRATA_GPU_METAL)
     {
@@ -896,6 +921,66 @@ void Qwen4::load_layer(int il) {
                            n_embd_, 1, kExactBF16);
 #endif
 
+    // --lora: attach the layer's dense LoRA deltas to its matrices (Engine::lin adds scale * B (A x) to the product).
+    if (lora_ && (size_t) il < lora_->layers.size()) {
+        const auto& ls = lora_->layers[(size_t) il];
+        auto attach = [&](int slot, const Dev& d, const char* target) {
+            if (!ls[(size_t) slot].empty()) lora_reset_weight(d.p);
+            for (const LoraSlotWeights& w : ls[(size_t) slot]) {
+                if (d.n_in != w.n_in || d.n_out != w.n_out)
+                    throw std::runtime_error("LoRA target " + std::string(target) + " at layer " + std::to_string(il) +
+                                             " has shape [" + std::to_string(w.n_in) + ", " + std::to_string(w.n_out) +
+                                             "], but the model matrix is [" + std::to_string(d.n_in) + ", " +
+                                             std::to_string(d.n_out) + "]");
+                lora_attach(d.p, w.a.data(), w.b.data(), w.n_in, w.n_out, w.rank, w.scale);
+            }
+        };
+        if (B.wo.p) {
+            if (B.gdn) {
+                if (!ls[LoraSet::kAttnOut].empty())
+                    throw std::runtime_error("LoRA target attn_output at layer " + std::to_string(il) +
+                                             ", but that layer is a Gated Delta Net layer");
+                attach(LoraSet::kSsmOut, B.wo, "ssm_out");
+                if (B.wqkv_gate.p) attach(LoraSet::kAttnQkvGate, B.wqkv_gate, "attn_qkv_gate");
+                if (B.beta_alpha.p) attach(LoraSet::kSsmBetaAlpha, B.beta_alpha, "ssm_beta_alpha");
+            } else {
+                if (!ls[LoraSet::kSsmOut].empty())
+                    throw std::runtime_error("LoRA target ssm_out at layer " + std::to_string(il) +
+                                             ", but that layer is an attention layer");
+                attach(LoraSet::kAttnOut, B.wo, "attn_output");
+                if (B.wq.p) {
+                    attach(LoraSet::kAttnQ, B.wq, "attn_q");
+                    attach(LoraSet::kAttnK, B.wk, "attn_k");
+                    attach(LoraSet::kAttnV, B.wv, "attn_v");
+                }
+            }
+        }
+        if (B.gdn && (!ls[LoraSet::kAttnQ].empty() || !ls[LoraSet::kAttnK].empty() ||
+                      !ls[LoraSet::kAttnV].empty()))
+            throw std::runtime_error("LoRA target attn_q/attn_k/attn_v at layer " + std::to_string(il) +
+                                     ", but that layer is a Gated Delta Net layer");
+        if (B.gdn && B.wo.p && !ls[LoraSet::kAttnQkvGate].empty() && !B.wqkv_gate.p)
+            throw std::runtime_error("LoRA target attn_qkv_gate at layer " + std::to_string(il) +
+                                     ", but that layer uses separate attn_qkv/attn_gate weights");
+        if (B.gdn && B.wo.p && !ls[LoraSet::kSsmBetaAlpha].empty() && !B.beta_alpha.p)
+            throw std::runtime_error("LoRA target ssm_beta_alpha at layer " + std::to_string(il) +
+                                     ", but that layer uses separate ssm_alpha/ssm_beta weights");
+        if (L.sh_down.p) attach(LoraSet::kFfnDownShexp, L.sh_down, "ffn_down_shexp");
+        if (L.sh_gate.p) attach(LoraSet::kFfnGateSh, L.sh_gate, "ffn_gate_shexp");
+        if (L.sh_up.p) attach(LoraSet::kFfnUpSh, L.sh_up, "ffn_up_shexp");
+    }
+    // --lora: routed-expert deltas (ffn_down_exps).  load_layer() may run again for the same layer: attach once.
+    if (lora_ && (size_t) il < lora_->layers_exps.size() && !lora_has_exps(il)) {
+        for (const LoraExpsWeights& w : lora_->layers_exps[(size_t) il]) {
+            if (w.n_in != n_ff_exp_ || w.n_out != n_embd_ || w.n_expert != n_expert_)
+                throw std::runtime_error("LoRA target ffn_down_exps at layer " + std::to_string(il) + " has shape [" +
+                                         std::to_string(w.n_in) + ", " + std::to_string(w.n_out) + ", " +
+                                         std::to_string(w.n_expert) + "], but the model experts are [" +
+                                         std::to_string(n_ff_exp_) + ", " + std::to_string(n_embd_) + ", " +
+                                         std::to_string(n_expert_) + "]");
+            lora_exps_attach(il, w.a.data(), w.b.data(), w.n_in, w.n_out, w.rank, w.n_expert, w.scale);
+        }
+    }
     if (il == n_layer_ - 1) {
         out_hc_ = load_gr(-1, "output_hc", false);
     }
@@ -4153,6 +4238,10 @@ void Qwen4::stop_ple_warmer() {
 }
 
 bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {
+    const auto done = [&]() {
+        for (int i = 0; i < count; ++i) lora_apply(*ws[i], xn_, ys[i], n, xq_);
+        return true;
+    };
 #if defined(STRATA_GPU_METAL)
     static const bool enabled = [] {
         const char* v = std::getenv("STRATA_METAL_LIN_MIXED");
@@ -4177,13 +4266,13 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
     if (n == 1) {
         if (kernels::native_mmvq_many_fits(t0, m, n_in)) {
             kernels::native_mmvq_many(t0, m, n_in, st_);
-            return true;
+            return done();
         }
         return false;
     }
     if (kernels::native_mmvq_many_rows_fits(t0, m, n_in, n)) {
         kernels::native_mmvq_many_rows(t0, m, n_in, n, st_);
-        return true;
+        return done();
     }
     return false;
 #else
@@ -4208,13 +4297,13 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
                     sc[i] = ws[i]->scale;
                     no[i] = ws[i]->n_out;
                 }
-                if (dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, count, n_in, xn_, n, st_)) return true;
+                if (dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, count, n_in, xn_, n, st_)) return done();
             }
             if (xq_ && (n < 32 || !dense_tc_ || recording_) && count <= prefill_q8::kMaxDecodeMats) {
                 prefill_q8::DecodeMat dm[prefill_q8::kMaxDecodeMats];
                 for (int i = 0; i < count; ++i) dm[i] = {ws[i]->p, ys[i], ws[i]->n_out, ws[i]->scale};
                 prefill_q8::mmvq_multi(dm, count, xq_, n_in, n, st_);
-                return true;
+                return done();
             }
             return false;
         }
@@ -4248,17 +4337,19 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) 
     if (n == 1) {
         if (same_type && kernels::native_mmvq_many_fits(types[0], m, n_in)) {
             kernels::native_mmvq_many(types[0], m, n_in, st_);
-            return true;
+            return done();
         }
-        if (kernels::native_mmvq_mixed_fits(types, m, n_in))
-            return kernels::native_mmvq_mixed(types, m, n_in, st_);
+        if (kernels::native_mmvq_mixed_fits(types, m, n_in) &&
+            kernels::native_mmvq_mixed(types, m, n_in, st_))
+            return done();
         return false;
     }
     if (count == 2 && same_type &&
         kernels::native_mmvq_pair(types[0], m.w[0], m.w[1], xq_, m.y[0], m.y[1], n_in, m.n_out[0], n, st_, m.n_out[1]))
-        return true;
-    if (!has_large_b6 && kernels::native_mmvq_mixed_rows_fits(types, m, n_in, n))
-        return kernels::native_mmvq_mixed_rows(types, m, n_in, n, st_);
+        return done();
+    if (!has_large_b6 && kernels::native_mmvq_mixed_rows_fits(types, m, n_in, n) &&
+        kernels::native_mmvq_mixed_rows(types, m, n_in, n, st_))
+        return done();
     return false;
 #endif
 }
