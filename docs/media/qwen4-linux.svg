@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="526" viewBox="0 0 960 526" role="img" aria-labelledby="title description">
+  <title id="title">Qwen4 generation on five NVIDIA systems</title>
+  <desc id="description">Generation only, measured across three warm requests per system. Both engines use Qwen4 AD-IQ2_XS with MTP. Bars share a zero to 200 tokens per second scale.</desc>
+  <!-- docs/bench-results/2026-12-30-r21/qwen4-linux.csv -->
+  <g font-family="Arial, Helvetica, sans-serif">
+  <rect x="0" y="0" width="960" height="526" rx="18" fill="#0c1618"/>
+  <path d="M32 30l18 -9 18 9 -18 9z M32 38l18 9 18 -9 M32 46l18 9 18 -9" fill="none" stroke="#5af5ab" stroke-width="3.5" stroke-linejoin="round"/>
+  <text x="84" y="49" font-size="31" fill="#f0faf6" font-weight="bold">Qwen4 35B-A3B</text>
+  <text x="928" y="46" font-size="19" fill="#5af5ab" font-weight="bold" text-anchor="end">AD-IQ2_XS  ·  MTP</text>
+  <text x="32" y="86" font-size="20" fill="#b4caca">Generation speed  ·  3 requests per system  ·  Linux CUDA  ·  8K context</text>
+  <rect x="32" y="108" width="896" height="1" rx="0" fill="#304142"/>
+  <text x="32" y="143" font-size="18" fill="#b4caca">GPU / CPU</text>
+  <text x="328" y="143" font-size="18" fill="#b4caca">Tokens per second</text>
+  <rect x="526" y="129" width="14" height="14" rx="3" fill="#5af5ab"/>
+  <text x="548" y="143" font-size="18" fill="#f0faf6" font-weight="bold">atomic-engine</text>
+  <rect x="699" y="129" width="14" height="14" rx="3" fill="#87a8ac"/>
+  <text x="721" y="143" font-size="18" fill="#f0faf6" font-weight="bold">llama.cpp</text>
+  <text x="928" y="143" font-size="18" fill="#b4caca" text-anchor="end">Speedup</text>
+  <rect x="16" y="160" width="928" height="68" rx="8" fill="#142527"/>
+  <text x="32" y="191" font-size="21" fill="#f0faf6" font-weight="bold">RTX 3060 Ti  ·  8 GB</text>
+  <text x="32" y="215" font-size="17" fill="#b4caca">Threadripper PRO 3945WX</text>
+  <rect x="328" y="174" width="77.5" height="14" rx="3" fill="#5af5ab"/>
+  <text x="793" y="188" font-size="20" fill="#f0faf6" font-weight="bold" text-anchor="end">40.05</text>
+  <rect x="328" y="200" width="49.76" height="14" rx="3" fill="#87a8ac"/>
+  <text x="793" y="214" font-size="20" fill="#b4caca" text-anchor="end">25.72</text>
+  <text x="928" y="202" font-size="24" fill="#5af5ab" font-weight="bold" text-anchor="end">1.56×</text>
+  <text x="32" y="262" font-size="21" fill="#f0faf6" font-weight="bold">RTX 3060 Ti  ·  8 GB</text>
+  <text x="32" y="286" font-size="17" fill="#b4caca">Xeon E5-2699 v4</text>
+  <rect x="328" y="245" width="152.56" height="14" rx="3" fill="#5af5ab"/>
+  <text x="793" y="259" font-size="20" fill="#f0faf6" font-weight="bold" text-anchor="end">78.84</text>
+  <rect x="328" y="271" width="33.64" height="14" rx="3" fill="#87a8ac"/>
+  <text x="793" y="285" font-size="20" fill="#b4caca" text-anchor="end">17.39</text>
+  <text x="928" y="273" font-size="24" fill="#5af5ab" font-weight="bold" text-anchor="end">4.53×</text>
+  <rect x="16" y="302" width="928" height="68" rx="8" fill="#142527"/>
+  <text x="32" y="333" font-size="21" fill="#f0faf6" font-weight="bold">RTX 3060  ·  12 GB</text>
+  <text x="32" y="357" font-size="17" fill="#b4caca">Xeon E5-2680 v4</text>
+  <rect x="328" y="316" width="144.02" height="14" rx="3" fill="#5af5ab"/>
+  <text x="793" y="330" font-size="20" fill="#f0faf6" font-weight="bold" text-anchor="end">74.43</text>
+  <rect x="328" y="342" width="99.07" height="14" rx="3" fill="#87a8ac"/>
+  <text x="793" y="356" font-size="20" fill="#b4caca" text-anchor="end">51.20</text>
+  <text x="928" y="344" font-size="24" fill="#5af5ab" font-weight="bold" text-anchor="end">1.45×</text>
+  <text x="32" y="404" font-size="21" fill="#f0faf6" font-weight="bold">RTX 5070  ·  12 GB</text>
+  <text x="32" y="428" font-size="17" fill="#b4caca">Core i7-11700KF</text>
+  <rect x="328" y="387" width="314.15" height="14" rx="3" fill="#5af5ab"/>
+  <text x="793" y="401" font-size="20" fill="#f0faf6" font-weight="bold" text-anchor="end">162.35</text>
+  <rect x="328" y="413" width="188.11" height="14" rx="3" fill="#87a8ac"/>
+  <text x="793" y="427" font-size="20" fill="#b4caca" text-anchor="end">97.22</text>
+  <text x="928" y="415" font-size="24" fill="#5af5ab" font-weight="bold" text-anchor="end">1.67×</text>
+  <rect x="16" y="444" width="928" height="68" rx="8" fill="#142527"/>
+  <text x="32" y="475" font-size="21" fill="#f0faf6" font-weight="bold">RTX 5060 Ti  ·  16 GB</text>
+  <text x="32" y="499" font-size="17" fill="#b4caca">Ryzen 5 3600</text>
+  <rect x="328" y="458" width="354.52" height="14" rx="3" fill="#5af5ab"/>
+  <text x="793" y="472" font-size="20" fill="#f0faf6" font-weight="bold" text-anchor="end">183.22</text>
+  <rect x="328" y="484" width="234.76" height="14" rx="3" fill="#87a8ac"/>
+  <text x="793" y="498" font-size="20" fill="#b4caca" text-anchor="end">121.32</text>
+  <text x="928" y="486" font-size="24" fill="#5af5ab" font-weight="bold" text-anchor="end">1.51×</text>
+  </g>
+</svg>

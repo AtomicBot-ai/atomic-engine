@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="352" viewBox="0 0 960 352" role="img" aria-labelledby="title description">
+  <title id="title">Qwen4 Auto on an RTX 4070 Laptop</title>
+  <desc id="description">Qwen4 Auto on Windows. The updated profile reduced median prefill from 1648 to 1278 ms and increased generation from 77.12 to 87.49 tokens per second. Each panel starts at zero.</desc>
+  <!-- docs/bench-results/2026-12-30-r21/qwen4.csv -->
+  <g font-family="Arial, Helvetica, sans-serif">
+  <rect x="0" y="0" width="960" height="352" rx="18" fill="#0c1618"/>
+  <path d="M32 30l18 -9 18 9 -18 9z M32 38l18 9 18 -9 M32 46l18 9 18 -9" fill="none" stroke="#5af5ab" stroke-width="3.5" stroke-linejoin="round"/>
+  <text x="84" y="49" font-size="31" fill="#f0faf6" font-weight="bold">Qwen4 35B-A3B</text>
+  <text x="928" y="46" font-size="19" fill="#5af5ab" font-weight="bold" text-anchor="end">AD-IQ2_XS  ·  MTP</text>
+  <text x="32" y="86" font-size="20" fill="#b4caca">RTX 4070 Laptop  ·  8 GB VRAM  ·  64 GB RAM  ·  Windows CUDA  ·  8K context</text>
+  <rect x="20" y="111" width="450" height="222" rx="13" fill="#142527"/>
+  <text x="41" y="149" font-size="24" fill="#f0faf6" font-weight="bold">Prefill time</text>
+  <text x="41" y="179" font-size="18" fill="#b4caca">3,135 input tokens  ·  Median of 3</text>
+  <text x="448" y="150" font-size="21" fill="#5af5ab" font-weight="bold" text-anchor="end">22.4% less time</text>
+  <text x="41" y="220" font-size="19" fill="#b4caca">Previous Auto</text>
+  <text x="448" y="220" font-size="21" fill="#f0faf6" font-weight="bold" text-anchor="end">1,648 ms</text>
+  <rect x="42" y="230" width="405" height="11" rx="4" fill="#273b3e"/>
+  <rect x="42" y="230" width="370.87" height="11" rx="4" fill="#87a8ac"/>
+  <text x="41" y="277" font-size="19" fill="#f0faf6" font-weight="bold">Updated Auto</text>
+  <text x="448" y="277" font-size="21" fill="#5af5ab" font-weight="bold" text-anchor="end">1,278 ms</text>
+  <rect x="42" y="287" width="405" height="11" rx="4" fill="#273b3e"/>
+  <rect x="42" y="287" width="287.64" height="11" rx="4" fill="#5af5ab"/>
+  <rect x="490" y="111" width="450" height="222" rx="13" fill="#142527"/>
+  <text x="511" y="149" font-size="24" fill="#f0faf6" font-weight="bold">Generation</text>
+  <text x="511" y="179" font-size="18" fill="#b4caca">3 replies  ·  257 tokens each</text>
+  <text x="918" y="150" font-size="21" fill="#5af5ab" font-weight="bold" text-anchor="end">13.5% faster</text>
+  <text x="511" y="220" font-size="19" fill="#b4caca">Previous Auto</text>
+  <text x="918" y="220" font-size="21" fill="#f0faf6" font-weight="bold" text-anchor="end">77.12 tok/s</text>
+  <rect x="512" y="230" width="405" height="11" rx="4" fill="#273b3e"/>
+  <rect x="512" y="230" width="312.32" height="11" rx="4" fill="#87a8ac"/>
+  <text x="511" y="277" font-size="19" fill="#f0faf6" font-weight="bold">Updated Auto</text>
+  <text x="918" y="277" font-size="21" fill="#5af5ab" font-weight="bold" text-anchor="end">87.49 tok/s</text>
+  <rect x="512" y="287" width="405" height="11" rx="4" fill="#273b3e"/>
+  <rect x="512" y="287" width="354.34" height="11" rx="4" fill="#5af5ab"/>
+  </g>
+</svg>

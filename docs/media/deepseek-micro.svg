@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="352" viewBox="0 0 960 352" role="img" aria-labelledby="title description">
+  <title id="title">DeepSeek V4.1 Flash 1214 with MICRO B40</title>
+  <desc id="description">DeepSeek V4.1 Flash 1214 generation with all six experts and with MICRO B40. Both panels use the same zero to 50 tokens per second scale.</desc>
+  <!-- docs/bench-results/2026-12-30-r21/deepseek.csv -->
+  <g font-family="Arial, Helvetica, sans-serif">
+  <rect x="0" y="0" width="960" height="352" rx="18" fill="#0c1618"/>
+  <path d="M32 30l18 -9 18 9 -18 9z M32 38l18 9 18 -9 M32 46l18 9 18 -9" fill="none" stroke="#5af5ab" stroke-width="3.5" stroke-linejoin="round"/>
+  <text x="84" y="49" font-size="31" fill="#f0faf6" font-weight="bold">DeepSeek V4.1 Flash 1214</text>
+  <text x="928" y="46" font-size="19" fill="#5af5ab" font-weight="bold" text-anchor="end">IQ2_XXS  ·  DSpark</text>
+  <text x="32" y="86" font-size="20" fill="#b4caca">Generation speed  ·  32 reasoning tasks  ·  Linux CUDA  ·  8K context</text>
+  <rect x="20" y="111" width="450" height="222" rx="13" fill="#142527"/>
+  <text x="41" y="149" font-size="24" fill="#f0faf6" font-weight="bold">RTX 5090</text>
+  <text x="41" y="179" font-size="18" fill="#b4caca">32 GB VRAM  ·  Ryzen 9 9950X</text>
+  <text x="448" y="150" font-size="21" fill="#5af5ab" font-weight="bold" text-anchor="end">48.7% faster</text>
+  <text x="41" y="220" font-size="19" fill="#b4caca">All six experts</text>
+  <text x="448" y="220" font-size="21" fill="#f0faf6" font-weight="bold" text-anchor="end">31.22 tok/s</text>
+  <rect x="42" y="230" width="405" height="11" rx="4" fill="#273b3e"/>
+  <rect x="42" y="230" width="252.87" height="11" rx="4" fill="#87a8ac"/>
+  <text x="41" y="277" font-size="19" fill="#f0faf6" font-weight="bold">MICRO B40</text>
+  <text x="448" y="277" font-size="21" fill="#5af5ab" font-weight="bold" text-anchor="end">46.41 tok/s</text>
+  <rect x="42" y="287" width="405" height="11" rx="4" fill="#273b3e"/>
+  <rect x="42" y="287" width="375.93" height="11" rx="4" fill="#5af5ab"/>
+  <rect x="490" y="111" width="450" height="222" rx="13" fill="#142527"/>
+  <text x="511" y="149" font-size="24" fill="#f0faf6" font-weight="bold">RTX 4090</text>
+  <text x="511" y="179" font-size="18" fill="#b4caca">24 GB VRAM  ·  EPYC 7K62</text>
+  <text x="918" y="150" font-size="21" fill="#5af5ab" font-weight="bold" text-anchor="end">45.4% faster</text>
+  <text x="511" y="220" font-size="19" fill="#b4caca">All six experts</text>
+  <text x="918" y="220" font-size="21" fill="#f0faf6" font-weight="bold" text-anchor="end">24.19 tok/s</text>
+  <rect x="512" y="230" width="405" height="11" rx="4" fill="#273b3e"/>
+  <rect x="512" y="230" width="195.91" height="11" rx="4" fill="#87a8ac"/>
+  <text x="511" y="277" font-size="19" fill="#f0faf6" font-weight="bold">MICRO B40</text>
+  <text x="918" y="277" font-size="21" fill="#5af5ab" font-weight="bold" text-anchor="end">35.17 tok/s</text>
+  <rect x="512" y="287" width="405" height="11" rx="4" fill="#273b3e"/>
+  <rect x="512" y="287" width="284.9" height="11" rx="4" fill="#5af5ab"/>
+  </g>
+</svg>

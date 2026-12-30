@@ -149,43 +149,47 @@ In [Atomic Chat](https://atomic.chat/), select **atomic-engine** for a supported
 
 ## Benchmarks
 
-[Qwen4](#qwen4-on-an-8-gb-laptop-gpu) · [DeepSeek and MICRO](#deepseek-v41-flash-1214) · [Qwen4 vs. llama.cpp](#qwen4-35b-on-seven-nvidia-gpus) · [Muse Glimmer](#muse-glimmer-15-on-eight-devices) · [Nano 95B](#nemochonk-nano-95b-on-seven-nvidia-gpus) · [Auto 3](#auto-3-results)
-
-**Prefill** measures how quickly the engine reads a prompt. **Generation** measures output tokens per second after the first token. The two comparisons below used development builds. The long-context check used the r21 source.
+[Qwen4 Auto](#qwen4-on-an-8-gb-laptop-gpu) · [DeepSeek and MICRO](#deepseek-v41-flash-1214) · [Qwen4 vs. llama.cpp](#qwen4-on-five-nvidia-systems) · [Muse Glimmer](#muse-glimmer-15-on-eight-devices) · [Nano 95B](#nemochonk-nano-95b-on-seven-nvidia-gpus) · [Auto 3](#auto-3-results)
 
 ### Qwen4 on an 8 GB laptop GPU
 
-On Windows 11 with an RTX 4070 Laptop, Core i7-14700HX and 64 GB of RAM, the updated CUDA Auto profile reused prompt buffers for **1,275 additional expert slots** during generation. Auto checks available memory and transfer speed before enabling this cache.
+**22.4% less time to read the prompt. 13.5% faster generation.** On an RTX 4070 Laptop, the updated CUDA Auto profile reused prompt buffers to fit 1,275 additional expert slots in VRAM.
 
-| Qwen4-35B-A3B AD-IQ2_XS | Previous Auto | Updated Auto | Change |
-| --- | ---: | ---: | ---: |
-| Time to read 3,135 tokens, median of three | 1,648 ms | **1,278 ms** | 22.4% less time |
-| Generation across three 257-token replies | 77.12 TPS | **87.49 TPS** | 13.5% faster |
+<img src="docs/media/qwen4-auto.svg" width="100%" alt="Qwen4 AD-IQ2_XS on an RTX 4070 Laptop. Median time to read 3,135 tokens fell from 1,648 to 1,278 ms. Generation rose from 77.12 to 87.49 tokens per second.">
 
-Both runs used an 8,192-token context, embedded MTP and `--auto --lock-experts`. The pinned copy used 9.9 GiB of RAM. The long replies differed. [Test setup and per-request timings](docs/bench-results/2026-12-30-r21/README.md#qwen4)
+Both development builds ran on Windows 11 with a Core i7-14700HX, 64 GB RAM, embedded MTP and `--auto --lock-experts`. [Auto settings and timings](docs/bench-results/2026-12-30-r21/README.md#qwen4)
 
 ### DeepSeek V4.1 Flash 1214
 
-The [Windows and Linux CUDA 13 setup](docs/models/ds41-r2.md) downloads about **257.5 GB** of weights including DSpark. DSpark proposes tokens for the model to verify. The default download also enables **MICRO B40**, which predicts which expert computations to skip. This can change the answer. Use `--ds41-mode full` to keep all six selected experts.
+**Up to 48.7% faster generation with MICRO B40.** DSpark proposes tokens. MICRO predicts which expert computations the model can skip while reading the prompt and verifying those tokens.
 
-| Linux CUDA · IQ2_XXS with DSpark | Generation, full → B40 | Mean time to finish, full → B40 | Correct answers, full → B40 |
-| --- | ---: | ---: | ---: |
-| RTX 5090 32 GB · Ryzen 9 9950X | 31.22 → **46.41 TPS** | 25.32 → 22.97 s | 29 → 29 of 32 |
-| RTX 4090 24 GB · EPYC 7K62 | 24.19 → **35.17 TPS** | 35.21 → 32.01 s | 31 → 28 of 32 |
+<img src="docs/media/deepseek-micro.svg" width="100%" alt="DeepSeek V4.1 Flash IQ2_XXS with DSpark on Linux CUDA. Compared with all six experts, MICRO B40 raised generation from 31.22 to 46.41 tokens per second on the RTX 5090 and from 24.19 to 35.17 on the RTX 4090.">
 
-Each R2 development run used the same 32 reasoning tasks, an 8,192-token context and up to 2,048 output tokens. B40 produced longer replies on average. In a separate RTX 5090 test with B40, refreshing the expert cache during generation raised throughput from **47.40 to 50.84 TPS** with identical output tokens on all 32 tasks. [Scores, timings and limits](docs/bench-results/2026-12-30-r21/README.md#micro-and-expert-caching)
+In a separate RTX 5090 test, dynamic expert caching pushed B40 from **47.40 to 50.84 tokens/s** with identical output tokens on all 32 tasks. These R2 development runs used up to 2,048 output tokens. MICRO can change answers. [Benchmarks and scores](docs/bench-results/2026-12-30-r21/README.md#micro-and-expert-caching)
 
-**Long context in r21.** Auto sizes the context at startup based on available RAM and VRAM. Set `--auto --max-context 32768` on the worker or `--context 32768` in setup to request a specific limit. On a Linux H100 NVL with IQ2_XXS, DSpark and B40, the r21 worker read **32,728 tokens in 340.5 seconds** and returned the exact phrase hidden near the beginning. The [two long-prompt checks](docs/bench-results/2026-12-30-r21/README.md#long-context) used a separate SM90 build. Windows long prompts with real weights remain untested.
+**32K context with DSpark.** The [r21 Linux test](docs/bench-results/2026-12-30-r21/README.md#long-context) on an H100 NVL recovered the exact phrase hidden near the start of a 32,728-token prompt. Let Auto size the context or request `--auto --max-context 32768`. [Get started on Windows or Linux](docs/models/ds41-r2.md)
+
+### Qwen4 on five NVIDIA systems
+
+**1.45× to 4.53× the generation rate of llama.cpp** on the same Qwen4 AD-IQ2_XS weights. On an RTX 5060 Ti with 16 GB of VRAM, atomic-engine reached **183.22 tokens/s**.
+
+<img src="docs/media/qwen4-linux.svg" width="100%" alt="Qwen4 generation on five Linux systems. atomic-engine generated 40.05 and 78.84 tokens/s on two RTX 3060 Ti systems, 74.43 on RTX 3060, 162.35 on RTX 5070 and 183.22 on RTX 5060 Ti.">
+
+Both engines used MTP on Linux CUDA. Rates cover generation after the first token across three requests per system, excluding model loading and prompt processing. [Systems and settings](docs/bench-results/2026-12-30-r21/README.md#five-linux-systems) · [Per-request CSV](docs/bench-results/2026-12-30-r21/qwen4-linux.csv)
 
 <a id="qwen4-35b-a3b-on-7-nvidia-gpus--atomic-engine-vs-llamacpp-vs-strata"></a>
 
-### Qwen4 35B on seven NVIDIA GPUs
+<a id="qwen4-35b-on-seven-nvidia-gpus"></a>
+<details>
+<summary>Earlier Qwen4 comparison · AD-IQ3_S on seven NVIDIA GPUs</summary>
 
 On the four 8–12 GB cards, atomic-engine generated **2.37–3.12×** as many tokens per second as llama.cpp. Both engines used the same 31 GB AD-IQ3_S file. For each GPU, the chart takes the faster of two llama.cpp v1.1.1 runs, one with default flags and one with MTP.
 
 <img src="docs/media/qwen4-35b-decode.svg" width="100%" alt="Qwen4 generation speed. On the RTX 4060 Ti 8 GB, atomic-engine generated 74.2 TPS and llama.cpp 31.3 TPS. On the RTX 5090 the rates were 417.2 and 291.6 TPS.">
 
 Each configuration ran one warm request with an 80-token prompt, 512 output tokens, temperature zero and thinking off. [Full report including Strata and commands at `d4e2ec90f`](docs/bench-results/2026-12-05-qwen4-35b-7-nvidia/README.md) · [Raw CSV](docs/bench-results/2026-12-05-qwen4-35b-7-nvidia/results.csv)
+
+</details>
 
 ### Muse Glimmer 1.5 on eight devices
 

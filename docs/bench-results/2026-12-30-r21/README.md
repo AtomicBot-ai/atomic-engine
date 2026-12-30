@@ -17,6 +17,24 @@ Each process ran one excluded warm-up, then six greedy requests without prefix r
 
 The [separate memory pressure check](../2026-12-30-cuda-memory-auto/README.md) used the same laptop with a 4,096-token context and MTP window 8. The probe raised the reserve temporarily. Free VRAM rose from 396 to 668 MiB. The first idle refill used 64 MiB. The result measures memory returned under a simulated shortfall.
 
+## Five Linux systems
+
+The [December 30 Qwen4 comparison](qwen4-linux.csv) used [atomic-engine at `c59051560`](https://github.com/AtomicBot-ai/atomic-engine/commit/c59051560f84839562932e7f61557f38e63a7374) and llama.cpp b13813 on Linux x86-64 with CUDA 12.8. Both loaded the same two Qwen4-35B-A3B AD-IQ2_XS files with PLE, used MTP, an 8,192-token context and temperature zero. Each engine ran alone on each host.
+
+| CSV host | GPU and VRAM | CPU | Generation, atomic-engine | Generation, llama.cpp |
+| --- | --- | --- | ---: | ---: |
+| d8 | RTX 3060 Ti 8 GB | Threadripper PRO 3945WX | 40.05 tok/s | 25.72 tok/s |
+| r11 | RTX 3060 Ti 8 GB | Xeon E5-2699 v4 | 78.84 tok/s | 17.39 tok/s |
+| r8 | RTX 3060 12 GB | Xeon E5-2680 v4 | 74.43 tok/s | 51.20 tok/s |
+| p16 | RTX 5070 12 GB | Core i7-11700KF | 162.35 tok/s | 97.22 tok/s |
+| r16 | RTX 5060 Ti 16 GB | Ryzen 5 3600 | 183.22 tok/s | 121.32 tok/s |
+
+The two 3060 Ti rows are different systems. The d8 and p16 machines had 7.75 and 15.47 GiB of physical RAM. On shared hosts r11, r8 and r16, approximately 13, 8.6 and 13.5 GiB were available at startup. CPU quotas, host memory pressure and placement varied. Compare within each row.
+
+atomic-engine used `--auto`, a four-token MTP window, FP16 KV, direct PLE reads and prompt batch 3,136. Only p16 and r16 added `--lock-experts`. llama.cpp used automatic placement, a 512 MiB target reserve and up to three MTP draft tokens.
+
+After an excluded 36 → 16 warm-up, each process handled code (103 → 65 tokens), a log (3,135 → 16) and design (173 → 65) once each, without prefix reuse. The chart divides 143 token intervals by the sum of generation times (`tg_ms` in milliseconds converted to seconds). Ratios use unrounded rates. The CSV also records prefill (`pp_ms`) and client elapsed seconds (`wall`). End-to-end timing includes input processing and transport over a local pipe for atomic-engine or HTTP for llama.cpp. Output text and draft acceptance can differ. This series did not grade answers.
+
 ## MICRO and expert caching
 
 [Per-task records](deepseek.csv) cover three paired experiments with development builds of atomic-engine R2 on Linux CUDA 13. They used DeepSeek V4.1 Flash 1214 GSQ-RCO IQ2_XXS, Engram IQ4_NL and DSpark MXFP4. Each comparison kept the GPU and host fixed.
