@@ -5,6 +5,7 @@
 #define STRATA_POLY_IQ8_VNNI 0
 #define STRATA_POLY_IQ8_FN cpu_iq8_dot_rows_avx2
 #include "cpu_iq_avx2_8row.inc"
+#include "dsv41_iq.inc"
 
 // Reuse Fmt32 and the sign tables in the AVX2 translation unit only.
 #include "cpu_iq_q81_avx2.inc"

@@ -88,6 +88,10 @@ if [ "$entry" = strata ] && [ "${STRATA_PACKAGE_POLY:-0}" = 1 ]; then
   cp "$build/strata-poly" "$stage/"
   set -- "$@" --binary "$build/strata-poly"
 fi
+if [ -f "$stage/strata-poly" ]; then
+  mkdir -p "$stage/licenses"
+  cp tools/research/ds41-r2/windows/LICENSE.arm "$stage/licenses/LICENSE.arm"
+fi
 if [ -f "$stage/strata-vision" ]; then set -- "$@" --binary "$stage/strata-vision"; fi
 "$py" tools/packaging/collect_libs.py "$@" --search "${CUDA_HOME:-/usr/local/cuda}/lib64" --out "$stage" --also 'libcublasLt.so*'
 if [ "$entry" = strata ]; then shape_check env LD_LIBRARY_PATH="$stage" "$stage/strata"; fi

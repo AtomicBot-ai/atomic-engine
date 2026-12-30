@@ -1,11 +1,22 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#include "dsv41_groups.hpp"
+#include "dsv41_prefill_batch.hpp"
 #include "cpu_iq_avx2_8row.hpp"
 #include "cpu_iq_q81.hpp"
 
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
 #endif
 
 #include "strata/platform/cpu_relax.hpp"
@@ -22,10 +33,26 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <memory>
 #include <numeric>
+#include <stdexcept>
 #include <utility>
 
 namespace strata::poly {
+#include "dsv41_memory.inc"
+#if defined(STRATA_DS41_R2_CUDA) && defined(STRATA_POLY_HAVE_CPU_IQ8)
+namespace detail {
+extern const Dsv41Dots ds41_gather_avx2;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+extern const Dsv41Dots ds41_gather_vnni;
+#endif
+}
+#endif
+#ifdef STRATA_DS41_R2_CUDA
+#define STRATA_DS41_WINDOW_PAGES
+#include "dsv41_expert_pages.inc"
+#endif
+
 #ifdef STRATA_POLY_HAVE_IQ2XS_AVX2
 namespace detail {
 void cpu_iq2xs_avx2_dot_rows(int n, int rows, float* s, const void* w, const void* const* a);
@@ -111,6 +138,7 @@ struct Rows {
     Q::DotRowsFn dots = nullptr;   // the same products for several activation rows at once, where there is one
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
+    bool iq2_window = false;
     int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
     int blck = 1;          // values a block of the weights
     int act_blck = 1;      // values a block of the activations
@@ -225,6 +253,10 @@ int cpu_iq8_min_m(int type, bool has_dots) noexcept {
 
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
+    if (t.iq2_window) {
+        for (int q = 0; q < nr; ++q) t.dots(n, m, s[q], w + (size_t) q * row_bytes, a);
+        return;
+    }
     if (t.act_type >= 0 && m >= cpu_iq8_min_m(t.weight_type, t.dots != nullptr) && (n % 256) == 0 && cpu_iq8_enabled() &&
         cpu_iq8_supported(t.weight_type)) {
         for (int q = 0; q < nr; ++q) {
@@ -617,11 +649,123 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
     return true;
 }
 
-void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
+// The opt-in mapped prompt path reuses the verifier team but never
+// installs a verification scope or changes the prompt's dot kernels.
+static Workers& ds41_workers(Workers& normal, Dsv41Groups* scope, bool wide_prompt) {
+    if (!wide_prompt && (!scope || (scope->cpu_probe >= 0 && !(scope->cpu_probe & 1)))) return normal;
+    static const int requested = [] {
+        const char* text = std::getenv("STRATA_POLY_DS41_EXPERT_THREADS");
+        if (!text || !*text) return 0;
+        char* end = nullptr;
+        const long n = std::strtol(text, &end, 10);
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (*end || n < 1 || n > 64 || (hw && (unsigned) n > hw))
+            throw std::runtime_error("DS41 expert thread count exceeds the CPU or is outside 1..64");
+        return (int) n;
+    }();
+    if (!requested || requested == normal.threads()) return normal;
+    static thread_local std::unique_ptr<Workers> team;
+    if (!team) team = std::make_unique<Workers>(requested);
+    return *team;
+}
+
+void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int gu_type, int u_type, int d_type,
                  int n_embd, int n_ff, const float* x, float limit, bool gelu, float* out,
                  const std::function<void()>* meanwhile, const uint8_t* late, const std::function<void(int)>* wait,
                  float situ_beta, float situ_lb, bool per_job) {
-    const Rows tg = expert_rows(gu_type), tu = expert_rows(u_type), td = expert_rows(d_type);
+    Rows tg = expert_rows(gu_type), tu = expert_rows(u_type), td = expert_rows(d_type);
+    constexpr int variant = 0;
+    constexpr bool tiles_of_six = false;
+    constexpr bool breakdown = false;
+    auto* const scope = Dsv41Groups::current;
+    const bool trace = scope && scope->trace;
+    const bool iq1_gu = gu_type == (int) Q::Type::IQ1_M && u_type == gu_type;
+    const bool iq1_down = d_type == (int) Q::Type::IQ1_M;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    // Only the target verification window installs this thread-local scope.
+    // Prompt batches, the drafter, and the public quant registry stay unchanged.
+    const Rows base_g = tg, base_d = td;
+    const auto* kernel = &detail::ds41_avx2;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    if (scope && variant!=6 && Q::isa_ok(Q::Isa::AvxVnni)) kernel = &detail::ds41_vnni;
+#endif
+#ifdef STRATA_DS41_R2_CUDA
+    // Keep the 1-token reduction for every IQ2 use. Unaccepted siblings
+    // can otherwise cross the 2-use XS or 5-use XXS reduction boundary.
+    static const bool rd09_ordered=Dsv41Groups::enabled("STRATA_POLY_DS41_RD09_ORDERED");
+    const bool ordered_verify=rd09_ordered && scope && n_embd==5120 && n_ff==2304 && rows<=6 && gu_type!=39;
+    if (ordered_verify && Dsv41Memory::active && Dsv41Memory::active->phase==0)
+        throw std::logic_error("RD10 ordered IQ2 on prefill");
+    if (ordered_verify || variant==7 || variant==9) {
+        kernel=&detail::ds41_scalar_order_avx2;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+        if((ordered_verify || variant==7) && Q::isa_ok(Q::Isa::AvxVnni)) kernel=&detail::ds41_scalar_order_vnni;
+#endif
+    }
+#endif
+    const bool can_group = scope && Q::default_arith() == Q::Arith::Avx2 && Q::isa_ok(Q::Isa::Avx2);
+#ifdef STRATA_DS41_R2_CUDA
+    static const bool new_cpu = Dsv41Groups::enabled("STRATA_POLY_DS41_NEW_CPU");
+    if (new_cpu && can_group && ordered_verify && Dsv41Memory::active &&
+        Dsv41Memory::active->phase == 1) {
+        kernel = &detail::ds41_gather_avx2;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+        if (Q::isa_ok(Q::Isa::AvxVnni)) kernel = &detail::ds41_gather_vnni;
+#endif
+        static thread_local bool reported = false;
+        if (trace && !reported) {
+            std::fprintf(stderr, "DS41_NEW_CPU gather=1\n");
+            reported = true;
+        }
+    }
+#endif
+    if (can_group && scope->iq2 && (rows <= 6 || tiles_of_six) && cpu_iq8_enabled() &&
+        cpu_iq8_min_m(16, true) == 5 && cpu_iq8_min_m(17, true) == 2) {
+        auto select_iq2 = [&](Rows& t) {
+            if (t.act_type != (int) Q::Type::Q8_K) return;
+            if (t.weight_type == (int) Q::Type::IQ2_XXS && t.dots) {
+                t.dots = kernel->iq2xxs_rows;
+                ++scope->xxs_fast;
+            } else if (t.weight_type == (int) Q::Type::IQ2_XS) {
+                t.dots = kernel->iq2xs_rows;
+                ++scope->xs_fast;
+            } else return;
+            t.iq2_window = true;
+            t.x4 = nullptr;
+        };
+        select_iq2(tg);
+        select_iq2(tu);
+        select_iq2(td);
+    }
+    if (can_group && scope->fast && (iq1_gu || iq1_down)) {
+        auto select = [kernel](Rows& t) {
+            t.dot = kernel->iq1m_one;
+            t.dots = kernel->iq1m_rows;
+            t.x4 = nullptr;
+        };
+        if (iq1_gu) { select(tg); select(tu); }
+        if (iq1_down) select(td);
+        scope->iq1_fast += 2 * int(iq1_gu) + int(iq1_down);
+    }
+#endif
+    using Timer = std::chrono::steady_clock;
+#ifdef STRATA_DS41_WINDOW_PAGES
+    const auto* const active = Dsv41Memory::active;
+    const auto prompt_mode = !scope && active && active->phase == 0 && active->trace &&
+        n_embd == Dsv41Hybrid::width && n_ff == Dsv41Hybrid::hidden && gu_type != 39 &&
+        !late && !per_job && rows > 0 && rows <= (Ds41PrefillBatch::enabled() ? Ds41PrefillBatch::rows : 6) &&
+        (n == Ds41PrefillBatch::used * rows ||
+         (Ds41PrefillBatch::micro_head() && n >= rows && n < Ds41PrefillBatch::used * rows)) &&
+        Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID") && std::getenv("STRATA_POLY_DS41_DSPARK")
+        ? Ds41ExpertPages::prompt_mode() : Ds41ExpertPages::disabled;
+    const bool prompt_trace = prompt_mode != Ds41ExpertPages::disabled;
+    const bool wide_prompt = prompt_mode == Ds41ExpertPages::slices;
+#else
+    constexpr bool prompt_trace = false, wide_prompt = false;
+#endif
+    const auto start = (trace || breakdown || prompt_trace) ? Timer::now() : Timer::time_point{};
+    Workers& workers = ds41_workers(normal, scope, wide_prompt);
+    if (trace) scope->worker_count = workers.threads();
     const size_t gu_row = Q::row_bytes(gu_type, n_embd);
     const size_t u_row = Q::row_bytes(u_type, n_embd);
     const size_t d_row = Q::row_bytes(d_type, n_ff);
@@ -693,6 +837,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     float* xlscup = any_lut_gu ? (own_lut_u ? x_lsc_u.data() : xlscp) : nullptr;
     float* xlxsup = any_lut_gu ? (own_lut_u ? x_lxs_u.data() : xlxsp) : nullptr;
     const ActFn act_from = tg.act, au_from = tu.act;
+    const auto rd_pack = breakdown ? Timer::now() : Timer::time_point{};
     const auto quantize = [&](int t) {
         const float* xt = x + (size_t) t * n_embd;
         if (any_raw_gu) {
@@ -720,8 +865,29 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     std::stable_sort(by.begin(), by.end(), [&](int a, int b) { return experts[a].gate < experts[b].gate; });
     run.clear();
     for (int i = 0; i < n; ++i)
-        if (i == 0 || experts[by[(size_t) i]].gate != experts[by[(size_t) i - 1]].gate) run.push_back(i);
+        // Tile boundaries are numerical boundaries: grouped kernels for two
+        // or more uses can round differently. Share the page, not the dot.
+        if (i==0 || variant==5 || variant==8 ||
+            experts[by[(size_t)i]].gate!=experts[by[(size_t)i-1]].gate ||
+            (tiles_of_six && experts[by[(size_t)i]].row/6!=experts[by[(size_t)i-1]].row/6))
+            run.push_back(i);
     const int n_run = (int) run.size();
+    // Exclude the MXFP4 draft from the main model's working-set accounting.
+    auto* const memory41 = (gu_type != 39 && n_embd == 5120 && n_ff == 2304) ? Dsv41Memory::active : nullptr;
+    const auto faults41 = memory41 ? memory41->visit(experts, by.data(), run.data(), n_run,
+        (gu_row + u_row) * n_ff + d_row * n_embd, scope != nullptr) : 0u;
+    if (scope) {
+        ++scope->calls;
+        scope->routes += n;
+        scope->groups += n_run;
+        scope->iq1_layers += 2 * int(iq1_gu) + int(iq1_down);
+        if (trace) {
+            for (int type : {gu_type, u_type, d_type}) {
+                scope->xxs_matrices += type == (int) Q::Type::IQ2_XXS;
+                scope->xs_matrices += type == (int) Q::Type::IQ2_XS;
+            }
+        }
+    }
     run.push_back(n);
     // the runs in the order their products are taken: the late experts' last, so their reads go on meanwhile
     static thread_local std::vector<int> order;
@@ -734,6 +900,18 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     const int* byp = by.data();
     const int* runp = run.data();
     const int* orderp = order.data();
+#ifdef STRATA_DS41_WINDOW_PAGES
+    Ds41ExpertPages pages;
+    const auto counted_faults = memory41 ? memory41->stats.cpu_faults : 0;
+    if (!any_lut_gu && !any_lut_d && (prompt_trace ||
+        (trace && scope->hybrid && memory41 && memory41->trace && memory41->phase == 1 &&
+         !late && !per_job && n <= Dsv41Hybrid::max_routes && rows <= 6))) {
+        pages.mode = prompt_trace ? prompt_mode : Ds41ExpertPages::requested();
+        if (pages.mode != Ds41ExpertPages::disabled)
+            pages.setup(workers, experts, byp, runp, n_run, gu_row * n_ff, u_row * n_ff,
+                        d_row * n_embd, order.data());
+    }
+#endif
     // Rows a task: about four tasks a thread, so the last round leaves few threads idle.  When T-MAC tiles are
     // present, align task boundaries to 32-row tiles (kTmacTileM).
     const int threads = std::max(workers.threads(), 1);
@@ -744,6 +922,7 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         per = (n_run * n_ff) / (4 * threads);
         per = std::clamp(per - per % kRowsStep, kRowsStep, kRowsPerTask);
     }
+    if (variant==1 && !any_lut_gu) per=std::min(per,16);
     const int gu_tasks = (n_ff + per - 1) / per;
     // The task that finishes an expert's run quantizes its uses' rows (or builds down LUTs) for the down products:
     // a round of the workers less than doing it after all of them.
@@ -756,11 +935,237 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
     if (left_of.size() < (size_t) n_run) left_of = std::vector<std::atomic<int>>((size_t) n_run);
     for (int u = 0; u < n_run; ++u) left_of[(size_t) u].store(gu_tasks, std::memory_order_relaxed);
     std::atomic<int>* leftp = left_of.data();
+    // A CUDA lane is installed only by the DSpark target. Keep the CPU's
+    // normal grouped dots and the route order. The pinned copies read the same
+    // immutable GGUF mapping, so join before any eviction or exception unwind.
+    struct Pending {
+        Dsv41Hybrid* lane = nullptr;
+        ~Pending() { if (lane) lane->drain(); }
+    } pending;
+    const Dsv41Hybrid::Split* work = nullptr;
+    auto host_started = Timer::time_point{};
+#ifdef STRATA_DS41_WINDOW_PAGES
+    static const bool rd09_cpu=Dsv41Groups::enabled("STRATA_POLY_DS41_RD09_CPU");
+    if (!rd09_cpu)
+#endif
+    if (scope && scope->hybrid && !late && !any_lut_gu && !any_lut_d && !gelu && !per_job &&
+        !scope->tiles && situ_beta <= 0.f && n_embd == Dsv41Hybrid::width && n_ff == Dsv41Hybrid::hidden &&
+        gu_type == u_type && rows > 0 && rows <= 6 && n > 1 && n <= Dsv41Hybrid::max_routes) {
+        uint8_t* down_q8k = nullptr;
+        const uint8_t* input_q8k = nullptr;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        if (can_group && td.act_type == (int) Q::Type::Q8_K && h_bytes == Dsv41Hybrid::q8k_bytes &&
+            (td.iq2_window || (iq1_down && scope->fast))) down_q8k = hqp;
+        if (scope->allow_gu && down_q8k && !own_act && tg.act_type == (int) Q::Type::Q8_K &&
+            a_bytes == Dsv41Hybrid::input_bytes && (tg.iq2_window || (iq1_gu && scope->fast)))
+            input_q8k = actp;
+#endif
+        work = scope->hybrid->submit({experts, byp, runp, x, n_run, rows, gu_type, d_type,
+                                     gu_row * n_ff, d_row * n_embd, limit, down_q8k, input_q8k, hq_from},
+                                     scope->hybrid_stats);
+        if (work) {
+            pending.lane = scope->hybrid;
+            host_started = Timer::now();
+        }
+    }
+#if defined(STRATA_DS41_WINDOW_PAGES) && defined(STRATA_POLY_HAVE_CPU_IQ8)
+    if (wide_prompt && memory41 && memory41->prompt_lane && !rd09_cpu && !gelu && situ_beta <= 0.f &&
+        !any_lut_gu && !any_lut_d && !own_act && gu_type == u_type &&
+        tg.act_type == (int) Q::Type::Q8_K && td.act_type == (int) Q::Type::Q8_K &&
+        a_bytes == Dsv41Hybrid::input_bytes && h_bytes == Dsv41Hybrid::q8k_bytes &&
+        cpu_iq8_enabled() && cpu_iq8_min_m(16,true) == 5 && cpu_iq8_min_m(17,true) == 2) {
+        static_assert(kUses == Dsv41Hybrid::prompt_tile);
+        work = memory41->prompt_lane->submit_prompt({experts,byp,runp,x,n_run,rows,gu_type,d_type,
+            gu_row*n_ff,d_row*n_embd,limit,hqp,actp,hq_from});
+        if (work) {
+            pending.lane = memory41->prompt_lane;
+            host_started = Timer::now();
+        }
+    }
+#endif
+    if (memory41 && memory41->forecast) {
+        for (int u = 0; u < n_run; ++u) {
+            auto it = memory41->state.find(experts[byp[runp[u]]].gate);
+            if (it != memory41->state.end())
+                it->second.device = work && work->on_gpu[u] && work->gpu_gate[u];
+        }
+    }
     const int first = meanwhile ? 1 : 0;   // task 0, so it is taken at once
-    workers.run(first + n_run * gu_tasks, [&](int t) {
+    // Give the DMA worker each packed matrix as soon as its last tile arrives.
+    // These are leading tasks of the gate/up batch, with no extra pool barrier.
+    const int copies = work ? work->copy_tasks : 0;
+#ifdef STRATA_DS41_WINDOW_PAGES
+    // --fast-verify disables the ordinary overlapped page queue. After the
+    // GPU split, touch only cold mapped CPU inputs for this verification.
+    static const bool cold_touch = Dsv41Groups::enabled("STRATA_POLY_DS41_COLD_TOUCH");
+    if (cold_touch && scope && memory41 && memory41->phase == 1 && !late && !per_job &&
+        !any_lut_gu && !any_lut_d && pages.mode == Ds41ExpertPages::disabled &&
+        n <= Dsv41Hybrid::max_routes && rows <= 6 && !copies) {
+        // A midpoint miss is a hint, not proof. A false hit just leaves
+        // the regular CPU products to fault the missing pages as usual.
+        int count = 0;
+        size_t longest = 0;
+        auto queue = [&](const uint8_t* p, size_t len) {
+            if (!len || Dsv41Memory::in_working_set(p + len / 2, 1)) return;
+            auto& r = pages.ranges[count++];
+            r.data = p;
+            r.bytes = len;
+            longest = std::max(longest, len);
+        };
+        for (int u = 0; u < n_run; ++u) {
+            const bool gpu = work && work->on_gpu[u];
+            const auto& e = experts[byp[runp[u]]];
+            if (!gpu || (work->down_only && !work->gpu_gate[u])) {
+                queue(e.gate, gu_row * n_ff);
+                queue(e.up, u_row * n_ff);
+            }
+            if (!gpu) queue(e.down, d_row * n_embd);
+        }
+        if (count) {
+            static thread_local bool reported = false;
+            if (trace && !reported) {
+                std::fprintf(stderr, "DS41_COLD_TOUCH first_matrices=%d threads=%d\n", count, threads);
+                reported = true;
+            }
+            // Stripe across matrices. Align internal cuts to pages, including
+            // when a GGUF matrix starts partway through its first page.
+            pages.page = ds41_page_bytes();
+            const size_t chunk = std::max<size_t>(128 * 1024, pages.page);
+            const int stripes = int((longest + pages.page - 2) / chunk + 1);
+            workers.run(count * stripes, [&](int t) {
+                const auto& r = pages.ranges[t % count];
+                const size_t pos = size_t(t / count) * chunk;
+                const size_t offset = reinterpret_cast<uintptr_t>(r.data) % pages.page;
+                const size_t begin = pos ? pos - offset : 0;
+                const size_t end = std::min(r.bytes, pos + chunk - offset);
+                if (begin < end) pages.read(r.data + begin, end - begin);
+            });
+        }
+    }
+    const int reads = pages.schedule(work, threads);
+#else
+    constexpr int reads = 0;
+#endif
+    static const bool multirow_down = [] {
+        const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
+        return !(v && v[0] == '0');
+    }();
+    int gate_jobs = n_run * gu_tasks, down_jobs = 0;
+#if defined(STRATA_DS41_WINDOW_PAGES) && defined(STRATA_POLY_HAVE_CPU_IQ8)
+    // Resident verification only. No staging, CPU-gate dependency on CUDA,
+    // late jobs, page readers or diagnostics that require separate phases.
+    static const bool lean_enabled = Dsv41Groups::enabled("STRATA_POLY_DS41_LEAN");
+    bool lean = lean_enabled && work && !work->down_only && !copies && !reads &&
+        ordered_verify && memory41 && memory41->phase == 1 &&
+        pages.mode == Ds41ExpertPages::disabled && multirow_down && td.dots &&
+        (td.iq2_window || (iq1_down && td.dots == kernel->iq1m_rows && !td.x4));
+    int host[Dsv41Hybrid::max_routes], hosts = 0;
+    for (int u = 0; lean && u < n_run; ++u) {
+        if (work->on_gpu[u]) {
+            lean = work->gpu_gate[u];
+        } else if (runp[u+1] - runp[u] <= 6) {
+            host[hosts++] = u;
+        } else lean = false;
+    }
+    // Only the calling thread selects storage. Workers use this pointer
+    // until run() returns, never their own thread-local copies.
+    struct JoinState {
+        struct alignas(64) Counter { std::atomic<int> left; };
+        Counter gates[Dsv41Hybrid::max_routes];
+        alignas(64) std::atomic<int> ready[Dsv41Hybrid::max_routes];
+    };
+    JoinState* join_state = nullptr;
+    static const bool join_enabled = Dsv41Groups::enabled("STRATA_POLY_DS41_JOIN");
+    if (join_enabled && lean && hosts > 1) {
+        static thread_local JoinState state;
+        join_state = &state;
+        // Put long gate/up runs first. This changes neither byp nor the
+        // order of uses in any dot, and leaves a short tail for the pool.
+        std::sort(host, host + hosts, [&](int a, int b) {
+            const int ma = runp[a + 1] - runp[a], mb = runp[b + 1] - runp[b];
+            return ma != mb ? ma > mb : a < b;
+        });
+        for (int i = 0; i < hosts; ++i) {
+            state.gates[host[i]].left.store(gu_tasks, std::memory_order_relaxed);
+            state.ready[i].store(-1, std::memory_order_relaxed);
+        }
+        static thread_local bool reported = false;
+        if (trace && !reported) {
+            std::fprintf(stderr, "DS41_JOIN ready=1 cpu_groups=%d threads=%d\n", hosts, threads);
+            reported = true;
+        }
+    }
+    // Halve down ticket traffic only with at least four waves left.
+    static_assert(Dsv41Hybrid::width % 64 == 0);
+    const int strip = join_state && hosts * (Dsv41Hybrid::width / 64) >= 4 * threads ? 64 : 32;
+    const int strips = Dsv41Hybrid::width / strip;
+    if (lean) {
+        // One posting for the two projections. If every triple is resident
+        // only the optional concurrent callback remains before join.
+        gate_jobs = hosts * gu_tasks;
+        down_jobs = hosts * strips;
+        orderp = host;
+        static thread_local bool reported = false;
+        if (trace && !reported) {
+            std::fprintf(stderr, "DS41_LEAN fused=1 cpu_groups=%d groups=%d\n", hosts, n_run);
+            reported = true;
+        }
+    }
+#else
+    constexpr bool lean = false;
+#endif
+    workers.run(first + copies + reads + gate_jobs + down_jobs, [&](int t) {
         if (t < first) return (*meanwhile)();
         t -= first;
+        if (t < copies) return pending.lane->copy_gate_tile(t);
+        t -= copies;
+#ifdef STRATA_DS41_WINDOW_PAGES
+        if (t < reads) return pages.serve(t);
+        t -= reads;
+#endif
+#if defined(STRATA_DS41_WINDOW_PAGES) && defined(STRATA_POLY_HAVE_CPU_IQ8)
+        if (lean && t >= gate_jobs) {
+            // Workers::drain claims tickets in increasing order. All producers
+            // have already been claimed, including on the serial fallback.
+            // Each slot owns all strips of exactly one group. Take the next
+            // completed group instead of blocking the pool on a slow producer.
+            const int task = t - gate_jobs, slot = task / strips;
+            int u;
+            if (join_state) {
+                while ((u = join_state->ready[slot].load(std::memory_order_acquire)) < 0)
+                    strata_cpu_pause();
+            } else {
+                u = host[slot];
+            }
+            const int r0 = (task % strips) * strip;
+            const int i0 = runp[u], m = runp[u + 1] - i0;
+            const auto* weight = experts[byp[i0]].down + size_t(r0) * d_row;
+            const void* a[6];
+            float* dst[6];
+            for (int k = 0; k < m; ++k) {
+                const int j = byp[i0 + k];
+                a[k] = hqp + size_t(j) * h_bytes;
+                dst[k] = work->output + size_t(j) * n_embd + r0;
+            }
+            if (!join_state)
+                while (leftp[u].load(std::memory_order_acquire) != -1) strata_cpu_pause();
+            // Same IQ1_M single-use dot and IQ2 ordered window as below.
+            // Disjoint route strips go straight to the existing merge buffer.
+            if (m == 1 && !td.iq2_window) {
+                for (int q = 0; q < strip; ++q)
+                    td.dot(n_ff, dst[0] + q, weight + size_t(q) * d_row, a[0]);
+            } else {
+                for (int q = 0; q < strip; ++q) {
+                    float vals[6];
+                    td.dots(n_ff, m, vals, weight + size_t(q) * d_row, a);
+                    for (int k = 0; k < m; ++k) dst[k][q] = vals[k];
+                }
+            }
+            return;
+        }
+#endif
         const int u = orderp[t / gu_tasks], i0 = runp[u], i1 = runp[u + 1];
+        if (work && work->on_gpu[u] && (!work->down_only || work->gpu_gate[u])) return;
         if (late && late[byp[i0]]) (*wait)(byp[i0]);
         const CpuExpert& e = experts[byp[i0]];
         const int r0 = (t % gu_tasks) * per, r1 = std::min(n_ff, r0 + per);
@@ -870,7 +1275,12 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
         }
         // the last of the run's tasks sees every other one's rows (release by each, acquire by the last)
-        if (leftp[u].fetch_sub(1, std::memory_order_acq_rel) == 1)
+#if defined(STRATA_DS41_WINDOW_PAGES) && defined(STRATA_POLY_HAVE_CPU_IQ8)
+        auto& remaining = join_state ? join_state->gates[u].left : leftp[u];
+#else
+        auto& remaining = leftp[u];
+#endif
+        if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             for (int i = i0; i < i1; ++i) {
                 const int j = byp[i];
                 if (e.tmac_down) {
@@ -881,15 +1291,78 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                     hq_from(hp + (size_t) j * n_ff, hqp + (size_t) j * h_bytes, n_ff);
                 }
             }
+#if defined(STRATA_DS41_WINDOW_PAGES) && defined(STRATA_POLY_HAVE_CPU_IQ8)
+            if (join_state) {
+                // One publisher per host group. Claim and publish together
+                // so a descheduled producer cannot leave a hole in the queue.
+                for (int slot = 0; slot < hosts; ++slot) {
+                    int empty = -1;
+                    if (join_state->ready[slot].compare_exchange_strong(
+                            empty, u, std::memory_order_release, std::memory_order_relaxed))
+                        break;
+                }
+            } else
+#endif
+            if (lean) leftp[u].store(-1, std::memory_order_release);
+        }
     });
 
-    static const bool multirow_down = [] {
-        const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
-        return !(v && v[0] == '0');
-    }();
-    const int d_per = any_lut_d ? Q::kTmacTileM : kRowsPerDownTask;
+    if (work && work->down_only)
+        pending.lane->gates_ready(std::chrono::duration<double, std::milli>(Timer::now() - host_started).count());
+    const auto split = (trace || breakdown || prompt_trace) ? Timer::now() : Timer::time_point{};
+    const int d_per = any_lut_d ? Q::kTmacTileM : (variant==2 ? 8 : kRowsPerDownTask);
     const int d_tasks = (n_embd + d_per - 1) / d_per;
-    workers.run(d_tasks, [&](int t) {
+    bool tile_down = false;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    tile_down = scope && scope->tiles && n_embd == 5120 && n_ff == 2304 && rows > 0 && rows <= 6 &&
+                n > 0 && n <= 6 * rows && !any_lut_d && td.dots &&
+                (td.iq2_window || td.dots == kernel->iq1m_rows);
+    for (int u = 0; tile_down && u < n_run; ++u)
+        tile_down = runp[u + 1] - runp[u] <= 6;
+#endif
+    if (tile_down) {
+        // Stream 128 consecutive weight rows of one expert per task. The gate/up
+        // barrier above made all hidden rows available. Each (route, row)
+        // has exactly one writer. No worker waits for a different expert.
+        constexpr int tile = 128;
+        const int strips = n_embd / tile;
+        static thread_local std::vector<float> partial;
+        if (!per_job) partial.resize((size_t) n * n_embd);
+        float* const result = per_job ? out : partial.data();
+        ++scope->tile_layers;
+        scope->tile_jobs += n_run * strips;
+        workers.run(n_run * strips, [&](int t) {
+            const int u = t / strips, r0 = (t % strips) * tile;
+            const int i0 = runp[u], m = runp[u + 1] - i0;
+            const uint8_t* weight = experts[byp[i0]].down + (size_t) r0 * d_row;
+            const void* a[6];
+            float* dst[6];
+            for (int k = 0; k < m; ++k) {
+                const int j = byp[i0 + k];
+                a[k] = hqp + (size_t) j * h_bytes;
+                dst[k] = result + (size_t) j * n_embd + r0;
+            }
+            for (int q = 0; q < tile; ++q) {
+                float vals[6];
+                td.dots(n_ff, m, vals, weight + (size_t) q * d_row, a);
+                for (int k = 0; k < m; ++k) dst[k][q] = vals[k];
+            }
+        });
+        // Reduce contiguous spans in the original route order. Moving the sum
+        // into the workers' completion order would change subsequent routing.
+        if (!per_job) workers.run(strips, [&](int t) {
+            const int r0 = t * tile;
+            int j = 0;
+            for (int row = 0; row < rows; ++row) {
+                float* dst = out + (size_t) row * n_embd + r0;
+                std::fill_n(dst, tile, 0.f);
+                for (; j < n && experts[j].row == row; ++j) {
+                    const float* src = result + (size_t) j * n_embd + r0;
+                    for (int q = 0; q < tile; ++q) dst[q] += experts[j].weight * src[q];
+                }
+            }
+        });
+    } else if (!lean) workers.run(d_tasks, [&](int t) {
         const int r0 = t * d_per, r1 = std::min(n_embd, r0 + d_per);
         const int span = r1 - r0;
         if (any_lut_d) {
@@ -977,8 +1450,20 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
         // Stream all `span` contiguous weight rows of one expert u before moving to expert u + 1, keeping u's
         // quantized hidden vector(s) hot in L1d and avoiding cross-expert DRAM page thrashing when td.x4 is null.
         for (int u = 0; u < n_run; ++u) {
+            if (work && work->on_gpu[u]) continue;
             const uint8_t* down_base = experts[byp[runp[u]]].down;
             const int i0 = runp[u], i1 = runp[u + 1];
+            if (td.iq2_window && i1 - i0 <= 6) {
+                const void* a[6];
+                for (int k = i0; k < i1; ++k) a[k - i0] = hqp + (size_t) byp[k] * h_bytes;
+                for (int r = r0; r < r1; ++r) {
+                    float tile[6];
+                    td.dots(n_ff, i1 - i0, tile, down_base + (size_t) r * d_row, a);
+                    float* dst = one.data() + (size_t) (r - r0) * n;
+                    for (int k = i0; k < i1; ++k) dst[byp[k]] = tile[k - i0];
+                }
+                continue;
+            }
             for (int r = r0; r < r1;) {
                 const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;
                 const int q0 = r - r0;
@@ -1027,6 +1512,17 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                 r += nr;
             }
         }
+        if (work) {
+            for (int u = 0; u < n_run; ++u) {
+                if (work->on_gpu[u]) continue;
+                for (int i = runp[u]; i < runp[u + 1]; ++i) {
+                    const int j = byp[i];
+                    float* dst = work->output + (size_t) j * n_embd + r0;
+                    for (int q = 0; q < span; ++q) dst[q] = one[(size_t) q * n + j];
+                }
+            }
+            return;
+        }
         if (per_job) {
             for (int j = 0; j < n; ++j)
                 for (int q = 0; q < span; ++q)
@@ -1044,6 +1540,125 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
             }
         }
     });
+#if defined(STRATA_DS41_WINDOW_PAGES)
+    if (trace && memory41 && memory41->phase==1 && scope->hybrid) {
+        static const bool turn_trace=Dsv41Groups::enabled("STRATA_POLY_DS41_TURN_TRACE");
+        if (turn_trace) {
+            const auto time=std::chrono::duration<double,std::micro>(Timer::now()-(work?host_started:start)).count();
+            std::fprintf(stderr,"DS41_TURN_US %d %.3f\n",n_run,time);
+        }
+    }
+#endif
+    if (work) {
+        const auto elapsed = [](Timer::time_point t) {
+            return std::chrono::duration<double, std::milli>(Timer::now() - t).count();
+        };
+        pending.lane->join(elapsed(host_started));
+        pending.lane = nullptr;
+        const auto merge = Timer::now();
+        // One reduction in router order, even when a group serves several tokens.
+        constexpr int tile = 256;
+        workers.run(n_embd / tile, [&](int t) {
+            int j = 0;
+            for (int row = 0; row < rows; ++row) {
+                float* dst = out + (size_t) row * n_embd + t * tile;
+                std::fill_n(dst, tile, 0.f);
+                for (; j < n && experts[j].row == row; ++j) {
+                    const float* src = work->output + (size_t) j * n_embd + t * tile;
+                    for (int q = 0; q < tile; ++q) dst[q] += experts[j].weight * src[q];
+                }
+            }
+        });
+        if (scope) scope->hybrid_stats.merge_ms += elapsed(merge);
+    }
+    if (memory41) memory41->finish(faults41);
+#ifdef STRATA_DS41_WINDOW_PAGES
+    if (prompt_trace && memory41 && pages.mode != Ds41ExpertPages::disabled) {
+        const auto end = Timer::now();
+        pages.report(int(memory41->stats.calls - 1),rows,n_run,
+                     uint32_t(memory41->stats.cpu_faults - counted_faults),
+                     start,split,end,workers.threads(),out);
+    }
+#endif
+    if (trace) {
+        const auto end = Timer::now();
+        scope->cpu_ms += std::chrono::duration<double, std::milli>(end - start).count();
+        scope->gate_up_ms += std::chrono::duration<double, std::milli>(split - start).count();
+        scope->down_ms += std::chrono::duration<double, std::milli>(end - split).count();
+#ifdef STRATA_DS41_WINDOW_PAGES
+        if (pages.mode != Ds41ExpertPages::disabled)
+            pages.report(scope->calls - 1, rows, n_run, uint32_t(memory41->stats.cpu_faults - counted_faults),
+                         start, split, end);
+#endif
+        static const bool rd10_light=Dsv41Groups::enabled("STRATA_POLY_DS41_RD10_LIGHT");
+        if (!rd10_light && (scope->cpu_probe >= 0 || scope->tiles || &workers != &normal)) {
+            // Trace only. Fingerprint every output before the following layer.
+            // Keep the diagnostic outside the CPU stage timers in every arm.
+            const size_t count = (size_t) (per_job ? n : rows) * n_embd;
+            std::uint64_t mark = scope->output_mark;
+            for (size_t k = 0; k < count; ++k) {
+                std::uint32_t bits;
+                std::memcpy(&bits, out + k, sizeof(bits));
+                mark = (mark ^ bits) * 1099511628211ull;
+            }
+            scope->output_mark = mark;
+        }
+        auto count = [&](int type, double ms) {
+            if (type == (int) Q::Type::IQ1_M) scope->iq1_ms += ms;
+            if (type == (int) Q::Type::IQ2_XXS) scope->xxs_ms += ms;
+            if (type == (int) Q::Type::IQ2_XS) scope->xs_ms += ms;
+        };
+        if (gu_type == u_type) count(gu_type, std::chrono::duration<double, std::milli>(split - start).count());
+        count(d_type, std::chrono::duration<double, std::milli>(end - split).count());
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        // Once per shape, compare sampled real weight rows with the original
+        // AVX2 dots at every window width. This is diagnostic work on the caller.
+        if ((scope->fast || scope->iq2) && rows == 6 && n >= 6 && !late && !any_lut_gu && !any_lut_d) {
+            static thread_local bool checked_g[3]{}, checked_d[3]{};
+            auto check = [&](bool* seen, const Rows& impl, const Rows& ref, int cols, int count,
+                             const uint8_t* w, size_t stride, const uint8_t* a, size_t step) {
+                if (!impl.iq2_window && impl.dots != kernel->iq1m_rows) return;
+                bool& checked = seen[impl.iq2_window ? (impl.weight_type == 16 ? 1 : 2) : 0];
+                if (checked) return;
+                const void* inputs[6];
+                for (int j = 0; j < 6; ++j) inputs[j] = a + j * step;
+                for (int sample = 0; sample < 16; ++sample) {
+                    const uint8_t* row = w + ((size_t) sample * (count - 1) / 15) * stride;
+                    float expected[1][kUses], got[1][kUses];
+                    for (int m = 1; m <= 6; ++m) {
+                        products(ref, cols, 1, m, expected, row, stride, inputs);
+                        products(impl, cols, 1, m, got, row, stride, inputs);
+#ifdef STRATA_DS41_R2_CUDA
+                        if (ordered_verify && impl.iq2_window) {
+                            // Keep the mismatch with historical batched math observable.
+                            // The ordered mode's independent reference is the original
+                            // one-token AVX2 dot on each of the same input rows.
+                            if (std::memcmp(expected,got,sizeof(float)*m)!=0 &&
+                                !Dsv41Groups::enabled("STRATA_POLY_DS41_RD10_LIGHT"))
+                                std::fprintf(stderr,"RD09_LEGACY_DIFF type=%d n=%d rows=%d sample=%d\n",
+                                             impl.weight_type,cols,m,sample);
+                            for(int j=0;j<m;++j) {
+                                float one[1][kUses];
+                                products(ref,cols,1,1,one,row,stride,inputs+j);
+                                expected[0][j]=one[0][0];
+                            }
+                        }
+#endif
+                        if (std::memcmp(expected, got, sizeof(float) * m) != 0)
+                            throw std::runtime_error("DS41 dot mismatch type=" + std::to_string(impl.weight_type) +
+                                                     " m=" + std::to_string(m) + " n=" + std::to_string(cols));
+                        if (impl.iq2_window) scope->iq2_checks += m;
+                        else scope->iq1_checks += m;
+                    }
+                }
+                checked = true;
+            };
+            check(checked_g, tg, base_g, n_embd, n_ff, experts[0].gate, gu_row, actp, a_bytes);
+            // The GPU produces its own hidden values. Never probe an unwritten CPU row.
+            if (!work) check(checked_d, td, base_d, n_ff, n_embd, experts[0].down, d_row, hqp, h_bytes);
+        }
+#endif
+    }
 }
 
 }  // namespace strata::poly

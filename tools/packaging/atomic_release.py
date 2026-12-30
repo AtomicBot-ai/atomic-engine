@@ -69,6 +69,8 @@ def check_poly_cuda_kernels(path):
         ("Qwen4 sparse attention", prefix + rb"20attn_chunk_v2_kernel"),
         ("Nano sparse indexer", nano + rb"10index_norm"),
         ("Nano MXFP4", nano + rb"10nano_mx_tc"),
+        ("DeepSeek 1214 Auto", rb"DS41_POLY 1 B40 VERIFY_SWAP"),
+        ("DeepSeek 1214 CUDA", rb"r2_swiglu_rows"),
     )
     with path.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
         missing = [
@@ -76,7 +78,7 @@ def check_poly_cuda_kernels(path):
             if not re.search(kernel + rb"I", image)
         ]
     require(not missing, f"{path.name} lacks CUDA kernels: {', '.join(missing)}")
-    print(f"{path.name} contains general attention, Qwen4 and Nano CUDA kernels")
+    print(f"{path.name} contains general attention, Qwen4, Nano and DeepSeek 1214 CUDA kernels")
 
 
 def verify(folder, target):
@@ -95,7 +97,7 @@ def verify(folder, target):
         actual == listed | {engine.ec.MANIFEST}, "Unexpected or missing component files"
     )
     require(component.entrypoint == programs(target)[0], "Expected strata-poly entrypoint")
-    require(not any(Path(f).name.lower() in {"strata", "strata.exe", "strata-vision", "strata-vision.exe"}
+    require(not any(Path(f).name.lower() in {"strata", "strata.exe", "strata-vision", "strata-vision.exe", "atomic-engine-r2", "atomic-engine-r2.exe"}
                     for f in listed), "Unexpected legacy executable")
     for name in programs(target):
         check_arch(folder / name, component.platform)

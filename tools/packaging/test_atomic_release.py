@@ -17,6 +17,8 @@ CUDA_ENTRIES = (
     b"_ZN6strata4poly48_GLOBAL__N__5a8c4884_15_qwen4_qsa_tc_cu_9b37efd920attn_chunk_v2_kernelILi0E",
     b"_ZN45_GLOBAL__N__c32a7c05_12_nemochonk_cu_7919520b10index_normILi128E",
     b"_ZN45_GLOBAL__N__c32a7c05_12_nemochonk_cu_7919520b10nano_mx_tcILi4096E",
+    b"DS41_POLY 1 B40 VERIFY_SWAP",
+    b"_ZN6strata4poly12_GLOBAL__N_114r2_swiglu_rows",
 )
 
 
@@ -160,6 +162,14 @@ class AtomicReleaseTests(unittest.TestCase):
                     binary.write_bytes(b"\0".join(CUDA_ENTRIES[:i] + CUDA_ENTRIES[i+1:]))
                     with self.assertRaisesRegex(ValueError, label):
                         release.check_poly_cuda_kernels(binary)
+
+    def test_ds41_unified_worker(self):
+        for suffix in ("", ".exe"):
+            binary = self.src / ("strata-poly" + suffix)
+            for i in (-1, -2):
+                binary.write_bytes(b"\0".join(e for e in CUDA_ENTRIES if e != CUDA_ENTRIES[i]))
+                with self.assertRaisesRegex(ValueError, "DeepSeek 1214"):
+                    release.check_poly_cuda_kernels(binary)
 
     def test_release_channel_matches_engine_version(self):
         prefix = f"atomic-v{self.version}-"

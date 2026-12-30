@@ -326,7 +326,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/wide_mmvq.cu)
   if(STRATA_ENABLE_CUDA)
     target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj> src/poly/iq_bell.cu
-                                               src/poly/muse_glimmer.cu)
+                                               src/poly/muse_glimmer.cu src/poly/dsv41_q8k.cu src/poly/dsv41_r2_swiglu.cu)
   else()
     target_sources(strata_poly_kernels PRIVATE src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
   endif()
@@ -458,6 +458,11 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                            ${_strata_poly_driver}
                                            Threads::Threads)
   _strata_poly_attach_stack(strata-poly)
+  # DSpark verification shares the mapped x86 IQ kernels with the CUDA worker.
+  if(STRATA_ENABLE_CUDA AND STRATA_CPU_X86)
+    target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_DS41_R2_CUDA=1)
+    target_compile_definitions(strata_poly_kernels PUBLIC STRATA_DS41_R2_CUDA=1)
+  endif()
   option(STRATA_POLY_NEMOCHONK "Enable experimental NemoChonk Nano text inference (CUDA)" OFF)
   if(STRATA_POLY_NEMOCHONK)
     if(NOT STRATA_ENABLE_CUDA)
@@ -754,6 +759,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   add_test(NAME poly_cpu_x4_test_iq4xs_v2 COMMAND poly_cpu_x4_test)   # the opt-in IQ4_XS four-row kernel
   set_tests_properties(poly_cpu_x4_test_iq4xs_v2 PROPERTIES ENVIRONMENT "STRATA_QUANT_IQ4XS_X4_V2=1")
   # 8-token AVX2 / AVX-VNNI IQ CPU expert dot kernels (STRATA_POLY_CPU_IQ8=1) parity & microbench, without a model
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(poly_dsv41_linux_test src/poly/dsv41_linux_test.cpp src/poly/cpu_experts.cpp)
+    target_link_libraries(poly_dsv41_linux_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
+    add_test(NAME poly_dsv41_linux_test COMMAND poly_dsv41_linux_test)
+    if(STRATA_ENABLE_CUDA AND STRATA_CPU_X86)
+      add_executable(poly_dsv41_r2_linux_test src/poly/dsv41_r2_linux_test.cpp src/poly/cpu_experts.cpp)
+      target_link_libraries(poly_dsv41_r2_linux_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
+      add_test(NAME poly_dsv41_r2_linux_test COMMAND poly_dsv41_r2_linux_test)
+    endif()
+  endif()
   add_executable(poly_cpu_iq8_test src/poly/cpu_iq8_test.cpp src/poly/cpu_experts.cpp)
   target_link_libraries(poly_cpu_iq8_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
   add_test(NAME poly_cpu_iq8_test COMMAND poly_cpu_iq8_test)
