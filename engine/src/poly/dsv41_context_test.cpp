@@ -33,6 +33,14 @@ static_assert(expert_stride(q2, q2, q4, true) == q4 + 4096);
 static_assert(expert_stride(q2, q2, q4, false) == 2 * q2 + q4 + 4096);
 static_assert(expert_stride(66 * blocks, 66 * blocks, 74 * blocks, true) == 74 * blocks + 4096);
 
+static_assert(compact_adds_block(5599133696ull, 1598220288 + 512 * MiB, 327745536, 325601280));
+static_assert(compact_adds_block(275, 100, 100, 25));
+static_assert(!compact_adds_block(275, 100, 100, 24));
+static_assert(!compact_adds_block(300, 100, 100, 99));
+static_assert(compact_adds_block(300, 100, 100, 100));
+static_assert(!compact_adds_block(99, 100, 100, 100));
+static_assert(!compact_adds_block(275, 100, 0, 25));
+
 template<class F> void rejects(F run, std::string_view reason) {
     try {
         run();

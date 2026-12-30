@@ -49,6 +49,11 @@ inline size_t room(size_t free, size_t floor, size_t stride, size_t cap) {
 }
 constexpr size_t block = 32;
 constexpr size_t max_entries = 40 * 384;
+// The ordinary layout leaves a partial block above the reserve. Packing
+// only needs to cover the missing bytes of the next full replacement block.
+constexpr bool compact_adds_block(size_t free, size_t floor, size_t block_bytes, size_t saved) {
+    return block_bytes && free > floor && saved >= block_bytes - (free - floor) % block_bytes;
+}
 inline size_t grow(size_t used, size_t limit, size_t free, size_t floor, size_t stride,
                    size_t lanes, size_t count) {
     if (!lanes || count >= max_entries || used >= limit) return 0;

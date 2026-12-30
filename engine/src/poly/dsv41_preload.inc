@@ -142,7 +142,8 @@ void Ds41CudaExperts::seed(const std::vector<Layer>& layers, int experts, const 
         !Ds41Schedule::background() && !ds41_sched.down_only && ordered_ && gu_ &&
         base_down_ == step && base_gu_ == step && chunks_.empty()) {
         const size_t limit = std::min(rank.size(),ceiling_/3);
-        const size_t ordinary = step + ds41_budget::room(avail,min_free,3*step*stride_,limit/step)*step;
+        const size_t block_bytes = 3*step*stride_;
+        const size_t ordinary = step + ds41_budget::room(avail,min_free,block_bytes,limit/step)*step;
         // Reserve at least a third of normal capacity for unrestricted
         // replacement. All extra capacity from packing also goes to this tail.
         const size_t end = (ordinary*2/3/step)*step;
@@ -157,7 +158,7 @@ void Ds41CudaExperts::seed(const std::vector<Layer>& layers, int experts, const 
                 packed[i] = {g,d};
                 saved += 3*stride_ - (2*g+d);
             }
-            if (saved < 3*step*stride_) packed.clear();
+            if (!ds41_budget::compact_adds_block(avail,min_free,block_bytes,saved)) packed.clear();
         }
     }
     while (std::min(resident_.size(), slots_.size()) < rank.size() &&
