@@ -14,14 +14,20 @@ namespace strata::poly::ds41_budget {
 inline Weights weights(const Shards& model, const Shards& draft) {
     Weights w;
     const bool tied = !model.find("output.weight");
+    bool have_down = false;
     model.each([&](const TensorInfo& t) {
         const auto& name = t.name;
         if (name == "per_layer_token_embd.weight" || (!tied && name == "token_embd.weight")) return;
         const uint64_t bytes = model.payload(t);
         if (name.ends_with("_exps.weight")) {
             w.experts += bytes;
-            if (name.ends_with("ffn_down_exps.weight"))
-                w.slot = std::max<uint64_t>(w.slot, pad(bytes / 384 + 4096));
+            if (name.ends_with("ffn_down_exps.weight")) have_down = true;
+            // A single large gate or up can set the stride for the whole
+            // arena. Joined GGUF tensors contain two matrices per expert.
+            const size_t matrices = name.ends_with("ffn_gate_up_exps.weight") ? 2 * 384 : 384;
+            if (!bytes || bytes % matrices)
+                throw std::invalid_argument("DS41 invalid expert matrix size in " + name);
+            w.slot = std::max<uint64_t>(w.slot, slot_stride(bytes / matrices));
             return;
         }
         // Engine::upload_as converts non-native matrices to BF16 and
@@ -36,7 +42,7 @@ inline Weights weights(const Shards& model, const Shards& draft) {
         }
         w.target += pad(resident) + kTail;
     });
-    if (!w.slot || !w.target) throw std::invalid_argument("DS41 missing target or routed expert matrices");
+    if (!have_down || !w.slot || !w.target) throw std::invalid_argument("DS41 missing target or routed expert matrices");
 
     // Match Dsv41Attention::matrix, including both per-matrix padding tails.
     constexpr uint64_t projection = uint64_t(1280) * 32768 / 256 * 176;

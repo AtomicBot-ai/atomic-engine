@@ -9491,6 +9491,10 @@ int main(int argc, char** argv) {
         std::puts("DS41_POLY 1 B40 VERIFY_SWAP");
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--ds41-r2-quants") == 0) {
+        std::puts("IQ2_XXS IQ1_M IQ2_XS Q2_K-Fast");
+        return 0;
+    }
 #endif
 #ifdef STRATA_POLY_NEMOCHONK
     if ((argc > 1 && std::strcmp(argv[1], "--nemochonk") == 0) ||

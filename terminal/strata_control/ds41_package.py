@@ -240,7 +240,13 @@ _POLY_RECORD = _WINDOWS_RECORD.with_name("ds41-poly.json")
 
 
 def poly_binding(cfg: dict) -> dict:
-    return {k: cfg[k] for k in ("exe", "cwd", "engine_platform", "exe_sha256", "lib_dirs")}
+    binding = {k: cfg[k] for k in ("exe", "cwd", "engine_platform", "exe_sha256", "lib_dirs")}
+    # An old IQ2_XXS approval is not proof that this worker supports another
+    # pack. Keep old records valid without running probes from a saved config.
+    quant = cfg.get("ds41_quant", retired.DS41_DEFAULT_QUANT)
+    if quant != retired.DS41_DEFAULT_QUANT:
+        binding["ds41_quant"] = quant
+    return binding
 
 
 def _poly_digest(exe: Path) -> str:
@@ -254,7 +260,7 @@ def _poly_digest(exe: Path) -> str:
     return digest.hexdigest()
 
 
-def probe_poly(exe: Path, lib_dirs: list[str]) -> dict:
+def probe_poly(exe: Path, lib_dirs: list[str], quant: str = retired.DS41_DEFAULT_QUANT) -> dict:
     """Only setup probes the shared worker. The profile table is linked into it."""
     exe = exe.expanduser().absolute()
     digest = _poly_digest(exe)
@@ -262,16 +268,33 @@ def probe_poly(exe: Path, lib_dirs: list[str]) -> dict:
     key = "PATH" if sys.platform == "win32" else "LD_LIBRARY_PATH"
     dirs = list(dict.fromkeys(str(Path(d).resolve()) for d in lib_dirs))
     env[key] = os.pathsep.join(dirs + ([env[key]] if env.get(key) else []))
-    try:
-        info = subprocess.run([str(exe), "--ds41-r2-info"], cwd=str(exe.parent), env=env,
+
+    def probe(flag: str):
+        return subprocess.run([str(exe), flag], cwd=str(exe.parent), env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    try:
+        info = probe("--ds41-r2-info")
     except subprocess.TimeoutExpired as e:
         raise ValueError("DeepSeek 1214 worker probe timed out") from e
     if info.returncode or info.stdout.splitlines() != ["DS41_POLY 1 B40 VERIFY_SWAP"]:
         raise ValueError(f"{exe} needs a CUDA build with DeepSeek 1214 support and its CUDA libraries")
-    return dict(exe=str(exe), cwd=str(exe.parent), engine_platform=retired.DS41_POLY,
-                exe_sha256=digest, lib_dirs=dirs)
+    binding = dict(exe=str(exe), cwd=str(exe.parent), engine_platform=retired.DS41_POLY,
+                   exe_sha256=digest, lib_dirs=dirs)
+    if quant != retired.DS41_DEFAULT_QUANT:
+        error = (f"{exe} did not confirm support for {quant} via --ds41-r2-quants. "
+                 "Rebuild strata-poly from the current CUDA sources or supply an updated --ds41-package PATH.")
+        try:
+            result = probe("--ds41-r2-quants")
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as e:
+            raise ValueError(f"{error} ({e})") from e
+        lines = result.stdout.splitlines()
+        supported = lines[0].split() if len(lines) == 1 else []
+        if result.returncode or quant not in supported or not set(supported).issubset(retired.DS41_QUANTS):
+            raise ValueError(error)
+        binding["ds41_quant"] = quant
+    return binding
 
 
 def remember_poly(cfg: dict) -> None:
@@ -285,4 +308,4 @@ def remember_poly(cfg: dict) -> None:
 def validate_poly(exe: Path, binding: dict) -> None:
     if (not binding or binding.get("exe") != str(exe) or binding.get("engine_platform") != retired.DS41_POLY
             or retired.read_config(_POLY_RECORD) != binding or _poly_digest(exe) != binding["exe_sha256"]):
-        raise ValueError("DeepSeek 1214 worker or libraries changed. Run setup again to approve this build.")
+        raise ValueError("DeepSeek 1214 worker, libraries or quantization changed. Run setup again to approve this build.")

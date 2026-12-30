@@ -4,10 +4,34 @@
 #endif
 #include "dsv41_auto.hpp"
 #include "dsv41_context.hpp"
+#include "dsv41_hybrid.hpp"
+#include "strata/quant/types.hpp"
 #include <cassert>
 #include <string_view>
 
 using namespace strata::poly::ds41_budget;
+
+// GGUF format IDs are shared by CPU dispatch, preload and both GPU paths.
+static_assert([] {
+    using H = strata::poly::Dsv41Hybrid;
+    using T = strata::quant::Type;
+    for (int i = -1; i <= 149; ++i) {
+        const auto t = T(i);
+        const bool extended = t == T::Q2_K || t == T::Q3_K || t == T::Q4_K || t == T::IQ1_S || t == T::IQ2_S;
+        const bool original = t == T::IQ1_M || t == T::IQ2_XXS || t == T::IQ2_XS;
+        if (H::extended_type(i) != extended || H::ordered_type(i) != (original || extended)) return false;
+    }
+    return true;
+}());
+
+// A Q2_K-Fast gate/up can exceed its down, and a single Q4_K down
+// determines the stride for all three slots. The legacy arena packs them.
+constexpr size_t blocks = strata::poly::Dsv41Hybrid::width * strata::poly::Dsv41Hybrid::hidden / 256;
+constexpr size_t q2 = blocks * 84, q3 = blocks * 110, q4 = blocks * 144;
+static_assert(expert_stride(q3, q3, q2, true) == q3 + 4096);
+static_assert(expert_stride(q2, q2, q4, true) == q4 + 4096);
+static_assert(expert_stride(q2, q2, q4, false) == 2 * q2 + q4 + 4096);
+static_assert(expert_stride(66 * blocks, 66 * blocks, 74 * blocks, true) == 74 * blocks + 4096);
 
 template<class F> void rejects(F run, std::string_view reason) {
     try {
@@ -35,8 +59,28 @@ static void cli(const char* path, std::string size, int expected) {
 }
 
 int main(int, char** argv) {
+    const auto flag = [](const char* name, const char* value) {
+#ifdef _WIN32
+        assert(_putenv_s(name, value) == 0);
+#else
+        assert((*value ? setenv(name, value, 1) : unsetenv(name)) == 0);
+#endif
+    };
+    constexpr auto compact = "STRATA_POLY_DS41_COMPACT";
+    constexpr auto fast = "STRATA_POLY_DS41_CPU_FAST";
+    flag(compact, "");
+    flag(fast, "");
     cli(argv[0], "", 0);
+    assert(std::getenv(compact) && std::string_view(std::getenv(compact)) == "1");
+    assert(std::getenv(fast) && std::string_view(std::getenv(fast)) == "auto");
+    flag(compact, "0");
+    flag(fast, "0");
     cli(argv[0], "32769", 32769);
+    assert(std::string_view(std::getenv(compact)) == "0");
+    assert(std::string_view(std::getenv(fast)) == "0");
+    flag(fast, "1");
+    cli(argv[0], "8192", 8192);
+    assert(std::string_view(std::getenv(fast)) == "1");
     for (auto s : {"0", "-1", "15", "16x", "1048577", "999999999999999"})
         rejects([&] { cli(argv[0], s, 0); }, "--max-context");
 

@@ -24,6 +24,14 @@ struct Dsv41HybridStats {
 // A call is only valid until join(). The next layer cannot reuse its inputs
 // or trim the underlying GGUF pages before that barrier.
 struct Dsv41Hybrid {
+    // GGML weight types with an ordered Q8_K dot in both the CPU and CUDA lanes.
+    // The extended formats use the single-row AVX2 reduction for every use.
+    static constexpr bool extended_type(int type) {
+        return type == 10 || type == 11 || type == 12 || type == 19 || type == 22;
+    }
+    static constexpr bool ordered_type(int type) {
+        return type == 16 || type == 17 || type == 29 || extended_type(type);
+    }
     static constexpr int prompt_tile = 16;
     static constexpr int width = 5120, hidden = 2304, max_routes = 36;
     static constexpr int q8k_bytes = hidden / 256 * 292;

@@ -4,7 +4,7 @@ void Ds41CudaExperts::seed(const std::vector<Layer>& layers, int experts, const 
                            const std::function<bool(size_t)>& host_ready, [[maybe_unused]] Workers* pool) {
     const bool down_fill = Ds41Schedule::background() && ds41_sched.down_only &&
                            !ceiling_ && resident_.empty() && down_only_;
-    if ((!ceiling_ && !down_fill) || running_ || clock_ || filling_ || completed_fill_ ||
+    if ((!ceiling_ && !down_fill) || running_ || clock_ || filling_ || completed_fill_ || compact_end_ ||
         layers.size() < 40 || experts != 384)
         throw std::invalid_argument("DS41 preload requires an empty elastic 40x384 cache");
     const auto start = SparkClock::now();
@@ -32,15 +32,48 @@ void Ds41CudaExperts::seed(const std::vector<Layer>& layers, int experts, const 
         launch_seed(layers,experts,rank,std::min(rank.size(),slots_.size()/4),false);
         return;
     }
+    // NEW_PROMPT and VERIFY_SWAP can install experts from any layer, even
+    // one absent from the prior. Validate their immutable sources and both
+    // destination sizes before allocating or publishing any seed entries.
+    for (int il = 0; il < 40; ++il) {
+        if (!cacheable_triple(layers[il]))
+            throw std::runtime_error("DS41 unsupported preload layout at layer " + std::to_string(il));
+    }
     // Leave room for cold misses, late allocations and the next prompt.
-    // Allocate complete sets only when both sides can grow. Unfilled
-    // slots are ordinary cache capacity and can be reclaimed later.
+    // Allocate complete sets only when both sides can grow. An incomplete
+    // seed reserves even its holes until the corresponding blocks are trimmed.
     size_t avail = 0, total = 0;
     ck(cudaMemGetInfo(&avail, &total), "DS41 preload capacity");
     const size_t start_free = avail;
     const size_t margin = size_t(512) << 20;
     const size_t step = ds41_budget::block;
     const size_t min_free = floor_ + margin;
+    std::vector<SeedSize> packed;
+    // A successful synchronous ordered seed enables direct below. Background
+    // producers, asymmetric arenas and explicit slot-limited trials keep the
+    // original layout when packing cannot buy another complete block.
+    if (Dsv41Groups::enabled("STRATA_POLY_DS41_COMPACT") && Ds41Schedule::enabled() &&
+        !Ds41Schedule::background() && !ds41_sched.down_only && ordered_ && gu_ &&
+        base_down_ == step && base_gu_ == step && chunks_.empty()) {
+        const size_t limit = std::min(rank.size(),ceiling_/3);
+        const size_t ordinary = step + ds41_budget::room(avail,min_free,3*step*stride_,limit/step)*step;
+        // Reserve at least a third of normal capacity for unrestricted
+        // replacement. All extra capacity from packing also goes to this tail.
+        const size_t end = (ordinary*2/3/step)*step;
+        if (end > step && ordinary+step <= limit) {
+            packed.resize(end);
+            size_t saved = 0;
+            for (size_t i=step; i<end; ++i) {
+                const auto& l = layers[rank[i]/experts];
+                const size_t g = ds41_budget::slot_stride(l.gu_bytes);
+                const size_t d = ds41_budget::slot_stride(l.d_bytes);
+                if (g > stride_ || d > stride_) { saved = 0; break; }
+                packed[i] = {g,d};
+                saved += 3*stride_ - (2*g+d);
+            }
+            if (saved < 3*step*stride_) packed.clear();
+        }
+    }
     while (std::min(resident_.size(), slots_.size()) < rank.size() &&
            ds41_budget::room(avail, min_free, stride_, 3*step) == 3*step &&
            ceiling_ - allocated() >= 3*step && host_ready(0)) {
@@ -50,6 +83,10 @@ void Ds41CudaExperts::seed(const std::vector<Layer>& layers, int experts, const 
             ceiling_ = allocated();
             report_size("host_limit", avail);
             break;
+        }
+        if (!packed.empty()) {
+            if (!expand_seed(packed,avail,min_free)) break;
+            continue;
         }
         const auto old_pairs = resident_.size(), old_down = slots_.size();
         expand(true, avail);
@@ -82,11 +119,6 @@ void Ds41CudaExperts::seed(const std::vector<Layer>& layers, int experts, const 
         if (!host_ready(Ds41Schedule::enabled() ? 3*step*stride_ + ds41_budget::GiB : 0)) break;
         const size_t il = picks[begin].id / experts;
         const auto& l = layers[il];
-        if (!l.moe || l.mixed() || !l.exp_gate || !l.exp_up || !l.exp_down ||
-            !supported(int(l.gu_type)) || !supported(int(l.d_type)) ||
-            l.gu_bytes != l.u_bytes || l.gu_bytes > stride_ || l.d_bytes > stride_ ||
-            !l.gu_bytes || !l.d_bytes)
-            throw std::runtime_error("DS41 unsupported preload layout");
         size_t end = begin+1;
         while (end < picks.size() && picks[end].id / experts == il && end-begin < step) ++end;
         const auto source = [&](int matrix, size_t i) noexcept {
@@ -154,6 +186,11 @@ void Ds41CudaExperts::seed(const std::vector<Layer>& layers, int experts, const 
         }
         begin = end;
     }
+    // File order may leave holes anywhere. Never admit ordinary misses to a
+    // small slot, even when host pressure prevented the very first upload.
+    if (!loaded && compact_end_) {
+        while (!chunks_.empty()) trim_chunk();
+    }
     if (Ds41Schedule::enabled()) {
         ds41_sched.seeded = loaded>0;
         ds41_sched.direct = loaded>0;
@@ -170,19 +207,25 @@ void Ds41CudaExperts::seed(const std::vector<Layer>& layers, int experts, const 
         adaptive_->ids.reserve(freq.size());
         for (size_t il=0;il<40;++il) {
             const auto& l=layers[il];
-            if (!l.moe || l.mixed() || !l.exp_gate || !l.exp_up || !l.exp_down ||
-                !l.gu_stride || !l.u_stride || !l.gu_bytes || !l.d_bytes || l.gu_bytes!=l.u_bytes ||
-                l.gu_bytes>stride_ || l.d_bytes>stride_ || !supported(int(l.gu_type)) || !supported(int(l.d_type)))
-                throw std::invalid_argument("DS41 adaptive profile needs mapped expert triples");
             for (size_t i=0;i<384;++i)
                 adaptive_->ids.emplace(l.exp_gate+i*l.gu_stride,il*384+i);
         }
     }
 #endif
     ck(cudaMemGetInfo(&avail, &total), "DS41 preload final");
+    if (compact_end_) {
+        const auto occupied = [&](size_t first,size_t end) {
+            return size_t(std::count_if(resident_.begin()+first,resident_.begin()+end,
+                                        [](const Resident& r){return r.gate != nullptr;}));
+        };
+        std::fprintf(stderr,"DS41_COMPACT active=1 packed=%zu base=%zu replaceable=%zu "
+                     "planned=%zu loaded=%zu bytes=%zu payload=%zu saved=%zu\n",
+                     occupied(base_gu_,compact_end_),occupied(0,base_gu_),loaded==count ? count-compact_end_ : 0,
+                     count,loaded,allocated_bytes(),bytes,allocated()*stride_-allocated_bytes());
+    }
     std::fprintf(stderr, "DS41_PRELOAD planned=%zu loaded=%zu bytes=%zu allocated=%zu before=%zu after=%zu "
                  "floor=%zu hits_prior=%llu total_prior=%llu ms=%.3f\n",
-                 count,loaded,bytes,allocated()*stride_,start_free,avail,floor_,
+                 count,loaded,bytes,allocated_bytes(),start_free,avail,floor_,
                  (unsigned long long)covered,(unsigned long long)sum,spark_elapsed(start));
 }
 
@@ -242,8 +285,8 @@ bool Ds41CudaExperts::adapt_idle(const std::vector<Layer>& layers,unsigned reque
         static const bool steady = Dsv41Groups::enabled("STRATA_POLY_DS41_STEADY");
         const size_t limit = extended ? (steady ? std::min<size_t>(slots.size()/2,768)
                                                : std::min<size_t>(slots.size()/4,512)) : 128;
-        a.plan=a.prompt_layers ? a.scores.prompt_plan(request,slots)
-                               : a.scores.finish(request,slots,limit,extended && steady);
+        a.plan=a.prompt_layers ? a.scores.prompt_plan(request,slots,compact_end_)
+                               : a.scores.finish(request,slots,limit,extended && steady,compact_end_);
     }
     if (a.done) return false;
     auto finish=[&](const char* reason) {
@@ -264,7 +307,7 @@ bool Ds41CudaExperts::adapt_idle(const std::vector<Layer>& layers,unsigned reque
     const auto* gate=l.exp_gate+i*l.gu_stride;
     const auto* up=l.exp_up+i*l.u_stride;
     const auto* down=l.exp_down+i*l.d_bytes;
-    if (slot>=seed_count_ || resident_[slot].busy || slots_[slot].busy || cached_matrix(gate) ||
+    if (slot<compact_end_ || slot>=seed_count_ || resident_[slot].busy || slots_[slot].busy || cached_matrix(gate) ||
         !Dsv41Memory::in_working_set(gate,l.gu_bytes) ||
         !Dsv41Memory::in_working_set(up,l.u_bytes) || !Dsv41Memory::in_working_set(down,l.d_bytes))
         return true;
@@ -278,6 +321,8 @@ bool Ds41CudaExperts::adapt_idle(const std::vector<Layer>& layers,unsigned reque
 
 void Ds41CudaExperts::upload_triple(size_t slot, const Layer& l, const uint8_t* gate,
                                     const uint8_t* up, const uint8_t* down) {
+    if (slot < compact_end_ || slot >= seed_count_)
+        throw std::logic_error("DS41 replacement outside mutable seed");
     auto* pair=pair_ptr(slot);
     // Drop both old keys before touching either destination. Publish only
     // after the nonblocking upload stream has finished all three writes.
@@ -321,8 +366,11 @@ void DeepSeek4::on_loaded() {
         const size_t reserve=size_t(std::max({1024,opt_.vram_reserve_mib,asked_reserve_mib_}))<<20;
         // An optional profile should not consume prompt headroom or force
         // a GU lane when only the ordinary down cache fits.
+        // Keep the original 4 MiB allowance for smaller matrices, but a
+        // mixed K-quant pack can require more than that in every slot.
+        const size_t slot = std::max<size_t>(4 * ds41_budget::MiB, Ds41CudaExperts::cache_stride(layers_, true));
         if (free < reserve + total/32 + 128*ds41_budget::MiB + 512*ds41_budget::MiB +
-                   Ds41Schedule::full_min * 4 * ds41_budget::MiB) return;
+                   Ds41Schedule::full_min * slot) return;
         ds41_sched.workspace(free,reserve);
     }
     // Run after the KV and prompt allocations and before serving READY.

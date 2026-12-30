@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import frontend, runconfig, server  # noqa: E402
-from strata_control import ds41_package, retired  # noqa: E402
+from strata_control import ds41_package, ds41_setup, retired  # noqa: E402
 
 ASSETS = Path(os.environ.get("DS41_R2_TOKENIZER", Path(__file__).resolve().parents[2] / "build/ds41-r2/micro-v2/assets")).resolve()
 STUB = r"""
@@ -115,16 +115,20 @@ class DS41HTTP(unittest.TestCase):
 
     def test_auto_context_lazy_reload_and_boundary(self):
         cfg = self.shared_cfg()
+        cfg["ds41_quant"] = "IQ2_XS"
+        cfg["args"][1] = str(self.root / retired.ds41_shard("IQ2_XS", 1))
         contexts = iter([32768, 16384])
         prompt = [0, 128803, 100, 128804, 128822]
         tok = SimpleNamespace(pre="deepseek41", encode=lambda *a, **kw: prompt, token_bytes=lambda i: b"x")
 
         def spawn(name, cmd, **kwargs):
             self.assertEqual(cmd[1:3], ["--serve", "--auto"])
+            self.assertEqual(cmd[3:5], cfg["args"][:2])
             self.assertNotIn("--max-context", cmd)
             return subprocess.Popen([sys.executable, "-u", "-c", STUB, "[[100,1]]", str(next(contexts))], **kwargs)
 
         with mock.patch.object(ds41_package, "validate_poly"), mock.patch.object(server, "end_leftover_engines"), \
+                mock.patch.object(ds41_setup, "check_weights"), \
                 mock.patch.object(server, "popen", spawn):
             engine, _, defaults, _, _ = server.start_model(cfg, tok, lazy=True)
             self.addCleanup(engine.close)
@@ -138,12 +142,15 @@ class DS41HTTP(unittest.TestCase):
             svc.config_path.write_text(json.dumps(cfg), encoding="utf-8")
             self.assertFalse(svc.loaded())
             self.assertNotIn("context_length", svc.v1_models()[0])
+            self.assertEqual(svc.v1_models()[0]["quantization"], "IQ2_XS")
             for size in (32768, 16384):
                 room = size - len(prompt) - 8
                 status, result = self.post(svc)
                 self.assertEqual(status, 200, result)
                 self.assertEqual(json.loads((self.root / "requests").read_text().splitlines()[-1]), [room, prompt])
                 self.assertEqual(svc.models()[0]["context"], size)
+                self.assertEqual(svc.models()[0]["quantization"], "IQ2_XS")
+                self.assertEqual(self.post(svc, ds41_quant="IQ1_M")[0], 400)
                 model = svc.v1_models()[0]
                 self.assertEqual(model["context_length"], size)
                 self.assertEqual(model["meta"]["n_ctx"], size)
@@ -165,6 +172,7 @@ class DS41HTTP(unittest.TestCase):
             return subprocess.Popen([sys.executable, "-u", "-c", STUB, "[]", next(sizes)], **kwargs)
 
         with mock.patch.object(ds41_package, "validate_poly"), mock.patch.object(server, "end_leftover_engines"), \
+                mock.patch.object(ds41_setup, "check_weights"), \
                 mock.patch.object(server, "popen", spawn):
             engine = server.start_model(cfg, SimpleNamespace(pre="deepseek41"))[0]
             self.addCleanup(engine.close)

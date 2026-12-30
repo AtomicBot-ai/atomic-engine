@@ -99,6 +99,10 @@ struct Ds41Auto {
         set("RD12_REUSE","2");
         set("DSPARK",draft);
         set("PRELOAD_PROFILE",":builtin:");
+        // The preloader checks the number of extra complete blocks that fit.
+        // CPU dispatch selects by matrix format, even within a mixed pack.
+        set("COMPACT");
+        set("CPU_FAST","auto");
         if (mode == "full") set("FULL_SIX");
         else {
             set("MICRO_HEAD",micro);

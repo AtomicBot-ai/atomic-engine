@@ -1303,7 +1303,112 @@ void rows_q4_K_q8_K_4(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRI
     rows_q4_K_q8_K<2>(n, s + 2, vx, vy + 2);
 }
 
+// DS41 only. Share a weight block between up to four Q8_K rows while
+// keeping the AVX2 single-row lane assignment and FP operations.
+template<int R>
+void ds41_iq1_s(int n, float* STRATA_RESTRICT out, const void* vx, const void* const* vy) {
+    const auto* x = static_cast<const block_iq1_s*>(vx);
+    const block_q8_K* y[R];
+    for (int r = 0; r < R; ++r) y[r] = static_cast<const block_q8_K*>(vy[r]);
+    __m256 acc[R]{};
+    float shift[R]{};
+    const __m256i ones = _mm256_set1_epi16(1);
+    for (int i = 0; i < n / QK_K; ++i) {
+        const auto& w = x[i];
+        const __m256i h = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)w.qh));
+        const __m256i scales = _mm256_or_si256(_mm256_set1_epi32(1),
+            _mm256_and_si256(_mm256_srli_epi32(h, 11), _mm256_set1_epi32(14)));
+        const __m256i signs = _mm256_or_si256(_mm256_slli_epi32(h, 16), _mm256_set1_epi32(1));
+        const __m256i signed_scales = _mm256_sign_epi32(scales, signs);
+        __m256i pairs[R]{};
+        for (int g = 0; g < 8; ++g) {
+            // Four 11-bit grid indices per 32 values. The same grid and
+            // scale serve all rows, including -128 with PSIGNB wraparound.
+            int low;
+            std::memcpy(&low, w.qs + 4 * g, sizeof(low));
+            const __m128i high = _mm_srlv_epi32(_mm_set1_epi32(w.qh[g]), _mm_setr_epi32(0, 3, 6, 9));
+            const __m128i id = _mm_or_si128(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(low)),
+                _mm_and_si128(_mm_slli_epi32(high, 8), _mm_set1_epi32(0x700)));
+            const __m256i grid = _mm256_i32gather_epi64((const long long*)iq1s_grid, id, 8);
+            const __m256i scale = _mm256_set1_epi8(1 + 2 * ((w.qh[g] >> 12) & 7));
+            for (int r = 0; r < R; ++r) {
+                const __m256i q = _mm256_loadu_si256((const __m256i*)(y[r][i].qs + 32 * g));
+                const __m256i p = _mm256_maddubs_epi16(scale, _mm256_sign_epi8(q, grid));
+                // 8 groups * 2 products * 15 * 128 = 30720, still int16.
+                pairs[r] = _mm256_add_epi16(pairs[r], p);
+            }
+        }
+        const float dw = h2f(w.d);
+        for (int r = 0; r < R; ++r) {
+            const auto& a = y[r][i];
+            const __m256i gs = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)a.bsums), ones);
+            const int delta = hsum_i32_8(_mm256_mullo_epi32(gs, signed_scales));
+            const __m256i sums = _mm256_madd_epi16(pairs[r], ones);
+            const float d = a.d * dw;
+            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sums), acc[r]);
+            // Match dot_iq1_s_q8_K_vidx's compiler-specific scalar contraction.
+            shift[r] += d * delta;
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum_float_8(acc[r]) + IQ1S_DELTA * shift[r];
+}
+
+template<int R>
+void ds41_q2_K(int n, float* STRATA_RESTRICT out, const void* vx, const void* const* vy) {
+    const auto* x = static_cast<const block_q2_K*>(vx);
+    const block_q8_K* y[R];
+    for (int r = 0; r < R; ++r) y[r] = static_cast<const block_q8_K*>(vy[r]);
+    __m256 acc[R]{};
+    const __m128i mask = _mm_set1_epi8(15);
+    const __m256i bits = _mm256_set1_epi8(3);
+    for (int i = 0; i < n / QK_K; ++i) {
+        const auto& w = x[i];
+        const __m128i meta = _mm_loadu_si128((const __m128i*)w.scales);
+        const __m256i mins = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(meta, 4), mask));
+        const __m128i scales = _mm_and_si128(meta, mask);
+        const float dw = h2f(w.d), dm = h2f(w.dmin);
+        __m256i sums[R]{};
+        for (int j = 0; j < 2; ++j) {
+            const __m256i packed = _mm256_loadu_si256((const __m256i*)(w.qs + 32 * j));
+            const __m128i sc = j ? _mm_srli_si128(scales, 8) : scales;
+            const __m256i factors = _mm256_broadcastsi128_si256(_mm_cvtepu8_epi16(sc));
+            for (int k = 0; k < 4; k += 2) {
+                const __m256i codes = k ? _mm256_srli_epi16(packed, 4) : packed;
+                const __m256i lo = _mm256_and_si256(codes, bits);
+                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(codes, 2), bits);
+                // Both bytes use the same scale. 3 * 15 fits without carry.
+                const __m256i l = _mm256_mullo_epi16(lo, _mm256_shuffle_epi8(factors, get_scale_shuffle_q3k(k)));
+                const __m256i h = _mm256_mullo_epi16(hi, _mm256_shuffle_epi8(factors, get_scale_shuffle_q3k(k + 1)));
+                for (int r = 0; r < R; ++r) {
+                    const auto* q = (const __m256i*)(y[r][i].qs + 128 * j + 32 * k);
+                    const __m256i a = _mm256_maddubs_epi16(l, _mm256_loadu_si256(q));
+                    const __m256i b = _mm256_maddubs_epi16(h, _mm256_loadu_si256(q + 1));
+                    // At most 4 * 45 * 128 = 23040 before widening.
+                    const __m256i p = _mm256_madd_epi16(_mm256_add_epi16(a, b), _mm256_set1_epi16(1));
+                    sums[r] = _mm256_add_epi32(sums[r], p);
+                }
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            const auto& a = y[r][i];
+            const __m256i m = _mm256_madd_epi16(mins, _mm256_loadu_si256((const __m256i*)a.bsums));
+            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(-a.d * dm), _mm256_cvtepi32_ps(m), acc[r]);
+            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(a.d * dw), _mm256_cvtepi32_ps(sums[r]), acc[r]);
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum_float_8(acc[r]);
+}
+
 }  // namespace avx2
+
+DotRowsFn ds41_avx2_rows(Type w, DotFn one) noexcept {
+    using namespace avx2;
+    if (w == Type::IQ1_S && one == dot_iq1_s_q8_K_vidx)
+        return rows_by_four<ds41_iq1_s<2>, ds41_iq1_s<3>, ds41_iq1_s<4>, dot_iq1_s_q8_K_vidx>;
+    if (w == Type::Q2_K && one == dot_q2_K_q8_K)
+        return rows_by_four<ds41_q2_K<2>, ds41_q2_K<3>, ds41_q2_K<4>, dot_q2_K_q8_K>;
+    return nullptr;
+}
 
 DotRowsFn avx2_dot_rows(Type w) noexcept {
     using namespace avx2;
