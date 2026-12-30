@@ -24,6 +24,8 @@ DS41_POLY_EXE = "strata-poly.exe" if os.name == "nt" else "strata-poly"
 DS41_WINDOWS = "windows-x64"
 DS41_WINDOWS_EXE = "atomic-engine-r2.exe"
 DS41_MODEL = "DeepSeek-V4.1-Flash-1214"
+DS41_DEFAULT_QUANT = "IQ2_XXS"
+DS41_QUANTS = ("IQ1_M", DS41_DEFAULT_QUANT, "IQ2_XS", "Q2_K-Fast")
 DS41_MODES = ("auto", "full", "b35", "b40")
 DS41_LEGACY_CONTEXT = 8192
 DS41_MIN_CONTEXT = 16
@@ -133,6 +135,14 @@ def _tokenizer_pre(cfg: Mapping) -> str | None:
     return pre if isinstance(pre, str) else None
 
 
+def ds41_shard(quant: str, index: int) -> str:
+    return f"{DS41_MODEL}-GSQ-RCO-{quant}-{index:05d}-of-00007.gguf"
+
+
+def ds41_model_quant(model: Path) -> str | None:
+    return next((q for q in DS41_QUANTS if model.name == ds41_shard(q, 1)), None)
+
+
 def is_ds41_r2(cfg: Any) -> bool:
     """Recognise only the dedicated launcher contract. Package verification belongs to install/start."""
     if (not isinstance(cfg, Mapping) or cfg.get("arch") != FAMILY or cfg.get("engine_profile") != DS41_R2
@@ -161,7 +171,15 @@ def is_ds41_r2(cfg: Any) -> bool:
             return False
     elif exe.name != "atomic-engine" or cfg.get("engine_platform") == DS41_WINDOWS:
         return False
-    return ds41_options(cfg.get("args"), shared=cfg.get("engine_platform") == DS41_POLY) is not None
+    shared = cfg.get("engine_platform") == DS41_POLY
+    if ds41_options(cfg.get("args"), shared=shared) is None:
+        return False
+    # Profiles predating the selector have no quant field and use IQ2_XXS.
+    quant = cfg.get("ds41_quant", DS41_DEFAULT_QUANT)
+    actual = ds41_model_quant(Path(cfg["args"][1]))
+    if quant not in DS41_QUANTS or (not shared and quant != DS41_DEFAULT_QUANT):
+        return False
+    return actual == quant or (actual is None and "ds41_quant" not in cfg)
 
 
 def ds41_context_value(value: str) -> int | None:

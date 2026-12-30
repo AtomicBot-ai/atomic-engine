@@ -26,6 +26,11 @@ ActTable generic_act_table() noexcept;   // act_ref.cpp
 /// which keeps the ggml ports (the same bits, slower).  Read once.
 bool iq3s_own_on() noexcept;
 
+#if defined(STRATA_QUANT_X86_TIERS) || defined(STRATA_DS41_R2_CUDA)
+// Private to the ordered DS41 CPU path. The caller checks AVX2 + FMA + F16C.
+DotRowsFn ds41_avx2_rows(Type w, DotFn one) noexcept;
+#endif
+
 #ifdef STRATA_QUANT_X86_TIERS
 DotTable avx_dot_table() noexcept;       // x86/dot_avx.cpp      (Arith::Avx, Isa::Avx1)
 DotTable avx2_dot_table() noexcept;      // x86/dot_avx2.cpp     (Arith::Avx2, Isa::Avx2)

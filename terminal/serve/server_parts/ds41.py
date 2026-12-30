@@ -51,7 +51,7 @@ def check_settings(cfg):
         raise ValueError("ds41-r2 does not support conversation cache settings")
     if cfg.get("mtp") is not None or cfg.get("effort_position") == "end":
         raise ValueError("ds41-r2 uses DSpark and the official template's effort position")
-    check_request(cfg)
+    check_request({key: value for key, value in cfg.items() if key != "ds41_quant"})
     sampling = cfg.get("sampling")
     if sampling is not None:
         if not isinstance(sampling, dict):
@@ -60,6 +60,8 @@ def check_settings(cfg):
 
 
 def check_request(req):
+    if any(key in req for key in ("ds41_quant", "quant", "quantization")):
+        raise ValueError("ds41-r2 quantization is selected at setup with --ds41-quant")
     # parse_gen accepts more keys than the DSpark verifier. It requires on-device
     # greedy picks, with no host logits, penalties, grammar or token filtering.
     for key, default in (("temperature", 0), ("top_p", 1), ("min_p", 0),

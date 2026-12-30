@@ -30,7 +30,7 @@ from RAM to VRAM. The limit is 256 per answer. The scheduler keeps a VRAM
 reserve and skips moves if it cannot verify resident pages or available memory.
 Actual moves appear as `copied` in `DS41_VERIFY_SWAP`. Small cards may use
 only the fallback cache. Use `--ds41-no-dynamic-cache` to disable these moves
-or `--ds41-mode full` for all six experts. See [the HTTP guide](docs/models/ds41-r2.md).
+or `--ds41-mode full` for all six experts. See [the HTTP guide](../../../../docs/models/ds41-r2.md).
 
 ## Reproduce the native build from the research checkout
 

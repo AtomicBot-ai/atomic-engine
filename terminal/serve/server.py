@@ -1899,6 +1899,7 @@ class StrataEngine:
         if self.ds41_r2:
             # Auto has no limit to advertise before READY. Re-read the launch request on
             # restart: the previous worker's memory budget does not constrain the new one.
+            self.ds41_quant = retired.ds41_model_quant(Path(self.model_path))
             expected_ctx = retired.ds41_context(args, shared=bool(self._ds41_poly))
             self.max_context = expected_ctx or 0
         else:
@@ -8646,6 +8647,7 @@ class Service:
                 e["status"] = "loaded" if self.loaded() else "unloaded"
                 if self.ds41_r2:
                     e["context"] = self.reported_ctx() or None
+                    e["quantization"] = getattr(self.engine, "ds41_quant", None)
             elif self.gate.switching == config_key(e["config"]):
                 e["status"] = "loading"                   # #38: a switch to it runs now
         return out
@@ -8931,6 +8933,8 @@ class Service:
                     if ctx or not self.ds41_r2 else {}),
                  "architecture": {"input_modalities": ["text", "image"] if self.vision is not None or self.has_vision() else ["text"],
                                   "output_modalities": ["text"]}}
+        if self.ds41_r2 and getattr(self.engine, "ds41_quant", None):
+            model["quantization"] = self.engine.ds41_quant
         efforts = self.supported_reasoning_efforts()
         if efforts:
             model["supported_reasoning_efforts"] = efforts

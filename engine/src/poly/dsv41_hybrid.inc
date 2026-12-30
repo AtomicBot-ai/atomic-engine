@@ -235,7 +235,7 @@ class Ds41CudaExperts final : public Dsv41Hybrid {
     int admit(const Candidate& a) const {
         if (resident_.empty()) return gu_count_;  // original transient staging
         if (a.gu_slot >= 0) return a.gu_slot;
-        if (seed_count_ || (Ds41Schedule::enabled() && ds41_sched.stall>.06)) return -1;
+        if (seed_count_ || compact_end_ || (Ds41Schedule::enabled() && ds41_sched.stall>.06)) return -1;
         // A single busy window is not a reason to evict a frequent pair.
         // Require prior demand and a one-route advantage over the victim.
         // Spare capacity may hold a newly routed group. Only displace
@@ -262,7 +262,7 @@ class Ds41CudaExperts final : public Dsv41Hybrid {
     int victim() const {
         int best = -1;
         unsigned coldest = ~0u;
-        for (size_t i = seed_count_; i < slots_.size(); ++i) {
+        for (size_t i = std::max(seed_count_,compact_end_); i < slots_.size(); ++i) {
             const Slot& s = slots_[i];
             if (s.busy) continue;
             if (!s.key) return int(i);
@@ -352,8 +352,10 @@ class Ds41CudaExperts final : public Dsv41Hybrid {
     }
     void finish_gu();
 public:
-    // The slot size is resolved from the loaded model, per expert.
-    static bool supported(int type) {
+    // HYBRID_DOWN (including resident triples) runs the DS41 Q8_K kernels.
+    // The manual whole-expert experiment instead dispatches native Q8_1.
+    static bool supported(int type, bool q8k = true) {
+        if (q8k) return ordered_type(type);
         using Type = strata::quant::Type;
         switch (static_cast<Type>(type)) {
         case Type::IQ1_M: case Type::IQ1_S: case Type::IQ2_XXS: case Type::IQ2_XS: case Type::IQ2_S:
@@ -362,6 +364,26 @@ public:
             return kernels::native_mmvq_ids_supported(type);
         default: return false;
         }
+    }
+    static size_t cache_stride(const std::vector<Layer>& layers, bool down_only) {
+        size_t stride = 0;
+        for (const auto& l : layers) {
+            if (!l.moe || l.mixed() || !supported(int(l.gu_type), down_only) ||
+                !supported(int(l.d_type), down_only)) continue;
+            // Even in HYBRID_DOWN, a hot pair owns two strides. Down may
+            // use a smaller block format than gate/up in the same layer.
+            stride = std::max(stride, ds41_budget::expert_stride(l.gu_bytes, l.u_bytes, l.d_bytes, down_only));
+        }
+        return stride;
+    }
+    bool cacheable_triple(const Layer& l) const {
+        return l.moe && !l.mixed() && l.exp_gate && l.exp_up && l.exp_down &&
+               supported(int(l.gu_type)) && supported(int(l.d_type)) &&
+               l.gu_bytes == spark_matrix_bytes(l.gu_type, width, hidden) &&
+               l.d_bytes == spark_matrix_bytes(l.d_type, hidden, width) &&
+               l.gu_bytes && l.d_bytes && l.gu_bytes == l.u_bytes &&
+               l.gu_stride >= l.gu_bytes && l.u_stride >= l.u_bytes &&
+               l.gu_bytes <= stride_ && l.d_bytes <= stride_;
     }
     static constexpr size_t x_bytes = 6 * width * sizeof(float);
     static_assert(max_routes * q8k_bytes <= x_bytes && max_gu * 6 * input_bytes <= x_bytes);
@@ -540,9 +562,7 @@ void Ds41CudaExperts::prepare_profile(const std::vector<Layer>& layers, int expe
     for (size_t i = 0; i < keep; ++i) {
         const auto& layer = layers[ids[i] / experts];
         const size_t e = size_t(ids[i] % experts);
-        if (!layer.moe || layer.mixed() || !layer.exp_gate || !layer.exp_up || !layer.exp_down ||
-            !supported(int(layer.gu_type)) || !supported(int(layer.d_type)) ||
-            layer.u_bytes != layer.gu_bytes || layer.gu_bytes > stride_ || layer.d_bytes > stride_)
+        if (!cacheable_triple(layer))
             throw std::invalid_argument("unsupported DS41 static expert layout");
         const auto* gate = layer.exp_gate + e * layer.gu_stride;
         const auto* up = layer.exp_up + e * layer.u_stride;
@@ -564,7 +584,8 @@ void Ds41CudaExperts::prepare_profile(const std::vector<Layer>& layers, int expe
 const Dsv41Hybrid::Split* Ds41CudaExperts::submit(const Batch& b, Dsv41HybridStats& stats) {
     if (running_) throw std::logic_error("overlapping DS41 expert submissions");
     publish_seed();
-    if (b.groups < 2 || b.groups > max_routes || !supported(b.gate_type) || !supported(b.down_type))
+    if (b.groups < 2 || b.groups > max_routes ||
+        !supported(b.gate_type, down_only_) || !supported(b.down_type, down_only_))
         return nullptr;
     if (down_only_ && !b.down_q8k) return nullptr;
     batch_ = b;
@@ -1146,13 +1167,8 @@ void DeepSeek4::spark_hybrid() {
         n_embd_ != Lane::width || n_ff_exp_ != Lane::hidden || n_layer_ != 40)
         throw std::invalid_argument("DS41 hybrid needs one GPU, mapped CPU experts, no pool, mirror, LUT or profile");
     const bool down_only = Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_DOWN");
-    size_t max_bytes = 0;
-    for (const auto& layer : layers_) {
-        if (layer.moe && !layer.mixed() && Lane::supported(int(layer.gu_type)) && Lane::supported(int(layer.d_type)))
-            max_bytes = std::max(max_bytes, (down_only ? 0 : layer.gu2()) + layer.d_bytes);
-    }
-    if (!max_bytes) throw std::runtime_error("DS41 hybrid has no supported routed tensors");
-    const size_t stride = (max_bytes + 4096 + 255) / 256 * 256;
+    const size_t stride = Lane::cache_stride(layers_, down_only);
+    if (!stride) throw std::runtime_error("DS41 hybrid has no supported routed tensors");
     size_t avail = 0, total = 0;
     ck(cudaMemGetInfo(&avail, &total), "DS41 expert budget");
     const size_t reserve = size_t(std::max({1024, opt_.vram_reserve_mib, asked_reserve_mib_})) << 20;

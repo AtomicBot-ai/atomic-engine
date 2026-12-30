@@ -2,36 +2,122 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
-from . import retired
+from . import retired, sysinfo
 
 
-# tools/research/ds41-r2/fresh/model.json, AtomicChat b2a70d8f (draft 9186e7a5).
-# Check the small first shard in full and the sizes and headers of the large files.
-SHARD = "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-{:05d}-of-00007.gguf"
-SIZES = (5779232, 455086304, 110595290592, 37857465952, 37282531776, 36755743168, 26039645760)
-FIRST_SHA = "6dc8ea53ac8d2a3db43aee954b80b13f6e43c3cc2ed6f33d0bdf8fad1c7f8fff"
+# Shipped inside terminal as the standalone kits need not contain docs/.
+# The setup test checks these pins against docs/ds41-r2-weights.json.
+@dataclass(frozen=True)
+class ModelPack:
+    revision: str
+    types_sha256: str
+    shards: tuple[tuple[int, str], ...]
+
+
+_VARIANT_REVISION = "105c215a3fefb12563734760e2799ed9c1cc8430"
+PACKS = {
+    "IQ1_M": ModelPack(
+        _VARIANT_REVISION,
+        "226ad835d27daa8a0f4c12adfbb3c8e5cd0aa0b3e4634aa8dc625bcc003852d5",
+        (
+            (5779232, "30c77997638e5dcff515f7653ea112e469901ee284594a60ca10a05bc6335e5c"),
+            (455086304, "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84"),
+            (110595290592, "b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93"),
+            (32985007296, "f1f75f1902bc38b4b529a8bf5aa201cbfeff0b65f863252fdc9a69de7b6a25d8"),
+            (32221841856, "c2c9d58b1f379e9d792c69a4e39e55b3c43341e6d6faf258f168e46f7a8a0cd8"),
+            (32085238592, "6a424176f0221f9249a250d351b3fe886e5429bbfddcd35da64b883959ea3085"),
+            (23125526112, "d2dd519f7adf69251ef02a8a5c789f2e71000a09fb4259940b6b075cb22a84d6"),
+        ),
+    ),
+    "IQ2_XXS": ModelPack(
+        "b2a70d8f89091a067b597504f0c937904c83813a",
+        "e4bd85b121f94785fbd41925eb41c0c50eccc5cb5aea1213951c85194bdbde9d",
+        (
+            (5779232, "6dc8ea53ac8d2a3db43aee954b80b13f6e43c3cc2ed6f33d0bdf8fad1c7f8fff"),
+            (455086304, "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84"),
+            (110595290592, "b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93"),
+            (37857465952, "fe767d9528510fe33c1b41b0580cfbb66cfdbb8c1cae5c203542ca7bcc02fc09"),
+            (37282531776, "fedaafc99b59a9366ea97a25bc9bc00e5c8e117fa1f6ce939f4921e0781f9417"),
+            (36755743168, "94fe94bf30a2060355cec24645aa635e69752cea93a301b1b2160b635233a0e3"),
+            (26039645760, "5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e"),
+        ),
+    ),
+    "IQ2_XS": ModelPack(
+        _VARIANT_REVISION,
+        "536d14d2a7733a833fd0111fa9a0c72c5c4efeea95ea5d16415b8554b20424c6",
+        (
+            (5779232, "5ef51ba8a14107cb4d9f331f2cc2aa6135c35804747b59e8c71d39bf2e4182fa"),
+            (455086304, "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84"),
+            (110595290592, "b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93"),
+            (48206071360, "0748bdc91ad7b6f1682f310576c588240c64092481d30266bfb9477ae97bc336"),
+            (48308041888, "adf70c61c3e41cbb74faab159f796ba5b3d4d86adca45f4c75db8427cd59b7a4"),
+            (47699866560, "827e3f0aeb9d9bfeaad5920a711c233ca7e1cf5771900fc5bfd91b2df8277e9d"),
+            (36896523616, "2e6b88991ec7d2a73e2b91520ecf08cc64d1d62ed2b3d599b43a80c132bb5b7d"),
+        ),
+    ),
+    "Q2_K-Fast": ModelPack(
+        _VARIANT_REVISION,
+        "3cc60da8e96cd4516a40841be0c71ef3406c75f0a0f3c0f9e81aaad1e5250877",
+        (
+            (5779232, "ae90552d2c00f310c0488c5fb4dc6819c1773b27c51b0fe40c9bf9ccec58b41c"),
+            (455086304, "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84"),
+            (110595290592, "b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93"),
+            (48968643904, "6516c79565c8fe215890e872975281201458207124fb4ea69d700867d1e0ea53"),
+            (48874817440, "5221c75c3660224dc50ed5f585fba58c7407b885c9ab4faa050b14b0ddc1adb2"),
+            (48209663168, "6a6647d06d6c829b08c46d67513c93fa64372d4c729a2249dffd3508f19d990b"),
+            (46594336416, "d7cfdb1dafd22b659466d27a4d3b67873d76bab1590d5dbb13fda52a254df845"),
+        ),
+    ),
+}
+
 DRAFT_SIZE = 8506279680
 MICRO_SIZE = 583356
 MICRO_SHA = "59d18299467d1a79f02b4c857a66101bbc2be816a7cee8ab4191d318d0196934"
 
 
+def select_quant(quant: str | None, model: Path | None, *, shared: bool) -> str:
+    if model is not None:
+        actual = retired.ds41_model_quant(model)
+        if actual is None:
+            raise ValueError("--ds41-model must point to the first 1214 GSQ-RCO shard (-00001-of-00007.gguf)")
+        if quant is not None and quant != actual:
+            raise ValueError(f"--ds41-quant {quant} conflicts with --ds41-model {model.name} ({actual})")
+        quant = actual
+    if quant is None:
+        quant = retired.DS41_DEFAULT_QUANT
+    if quant not in PACKS:
+        raise ValueError(f"Unknown --ds41-quant {quant}")
+    if not shared and quant != retired.DS41_DEFAULT_QUANT:
+        raise ValueError(f"{quant} requires the shared strata-poly CUDA worker. Standalone R2 supports IQ2_XXS only.")
+    return quant
+
+
+def types_sha256(tensors: dict[str, str]) -> str:
+    # Canonical name -> type map across all shards, independent of header order.
+    return hashlib.sha256(json.dumps(tensors, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def check_model(model: Path) -> None:
     from tools.gguf_reader import GGUFFile
 
-    if model.name != SHARD.format(1):
-        raise ValueError(f"--ds41-model must point to {SHARD.format(1)}")
+    quant = select_quant(None, model, shared=True)
+    pack = PACKS[quant]
     tensors = {}
-    for i, size in enumerate(SIZES, 1):
-        path = model.with_name(SHARD.format(i))
+    # Full SHA checks run on acquisition. On restart read only shard one and
+    # the remaining headers, not the entire 231-304 GB model.
+    for i, (size, sha) in enumerate(pack.shards, 1):
+        path = model.with_name(retired.ds41_shard(quant, i))
         if not path.is_file() or path.stat().st_size != size:
             raise ValueError(f"Missing or incorrect shard {i}/7 (expected {size} bytes): {path}")
-        if i == 1 and hashlib.sha256(path.read_bytes()).hexdigest() != FIRST_SHA:
+        if i == 1 and hashlib.sha256(path.read_bytes()).hexdigest() != sha:
             raise ValueError(f"Wrong SHA-256 for the first 1214 shard: {path}")
         gguf = GGUFFile(path)
         if gguf.metadata.get("split.no", i - 1) != i - 1 or gguf.metadata.get("split.count", 7) != 7:
@@ -40,9 +126,8 @@ def check_model(model: Path) -> None:
             if t.name in tensors or gguf.data_start + t.offset + (t.expected_bytes() or 1) > size:
                 raise ValueError(f"Duplicate or truncated tensor {t.name} in {path}")
             tensors[t.name] = t.type_name
-    if (tensors.get("per_layer_token_embd.weight") != "IQ4_NL"
-            or not any(k.endswith("_exps.weight") and v == "IQ2_XXS" for k, v in tensors.items())):
-        raise ValueError("Expected 1214 IQ2_XXS experts and embedded IQ4_NL Engram")
+    if tensors.get("per_layer_token_embd.weight") != "IQ4_NL" or types_sha256(tensors) != pack.types_sha256:
+        raise ValueError(f"Expected the 1214 {quant} tensor layout and embedded IQ4_NL Engram")
 
 
 def check_draft(draft: Path) -> None:
@@ -73,9 +158,9 @@ def check_weights(model: Path, draft: Path, micro: Path | None) -> None:
 
 def check_platform(*, shared=False) -> None:
     if sys.platform == "win32":
-        if platform.machine().lower() not in ("amd64", "x86_64") or sys.maxsize <= 2**32:
+        if sysinfo.machine().lower() not in ("amd64", "x86_64") or sys.maxsize <= 2**32:
             raise ValueError("The local ds41-r2 Windows build requires Windows x64 and 64-bit Python")
-    elif sys.platform == "linux" and platform.machine() == "x86_64" and hasattr(os, "sched_getaffinity"):
+    elif sys.platform == "linux" and sysinfo.machine() == "x86_64" and hasattr(os, "sched_getaffinity"):
         libc, version = platform.libc_ver()
         if not shared and (libc != "glibc" or tuple(map(int, version.split(".")[:2])) < (2, 38)):
             raise ValueError("This ds41-r2 package requires glibc 2.38 or newer")
@@ -165,8 +250,8 @@ def poly_args(args: list[str], env: dict | None) -> list[str]:
     if any(k.upper().startswith("STRATA_POLY_DS41") or k.upper() == "MICRO_V2_CUTOFF"
            for k in (env if env is not None else os.environ)):
         raise ValueError("Clear inherited DS41 overrides before starting the shared worker")
-    if "--micro" in opts:
-        check_micro(Path(opts["--micro"]))
+    # The HTTP run scripts also start the worker directly without setup.
+    check_weights(Path(args[1]), Path(args[3]), Path(opts["--micro"]) if "--micro" in opts else None)
     if "--expert-threads" in opts:
         return list(args)
     available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (

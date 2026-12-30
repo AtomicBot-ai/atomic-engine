@@ -33,6 +33,15 @@ inline Plan plan(uint64_t available, uint64_t requested_floor = 0, uint64_t occu
     return {floor, (available - floor - 2 * GiB - occupied) / MiB * MiB};
 }
 
+// Gate and up occupy two adjacent slots, down occupies one. Keep the same
+// tail and alignment in the GGUF budget, pinned staging and device arena.
+constexpr size_t slot_stride(size_t bytes) {
+    return bytes ? (bytes + 4096 + 255) / 256 * 256 : 0;
+}
+constexpr size_t expert_stride(size_t gate, size_t up, size_t down, bool split) {
+    return slot_stride(split ? std::max({gate, up, down}) : gate + up + down);
+}
+
 // cudaMemGetInfo is sampled after dense, KV, draft and prefill allocations.
 // Never charge these twice. Count matrix slots, not complete experts.
 inline size_t room(size_t free, size_t floor, size_t stride, size_t cap) {

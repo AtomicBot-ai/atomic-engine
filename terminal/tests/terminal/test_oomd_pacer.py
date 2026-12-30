@@ -275,7 +275,10 @@ class WhereItIsCalled(unittest.TestCase):
         call = text.index("oomd_pacer.start(proc, loading, args=args)")
         self.assertGreater(call, spawn)
         self.assertLess(call - spawn, 1800)
-        self.assertLess(call, text.index("loading.set()\n        if self.max_context <= 0"))
+        # Successful startup signals completion before model-specific INFO adjustments.
+        finished = text.index("\n        loading.set()", spawn)
+        self.assertLess(call, finished)
+        self.assertLess(finished, text.index("\n        if self.max_context <= 0", spawn))
 
     def test_the_limits_are_the_agreed_ones(self):
         self.assertEqual(op.PAUSE_BUDGET_S, 600.0)

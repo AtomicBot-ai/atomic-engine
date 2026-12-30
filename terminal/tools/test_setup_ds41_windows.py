@@ -36,7 +36,7 @@ class WindowsR2(unittest.TestCase):
         stack.enter_context(mock.patch.dict(package._FILES, {"libexec/prior-all.bin": (61440, hashlib.sha256(bytes(61440)).hexdigest())}))
         stack.enter_context(mock.patch.object(package, "_WINDOWS_RECORD", root / "marks" / "ds41-r2-windows.json"))
         stack.enter_context(mock.patch.object(sys, "platform", "win32"))
-        stack.enter_context(mock.patch.object(r2.platform, "machine", return_value="AMD64"))
+        stack.enter_context(mock.patch.object(r2.sysinfo, "machine", return_value="AMD64"))
         stack.enter_context(mock.patch.dict(os.environ, STRATA_OFFLINE="1", STRATA_NO_ACQUIRE="1"))
         self.info = subprocess.CompletedProcess([], 0, "DS41_R2_WINDOWS 1 B40 VERIFY_SWAP\r\n", "")
         self.card = dict(index=0, arch="89", driver="580.1", vram_gb=24)
@@ -44,6 +44,7 @@ class WindowsR2(unittest.TestCase):
 
     def test_prepared_offline_install_and_bat(self):
         root = self.root
+        self.args[1] = str(root / retired.ds41_shard("IQ2_XXS", 1))
         (root / "requirements-ds41-r2.txt").write_text("tokenizers==0.22.2\n")
         argv = ["setup.py", "--family", "ds41-r2", "--yes", "--no-start", "--models-dir", str(root),
                 "--ds41-package", str(self.exe), "--ds41-model", self.args[1], "--ds41-draft", self.args[3],
@@ -120,6 +121,7 @@ class WindowsR2(unittest.TestCase):
 
     def test_shared_cuda_worker(self):
         tok = SimpleNamespace(pre="deepseek41")
+        self.args[1] = str(self.root / retired.ds41_shard("IQ1_M", 1))
         for system, name in (("win32", "strata-poly.exe"), ("linux", "strata-poly")):
             with self.subTest(system=system), mock.patch.object(sys, "platform", system), \
                     mock.patch.object(retired, "DS41_POLY_EXE", name), \
@@ -127,8 +129,15 @@ class WindowsR2(unittest.TestCase):
                 exe = self.root / name
                 exe.write_bytes(b"shared worker")
                 info = subprocess.CompletedProcess([], 0, "DS41_POLY 1 B40 VERIFY_SWAP\n", "")
-                with mock.patch.object(subprocess, "run", return_value=info):
-                    binding = package.probe_poly(exe, [])
+                quants = subprocess.CompletedProcess([], 0, "IQ2_XXS IQ1_M IQ2_XS Q2_K-Fast\r\n", "")
+                with mock.patch.object(subprocess, "run", side_effect=[info, quants]) as run:
+                    binding = package.probe_poly(exe, [str(self.root)], "IQ1_M")
+                first, second = run.call_args_list
+                self.assertEqual(second.args[0], [str(exe), "--ds41-r2-quants"])
+                self.assertEqual(second.kwargs, first.kwargs)
+                self.assertEqual(second.kwargs["cwd"], str(exe.parent))
+                key = "PATH" if system == "win32" else "LD_LIBRARY_PATH"
+                self.assertEqual(second.kwargs["env"][key].split(os.pathsep)[0], str(self.root))
                 cfg = dict(binding, arch=retired.FAMILY, model_name=retired.DS41_MODEL, engine_profile="ds41-r2",
                            tokenizer=str(self.root), backend="cuda", cuda=13, gpu=0, args=self.args.copy())
                 self.assertEqual(r2.choose_gpu([self.card], None, 580, shared=True), 0)
@@ -150,7 +159,14 @@ class WindowsR2(unittest.TestCase):
                     return subprocess.Popen([sys.executable, "-u", "-c", stub], **kw)
 
                 with mock.patch.object(server, "end_leftover_engines"), \
+                        mock.patch.object(r2, "check_weights") as weights, \
                         mock.patch.object(server.lifeline, "popen", side_effect=spawn) as launched:
+                    edited = dict(cfg, ds41_quant="IQ2_XS", args=self.args.copy())
+                    edited["args"][1] = str(self.root / retired.ds41_shard("IQ2_XS", 1))
+                    with mock.patch.object(subprocess, "run") as probe, self.assertRaisesRegex(SystemExit, "Run setup again"):
+                        server.start_model(edited, tok, lazy=True)
+                    probe.assert_not_called()
+                    launched.assert_not_called()
                     engine = server.start_model(cfg, tok, lazy=True)[0]
                     try:
                         self.assertEqual(engine.max_context, 0)
@@ -170,6 +186,7 @@ class WindowsR2(unittest.TestCase):
                     finally:
                         engine.close()
                     self.assertEqual(launched.call_count, 2)
+                    weights.assert_called_with(Path(self.args[1]), Path(self.args[3]), None)
 
     def test_http_lazy_restart_and_tamper(self):
         for path in self.args[1::2]:

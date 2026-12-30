@@ -226,6 +226,8 @@ class TestVisionLifecycleAndPrepare(unittest.TestCase):
             svc.truncate_middle = False
             svc.fit_max_tokens = True
             svc.hy4 = False
+            svc.ds41_r2 = False
+            svc.call_format = "function"
             svc.offline = True
             svc.image_marks = ("<|image_pad|>", "<|vision_start|>", None)
             svc.embeddings = threading.local()

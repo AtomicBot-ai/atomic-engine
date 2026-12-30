@@ -146,6 +146,7 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 # listed here (and, when it starts a Strata program - the engine, the picture reader, sd-cli, setup, a worker - it builds its environment with
 # quiet_crash_env or inherits the one an entry point set).
 STRATA_PROGRAMS = {
+    "strata_control/ds41_package.py": 2,  # native and shared DS41 worker probes (quiet_crash_env)
     "serve/server.py": 6,              # the engine, the picture reader (env from child_env / vision_env), the strata-device probe, before_load commands, --export-tokenizer (quiet_crash_env)
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
     "serve/images.py": 1,              # sd-cli (image_env)
@@ -170,6 +171,7 @@ STRATA_PROGRAMS = {
                                           # strata-poly's loader check (poly_will_not_start, #181: os.environ plus LD_LIBRARY_PATH)
 }
 OTHER_PROGRAMS = {
+    "strata_control/ds41_setup.py": 1,  # ldd on the verified Linux worker
     "serve/build_fast_stream.py": 1,  # C compiler for the optional Python extension
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill

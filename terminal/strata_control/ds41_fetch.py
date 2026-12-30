@@ -7,7 +7,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import acquisition, ds41_package, ds41_setup as r2
+from . import acquisition, ds41_package, ds41_setup as r2, retired
 
 
 RELEASE = "https://github.com/AtomicBot-ai/atomic-engine/releases/download/ds41-r2-v1/"
@@ -18,16 +18,6 @@ TOKENIZER = {"tokenizer.json": 6367257, "chat_template.jinja": 17077}
 
 # Model, draft and release MICRO use independent immutable revisions.
 REPO = "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"
-REVISION = "b2a70d8f89091a067b597504f0c937904c83813a"
-SHARD_SHA = (
-    r2.FIRST_SHA,
-    "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84",
-    "b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93",
-    "fe767d9528510fe33c1b41b0580cfbb66cfdbb8c1cae5c203542ca7bcc02fc09",
-    "fedaafc99b59a9366ea97a25bc9bc00e5c8e117fa1f6ce939f4921e0781f9417",
-    "94fe94bf30a2060355cec24645aa635e69752cea93a301b1b2160b635233a0e3",
-    "5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e",
-)
 DRAFT = "DeepSeek-V4.1-Flash-1214-DSpark.gguf"
 DRAFT_REVISION = "9186e7a54f02a25b8853b21ce8af438806eaf36f"
 DRAFT_SHA = "d469e2c3f121d89beeb6967e9c4e487372a7d96654bcb6c5c3e7304d2322cb6c"
@@ -59,6 +49,9 @@ def plan(a, root: Path, endpoint: str, bundle: Path, *, shared=False) -> list[Fi
     files = []
     if not shared and sys.platform == "win32" and not a.ds41_package:
         raise ValueError("Windows requires --ds41-package PATH to a trusted local atomic-engine-r2.exe")
+    if a.ds41_model:
+        a.ds41_model = a.ds41_model.expanduser().resolve()
+    quant = a.ds41_quant = r2.select_quant(getattr(a, "ds41_quant", None), a.ds41_model, shared=shared)
     local = all((shared or a.ds41_package, a.ds41_model, a.ds41_draft, a.ds41_tokenizer))
     want_micro = a.ds41_mode in ("b35", "b40") or (not local and a.ds41_mode != "full")
     if not shared and (bundle / "ds41-r2-bundle-v1").is_file():
@@ -80,12 +73,13 @@ def plan(a, root: Path, endpoint: str, bundle: Path, *, shared=False) -> list[Fi
         a.ds41_micro = root / MICRO
         files.append(File(hf + MICRO_REVISION + "/MICRO/" + MICRO, a.ds41_micro, r2.MICRO_SIZE, r2.MICRO_SHA))
     if a.ds41_model:
-        r2.check_model(a.ds41_model.expanduser().resolve())
+        r2.check_model(a.ds41_model)
     else:
-        a.ds41_model = root / "IQ2_XXS" / r2.SHARD.format(1)
-        for i, (size, sha) in enumerate(zip(r2.SIZES, SHARD_SHA, strict=True), 1):
-            name = "IQ2_XXS/" + r2.SHARD.format(i)
-            files.append(File(hf + REVISION + "/" + name, root / name, size, sha))
+        pack = r2.PACKS[quant]
+        a.ds41_model = root / quant / retired.ds41_shard(quant, 1)
+        for i, (size, sha) in enumerate(pack.shards, 1):
+            name = quant + "/" + retired.ds41_shard(quant, i)
+            files.append(File(hf + pack.revision + "/" + name, root / name, size, sha))
     if a.ds41_draft:
         r2.check_draft(a.ds41_draft.expanduser().resolve())
     else:
