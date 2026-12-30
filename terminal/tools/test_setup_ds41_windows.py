@@ -36,7 +36,7 @@ class WindowsR2(unittest.TestCase):
         stack.enter_context(mock.patch.dict(package._FILES, {"libexec/prior-all.bin": (61440, hashlib.sha256(bytes(61440)).hexdigest())}))
         stack.enter_context(mock.patch.object(package, "_WINDOWS_RECORD", root / "marks" / "ds41-r2-windows.json"))
         stack.enter_context(mock.patch.object(sys, "platform", "win32"))
-        stack.enter_context(mock.patch.object(r2.platform, "machine", return_value="AMD64"))
+        stack.enter_context(mock.patch.object(r2.sysinfo, "machine", return_value="AMD64"))
         stack.enter_context(mock.patch.dict(os.environ, STRATA_OFFLINE="1", STRATA_NO_ACQUIRE="1"))
         self.info = subprocess.CompletedProcess([], 0, "DS41_R2_WINDOWS 1 B40 VERIFY_SWAP\r\n", "")
         self.card = dict(index=0, arch="89", driver="580.1", vram_gb=24)

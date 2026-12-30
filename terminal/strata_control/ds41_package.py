@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from . import atomic, retired
+from .childenv import quiet_crash_env
 
 
 _WINDOWS_RECORD = Path(__file__).resolve().parents[1] / "marks" / "ds41-r2-windows.json"
@@ -93,7 +94,7 @@ def probe_windows(package: Path | None, lib_dirs: list[str]) -> dict:
                 folder = Path(root) / subdir
                 if (folder / "cublas64_13.dll").is_file() and str(folder) not in lib_dirs:
                     lib_dirs.append(str(folder))
-    env = dict(os.environ)
+    env = quiet_crash_env(dict(os.environ))
     if lib_dirs:
         env["PATH"] = os.pathsep.join([*lib_dirs, env.get("PATH", "")])
     try:
@@ -264,7 +265,7 @@ def probe_poly(exe: Path, lib_dirs: list[str], quant: str = retired.DS41_DEFAULT
     """Only setup probes the shared worker. The profile table is linked into it."""
     exe = exe.expanduser().absolute()
     digest = _poly_digest(exe)
-    env = os.environ.copy()
+    env = quiet_crash_env(os.environ.copy())
     key = "PATH" if sys.platform == "win32" else "LD_LIBRARY_PATH"
     dirs = list(dict.fromkeys(str(Path(d).resolve()) for d in lib_dirs))
     env[key] = os.pathsep.join(dirs + ([env[key]] if env.get(key) else []))

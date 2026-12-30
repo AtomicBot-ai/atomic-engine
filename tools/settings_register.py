@@ -675,6 +675,16 @@ def build(with_git=True):
             dstate = None  # opt-in on Windows, opt-out elsewhere
         elif nm == "STRATA_AUTO_DF2_WINDOW":
             dstate = "on"
+        elif nm.startswith("STRATA_POLY_DS41_"):
+            # Several DS41 readers check for presence before parsing a path,
+            # a mode (including CPU_FAST=auto), a trace sequence or a count.
+            key = nm[len("STRATA_POLY_DS41_"):]
+            if key in ("ATTN_STREAM", "CPU_FAST", "CPU_SEQUENCE", "DENSE", "DSPARK", "EXPERT_PAGES",
+                       "HOT_LIST", "HYBRID_SEQUENCE", "MICRO_HEAD", "PREFILL_PAGES", "PROBE_SEQUENCE",
+                       "RD09_FIXED", "RD11_D1", "TRUNK"):
+                kind, dstate = "string", None
+            elif key in ("HYBRID_AHEAD", "RD11_NARROW", "RD11_READERS", "RD11_TRIM", "RD12_REUSE"):
+                kind, dstate = "int", None
         elif nm in ("STRATA_QSA_V3_PROMPT", "STRATA_POLY_CPU_IQ2XS_EXACT", "STRATA_POLY_SWAP_SEED",
                     "STRATA_POLY_TOKEN_TIMES", "STRATA_POLY_REPEATABLE", "STRATA_POLY_DF2_TAIL_TRACE"):
             dstate = "off"

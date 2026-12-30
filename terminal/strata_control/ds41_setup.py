@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import retired
+from . import retired, sysinfo
 
 
 # Shipped inside terminal as the standalone kits need not contain docs/.
@@ -158,9 +158,9 @@ def check_weights(model: Path, draft: Path, micro: Path | None) -> None:
 
 def check_platform(*, shared=False) -> None:
     if sys.platform == "win32":
-        if platform.machine().lower() not in ("amd64", "x86_64") or sys.maxsize <= 2**32:
+        if sysinfo.machine().lower() not in ("amd64", "x86_64") or sys.maxsize <= 2**32:
             raise ValueError("The local ds41-r2 Windows build requires Windows x64 and 64-bit Python")
-    elif sys.platform == "linux" and platform.machine() == "x86_64" and hasattr(os, "sched_getaffinity"):
+    elif sys.platform == "linux" and sysinfo.machine() == "x86_64" and hasattr(os, "sched_getaffinity"):
         libc, version = platform.libc_ver()
         if not shared and (libc != "glibc" or tuple(map(int, version.split(".")[:2])) < (2, 38)):
             raise ValueError("This ds41-r2 package requires glibc 2.38 or newer")

@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 227 folders and 3 loose files, 3842 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 228 folders and 3 loose files, 3847 files in all.
 
 
 ## 2026-09
@@ -253,6 +253,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-30-prefill-vast](2026-12-30-prefill-vast/) | Deterministic CUDA prefill on three RTX cards | 40 |
 | [2026-12-30-qwen4-deterministic-prefill](2026-12-30-qwen4-deterministic-prefill/) | Deterministic Qwen4 prefill on RTX 4070 Laptop | 12 |
 | [2026-12-30-qwen4-repeat](2026-12-30-qwen4-repeat/) | Qwen4 at temperature zero on RTX 4070 Laptop | 13 |
+| [2026-12-30-r21](2026-12-30-r21/) | atomic-engine r21 benchmark notes | 5 |
 
 ## Loose files
 
