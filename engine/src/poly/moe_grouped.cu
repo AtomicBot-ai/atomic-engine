@@ -6,8 +6,9 @@
 //   - Split-bank u32 LDS grid staging + branchless SWAR sign negation (iq2_swar_neg) for IQ2_XXS/XS/S
 //   - Staged grid + sign-mask LDS tables for IQ3_XXS/S and staged grid for IQ1_S/M
 //   - Full support for IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0 at n >= 1 on ALL cards (CUDA & wave32 HIP)
-//   - 16-warp (NT=512) specialization for Qwen4 2048x512 on sm_89 and sm_120
+//   - 16-warp (NT=512) specialization for Qwen4 2048x512 when the packed row fits in L2
 //   - 16-lane sub-warp down path when n_items == 16 (n_ff == 512 on IQ*/Q2_K/Q3_K/IQ4_XS): 100% active lanes, 0-ULP
+//   - STRATA_POLY_Q4_MOE_FAST=1: CUDA, 2048x512, top-8, 1..4 tokens, IQ2_XXS/XS/S and IQ3_S per projection
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "moe_grouped.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -229,7 +230,36 @@ template <> struct Fmt<22> { static constexpr int qk = 256, ipb = 8,            
 template <> struct Fmt<23> { static constexpr int qk = 256, ipb = 8,                step = 4; };
 template <> struct Fmt<29> { static constexpr int qk = 256, ipb = 8,                step = 1; };
 
-template <int TY> struct Split;
+template <int TY, bool Fast = false> struct Split;
+
+// One selector per sign byte, shared across all rows. Each nibble chooses
+// byte i (positive) or i+4 (negative) in a pair of packed int8 words.
+__device__ __forceinline__ uint32_t sign_selector(uint32_t s) {
+    uint32_t sel = 0x32103210u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sel |= ((s >> i) & 1u) << (4 * i + 2);
+    return sel;
+}
+
+__device__ __forceinline__ int signed_grid_word(uint32_t g, uint32_t sel) {
+    // IQ2 and IQ3_S magnitudes are all nonzero. The borrow from each
+    // lower byte cancels the 1 above it, giving four independent negations.
+    return static_cast<int>(__byte_perm(g, 0x01010100u - g, sel));
+}
+
+template <int N, bool Fast>
+__device__ __forceinline__ void iq2_pair(int* dst, const uint32_t* grid, uint32_t idx, uint32_t v) {
+    const uint32_t gx = grid[idx], gy = grid[N + idx];
+    if constexpr (Fast) {
+        const uint32_t sel = grid[2 * N + v];
+        dst[0] = signed_grid_word(gx, sel);
+        dst[1] = signed_grid_word(gy, sel >> 16);
+    } else {
+        const uint32_t s = N == 1024 ? v : v | ((__popc(v) & 1u) << 7);
+        dst[0] = iq2_swar_neg(gx, s);
+        dst[1] = iq2_swar_neg(gy, s >> 4);
+    }
+}
 
 struct SplitLs2 {
     struct W { int g[8]; int ls0, ls1; float dw; };
@@ -245,7 +275,7 @@ struct SplitLs2 {
     }
 };
 
-template <> struct Split<16> {  // IQ2_XXS: split-bank u32 LDS + SWAR sign negation
+template <bool Fast> struct Split<16, Fast> {  // IQ2_XXS
     struct W { int g[8]; int ls; float dw; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid) {
         const block_iq2_xxs* bq2 = static_cast<const block_iq2_xxs*>(vbq) + kbx;
@@ -257,11 +287,7 @@ template <> struct Split<16> {  // IQ2_XXS: split-bank u32 LDS + SWAR sign negat
         for (int k0 = 0; k0 < 8; k0 += 2) {
             const uint32_t idx = aux8[k0 / 2];
             const uint32_t v = (aux32 >> (7 * k0 / 2)) & 0x7Fu;
-            const uint32_t s = v | ((__popc(v) & 1u) << 7);
-            const uint32_t gx = s_grid[idx];
-            const uint32_t gy = s_grid[256 + idx];
-            r.g[k0 + 0] = iq2_swar_neg(gx, s);
-            r.g[k0 + 1] = iq2_swar_neg(gy, s >> 4);
+            iq2_pair<256, Fast>(r.g + k0, s_grid, idx, v);
         }
         r.ls = static_cast<int>((aux32 >> 27) | 1u);
         r.dw = __half2float(bq2->d);
@@ -277,7 +303,7 @@ template <> struct Split<16> {  // IQ2_XXS: split-bank u32 LDS + SWAR sign negat
     }
 };
 
-template <> struct Split<17> : SplitLs2 {  // IQ2_XS: split-bank u32 LDS + SWAR sign negation
+template <bool Fast> struct Split<17, Fast> : SplitLs2 {  // IQ2_XS
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid) {
         const block_iq2_xs* bq2 = static_cast<const block_iq2_xs*>(vbq) + kbx;
         const int2 q2_packed = make_int2(get_int_b2(bq2->qs, iqs + 0), get_int_b2(bq2->qs, iqs + 1));
@@ -289,18 +315,14 @@ template <> struct Split<17> : SplitLs2 {  // IQ2_XS: split-bank u32 LDS + SWAR 
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint32_t idx = q2[l0 / 2] & 0x1FFu;
             const uint32_t v = (q2[l0 / 2] >> 9) & 0x7Fu;
-            const uint32_t s = v | ((__popc(v) & 1u) << 7);
-            const uint32_t gx = s_grid[idx];
-            const uint32_t gy = s_grid[512 + idx];
-            r.g[l0 + 0] = iq2_swar_neg(gx, s);
-            r.g[l0 + 1] = iq2_swar_neg(gy, s >> 4);
+            iq2_pair<512, Fast>(r.g + l0, s_grid, idx, v);
         }
         r.dw = __half2float(bq2->d);
         return r;
     }
 };
 
-template <> struct Split<22> : SplitLs2 {  // IQ2_S: split-bank u32 LDS + SWAR sign negation
+template <bool Fast> struct Split<22, Fast> : SplitLs2 {  // IQ2_S
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid) {
         const block_iq2_s* bq2 = static_cast<const block_iq2_s*>(vbq) + kbx;
         const int qs_packed = get_int_b2(bq2->qs, iqs / 2);
@@ -315,10 +337,7 @@ template <> struct Split<22> : SplitLs2 {  // IQ2_S: split-bank u32 LDS + SWAR s
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const uint32_t idx = static_cast<uint32_t>(qs[l0 / 2] | ((qh << (8 - l0)) & 0x300));
             const uint32_t sb = signs_packed_8[l0 / 2];
-            const uint32_t gx = s_grid[idx];
-            const uint32_t gy = s_grid[1024 + idx];
-            r.g[l0 + 0] = iq2_swar_neg(gx, sb);
-            r.g[l0 + 1] = iq2_swar_neg(gy, sb >> 4);
+            iq2_pair<1024, Fast>(r.g + l0, s_grid, idx, sb);
         }
         r.dw = __half2float(bq2->d);
         return r;
@@ -357,7 +376,7 @@ template <> struct Split<18> {  // IQ3_XXS: staged grid + staged sign masks
     }
 };
 
-template <> struct Split<21> {  // IQ3_S: staged grid + staged sign masks
+template <bool Fast> struct Split<21, Fast> {  // IQ3_S
     struct W { int g[8]; int ls; float dw; };
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid) {
         const block_iq3_s* bq3 = static_cast<const block_iq3_s*>(vbq) + kbx;
@@ -372,9 +391,14 @@ template <> struct Split<21> {  // IQ3_S: staged grid + staged sign masks
             const uint32_t gx = s_grid[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)];
             const uint32_t gy = s_grid[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)];
             const uint32_t ml = s_grid[512 + signs_packed_8[l0 / 2]];
-            const uint32_t mh = s_grid[768 + signs_packed_8[l0 / 2]];
-            r.g[l0 + 0] = static_cast<int>((gx ^ ml) + (ml & 0x01010101u));
-            r.g[l0 + 1] = static_cast<int>((gy ^ mh) + (mh & 0x01010101u));
+            if constexpr (Fast) {
+                r.g[l0 + 0] = signed_grid_word(gx, ml);
+                r.g[l0 + 1] = signed_grid_word(gy, ml >> 16);
+            } else {
+                const uint32_t mh = s_grid[768 + signs_packed_8[l0 / 2]];
+                r.g[l0 + 0] = static_cast<int>((gx ^ ml) + (ml & 0x01010101u));
+                r.g[l0 + 1] = static_cast<int>((gy ^ mh) + (mh & 0x01010101u));
+            }
         }
         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
         r.dw = __half2float(bq3->d);
@@ -678,15 +702,34 @@ template <> struct Split<14> {  // Q6_K
     }
 };
 
-template <int TY>
+__host__ __device__ constexpr bool q4_fast_format(int t) {
+    return t == 16 || t == 17 || t == 21 || t == 22;
+}
+
+template <int TY, bool Fast = false>
 __host__ __device__ constexpr int grid_words() {
+    if constexpr (Fast) {
+        static_assert(q4_fast_format(TY));
+        if constexpr (TY == 21) return 512 + 256;
+        return grid_words<TY>() + (TY == 22 ? 256 : 128);
+    }
     return (TY == 22 || TY == 19 || TY == 29) ? 2048 :
            (TY == 17 || TY == 21) ? 1024 :
            (TY == 16 || TY == 18) ? 512 : 1;
 }
 
-template <int TY, int NT>
+template <int TY, int NT, bool Fast = false>
 __device__ __forceinline__ void stage_grid(uint32_t* sgrid, int tid) {
+    if constexpr (Fast && TY != 21) {
+        static_assert(NT >= 256);
+        // XXS/XS encode seven bits and reconstruct the parity bit. IQ2_S
+        // stores all eight signs. Do this once per CTA instead of per dot.
+        if (tid < (TY == 22 ? 256 : 128)) {
+            uint32_t s = static_cast<uint32_t>(tid);
+            if constexpr (TY != 22) s |= (__popc(s) & 1u) << 7;
+            sgrid[grid_words<TY>() + tid] = sign_selector(s);
+        }
+    }
     if constexpr (TY == 16) {
         stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, NT);
     } else if constexpr (TY == 17) {
@@ -699,8 +742,12 @@ __device__ __forceinline__ void stage_grid(uint32_t* sgrid, int tid) {
     } else if constexpr (TY == 21) {
         for (int i = tid; i < 512; i += NT) sgrid[i] = iq3s_grid[i];
         for (int i = tid; i < 256; i += NT) {
-            sgrid[512 + i] = static_cast<uint32_t>(nib_mask(static_cast<uint32_t>(i)));
-            sgrid[768 + i] = static_cast<uint32_t>(nib_mask(static_cast<uint32_t>(i) >> 4));
+            if constexpr (Fast) {
+                sgrid[512 + i] = sign_selector(static_cast<uint32_t>(i));
+            } else {
+                sgrid[512 + i] = static_cast<uint32_t>(nib_mask(static_cast<uint32_t>(i)));
+                sgrid[768 + i] = static_cast<uint32_t>(nib_mask(static_cast<uint32_t>(i) >> 4));
+            }
         }
     } else if constexpr (TY == 19 || TY == 29) {
         for (int i = tid; i < 2048; i += NT) sgrid[i] = iq1s_grid_gpu[i];
@@ -793,7 +840,7 @@ poly_moe_group_kernel(const int32_t* ids_, int count, int n_used, PolyMoeGroups*
 // ---- Kernel 1: Fused Gate + Up + SwiGLU + Clamp + Q8_1 ----
 // Grid: (n_ff / 32, n_groups_cap).  Each block handles 32 gate rows and 32 up rows -> 1 Q8_1 block per entry.
 
-template <int TG, int NT = 256>
+template <int TG, int NT = 256, bool Fast = false>
 __global__ void __launch_bounds__(NT)
 poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyMoeGroups* grp_,
                      size_t up_off, size_t gu_row, const block_q8_1* xq_, block_q8_1* hq_,
@@ -812,7 +859,7 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
     using F = Fmt<TG>;
     constexpr int kWarps = NT / 32;
     constexpr int kPasses = 32 / kWarps;
-    __shared__ uint32_t sgrid[grid_words<TG>()];
+    __shared__ uint32_t sgrid[grid_words<TG, Fast>()];
     __shared__ float res[kLdsNt][64];
     extern __shared__ int sx_raw[];
 
@@ -834,15 +881,15 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    stage_grid<TG, NT>(sgrid, tid);
+    stage_grid<TG, NT, Fast>(sgrid, tid);
 
     const uint8_t* blob = static_cast<const uint8_t*>(table[expert]);
     const float s_gate = gate_scale ? gate_scale[expert] : 1.0f;
     const float s_up = up_scale ? up_scale[expert] : 1.0f;
-    const int nb = n_embd / F::qk;
+    const int nb = (Fast ? 2048 : n_embd) / F::qk;
     const int n_items = nb * F::ipb;
-    const int xb = n_embd / 32;
-    const int hb = n_ff / 32;
+    const int xb = (Fast ? 2048 : n_embd) / 32;
+    const int hb = (Fast ? 512 : n_ff) / 32;
     const int r0 = static_cast<int>(blockIdx.x) * 32;
     const block_q8_1* sx = reinterpret_cast<const block_q8_1*>(sx_raw);
     auto wrow = [&](int i) -> const uint8_t* {
@@ -851,7 +898,9 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
 
     for (int c0 = e0; c0 < e1; c0 += kLdsNt) {
         const int cn = min(kLdsNt, e1 - c0);
-        __syncthreads();
+        // Only a reused tile needs a read-before-overwrite barrier. The
+        // barrier below publishes both the codebook and the first tile.
+        if (!Fast || c0 != e0) __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int tok = grp != nullptr ? static_cast<int>(grp->ent_tok[c0 + j]) : ((c0 + j) / n_used);
             const int* src = reinterpret_cast<const int*>(xq + static_cast<size_t>(tok) * xb);
@@ -875,13 +924,13 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                 for (int k = lane; k < n_items; k += 32) {
                     const int kbx = k / F::ipb;
                     const int iqs = F::step * (k % F::ipb);
-                    const auto rw0 = Split<TG>::load(w0, kbx, iqs, sgrid);
-                    const auto rw1 = Split<TG>::load(w1, kbx, iqs, sgrid);
+                    const auto rw0 = Split<TG, Fast>::load(w0, kbx, iqs, sgrid);
+                    const auto rw1 = Split<TG, Fast>::load(w1, kbx, iqs, sgrid);
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         const block_q8_1* xk = sx + static_cast<size_t>(j) * xb + kbx * (F::qk / 32);
-                        s0[j] += Split<TG>::apply(rw0, xk, iqs);
-                        s1[j] += Split<TG>::apply(rw1, xk, iqs);
+                        s0[j] += Split<TG, Fast>::apply(rw0, xk, iqs);
+                        s1[j] += Split<TG, Fast>::apply(rw1, xk, iqs);
                     }
                 }
 #pragma unroll
@@ -926,7 +975,7 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
 // Grid: (ceil(n_embd / 64), n_groups_cap).  Stages hq (576 B at n_ff=512, n=1) once per CTA.
 // Uses 16-lane sub-warps when n_items == 16 (n_ff == 512 on IQ*/Q2_K/Q3_K/IQ4_XS) for 100% active lanes + 0-ULP parity.
 
-template <int TD, int NT = 256>
+template <int TD, int NT = 256, bool Fast = false>
 __global__ void __launch_bounds__(NT)
 poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyMoeGroups* grp_,
                      size_t down_off, size_t d_row, const block_q8_1* hq_, float* out_,
@@ -942,7 +991,7 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
     using F = Fmt<TD>;
     constexpr int kWarps = NT / 32;
     constexpr int kSub16 = NT / 16;
-    __shared__ uint32_t sgrid[grid_words<TD>()];
+    __shared__ uint32_t sgrid[grid_words<TD, Fast>()];
     extern __shared__ int sh_raw[];
 
     const int g = static_cast<int>(blockIdx.y);
@@ -963,19 +1012,19 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    stage_grid<TD, NT>(sgrid, tid);
+    stage_grid<TD, NT, Fast>(sgrid, tid);
 
     const uint8_t* blob = static_cast<const uint8_t*>(table[expert]);
-    const int nb = n_ff / F::qk;
-    const int hb = n_ff / 32;
+    const int nb = (Fast ? 512 : n_ff) / F::qk;
+    const int hb = (Fast ? 512 : n_ff) / 32;
     const int n_items = nb * F::ipb;
     const block_q8_1* sh = reinterpret_cast<const block_q8_1*>(sh_raw);
     // 16-lane sub-warp when n_items == 16 and n_embd % 32 == 0: 100% lane occupancy and exact 0-ULP match to warp_sum.
-    const bool use_sub16 = (n_items == 16) && ((n_embd & 31) == 0);
+    const bool use_sub16 = Fast || ((n_items == 16) && ((n_embd & 31) == 0));
 
     for (int c0 = e0; c0 < e1; c0 += kLdsNt) {
         const int cn = min(kLdsNt, e1 - c0);
-        __syncthreads();
+        if (!Fast || c0 != e0) __syncthreads();
         {
             const int* src = reinterpret_cast<const int*>(hq + static_cast<size_t>(c0) * hb);
             for (int i = tid; i < cn * hb * 9; i += NT) sh_raw[i] = src[i];
@@ -985,6 +1034,30 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
         if (use_sub16) {
             const int sub_row = tid >> 4;
             const int t16 = tid & 15;
+            if constexpr (Fast) {
+                // One Q8_1 block per lane for all four rows. These formats
+                // index activations by kbx * 8 + iqs / 2 == t16, so pass
+                // the cached block at index zero. Keep the weight index.
+                static_assert(F::ipb == 8 && F::step == 2 && F::qk == 256);
+                if (cn == 1) {
+                    const block_q8_1& x = sh[t16];
+                    const int dst = grp ? static_cast<int>(grp->ent_slot[c0]) : c0;
+                    const int first = static_cast<int>(blockIdx.x) * kLdsRb + sub_row;
+                    // Exactly 2048 rows, no tail. Keep the loop small so
+                    // decoded weights from all four rows need not coexist.
+#pragma unroll 1
+                    for (int p = 0; p < kLdsRb / kSub16; ++p) {
+                        const int r = first + p * kSub16;
+                        const uint8_t* w = blob + down_off + static_cast<size_t>(r) * d_row;
+                        const auto rw = Split<TD, Fast>::load(w, t16 / 8, 2 * (t16 % 8), sgrid);
+                        float v = Split<TD, Fast>::apply(rw, &x, 0);
+#pragma unroll
+                        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                        if (t16 == 0) out[static_cast<size_t>(dst) * 2048 + r] = v;
+                    }
+                    continue;
+                }
+            }
             for (int p = 0; p < kLdsRb / kSub16; ++p) {
                 const int r = static_cast<int>(blockIdx.x) * kLdsRb + p * kSub16 + sub_row;
                 if (r >= n_embd) break;
@@ -996,11 +1069,11 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                     for (int j = 0; j < NTC; ++j) s[j] = 0.0f;
                     const int kbx = t16 / F::ipb;
                     const int iqs = F::step * (t16 % F::ipb);
-                    const auto rw = Split<TD>::load(w, kbx, iqs, sgrid);
+                    const auto rw = Split<TD, Fast>::load(w, kbx, iqs, sgrid);
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         const block_q8_1* xk = sh + static_cast<size_t>(j) * hb + kbx * (F::qk / 32);
-                        s[j] = Split<TD>::apply(rw, xk, iqs);
+                        s[j] = Split<TD, Fast>::apply(rw, xk, iqs);
                     }
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
@@ -1014,7 +1087,9 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                     }
                 };
                 switch (cn) {
-                    case 1: pass16(std::integral_constant<int, 1>{}); break;
+                    case 1:
+                        if constexpr (!Fast) pass16(std::integral_constant<int, 1>{});
+                        break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
                     case 3: pass16(std::integral_constant<int, 3>{}); break;
                     default: pass16(std::integral_constant<int, 4>{}); break;
@@ -1041,13 +1116,13 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                 for (int k = lane; k < n_items; k += 32) {
                     const int kbx = k / F::ipb;
                     const int iqs = F::step * (k % F::ipb);
-                    const auto rw0 = Split<TD>::load(w0, kbx, iqs, sgrid);
-                    const auto rw1 = Split<TD>::load(w1, kbx, iqs, sgrid);
+                    const auto rw0 = Split<TD, Fast>::load(w0, kbx, iqs, sgrid);
+                    const auto rw1 = Split<TD, Fast>::load(w1, kbx, iqs, sgrid);
 #pragma unroll
                     for (int j = 0; j < NTC; ++j) {
                         const block_q8_1* xk = sh + static_cast<size_t>(j) * hb + kbx * (F::qk / 32);
-                        s0[j] += Split<TD>::apply(rw0, xk, iqs);
-                        s1[j] += Split<TD>::apply(rw1, xk, iqs);
+                        s0[j] += Split<TD, Fast>::apply(rw0, xk, iqs);
+                        s1[j] += Split<TD, Fast>::apply(rw1, xk, iqs);
                     }
                 }
 #pragma unroll
@@ -1105,43 +1180,110 @@ size_t fmt_row_bytes(int t, int n_in) noexcept {
     }
 }
 
-bool use_nt512_now(int n_embd, int n_ff) noexcept {
-#if defined(__HIPCC__)
-    (void) n_embd; (void) n_ff;
+bool use_nt512_now(const PolyMoeFusedArgs& a, size_t gu_row, size_t d_row) noexcept {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    (void) a; (void) gu_row; (void) d_row;
     return false;
 #else
     const int ov = g_nt512_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov == 1;
-    if (n_embd != 2048 || n_ff != 512) return false;
-    static int per_dev[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (per_dev[dev] == 0) {
-        int major = 0, minor = 0, mp = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&mp, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
-            per_dev[dev] = (mp >= 64 && ((major == 8 && minor == 9) || (major == 12 && minor == 0))) ? 2 : 1;
-        } else {
+    if (a.n_embd != 2048 || a.n_ff != 512) return false;
+    // The wider block trades block concurrency for more work per SM.
+    // Require two resident blocks' worth of threads and enough L2 for
+    // the packed weights of one row. Never cache a decision across formats.
+    static thread_local int last = -1;
+    static thread_local size_t l2 = 0;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    if (dev != last) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
             (void) cudaGetLastError();
-            per_dev[dev] = 1;
+            return false;
         }
+        l2 = p.warpSize == 32 && p.maxThreadsPerBlock >= 512 &&
+             p.maxThreadsPerMultiProcessor >= 1024 && p.multiProcessorCount >= 64 && p.l2CacheSize > 0
+            ? size_t(p.l2CacheSize) : 0;
+        last = dev;
     }
-    return per_dev[dev] == 2;
+    const size_t row = size_t(a.n_used) * (2 * gu_row * a.n_ff + d_row * a.n_embd);
+    return row && l2 >= row;
 #endif
 }
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+// The CUDA build already provides byte permutation, popcount, shuffle and
+// STRATA_DP4A (including its software fallback). Check the actual block
+// layout. IQ2_S has the largest codebook, and grouped gate/up stages more
+// Q8_1 data than down, plus a tile of intermediate results.
+bool q4_fast_device(int dev) noexcept {
+    constexpr size_t shared = grid_words<22, true>() * sizeof(uint32_t) +
+                              kLdsNt * (64 * sizeof(float) + (2048 / 32) * sizeof(block_q8_1));
+    int warp = 0, threads = 0, bytes = 0;
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
+    if (cudaDeviceGetAttribute(&warp, cudaDevAttrWarpSize, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerBlock, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlock, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return warp == 32 && threads >= 256 && bytes >= static_cast<int>(shared);
+}
+#endif
+
+}  // namespace
+
+// Also queried by the parity test so a fallback cannot pass as a fast launch.
+namespace detail {
+bool use_q4_fast(int gu_type, int d_type, const PolyMoeFusedArgs& a) noexcept {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    (void) gu_type; (void) d_type; (void) a;
+    return false;
+#else
+    if (a.n_embd != 2048 || a.n_ff != 512 || a.n_used != 8 || a.n_tok < 1 || a.n_tok > 4) return false;
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_POLY_Q4_MOE_FAST");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!enabled || (!q4_fast_format(gu_type) && !q4_fast_format(d_type)) ||
+        g_nt512_override.load(std::memory_order_relaxed) == 1) return false;
+    static thread_local int last_dev = -1;
+    static thread_local bool supported = false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    if (dev != last_dev) {
+        supported = q4_fast_device(dev);
+        last_dev = dev;
+    }
+    return supported;
+#endif
+}
+}  // namespace detail
+
+namespace {
 
 template <int NT>
 void launch_gu(int gu_type, dim3 grid, size_t sh, cudaStream_t s,
                const void* const* table, const int32_t* ids, const PolyMoeGroups* grp,
                size_t up_off, size_t gu_row, const block_q8_1* xq, block_q8_1* hq,
                const float* gate_scale, const float* up_scale,
-               float limit, int rr, int n_used, int n_embd, int n_ff) {
-#define POLY_GU_CASE(T)                                                                                               \
+               float limit, int rr, int n_used, int n_embd, int n_ff, bool fast = false) {
+#define POLY_GU_IMPL(T, FAST)                                                                                         \
     case T:                                                                                                           \
-        launch_pdl(poly_gu_fused_kernel<T, NT>, grid, dim3(NT), sh, s, table, ids, grp, up_off, gu_row, xq, hq,       \
+        launch_pdl(poly_gu_fused_kernel<T, NT, FAST>, grid, dim3(NT), sh, s, table, ids, grp, up_off, gu_row, xq, hq, \
                    gate_scale, up_scale, limit, rr, n_used, n_embd, n_ff);                                            \
-        break;
+        return;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if constexpr (NT == 256) {
+        if (fast) switch (gu_type) {
+            POLY_GU_IMPL(16, true) POLY_GU_IMPL(17, true) POLY_GU_IMPL(21, true) POLY_GU_IMPL(22, true)
+            default: break;
+        }
+    }
+#else
+    (void) fast;
+#endif
+#define POLY_GU_CASE(T) POLY_GU_IMPL(T, false)
     switch (gu_type) {
         POLY_GU_CASE(8)  POLY_GU_CASE(10) POLY_GU_CASE(11) POLY_GU_CASE(12) POLY_GU_CASE(13) POLY_GU_CASE(14)
         POLY_GU_CASE(16) POLY_GU_CASE(17) POLY_GU_CASE(18) POLY_GU_CASE(19) POLY_GU_CASE(21) POLY_GU_CASE(22)
@@ -1149,18 +1291,30 @@ void launch_gu(int gu_type, dim3 grid, size_t sh, cudaStream_t s,
         default: break;
     }
 #undef POLY_GU_CASE
+#undef POLY_GU_IMPL
 }
 
 template <int NT>
 void launch_down(int d_type, dim3 grid, size_t sh, cudaStream_t s,
                  const void* const* table, const int32_t* ids, const PolyMoeGroups* grp,
                  size_t down_off, size_t d_row, const block_q8_1* hq, float* out,
-                 int rr, int n_ff, int n_embd) {
-#define POLY_DN_CASE(T)                                                                                               \
+                 int rr, int n_ff, int n_embd, bool fast = false) {
+#define POLY_DN_IMPL(T, FAST)                                                                                         \
     case T:                                                                                                           \
-        launch_pdl(poly_down_lds_kernel<T, NT>, grid, dim3(NT), sh, s, table, ids, grp, down_off, d_row, hq, out,     \
-                   rr, n_ff, n_embd);                                                                                 \
-        break;
+        launch_pdl(poly_down_lds_kernel<T, NT, FAST>, grid, dim3(NT), sh, s, table, ids, grp, down_off, d_row,        \
+                   hq, out, rr, n_ff, n_embd);                                                                        \
+        return;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if constexpr (NT == 256) {
+        if (fast) switch (d_type) {
+            POLY_DN_IMPL(16, true) POLY_DN_IMPL(17, true) POLY_DN_IMPL(21, true) POLY_DN_IMPL(22, true)
+            default: break;
+        }
+    }
+#else
+    (void) fast;
+#endif
+#define POLY_DN_CASE(T) POLY_DN_IMPL(T, false)
     switch (d_type) {
         POLY_DN_CASE(8)  POLY_DN_CASE(10) POLY_DN_CASE(11) POLY_DN_CASE(12) POLY_DN_CASE(13) POLY_DN_CASE(14)
         POLY_DN_CASE(16) POLY_DN_CASE(17) POLY_DN_CASE(18) POLY_DN_CASE(19) POLY_DN_CASE(21) POLY_DN_CASE(22)
@@ -1168,6 +1322,7 @@ void launch_down(int d_type, dim3 grid, size_t sh, cudaStream_t s,
         default: break;
     }
 #undef POLY_DN_CASE
+#undef POLY_DN_IMPL
 }
 
 }  // namespace
@@ -1230,13 +1385,26 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     const dim3 grid_gu(static_cast<unsigned>(a.n_ff / 32), static_cast<unsigned>(rr));
     const dim3 grid_dn(static_cast<unsigned>((a.n_embd + kLdsRb - 1) / kLdsRb), static_cast<unsigned>(rr));
 
-    const bool nt512 = use_nt512_now(a.n_embd, a.n_ff);
+    // An explicit fast request selects NT=256 before the normal width
+    // heuristic. Forced NT=512 and ineligible requests keep the old path.
+    const bool fast = detail::use_q4_fast(gu_type, d_type, a);
+    const bool nt512 = !fast && use_nt512_now(a, gu_row, d_row);
+    const auto wait_down = [&] {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+        if (a.down_ready) {
+            const auto err = cudaStreamWaitEvent(s, static_cast<cudaEvent_t>(a.down_ready), 0);
+            if (err != cudaSuccess)
+                throw std::runtime_error(std::string("MoE down weights: ") + cudaGetErrorString(err));
+        }
+#endif
+    };
 #if !defined(__HIPCC__)
     if (nt512) {
         launch_gu<512>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
                        static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
                        a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
         check_launch("poly_gu_fused_kernel<512>");
+        wait_down();
         launch_down<512>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
                          static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
         check_launch("poly_down_lds_kernel<512>");
@@ -1247,10 +1415,11 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
 #endif
     launch_gu<256>(gu_type, grid_gu, sh_gu, s, a.table, a.ids, grp, up_off, gu_row,
                    static_cast<const block_q8_1*>(a.xq), static_cast<block_q8_1*>(a.hq),
-                   a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff);
+                   a.gate_scale, a.up_scale, a.clamp_limit, rr, a.n_used, a.n_embd, a.n_ff, fast);
     check_launch("poly_gu_fused_kernel<256>");
+    wait_down();
     launch_down<256>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
-                     static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+                     static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd, fast);
     check_launch("poly_down_lds_kernel<256>");
     return true;
 }

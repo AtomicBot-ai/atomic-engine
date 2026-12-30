@@ -8,6 +8,7 @@
 //   - Shapes 2048x512 across n in {1, 2, 4, 8} with n_used=8 (including groups of >4 entries), plus finite clamp
 //
 // Usage: poly_moe_grouped_test [--bench]   (exit 0: pass; 77: no GPU; 1: failure)
+// On CUDA: STRATA_POLY_Q4_MOE_FAST=1 poly_moe_grouped_test --q4-fast
 #include "moe_grouped.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -25,6 +26,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+namespace strata::poly::detail {
+bool use_q4_fast(int gu_type, int d_type, const PolyMoeFusedArgs& a) noexcept;
+}
 
 namespace {
 
@@ -421,6 +426,38 @@ int main(int argc, char** argv) {
     std::mt19937 rng(0x5011u);
     const float inf = std::numeric_limits<float>::infinity();
 
+    if (argc == 2 && std::strcmp(argv[1], "--q4-fast") == 0) {
+        p::PolyMoeFusedArgs a;
+        a.n_embd = 2048;
+        a.n_ff = 512;
+        a.n_used = 8;
+        a.n_tok = 4;
+        if (!p::detail::use_q4_fast(16, 21, a)) {
+            std::fprintf(stderr, "requires a compatible CUDA device and STRATA_POLY_Q4_MOE_FAST=1\n");
+            ck(cudaStreamDestroy(st), "destroy");
+            return 77;
+        }
+        p::poly_moe_fused_set_nt512(1);
+        const bool ignores_override = p::detail::use_q4_fast(16, 21, a);
+        p::poly_moe_fused_set_nt512(-1);
+        if (ignores_override || p::detail::use_q4_fast(18, 18, a) ||
+            !p::detail::use_q4_fast(17, 18, a) || !p::detail::use_q4_fast(18, 22, a)) {
+            std::fprintf(stderr, "unexpected Q4 MoE format or thread selection\n");
+            ++g_failures;
+        }
+        a.n_tok = 5;
+        if (p::detail::use_q4_fast(16, 21, a)) {
+            std::fprintf(stderr, "Q4 MoE accepted an oversized window\n");
+            ++g_failures;
+        }
+        // Exercise all four sign formats in both projections, with and without duplicates.
+        const FormatCase pairs[] = {{16, 21, "XXS/S3"}, {17, 22, "XS/S2"}, {21, 17, "S3/XS"}, {22, 16, "S2/XXS"},
+                                    {17, 18, "XS/XXS3"}, {18, 22, "XXS3/S2"}};
+        for (const auto& pair : pairs) run_case(pair, 2048, 512, 16, 8, {1, 2, 3, 4}, inf, false, rng, st);
+        ck(cudaStreamDestroy(st), "destroy");
+        std::printf("Q4 MoE CUDA: %s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
+        return g_failures ? 1 : 0;
+    }
     const FormatCase kCases[] = {
         {16, 16, "IQ2_XXS"},
         {17, 17, "IQ2_XS"},

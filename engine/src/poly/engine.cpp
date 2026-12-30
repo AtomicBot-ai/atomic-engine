@@ -8,6 +8,7 @@
 #include "device_pick.hpp"
 #include "q4k_quant.hpp"
 #include "stage_copy.hpp"
+#include "stage_ring.hpp"
 #include "win_direct_io.hpp"
 #include "vram_kv_fallback.hpp"
 #include "vram_physical.hpp"
@@ -49,7 +50,8 @@
 #include "wide_cap.hpp"
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/cpu_topology.hpp"
-#include "strata/poly/kernels.hpp"
+#include "strata/poly/far_cache.hpp"
+#include "verify_pick.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "strata/poly/vmm_rollback.hpp"
 #if defined(STRATA_POLY_HAS_STACK_LIMIT)
@@ -1525,6 +1527,17 @@ void step_way_took(const Engine* e, int r, bool halves, double ms) {
 
 Engine::Engine() = default;
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+static void print_pull_stats(const FarPullStats* pulls) {
+    for (int i = 0; i < 2; ++i) {
+        const auto& p = pulls[i];
+        std::fprintf(stderr, "strata-poly: Qwen4 far_pull %s calls=%llu empty=%llu experts=%llu bytes=%llu\n",
+                     i ? "draft" : "target", (unsigned long long) p.calls, (unsigned long long) p.empty,
+                     (unsigned long long) p.experts, (unsigned long long) p.bytes);
+    }
+}
+#endif
+
 Engine::~Engine() {
     step_way_forget(this);
     if (graph_stats_ && (pass_hits_ > 0 || pass_captures_ > 0)) {
@@ -1575,6 +1588,13 @@ Engine::~Engine() {
     if (up_) cudaStreamSynchronize(cs(up_));
     if (rs_) cudaStreamSynchronize(cs(rs_));
     if (st_) cudaStreamSynchronize(cs(st_));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (direct_cache_active_ && d_pull_stats_) {
+        FarPullStats pulls[2]{};
+        if (cudaMemcpy(pulls, d_pull_stats_, sizeof(pulls), cudaMemcpyDeviceToHost) == cudaSuccess)
+            print_pull_stats(pulls);
+    }
+#endif
     drop_next_gather();
     if (d_skip_cnt_) {
         uint32_t cnt[2] = {0, 0};
@@ -1640,7 +1660,7 @@ Engine::~Engine() {
     for (void* p : host_allocs_) cudaFreeHost(p);
     for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
                     ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_hr_alt_, ev_saved_,
-                    ev_bell_})
+                    ev_bell_, ev_direct_plan_, ev_direct_pull_, ev_direct_down_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void*& e : next_ev_) {
         if (e) cudaEventDestroy((cudaEvent_t) e);
@@ -4405,6 +4425,7 @@ void Engine::invalidate_card_moe_graphs() {
 // slots lie there and that were used more than cached ones before the cut take those ones' slots, as follow()
 // ranks them, and the others leave the cache.
 void Engine::shrink_cache(size_t bytes) {
+    return_decode_slots();
     // STRATA_FREEZE_EXPERTS: a frozen answer reads a cache that never changes.  shrink_cache() would move
     // experts between slots mid-answer (cover() calls it when the attention caches grow, and mind_vram() when
     // another program takes VRAM), which is exactly the change the freeze is there to keep out.  A frozen
@@ -6095,7 +6116,9 @@ void Engine::stage_pins() {
 
 // The thread and the stream that bring experts into the cache while an answer is written (follow()).
 void Engine::start_swaps() {
-    if (swap_ || cached_ == 0 || opt_.expert_swaps == 0) return;
+    // take_prompt() can shrink the cache during load, before the automatic swap count
+    // is resolved. load() calls us again once it has chosen the queue size.
+    if (swap_ || cached_ == 0 || opt_.expert_swaps <= 0) return;
     OnCard here(device_, split_);
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced && all_cached()) return;
@@ -6150,7 +6173,9 @@ void Engine::start_async_ranker() {
             lk.unlock();
 
             const float keep = std::exp2(-(float) written / (float) swap_half());
-            for (float& r : p->req_recent) r *= keep;
+            // With the compact Qwen4 cache, rank before decay just as follow() does.
+            if (!moe_overlay_)
+                for (float& r : p->req_recent) r *= keep;
             p->result.clear();
             if (n_free > 0 && n_trade > 0) {
                 const size_t ne = (size_t) n_expert_;
@@ -6232,7 +6257,7 @@ void Engine::start_async_ranker() {
                     const auto& out = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
                     p->result.push_back({in.il, in.e, out.il, out.e, in.recent - out.recent});
                 }
-                constexpr size_t kOnceCap = 16;
+                const size_t kOnceCap = moe_overlay_ ? kSwapTrades : 16;
                 if (p->result.size() < cap) {
                     const size_t once_room = std::min(cap - p->result.size(), kOnceCap);
                     sc.once_at.assign((size_t) n_trade, 0);
@@ -6273,6 +6298,14 @@ void Engine::start_async_ranker() {
 }
 
 void Engine::begin_swap_prompt(bool single_sequence) {
+    if (direct_cache_active_) return_decode_slots();
+    // Let a new request displace the previous one's choices. Preserve their
+    // order for return_decode_slots(), but bound each to one prior hit.
+    if (qwen4_full_mirror_ && !freeze_experts_ && !recent_.empty()) {
+        const float peak = *std::max_element(recent_.begin(), recent_.end());
+        if (peak > 1.f)
+            for (float& r : recent_) r /= peak;
+    }
     if (!async_rank_ || !async_rank_->warm.steady) return;
     auto& w = async_rank_->warm;
     w.collect = single_sequence && !freeze_experts_ && !all_cached();
@@ -6401,7 +6434,7 @@ void Engine::rank_swaps_fast(const std::vector<float>& recent, const std::vector
         const auto& victim = sc.vict[(size_t) best][sc.vict_at[(size_t) best]++];
         out.push_back({in.il, in.e, victim.il, victim.e, in.recent - victim.recent});
     }
-    constexpr size_t kOnceCap = 16;
+    const size_t kOnceCap = moe_overlay_ ? kSwapTrades : 16;
     if (out.size() < cap) {
         const size_t once_room = std::min(cap - out.size(), kOnceCap);
         sc.once_at.assign((size_t) n_trade_, 0);
@@ -6532,6 +6565,7 @@ void Engine::resize_card_cache(int mib) {
     metal_invalidate_graphs();
 #endif
     sync_st("resize");
+    return_decode_slots();
     finish_async_loan_return(true);
     // Drain in-flight swaps via settle_swaps() so pool_pin_[s.from], s.mirror, and s.spare are released cleanly
     // instead of leaking pins/spares or leaving stale metadata on Swap slots reused by later grow_cache() refills.
@@ -7004,7 +7038,215 @@ size_t Engine::reclaimable_cache_headroom() {
     return (size_t) std::min<uint64_t>(room, (uint64_t) SIZE_MAX);
 }
 
+void Engine::begin_direct_cache(int assignments) {
+    // Called before capture AND replay. Finish the prefill ring before assigning its tail.
+    if (direct_cache_active_) {
+        if (assignments <= direct_stage_rows_) return;
+        // A wider verification needs the loan back. Drain both streams and
+        // rebuild the slot table before choosing or replaying its graph.
+        return_decode_slots();
+    }
+    settle_swaps();
+    fill_now();
+    if (up_) ck(cudaStreamSynchronize(cs(up_)), "Qwen4 direct cache");
+    drop_ring_next();
+    staged_il_ = ring_il_ = -1;
+    const size_t total = layers_.size() * (size_t) n_expert_;
+    const int count = (int) layers_.size();
+    h_slots_.resize(total);
+    h_far_.clear();
+    std::vector<void*> spare(total);
+    std::vector<int> available(count), missing(count);
+    for (int il = 0; il < count; ++il) {
+        const auto& slots = layers_[il].slot;
+        std::copy(slots.begin(), slots.end(), h_slots_.begin() + (size_t) il * n_expert_);
+        missing[il] = (int) std::count(slots.begin(), slots.end(), nullptr);
+    }
+    // One stack per layer. Keep the ordinary allocation unchanged. Short
+    // windows may lend the end of the wide-window prefix to the draft layer.
+    const size_t prefix = (size_t) far_rows() * ahead_stride_;
+    direct_stage_rows_ = far_rows();
+    size_t scratch = 0, stage = prefix;
+    int added = 0;
+    const auto lend = [&](int il) {
+        if (available[il] >= missing[il]) return;
+        const size_t bytes = up_to(layers_[il].slot_bytes, 256);
+        uint8_t* p;
+        if (scratch + bytes + kTail <= decode_scratch_bytes_) {
+            p = (uint8_t*) scratch_batch_ + scratch;
+            scratch += bytes;
+        } else if (stage + bytes + kTail <= stage_narrow_) {
+            p = stage_ + stage;
+            stage += bytes;
+        } else return;
+        spare[(size_t) il * n_expert_ + available[il]++] = p;
+        ++added;
+    };
+    const char* profile = std::getenv("STRATA_POLY_Q4_PULL_PROFILE");
+    if (profile && std::strcmp(profile, "1") == 0 && prior_.size() == total) {
+        // Evictions stay local to a layer. Estimate the traffic saved by its
+        // next slot after the cache settles on the most frequent experts.
+        // Bytes per fetch and bytes per slot approximately cancel.
+        std::vector<std::pair<double, int>> order;
+        order.reserve(total);
+        std::vector<int64_t> freq(n_expert_);
+        for (int il = 0; il < count; ++il) {
+            std::copy_n(prior_.data() + size_t(il) * n_expert_, n_expert_, freq.begin());
+            std::sort(freq.rbegin(), freq.rend());
+            const double boost = il == n_layer_ && opt_.draft_cache_boost > 1.f ? opt_.draft_cache_boost : 1.;
+            for (int k = n_expert_ - missing[il]; k < n_expert_; ++k)
+                order.emplace_back(freq[k] * boost, il);
+        }
+        std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& candidate : order) {
+            if (candidate.first <= 0) break;
+            lend(candidate.second);
+        }
+    }
+    // Also handles absent profiles, zero counts and remaining small gaps.
+    for (int round = 0; round < n_expert_; ++round) {
+        const int before = added;
+        for (int il = 0; il < count; ++il) lend(il);
+        if (added == before) break;
+    }
+    const char* loan = std::getenv("STRATA_POLY_Q4_DRAFT_SPARE");
+    if (loan && std::strcmp(loan, "1") == 0 && assignments <= 32 && far_rows() > 32 &&
+        prefix <= stage_narrow_ && count == n_layer_ + 1 && n_used_ == 8 && ahead_stride_ > 0) {
+        const int il = n_layer_;
+        const int before = added;
+        const size_t bytes = up_to(layers_[il].slot_bytes, 256);
+        for (size_t at = 32 * ahead_stride_; bytes && at + bytes + kTail <= prefix &&
+             available[il] < missing[il]; at += bytes) {
+            spare[size_t(il) * n_expert_ + available[il]++] = stage_ + at;
+            ++added;
+        }
+        if (added > before) {
+            direct_stage_rows_ = 32;
+            if (graph_stats_)
+                std::fprintf(stderr, "strata-poly: Qwen4 borrowed %d wide staging slots for MTP\n", added - before);
+        }
+    }
+    h2d(d_slots_, h_slots_.data(), total * sizeof(void*));
+    h2d(d_far_, mirror_of_.data(), total * sizeof(void*));
+    h2d(d_direct_spare_, spare.data(), total * sizeof(void*));
+    h2d(d_direct_available_, available.data(), available.size() * sizeof(int));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (d_pull_stats_) zero_vram(d_pull_stats_, 2 * sizeof(FarPullStats));
+#endif
+    if (direct_cache_started_) h2d(d_direct_scores_, recent_.data(), total * sizeof(float));
+    else zero_vram(d_direct_scores_, total * sizeof(float));
+    sync_st("Qwen4 direct cache");
+    decode_scratch_used_ = scratch;
+    decode_stage_used_ = stage > prefix || direct_stage_rows_ < far_rows() ? stage : 0;
+    direct_cache_active_ = true;
+    if (!direct_cache_started_) {
+        direct_cache_started_ = true;
+        std::fprintf(stderr, "strata-poly: Qwen4 direct cache active: %d extra slots, %d layers including MTP, %d staging rows\n",
+                     added, count, direct_stage_rows_);
+    }
+}
+
+void Engine::return_decode_slots() {
+    // Drain uploads before any prompt, resize or shrink can reuse their
+    // storage. Retain frequent experts by copying over
+    // less active permanent slots. Every displaced expert stays in RAM.
+    if (!direct_cache_active_ && !decode_scratch_used_ && !decode_stage_used_) return;
+    settle_swaps();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    FarPullStats pulls[2]{};
+    if (direct_cache_active_ && d_pull_stats_)
+        ck(cudaMemcpyAsync(pulls, d_pull_stats_, sizeof(pulls), cudaMemcpyDeviceToHost, cs(st_)), "direct pull stats");
+#endif
+    if (direct_cache_active_) {
+        // Even without spare capacity the card may have replaced permanent residents.
+        const size_t total = layers_.size() * (size_t) n_expert_;
+        h_use_.resize(total);
+        ck(cudaMemcpyAsync(h_slots_.data(), d_slots_, total * sizeof(void*), cudaMemcpyDeviceToHost, cs(st_)),
+           "Qwen4 direct slots");
+        ck(cudaMemcpyAsync(recent_.data(), d_direct_scores_, total * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+           "Qwen4 direct scores");
+        ck(cudaMemcpyAsync(h_use_.data(), d_use_, total * sizeof(int32_t), cudaMemcpyDeviceToHost, cs(st_)),
+           "Qwen4 direct uses");
+        zero_vram(d_use_, total * sizeof(int32_t));
+    }
+    sync_st("decode loan");
+    if (direct_cache_active_) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        if (d_pull_stats_) print_pull_stats(pulls);
+#endif
+        for (int il = 0; il < (int) layers_.size(); ++il) {
+            auto& slots = layers_[il].slot;
+            for (int e = 0; e < n_expert_; ++e) {
+                const size_t i = (size_t) il * n_expert_ + e;
+                use_[i] += h_use_[i];
+                auto* p = static_cast<uint8_t*>(h_slots_[i]);
+                if (slots[e] == p) continue;
+                cached_ += int(p != nullptr) - int(slots[e] != nullptr);
+                slots[e] = p;
+                invalidate_trim_dropped(il, e);
+            }
+        }
+        direct_cache_active_ = false;
+        if (hybrid_cap_ && graph_stats_) {
+            std::fprintf(stderr, "strata-poly: Qwen4 hybrid decode: %lld CPU jobs in %lld rings, %.3f ms CPU\n",
+                         (long long) hybrid_jobs_, (long long) hybrid_rings_, hybrid_ms_);
+            hybrid_jobs_ = hybrid_rings_ = 0;
+            hybrid_ms_ = 0;
+        }
+        h_slots_.clear();
+    }
+    int removed = 0;
+    // As in rank_swaps_fast(), trade only slots of the same size.
+    struct Slot { int il, e; float score; };
+    std::vector<std::vector<Slot>> extra(n_trade_), base(n_trade_);
+    const int end = (int) layers_.size();
+    for (int il = 0; il < end; ++il) {
+        const Layer& L = layers_[il];
+        if (L.trade < 0) continue;
+        for (int e = 0; e < (int) L.slot.size(); ++e) {
+            const auto p = uintptr_t(L.slot[e]);
+            if (!p) continue;
+            const bool borrowed = p - uintptr_t(scratch_batch_) < decode_scratch_used_ ||
+                                  p - uintptr_t(stage_) < decode_stage_used_;
+            auto& dst = borrowed ? extra[L.trade] : base[L.trade];
+            dst.push_back({il, e, recent_[(size_t) il * n_expert_ + e]});
+        }
+    }
+    for (int c = 0; c < n_trade_; ++c) {
+        auto& src = extra[c];
+        auto& dst = base[c];
+        if (src.empty()) continue;
+        std::sort(src.begin(), src.end(), [](Slot a, Slot b) { return a.score > b.score; });
+        std::sort(dst.begin(), dst.end(), [](Slot a, Slot b) { return a.score < b.score; });
+        for (size_t i = 0; i < src.size(); ++i) {
+            const Slot x = src[i];
+            Layer& L = layers_[x.il];
+            auto& p = L.slot[x.e];
+            if (i < dst.size() && x.score > dst[i].score) {
+                const Slot y = dst[i];
+                auto& old = layers_[y.il].slot[y.e];
+                ck(cudaMemcpyAsync(old, p, L.gu2() + L.d_bytes, cudaMemcpyDeviceToDevice, cs(st_)),
+                   "keep decode expert");
+                p = old;
+                old = nullptr;
+                invalidate_trim_dropped(y.il, y.e);
+            } else {
+                p = nullptr;
+            }
+            invalidate_trim_dropped(x.il, x.e);
+            ++removed;
+        }
+    }
+    sync_st("keep decode experts");
+    cached_ -= removed;
+    decode_scratch_used_ = decode_stage_used_ = 0;
+    slots_table_dirty_ = true;
+    staged_il_ = ring_il_ = -1;
+    drop_ring_next();
+}
+
 void Engine::take_prompt(int need_rows) {
+    return_decode_slots();
     finish_async_loan_return(true);
     int want_rows = rows_;
     if (prompt_lends_) {
@@ -7220,6 +7462,7 @@ void Engine::end_read() {
     full_graph_synced_ = false;
     OnCard here(device_, split_);
     on_end_read();
+    if (decode_scratch_bytes_ && prompt_scratch_) use_scratch(false);
     lend_give();
 #if defined(STRATA_GPU_METAL)
     if (opt_.metal_balanced &&
@@ -7439,11 +7682,12 @@ size_t Engine::other_rows() const {
 // written (follow()), in place of a wait here: 57 ms for the 148 experts Gemma 4 lent a read's staging buffer.
 // Options::lock_experts: an expert that comes back this way keeps its slot in the mirror (refills_mirror()).
 int Engine::grow_cache(size_t bytes, bool later) {
+    return_decode_slots();
     if (!vmm_ || !exp_) return 0;
     // As shrink_cache(): a frozen answer's cache does not change under it.
     if (freeze_experts_) return 0;
     const bool was_all_cached = all_cached();
-    later = later && n_swap_ > 0;
+    later = later && n_swap_ > 0 && !d_direct_scores_;
     settle_swaps();
     sync_st("the expert cache");
     if (swap_st_) ck(cudaStreamSynchronize(cs(swap_st_)), "the expert cache");
@@ -7944,14 +8188,17 @@ void Engine::drop_ring_next() {
 bool Engine::ring_plan(int* half) {
     if (ring_for_ != stage_bytes_) {
         ring_for_ = stage_bytes_;
-        size_t step = 0, down = 0;
-        for (const Layer& L : layers_)
-            if (L.moe) step = std::max(step, L.gu_step), down = std::max(down, L.d_bytes);
-        const auto stride = [&](int n) { return pad(pad((size_t) n * step) + (size_t) n * down + kTail); };
-        int h = step + down > 0 ? (int) (stage_bytes_ / (step + down)) / 2 : 0;
-        while (h > 0 && 2 * stride(h) > stage_bytes_ + 256 + kTail) --h;
-        ring_half_ = h;
-        ring_stride_ = h > 0 ? stride(h) : 0;
+        StageRing layout;
+        // Match alloc() for the fixed Qwen4 ring. The draft block only fills
+        // its attention cache during prefill. Its larger experts never enter
+        // the ring and would reduce the number of trunk experts in each half.
+        const size_t count = keep_qwen4_prefill_ ? (size_t) n_layer_ : layers_.size();
+        for (size_t i = 0; i < count; ++i) {
+            const Layer& L = layers_[i];
+            if (L.moe) layout.include(L.gu_step, L.d_bytes);
+        }
+        ring_half_ = (int) layout.capacity(stage_bytes_, kTail);
+        ring_stride_ = ring_half_ ? layout.stride(ring_half_, kTail) : 0;
     }
     *half = ring_half_;
 #if defined(STRATA_GPU_METAL)
@@ -8422,6 +8669,7 @@ int Engine::adaptive_swap_trade_cap(int base_cap, std::optional<uint64_t> avail_
 // A prompt batch neither counts nor moves anything.  What a prompt routes to says no more about the answer than
 // the profile does, and moving the cache while the prompt was read cost 3% of the reading speed (measured).
 void Engine::follow(int written) {
+    if (direct_cache_active_) return;
     OnCard here(device_, split_);
 #if defined(STRATA_GPU_METAL)
     metal_stage_drain();
@@ -8468,7 +8716,7 @@ void Engine::follow(int written) {
             invalidate_trim_dropped(s.il, s.e);
             slots_table_dirty_ = true;
             coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
-            if (s.mirror && !(s.adds && refills_mirror())) mirror_give(s.il, s.e);
+            if (s.mirror && !qwen4_full_mirror_ && !(s.adds && refills_mirror())) mirror_give(s.il, s.e);
             if (s.spare) mirror_of_[(size_t) s.out] = s.spare;
             s.mirror = nullptr;
             s.spare = nullptr;
@@ -8504,9 +8752,13 @@ void Engine::follow(int written) {
         }
         n_free += s.at.load() == Swap::kFree;
     }
-    if (written <= 0) return;
+    if (written <= 0 || d_direct_scores_) return;
     const float keep = std::exp2(-(float) written / (float) swap_half());
-    for (float& r : recent_) r *= keep;
+    // A first hit scores below one after decay. Rank before aging the
+    // counters so even a single hit qualifies in the smaller Qwen4 cache.
+    const bool rank_first = moe_overlay_ && async_swap_;
+    if (!rank_first)
+        for (float& r : recent_) r *= keep;
     const auto from_pool = [&](Swap& s) {   // the slot follow_loop() copies s from, held until s arrives
         s.from = -1;
         if (!pool_) return;
@@ -8561,6 +8813,8 @@ void Engine::follow(int written) {
         n_free = std::min(n_free, trade_budget);
     }
     if (n_free == 0) {
+        if (rank_first)
+            for (float& r : recent_) r *= keep;
         if (asked) {
             { std::lock_guard<std::mutex> l(swap_m_); }
             swap_cv_.notify_one();
@@ -8578,9 +8832,29 @@ void Engine::follow(int written) {
         if (!given) return;
         s->il = in_il;
         s->e = in_e;
-        s->slot = given;
-        given = nullptr;
-        invalidate_trim_dropped(out_il, out_e);
+        uint8_t* extra = nullptr;
+        if (qwen4_full_mirror_ && !prompt_scratch_ && !soft_mmap_ && !pool_ && !in_read_ &&
+            mirror(in_il, in_e) && cached_ + n_swap_ < n_moe_ * n_expert_) {
+            const size_t bytes = (layers_[(size_t) in_il].slot_bytes + 255) / 256 * 256;
+            if (decode_scratch_used_ + bytes + kTail <= decode_scratch_bytes_) {
+                extra = (uint8_t*) scratch_batch_ + decode_scratch_used_;
+                decode_scratch_used_ += bytes;
+            } else {
+                // Decode still uses the prefix for on-demand uploads.
+                const size_t slots = std::max((kAheadGroups + 1) * ahead_slots_, far_rows());
+                const size_t start = std::max(decode_stage_used_, slots * ahead_stride_);
+                if (start + bytes + kTail <= stage_narrow_) {
+                    extra = stage_ + start;
+                    decode_stage_used_ = start + bytes;
+                }
+            }
+        }
+        s->adds = extra != nullptr;
+        s->slot = extra ? extra : given;
+        if (!extra) {
+            given = nullptr;
+            invalidate_trim_dropped(out_il, out_e);
+        }
         slots_table_dirty_ = true;
         staged_il_ = -1;
         ring_il_ = -1;
@@ -8588,7 +8862,7 @@ void Engine::follow(int written) {
         coming_[(size_t) in_il * ne + (size_t) in_e] = 1;
         from_pool(*s);
         s->mirror = mirror(in_il, in_e);
-        if (!mirror_of_.empty() && !mirror(out_il, out_e)) {
+        if (!extra && !mirror_of_.empty() && !mirror(out_il, out_e)) {
             if ((s->spare = mirror_take(out_il))) s->out = (int64_t) out_il * (int64_t) ne + out_e;
             else lock_queue(out_il, out_e);
         }
@@ -8642,6 +8916,8 @@ void Engine::follow(int written) {
             }
             rank_swaps_fast(recent_, resident, coming_, n_free, pairs);
         }
+        if (rank_first)
+            for (float& r : recent_) r *= keep;
         for (const SwapPair& sp : pairs) dispatch_pair(sp.in_il, sp.in_e, sp.out_il, sp.out_e);
     } else {
         // Legacy synchronous ranker (STRATA_POLY_ASYNC_SWAP=0 rollback path).
@@ -8899,7 +9175,7 @@ void Engine::load(const Options& o) {
     // Opt-in STRATA_POLY_AUTO_PLE_DIRECT=1: keep large qwen4exp PLE tables on NVMe via --ple-direct when
     // host-resident model bytes (excluding free VRAM) plus 4 GiB exceed available RAM. Off by default (#672)
     // so Windows Qwen4 prefill uses the documented mmap PLE default instead of synchronous random SSD reads.
-    if (!opt_.ple_lock && opt_.ple_direct == 0 && win_direct_env_mode() != 0) {
+    if (!opt_.ple_io_explicit && !opt_.ple_lock && opt_.ple_direct == 0 && win_direct_env_mode() != 0) {
         const MetaValue* ga = gg_->get("general.architecture");
         const bool is_qwen4 = ga && ga->s == "qwen4exp";
         size_t vram_free_pre = 0, vram_total_pre = 0;
@@ -10110,14 +10386,32 @@ void Engine::load_drafter() {
                   : out_norm_;
 }
 
+// Each pack needs a separate set of residual rows to stay on the GPU between
+// layers. Count the extra slots in prompt scratch, so the existing VRAM budget
+// covers them and the expert cache gets the space back after prefill.
+static int read_slots(const Engine& engine, int buf_rows, bool split, int batch) {
+    if (engine.max_read() <= engine.max_rows()) return 1;
+    if (split || batch || buf_rows != engine.max_rows() || buf_rows > 1024) return 2;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_POLY_QWEN4_READ4");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (enabled && dynamic_cast<const Qwen4*>(&engine))
+        return std::min(4, engine.max_read() / buf_rows);
+#endif
+    return 2;
+}
+
 // Per-token buffers hold buf_rows_ tokens, row after row.
 void Engine::shared_scratch() {
     const size_t n = (size_t) buf_rows_, e = n * n_embd_;
     const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
     const size_t card_ff =
         n_ff_exp_ > 0 ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
-    // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
-    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * n * n_embd_);
+    // The draft block works in it too (draft_input()).
+    const int slots = read_slots(*this, buf_rows_, split_, opt_.batch);
+    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) slots * n * n_embd_);
     cur_ = fbuf(e);
     xn_ = fbuf(e);
     ao_ = fbuf(e);
@@ -10266,6 +10560,7 @@ void Engine::alloc() {
     const size_t n = (size_t) rows_;
     bool tiles = false, mixed_tiles = false;
     size_t one_expert = 0;
+    StageRing trunk_ring;
     for (int il = 0; il < n_layer_; ++il) {
         Layer& L = layers_[(size_t) il];
         if (!L.moe) continue;
@@ -10277,9 +10572,27 @@ void Engine::alloc() {
         tiles = tiles || L.mmq;
         mixed_tiles = mixed_tiles || (L.mmq && L.mixed());
         one_expert = std::max(one_expert, L.gu_step + L.d_bytes);
+        trunk_ring.include(L.gu_step, L.d_bytes);
     }
     if (tiles) mmq_ = std::make_unique<Mmq>();
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    // Size the expert cache after allocating the prompt buffers. Keeping them
+    // trades decode cache space for avoiding a PCIe refill after every prompt.
+    const char* keep = std::getenv("STRATA_POLY_QWEN4_KEEP_PREFILL");
+    // plan_ahead() queues at most two halves. moe_rows() streams any
+    // remaining misses after routing, even for a layer larger than the cap.
+    // Decode separately checks far_rows() * ahead_stride_ including MTP.
+    const bool two_halves = opt_.stage_read_mib < 0 ||
+        (opt_.stage_read_mib > 128 && trunk_ring.capacity(size_t(opt_.stage_read_mib) << 20, kTail) > 0);
+    keep_qwen4_prefill_ = keep && std::strcmp(keep, "1") == 0 && vmm_ && !pool_on_ && !split_ &&
+                          !opt_.batch && mmq_ && kernel_tables_ && opt_.stage_ring && opt_.stage_next &&
+                          opt_.stage_mib == 0 && two_halves && opt_.stage_ahead > 0 &&
+                          rows_ >= opt_.stage_ahead && dynamic_cast<const Qwen4*>(this);
+#endif
+
+    const char* direct = std::getenv("STRATA_POLY_QWEN4_DIRECT_CACHE");
+    direct_cache_requested_ = keep_qwen4_prefill_ && opt_.lock_experts && direct && std::strcmp(direct, "1") == 0;
     buf_rows_ = rows_;
     shared_scratch();   // the first pass only counts
     assign_scratch();
@@ -10294,7 +10607,7 @@ void Engine::alloc() {
 #ifdef STRATA_VMM_NO_PROMPT_LEND
     const bool lends = false;
 #else
-    const bool lends = vmm_ && !split_ && std::max(opt_.window, most_step) < kStageRows;
+    const bool lends = !keep_qwen4_prefill_ && vmm_ && !split_ && std::max(opt_.window, most_step) < kStageRows;
 #endif
     two_scratch_ = scratch_layouts() && mmq_ && vmm_ && !split_ && rows_ >= kStageRows &&
                    std::max(opt_.window, most_step) < kStageRows && lends;
@@ -10409,6 +10722,13 @@ void Engine::alloc() {
             at[i] = total;
             total += (sizes[i] + 255) / 256 * 256;
         }
+        // Only the first seven buffers belong exclusively to the routed
+        // experts. Dense projections also need mqx_ and the MMQ workspace
+        // during attention. Share whole buffers, preserving their alignment.
+        size_t shared = 0;
+        if (moe_overlay_ && !prompt_lends_) {
+            for (int i = 1; i <= 7 && at[i] <= moe_overlay_bytes_; ++i) shared = at[i];
+        }
         uint8_t* base = nullptr;
         if (prompt_lends_) {
             vmm_reserve(prompt_map_, total);
@@ -10424,23 +10744,27 @@ void Engine::alloc() {
                 prompt_init_mapped_ = false;
             }
         } else {
-            base = (uint8_t*) dmalloc(total, "scratch");
+            base = (uint8_t*) dmalloc(total - shared, "scratch");
         }
-        gu_ = (float*) (base + at[0]);
-        hx_ = (float*) (base + at[1]);
-        dx_ = (float*) (base + at[2]);
-        hf_ = (float*) (base + at[3]);
-        mq_ = base + at[4];
-        mq2_ = base + at[5];
-        if (mixed_tiles) mqu_ = base + at[6];
-        mqx_ = base + at[7];
+        const auto buffer = [&](int i) {
+            return at[i] < shared ? moe_overlay_ + at[i] : base + (at[i] - shared);
+        };
+        gu_ = (float*) buffer(0);
+        hx_ = (float*) buffer(1);
+        dx_ = (float*) buffer(2);
+        hf_ = (float*) buffer(3);
+        mq_ = buffer(4);
+        mq2_ = buffer(5);
+        if (mixed_tiles) mqu_ = buffer(6);
+        mqx_ = buffer(7);
+        if (shared) std::fprintf(stderr, "strata-poly: Qwen4 reuses %zu MiB of attention scratch for experts\n", shared >> 20);
         mqx_bytes_ = sizes[7];
         if (two_scratch_) {
-            scratch_batch_ = (float*) (base + at[8]);
+            scratch_batch_ = (float*) buffer(8);
             use_scratch(false);
         }
 #if !defined(STRATA_GPU_METAL)
-        uint8_t* w = base + at[9];
+        uint8_t* w = buffer(9);
         if (prompt_lends_ && work > 0) {
             work_bytes_ = up_to(work, grain_);
             vmm_reserve(work_map_, work_bytes_);
@@ -10467,7 +10791,8 @@ void Engine::alloc() {
             h_wts_ = (float*) hmalloc(card_rr * sizeof(float), "pinned memory");
         d_slots_ = (void**) dmalloc(layers_.size() * (size_t) n_expert_ * sizeof(void*), "scratch");
 #if !defined(STRATA_GPU_METAL)
-        d_far_ = (void**) dmalloc((size_t) n_layer_ * n_expert_ * sizeof(void*), "scratch");
+        const size_t far_layers = direct_cache_requested_ ? layers_.size() : (size_t) n_layer_;
+        d_far_ = (void**) dmalloc(far_layers * n_expert_ * sizeof(void*), "scratch");
         d_tab_ = (void**) dmalloc((size_t) n_expert_ * sizeof(void*), "scratch");
         d_fetch_ = (FarFetch*) dmalloc((size_t) card_rows() * sizeof(FarFetch), "scratch");
         d_nfetch_ = (int*) dmalloc(sizeof(int), "scratch");
@@ -10598,6 +10923,13 @@ void Engine::alloc() {
             stage_wide_ = std::max(stage_bytes_,
                                    std::min((size_t) read_mib << 20, layers_wide * (size_t) n_expert_ * one_expert));
             stage_wide1_ = std::max(stage_bytes_, std::min((size_t) read_mib << 20, (size_t) n_expert_ * one_expert));
+            if (keep_qwen4_prefill_) {
+                stage_narrow_ = stage_bytes_ = stage_wide_;
+                stage_two_ = true;
+                if (graph_stats_)
+                    std::fprintf(stderr, "strata-poly: Qwen4 fixed ring: %zu MiB, %zu experts per half, %d per layer\n",
+                                 stage_bytes_ >> 20, trunk_ring.capacity(stage_bytes_, kTail), n_expert_);
+            }
         }
 #if defined(STRATA_VMM_RELEASE_WITH_ADDRESSES) && !defined(STRATA_GPU_METAL)
         // trim_stage(): mapped in pieces, which it gives back once the cache is filled.  Not a cudaMalloc it frees and
@@ -10634,6 +10966,18 @@ void Engine::alloc() {
         ck(cudaStreamCreateWithFlags(&rs, cudaStreamNonBlocking), "cudaStreamCreate");
         rs_ = rs;
     }
+    // Decode uses the existing small layout. Keep the large allocation
+    // mapped so returning it to the next prompt requires no VMM remap.
+    if (moe_overlay_ && opt_.lock_experts && opt_.expert_swaps && !freeze_experts_ && !opt_.dump &&
+        scratch_layouts() && rows_ >= kStageRows &&
+        std::max(opt_.window, most_step) < kStageRows && !opt_.all_logits) {
+        scratch_batch_ = scratch_;
+        two_scratch_ = true;
+        use_scratch(false);
+        scratch_few_ = (float*) dmalloc(scratch_at_ * sizeof(float), "scratch");
+        use_scratch(false);
+        decode_scratch_bytes_ = batch_floats * sizeof(float);
+    }
     use_.assign(layers_.size() * n_expert_, 0);
 }
 
@@ -10647,6 +10991,14 @@ void Engine::save_profile() const {
     for (const Engine* e = this; e; e = e->next_.get()) {
         if (all.size() < e->use_.size()) all.resize(e->use_.size(), 0);
         for (size_t i = 0; i < e->use_.size(); ++i) all[i] += e->use_[i];
+        if (e->direct_cache_active_) {
+            // A one-shot run can save before trim(). Snapshot outstanding picks without consuming them.
+            std::vector<int32_t> pending(e->use_.size());
+            ck(cudaMemcpyAsync(pending.data(), e->d_use_, pending.size() * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, cs(e->st_)), "Qwen4 direct profile");
+            ck(cudaStreamSynchronize(cs(e->st_)), "Qwen4 direct profile");
+            for (size_t i = 0; i < pending.size(); ++i) all[i] += pending[i];
+        }
     }
     FILE* f = std::fopen(tmp.c_str(), "w");
     if (!f) throw std::runtime_error("cannot write " + tmp);
@@ -11120,6 +11472,7 @@ size_t Engine::covering(int pct) const {
 }
 
 void Engine::trim() {
+    if (direct_cache_active_) return_decode_slots();
     relock();   // first: under Linux the pages dropped below must not be locked
     mark_buffers();   // between requests: the next read's checkpoints all go through pinned memory
     struct Held {
@@ -11337,6 +11690,7 @@ size_t Engine::release_prefill_buffers() {
 
 size_t Engine::shrink_host_ram(size_t target_bytes) {
     if (target_bytes == 0) return 0;
+    if (direct_cache_active_) return_decode_slots();
     size_t freed = release_prefill_buffers();
     if (!in_read_) {
         OnCard here(device_, split_);
@@ -12011,7 +12365,8 @@ int Engine::far_rows() const {
 #if defined(STRATA_GPU_SYCL)
     const int window_rows = opt_.window;
 #else
-    const int window_rows = block_guess_ ? opt_.window : 1;
+    // Qwen4 can verify a repeated sequence up to 15 rows even with --window 4.
+    const int window_rows = direct_cache_requested_ ? 15 : block_guess_ ? opt_.window : 1;
 #endif
     return std::max({kSumRows, window_rows * n_used_, step_rows * n_used_, bell_rr});
 }
@@ -14159,6 +14514,8 @@ bool Engine::card_moe(int n) {
 #endif
     const bool mirrored = !all_cached() && !bell;   // with the doorbell the misses are the host's, not the mirror's
     if (mirrored && n * n_used_ > far_rows()) return false;
+    // Comparing against L.slot here would undo GPU admissions on the next window.
+    if (direct_cache_active_) return true;
     const auto far_of = [&](int il, int e) -> void* {
         return layers_[(size_t) il].slot[(size_t) e] ? nullptr : (void*) mirror(il, e);
     };
@@ -14236,14 +14593,33 @@ static auto deferred_ring(bool independent) {
 }
 #endif
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+void Engine::pull_direct_layer(const Layer& L, int il, int rr, void* stream) {
+    far_direct_pull(d_fetch_, d_nfetch_, rr, (L.gu2() + L.d_bytes + 15) / 16 * 16, stream,
+                    compact_pull_, d_pull_stats_ ? d_pull_stats_ + (il == n_layer_) : nullptr);
+}
+
+void Engine::plan_direct_layer(int il, int rr, bool hybrid) {
+    const size_t off = (size_t) il * n_expert_;
+    const FarHybrid job{h_bell_, d_bell_seq_, xn_, h_x_, d_wts_, zero_slot_, il, n_embd_,
+                        hybrid_cap_, hybrid_min_fetch_};
+    far_cache_plan(d_slots_ + off, d_far_ + off, d_ids_, rr, stage_, ahead_stride_, d_tab_,
+                   d_fetch_, d_nfetch_, d_direct_scores_ + off, d_direct_spare_ + off,
+                   d_direct_available_ + il, st_, hybrid ? &job : nullptr,
+                   block_pass_ ? nullptr : d_use_ + off);
+    if (hybrid && (!recording_ || direct_)) bell_pending_ = true;
+}
+#endif
+
 // Route and ring the doorbell ahead of moe_shared() so CPU cold experts overlap both moe_shared() and GPU routed
 // experts.  Returns true when route_card() + bell_ring() were launched; caller passes pre_rung=true into moe_card().
-bool Engine::moe_card_ring(Layer& L, int il, int n, bool defer_active, bool defer_cur) {
+bool Engine::moe_card_ring(Layer& L, int il, int n, bool defer_active, bool defer_cur, bool overlap) {
+    (void) overlap;
 #if defined(STRATA_GPU_METAL)
     (void) L, (void) il, (void) n, (void) defer_active, (void) defer_cur;
     return false;
 #else
-    if (!bell_ || n < 1 || L.card == 0) return false;
+    if ((!bell_ && !overlap) || n < 1 || L.card == 0) return false;
     if (!kernels::native_mmvq_ids_supported((int) L.gu_type) || !kernels::native_mmvq_ids_supported((int) L.u_type) ||
         !kernels::native_mmvq_ids_supported((int) L.d_type) || !route_card(il, n, d_ids_, d_wts_)) {
         L.card = 0;
@@ -14251,6 +14627,29 @@ bool Engine::moe_card_ring(Layer& L, int il, int n, bool defer_active, bool defe
     }
     L.card = 1;
     const int rr = n * n_used_;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (direct_cache_active_) {
+        plan_direct_layer(il, rr, bell_);
+        if (overlap) {
+            // The direct cache owns staging throughout the pass. Capture a fork
+            // after routing. Shared FFN never reads the routed slots or d_tab_.
+            ck(cudaEventRecord((cudaEvent_t) ev_direct_plan_, cs(st_)), "direct plan");
+            ck(cudaStreamWaitEvent(cs(up_), (cudaEvent_t) ev_direct_plan_, 0), "direct plan");
+            if (ev_direct_down_)
+                far_direct_pull(d_fetch_, d_nfetch_, rr, L.gu2(), up_, true, d_pull_stats_);
+            else
+                pull_direct_layer(L, il, rr, up_);
+            ck(cudaEventRecord((cudaEvent_t) ev_direct_pull_, cs(up_)), "direct pull");
+            if (ev_direct_down_) {
+                // The gate and up kernel touches only the prefix. Transfer
+                // the disjoint suffix while that kernel consumes the prefix.
+                far_direct_pull(d_fetch_, d_nfetch_, rr, (L.d_bytes + 15) / 16 * 16, up_, true, d_pull_stats_, L.gu2());
+                ck(cudaEventRecord((cudaEvent_t) ev_direct_down_, cs(up_)), "direct down");
+            }
+        }
+        return true;
+    }
+#endif
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
     if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
     const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
@@ -14331,6 +14730,7 @@ bool Engine::metal_bell_ring_layer(Layer& L, int il, int n, int slot_idx, bool d
 // the CPU jobs to raw down projections. Both producers use this predicate.
 bool Engine::ordered_iq_bell(const Layer& L) const {
 #if defined(STRATA_POLY_HAVE_CPU_IQ8) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (direct_cache_active_ && hybrid_scatter_) return true;
     if (!cpu_iq_ordered() || opt_.defer_rank >= 0 || opt_.tail_skip || bell_cap_jobs_ > kBellJobs ||
         ecard_ || split_ || cold_lut_active() || !L.h_s_down.empty()) return false;
     const auto iq = [](int t) { return t == 17 || t == 18 || t == 22; };
@@ -14345,7 +14745,8 @@ bool Engine::ordered_iq_bell(const Layer& L) const {
 // the card, an expert's slot read from d_slots_ by its pick.  False, with nothing launched: this layer is routed
 // on the host, or its formats have no kernel for picks on the card.
 bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, int prev_pass, bool defer_cur,
-                      bool pre_rung) {
+                      bool pre_rung, bool pulled) {
+    (void) pulled;
     const int rr = n * n_used_;
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
 #if defined(STRATA_GPU_METAL)
@@ -14389,7 +14790,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         L.card = 1;
     }
     const bool rings = bell_ && n >= 1;
-    if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
+    if (rings && !direct_cache_active_) {   // ordinary doorbell: all misses to the host / second card
         if (!pre_rung) {
             if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
             const int skip_from = opt_.tail_skip > 0 ? opt_.tail_skip : n_used_;
@@ -14421,10 +14822,27 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             ring_next_il_ = -1;
             next_up_il_ = -1;
         }
-        far_plan(table, d_far_ + (size_t) il * n_expert_, d_ids_, rr, n_expert_, stage_, ahead_stride_, d_tab_,
-                 d_fetch_, d_nfetch_, st_);
-        far_pull(d_fetch_, d_nfetch_, rr, (L.gu2() + L.d_bytes + 15) / 16 * 16, st_);
-        if (!block_pass_) count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);   // follow()
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (direct_cache_active_) {
+            // MTP also uses this table outside run(), where no host services the bell.
+            if (!pre_rung) plan_direct_layer(il, rr, rings);
+        } else
+#endif
+        {
+            far_plan(table, d_far_ + (size_t) il * n_expert_, d_ids_, rr, n_expert_, stage_, ahead_stride_, d_tab_,
+                     d_fetch_, d_nfetch_, st_);
+        }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        // Join the captured fork before any kernel reads the expert weights.
+        if (pulled)
+            ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_direct_pull_, 0), "direct pull");
+        else if (direct_cache_active_)
+            pull_direct_layer(L, il, rr, st_);
+        else
+#endif
+            far_pull(d_fetch_, d_nfetch_, rr, (L.gu2() + L.d_bytes + 15) / 16 * 16, st_);
+        if (!direct_cache_active_ && !block_pass_)
+            count_picks(d_ids_, rr, n_expert_, d_use_ + (size_t) il * n_expert_, st_);
         table = d_tab_;
     }
     const int32_t* const mmvq_ids = d_ids_;
@@ -14491,8 +14909,13 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         fa.n_used = n_used_;
         fa.n_embd = n_embd_;
         fa.n_ff = n_ff_exp_;
+        if (pulled) fa.down_ready = ev_direct_down_;
         fused_done = poly_moe_fused_run((int) L.gu_type, (int) L.d_type, fa, st_);
     }
+#if !defined(STRATA_USE_HIP)
+    if (!fused_done && pulled && ev_direct_down_)
+        ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_direct_down_, 0), "direct down fallback");
+#endif
     if (!fused_done)
 #endif
     {
@@ -14603,7 +15026,8 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #if defined(STRATA_POLY_HAVE_CPU_IQ8) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (rings && ordered_iq_bell(L)) {
         scatter_iq(h_bell_, d_bell_seq_, h_cpu_, d_ids_, d_, n_embd_, n_used_, st_);
-        moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+        if (direct_cache_active_ && hybrid_scatter_ && moe_sum_later(n)) moe_left_ = true;
+        else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
         return true;
     }
 #endif
@@ -14791,7 +15215,8 @@ bool Engine::bell_on(int n) const {
     const int chunk_rows = std::max(1, kBellJobs / std::max(1, n_used_));
     const bool dual_ok = (n * n_used_ <= kBellJobs) || (h_bell2_ != nullptr && !ecard_ && n <= 2 * chunk_rows);
     return (n == 1 || multi_ok) && bell_jobs_fit(n, n_used_, card_rows(), max_jobs) && dual_ok &&
-           h_bell_ && d_slots_ && !all_cached() && !card_far_ &&
+           h_bell_ && d_slots_ && !all_cached() &&
+           (!card_far_ || (hybrid_cap_ && direct_cache_active_ && !in_read_ && !in_step_ && n <= 15)) &&
            pool_ok && filter_ok && (!split_ || split_elastic_) && !block_pass_ && !opt_.dump &&
            ((opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f) || card_cache_bias());
 #endif
@@ -15282,9 +15707,29 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
 #endif
     const Clock::time_point t0 = Clock::now();
     if (n_host > 0) {
-        run_cpu_experts_pool(L, il, host, n_host, rows, hx, hcpu);
+        if (direct_cache_active_ && n_host == 1 && rows > 1) {
+            // A lone job only needs its own activation. Ordered scatter reads job 0,
+            // whereas bell_add reads every output row (including the empty ones).
+            const size_t at = (size_t) host[0].row * n_embd_;
+            float* dst = hcpu;
+            if (!ordered_iq_bell(L)) {
+                std::fill_n(hcpu, at, 0.f);
+                std::fill(hcpu + at + n_embd_, hcpu + (size_t) rows * n_embd_, 0.f);
+                dst += at;
+            }
+            host[0].row = 0;
+            run_cpu_experts_pool(L, il, host, 1, 1, hx + at, dst);
+        } else {
+            run_cpu_experts_pool(L, il, host, n_host, rows, hx, hcpu);
+        }
         if (in_step_ && rows > 1) ++stats_.multi_bell_serves;
-        stats_.cpu_ms += ms_since(t0);
+        const double elapsed = ms_since(t0);
+        stats_.cpu_ms += elapsed;
+        if (direct_cache_active_ && graph_stats_) {
+            ++hybrid_rings_;
+            hybrid_jobs_ += n_host;
+            hybrid_ms_ += elapsed;
+        }
         stats_.cpu_experts += n_host;
         stats_.gpu_experts -= n_host;   // run() counted every pick of the token as the card's
     } else {
@@ -15318,6 +15763,7 @@ bool Engine::read_cross_layer_prefetch(int all) const {
 }
 
 void Engine::sync_prefill_bias() {
+    if (direct_cache_active_) return_decode_slots();
     if (!(opt_.prefill_cache_bias > 0.f) || all_cached()) return;
     const size_t ne = (size_t) n_expert_;
     const size_t total = layers_.size() * ne;
@@ -16113,7 +16559,7 @@ void Engine::build_mirror() {
     // The RAM it takes is about the VRAM the prompt takes.  STRATA_POLY_MIRROR_LENT=0 leaves it out.
     {
         const char* off = std::getenv("STRATA_POLY_MIRROR_LENT");
-        const size_t lent = !(off && off[0] == '0')
+        const size_t lent = decode_scratch_bytes_ ? arena_.mapped : !(off && off[0] == '0')
                                 ? (prompt_lends_ ? prompt_bytes_ + work_bytes_ : 0) + (stage_wide_ > stage_narrow_ ? stage_wide_ - stage_narrow_ : 0)
                                 : 0;
         if (lent > 0) {
@@ -16391,6 +16837,12 @@ void Engine::build_mirror() {
     for (const Layer& L : layers_)
         if (L.moe) expert_bytes(L, 0, n_expert_, drop_pages);
     mirror_blocks_ = std::move(got);
+    // The slots borrowed from prefill have no backing in the expert arena.
+    // Without a complete pinned copy, keep using the permanent slots only.
+    qwen4_full_mirror_ = decode_scratch_bytes_ && std::find(table.begin(), table.end(), nullptr) == table.end();
+    if (qwen4_full_mirror_)
+        std::fprintf(stderr, "strata-poly: Qwen4 decode cache can borrow %zu MiB of prompt scratch and unused staging space\n",
+                     decode_scratch_bytes_ >> 20);
     mirror_of_ = std::move(table);
     mirror_spare_ = std::move(spare);
     mirror_stride_ = std::move(stride);
@@ -16513,6 +16965,86 @@ void Engine::build_mirror() {
                 std::fprintf(stderr, "strata-poly: experts the card lacks: copied by the card from the mirror "
                                      "(STRATA_POLY_CARD_FAR=1)\n");
         }
+#if !defined(STRATA_GPU_SYCL)
+        // moe_overlay_ requires CUDA Qwen4 KEEP_PREFILL + SHARE_MOE and single-sequence
+        // embedded MTP. A host-built routing bias would go stale after the first replacement.
+        if (direct_cache_requested_ && card_far_ && cf && std::strcmp(cf, "1") == 0 &&
+            keep_qwen4_prefill_ && moe_overlay_ && qwen4_full_mirror_ && opt_.lock_experts &&
+            draft_ && !block_guess_ && !opt_.batch && !ecard_ && !soft_mmap_ && !freeze_experts_ &&
+            n_swap_ > 0 && n_expert_ == 256 && n_used_ == 8 && opt_.cache_bias == 0.f &&
+            opt_.consensus_bias == 0.f && layers_.size() == (size_t) n_layer_ + 1 &&
+            std::all_of(layers_.begin(), layers_.end(), [](const Layer& L) {
+                return L.moe && L.card != 0 && L.trade >= 0 && L.slot_bytes && !L.mxfp8_slots &&
+                       kernels::native_mmvq_ids_supported((int) L.gu_type) &&
+                       kernels::native_mmvq_ids_supported((int) L.u_type) &&
+                       kernels::native_mmvq_ids_supported((int) L.d_type);
+            })) {
+            const size_t total = layers_.size() * ne;
+            d_direct_scores_ = (float*) dmalloc(total * sizeof(float), "Qwen4 direct cache scores");
+            d_direct_spare_ = (void**) dmalloc(total * sizeof(void*), "Qwen4 direct cache slots");
+            d_direct_available_ = (int*) dmalloc(layers_.size() * sizeof(int), "Qwen4 direct cache counts");
+            if (const char* v = std::getenv("STRATA_POLY_Q4_PIPE_DRAFT"); v && std::strcmp(v, "1") == 0) {
+                h_direct_draft_ = (float*) hmalloc(size_t(n_embd_) * sizeof(float), "pinned Qwen4 draft input");
+                std::fprintf(stderr, "strata-poly: Qwen4 pipelined draft enabled\n");
+            }
+            if (const char* v = std::getenv("STRATA_POLY_Q4_COMPACT_PULL"); v && std::strcmp(v, "1") == 0) {
+                compact_pull_ = true;
+                std::fprintf(stderr, "strata-poly: Qwen4 compact far_pull enabled\n");
+            }
+            if (const char* v = std::getenv("STRATA_POLY_Q4_PULL_STATS"); v && std::strcmp(v, "1") == 0)
+                d_pull_stats_ = (FarPullStats*) dmalloc(2 * sizeof(FarPullStats), "Qwen4 direct pull stats");
+            if (const char* v = std::getenv("STRATA_POLY_Q4_OVERLAP_PULL"); v && std::strcmp(v, "1") == 0 && up_) {
+                // Capturing an event invalidates its previous recording. Prompt staging
+                // needs its own event history for the next request, even after replay.
+                for (void** e : {&ev_direct_plan_, &ev_direct_pull_}) {
+                    cudaEvent_t ev = nullptr;
+                    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "direct cache event");
+                    *e = ev;
+                }
+                std::fprintf(stderr, "strata-poly: Qwen4 direct cache pull overlap enabled for CUDA graphs\n");
+                const char* split = std::getenv("STRATA_POLY_Q4_SPLIT_PULL");
+                if (split && std::strcmp(split, "1") == 0 && poly_moe_fused_enabled() &&
+                    std::all_of(layers_.begin(), layers_.end(), [](const Layer& l) {
+                        return l.gu2() && l.gu2() % 16 == 0 && l.d_bytes && !l.mxfp8_slots;
+                    })) {
+                    cudaEvent_t ev = nullptr;
+                    ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "direct down event");
+                    ev_direct_down_ = ev;
+                    std::fprintf(stderr, "strata-poly: Qwen4 split far_pull enabled for CUDA graphs\n");
+                }
+            }
+            // A whole verification graph can ring the existing CPU mailbox between layers.
+            // Do not change prompt routing or the standalone draft step.
+            if (h_bell_ && d_bell_seq_ && zero_slot_ && workers_ && !pool_ && !split_ &&
+                !opt_.tail_skip && !opt_.route_top && opt_.skip_weight == 0.f && opt_.defer_rank < 0) {
+                const auto env_int = [](const char* name, int fallback, int limit) {
+                    const char* s = std::getenv(name);
+                    if (!s || !*s) return fallback;
+                    char* end;
+                    const long v = std::strtol(s, &end, 10);
+                    if (*end || v < 0 || v > limit) throw std::invalid_argument(std::string("invalid ") + name);
+                    return (int) v;
+                };
+                hybrid_cap_ = env_int("STRATA_POLY_QWEN4_HYBRID", 0, 8);
+                if (hybrid_cap_) {
+                    hybrid_min_fetch_ = env_int("STRATA_POLY_QWEN4_MIN_FETCH", 1, 120);
+#if defined(STRATA_POLY_HAVE_CPU_IQ8)
+                    // The shared expert chooses its epilogue before the routed experts run.
+                    // Enable it only when every layer can scatter unweighted CPU results.
+                    hybrid_scatter_ = hybrid_cap_ <= rows_ && bell_cap_jobs_ <= kBellJobs && !cold_lut_active() &&
+                        std::all_of(layers_.begin(), layers_.end(), [](const Layer& L) {
+                            return L.h_s_down.empty();
+                        });
+#endif
+                    std::fprintf(stderr, "strata-poly: Qwen4 hybrid enabled: max %d CPU jobs, keep %d GPU fetches, scatter=%d\n",
+                                 hybrid_cap_, hybrid_min_fetch_, (int) hybrid_scatter_);
+                }
+            }
+            // No host trades, including trades with MTP. Fold the GPU pick counters only on return.
+            stop_async_ranker();
+            async_swap_ = false;
+        }
+#endif
     }
 
     // vram_ahead(): one sequence's answer (step() mixes the staging buffer with other sequences' prompt reads).
@@ -20077,7 +20609,16 @@ void Engine::run(const int32_t* tokens, int n) {
     // lock_loop()'s copies are not waited for: until one is the mirror's, its expert is read from the mapping, and a
     // card_far_ call that routes to it goes to the host.
     lock_settle();
-    if (n_swap_ > 0) {
+    if (d_direct_scores_) {
+        const int rr = n * n_used_;
+        if (!in_read_ && !prompt_scratch_ && !block_pass_ && !all_cached() && !freeze_experts_ &&
+            (windowed_ || direct_cache_active_ || (n == 1 && eval_wants_logits_)) &&
+            rr <= 128 && rr <= far_rows() && n < moe_stage_min_rows())
+            begin_direct_cache(rr);
+        else if (direct_cache_active_)
+            return_decode_slots();
+    }
+    if (n_swap_ > 0 && !direct_cache_active_) {
         settle_swaps();
         follow(n < moe_stage_min_rows() ? n : 0);
     }
@@ -20135,6 +20676,8 @@ void Engine::run(const int32_t* tokens, int n) {
     bool replay = opt_.graphs && can_record(n) && n <= graph_max_n &&
                   (windowed_ || ro_burst_graph || block_pass_ || n == 1) &&
                   !opt_.dump && !prompt_scratch_;
+    // A recorded direct planner must never run against a host-owned table or prompt buffers.
+    if (d_direct_scores_ && !direct_cache_active_) replay = false;
     for (int t = 0; t < n && replay; ++t) replay = !image_at(pos_ + t);
     if (replay && n == 1 && !layer_records() && !card_routes() && !bell_on(n)) replay = false;   // a token's own launches
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
@@ -20356,7 +20899,7 @@ void Engine::run(const int32_t* tokens, int n) {
     // microseconds from one layer's recording to the next, four of them a layer.
     // Under STRATA_POLY_FULL_GRAPH=1, pre-arm Layer::card=1 for architectures with guaranteed card routing so
     // token 0 captures the whole-pass graph directly without recording throwaway per-layer graphs.
-    if (full_graph_enabled() && card && replay && !bell_ && card_route_supported()) {
+    if (full_graph_enabled() && card && replay && (!bell_ || direct_cache_active_) && card_route_supported()) {
         for (int il = lo_; il < hi_; ++il) {
             Layer& L = layers_[(size_t) il];
             if (L.moe && L.card == -1 &&
@@ -20467,10 +21010,13 @@ void Engine::run(const int32_t* tokens, int n) {
                     metal_bell_slot_ = -1;
                     metal_bell_prev_slot_ = -1;
 #else
-                    const bool pre_rung = bell_ && bell_early_ring() &&
-                                          moe_card_ring(L, il, n, bell_defer_, bell_defer_ && can_defer_step(il));
+                    const bool overlap = ev_direct_pull_ && direct_cache_active_ && recording_ && !direct_ &&
+                                         (!bell_ || bell_early_ring());
+                    const bool pre_rung = (overlap || (bell_ && bell_early_ring())) &&
+                                          moe_card_ring(L, il, n, bell_defer_, bell_defer_ && can_defer_step(il), overlap);
                     moe_shared(L, il, n);
-                    moe_card(L, il, n, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il), pre_rung);
+                    moe_card(L, il, n, bell_defer_, prev_il, prev_pass, bell_defer_ && can_defer_step(il),
+                             pre_rung, pre_rung && overlap);
 #endif
                     prev_il = il;
                     prev_pass = current_pass();
@@ -20639,6 +21185,43 @@ void Engine::run(const int32_t* tokens, int n) {
                 bell_pending_ = false;
             }
             return;
+        }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        // During a short warmup, record the same window for a requested
+        // attention bucket. Never execute it at the synthetic position.
+        static const int warm_rows = env_every("STRATA_POLY_Q4_GRAPH_WARM");
+        if (warm_rows > 1024 && warm_rows <= kv_rows_ && warm_rows <= opt_.max_context &&
+            pos_ + n <= 1024 && n <= 4 && first == 0 && direct_cache_active_ && !bell_ &&
+            !in_read_ && !tree_verify_ && !block_pass_ && !opt_.batch && !opt_.kv_resident &&
+            !rows_of_ && can_burst_window() && !passes_.count(key) && !rec_short_ && !rec_off_ &&
+            (!pass_graph_cap_ || passes_.size() + 2 <= pass_graph_cap_)) {
+            const auto* q4 = dynamic_cast<const Qwen4*>(this);
+            if (q4 && q4->prefer_mtp_gpu_pick()) {
+                struct Restore {
+                    int64_t& pos;
+                    int64_t saved;
+                    ~Restore() { pos = saved; }
+                } restore{pos_, pos_};
+                pos_ = warm_rows - n;
+                auto warm_key = key;
+                for (int j = lo_; j < hi_; ++j) warm_key[3 + j - lo_] = head_key(j, n);
+                if (!passes_.count(warm_key)) {
+                    const auto start = Clock::now();
+                    void* graph = record(layers(INT_MAX), false);
+                    il = lo_;
+                    prev_il = -1;
+                    prev_pass = 0;
+                    if (graph) {
+                        passes_[warm_key] = graph;
+                        const double elapsed = ms_since(start);
+                        ++pass_captures_;
+                        pass_capture_ms_ += elapsed;
+                        std::fprintf(stderr, "strata-poly: Qwen4 warm graph room=%d n=%d ro=%d %.2f ms\n",
+                                     room(n), n, int(ro_verify_), elapsed);
+                    }
+                }
+            }
         }
 #endif
         auto it_pass = passes_.find(key);
@@ -21067,6 +21650,7 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
         throw std::logic_error("step: the rows of the step before are not kept yet (keep_step())");
     if (win_ > 0) throw std::logic_error("step: a window's tokens are not kept yet (keep())");
     OnCard here(device_, split_);
+    if (direct_cache_active_) return_decode_slots();
     // Keep prompt_map_/work_map_ mapped when step() runs inside a BYIELD between() callback during a multi-piece
     // prompt read (avoiding synchronous VMM unmap/remap + ~200 MiB PCIe cache re-upload churn every 512-token piece;
     // main.cpp calls end_read() as soon as the prompt completes).
@@ -21237,7 +21821,8 @@ void Engine::step(const int* seqs, const int32_t* tokens, int n, const int32_t* 
 
     const size_t wn = (size_t) std::max(opt_.window, ro_verify_supported() ? 15 : 0);
     const size_t recs = 3 * wn + (size_t) opt_.batch + 1, rec = (size_t) R - 1;
-    const bool replay = opt_.graphs && can_record(any_guess ? 2 : 1) && !opt_.dump && !prompt_scratch_;
+    const bool replay = opt_.graphs && can_record(any_guess ? 2 : 1) && !opt_.dump && !prompt_scratch_ &&
+                        !d_direct_scores_;   // step() shares layer recordings with run()
     const auto replayed = [&](std::vector<void*>& made, size_t key, auto&& work) -> bool {
         if (made.size() <= key) made.resize(key + 1, nullptr);
         if (!made[key]) made[key] = record(work);
@@ -23478,6 +24063,7 @@ void Engine::layer_pack(int il, const Pack& p, float* rows) {
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co) {
     full_graph_synced_ = false;
+    if (direct_cache_active_) return_decode_slots();
     finish_async_loan_return(true);
     struct InReadGuard {
         bool& flag;
@@ -23656,9 +24242,13 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #else
     constexpr bool allow_agg_all_cached = false;
 #endif
+    // A single long call can use the fixed ring too. Keep it in the layer
+    // loop so the next layer uploads experts while this one computes.
+    const bool pipeline_one = keep_qwen4_prefill_ && stage_two_ && n_calls == 1 && !n_marks &&
+                              all >= moe_stage_min_rows() && moe_rows_ahead(all);
     // Co-reads always go through the layers in packs.
     if (n_co == 0 &&
-        (n_calls == 1 || !mmq_ || (all_cached() && !allow_agg_all_cached) ||
+        ((n_calls == 1 && !pipeline_one) || !mmq_ || (all_cached() && !allow_agg_all_cached) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         turn = share_to(n_layer_);   // eval() takes the calls through the cards after this one
         // On several cards the next one takes a call on a thread of its own, while this one runs the call after
@@ -23748,7 +24338,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const size_t part = (size_t) std::max(streams(), draft_ ? 3 : 1) * rows_ * e_row;   // a call's rows of r_
     float* const r0 = r_;
     const int64_t pos0 = pos_;
-    const bool host = n_packs > 2;
+    // Longer reads still rotate through the first two slots via pinned RAM.
+    const bool host = n_packs > 2 && n_packs > read_slots(*this, buf_rows_, split_, opt_.batch);
+    if (!host && n_packs > 2)
+        std::fprintf(stderr, "strata-poly: Qwen4 kept %d prompt packs (%d rows) in VRAM\n", n_packs, all);
     if (host && (!h_res_buf_.ptr || h_res_buf_.rows < all))
         alloc_h_res(all, r_bytes);
 #if defined(STRATA_GPU_METAL)
@@ -24520,7 +25113,19 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree) {
         lin(output_, h, wlogits_, t);
         finish_logits(wlogits_, t);
         if (picks) {
-            likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            static const bool fast_pick = [] {
+                const char* v = std::getenv("STRATA_POLY_Q4_VERIFY_PICK");
+                return v && v[0] == '1';
+            }();
+            // logits_ is the unused single-token buffer. Never alias the
+            // window scores or change the confidence used for MTP drafting.
+            if (fast_pick && direct_cache_active_ && draft_ && !block_guess_ && !keep_logits &&
+                !want_fuse && n_vocab_ >= 2 * kPickTiles * t)
+                verify_pick_ids(wlogits_, n_vocab_, t, d_picks_, logits_, st_);
+            else
+#endif
+                likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
 #if defined(STRATA_GPU_METAL)
             if (!(metal_zero_blit_picks() && gpu::host_view(d_picks_)))
 #endif
@@ -24951,7 +25556,10 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
     }
     const int64_t kv_before = kv_rows_;
     cover(pos_ + i + 1);
-    if (i == 0 || kv_rows_ != kv_before) sync_st("draft");
+    // keep() and draft_step() are ordered on st_. With a private input row
+    // the CPU can prepare the next token before keep() finishes on the GPU.
+    const bool pipe = h_direct_draft_ && direct_cache_active_ && !bell_pending_ && !in_read_ && !in_step_ && !split_;
+    if ((i == 0 && !pipe) || kv_rows_ != kv_before) sync_st("draft");
 #if defined(STRATA_GPU_METAL)
     draft_bell_pending_ = false;
     struct DraftBellOff {

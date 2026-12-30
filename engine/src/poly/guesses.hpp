@@ -22,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::poly {
 
@@ -121,6 +122,7 @@ private:
 // more than a tenth ahead, else every 24th.  The block's first rounds are not counted: its windows are short
 // until the policy has seen some.
 struct Gate {
+    static constexpr int kLearnRounds = 24;
     double tokens[2] = {}, ms[2] = {};   // [asked]: sums that forget
     int seen[2] = {};
     long long rounds = 0;
@@ -128,7 +130,7 @@ struct Gate {
 
     bool ask() {
         ++rounds;
-        if (seen[1] < 24) return true;
+        if (seen[1] < kLearnRounds) return true;
         if (seen[0] < 2) return false;
         const double with = tokens[1] * ms[0], without = tokens[0] * ms[1];   // the two rates, over one divisor
         pays = pays ? with >= 0.90 * without : with >= without;
@@ -150,13 +152,21 @@ public:
 
     Gate gate;
 
+    enum class MtpPrice { Default, Fixed, Measured };
+    static MtpPrice mtp_price(const char* mode, bool automatic) {
+        if (!mode) return automatic ? MtpPrice::Measured : MtpPrice::Default;
+        if (std::strcmp(mode, "1") == 0) return MtpPrice::Fixed;
+        return std::strcmp(mode, "auto") == 0 ? MtpPrice::Measured : MtpPrice::Default;
+    }
+
     /// A round begins.  `blocks`: the block may be asked in it.  `at_once`: the first draft call makes the whole
     /// block's guesses and the later ones only read them.  Returns whether it is asked at all.
-    bool begin(bool blocks, const spec::DraftPolicy& policy, bool at_once = false) {
+    bool begin(bool blocks, const spec::DraftPolicy& policy, bool at_once = false, bool measure_mtp = false) {
         ++round_;
         blocks_ = blocks;
         at_once_ = at_once;
         fixed_ = policy.fixed();
+        measure_mtp_ = measure_mtp && !fixed_ && !at_once_;
         asked_ = 0;
         round_ask_ms_ = 0.0;
         prev_ask_ms_ = ask_ms_;
@@ -462,18 +472,58 @@ public:
     }
     float mtp_threshold() const { return mtp_adapt_.th(); }
 
+    // Request-local prices for the second and third serial drafts in a four-row window.
+    // A confidence cut still costs a draft call, but no target row. A target mismatch
+    // before this position says nothing about the conditional accuracy of this draft.
+    struct MtpTail {
+        static constexpr unsigned kProbeEvery = 8;
+        struct Depth {
+            double calls = 0., sent = 0., reached = 0., hits = 0.;
+            unsigned vetoes = 0;
+            unsigned skipped() const { return vetoes - vetoes / kProbeEvery; }
+        };
+        std::array<Depth, 3> depth{};
+
+        void observe(int calls, int sent, int right) {
+            for (int i = 1; i < calls && i < int(depth.size()); ++i) {
+                auto& d = depth[i];
+                constexpr double keep = 0.875;
+                d.calls = keep * d.calls + 1.;
+                d.sent = keep * d.sent + (i < sent);
+                d.reached = keep * d.reached + (i < sent && i <= right);
+                d.hits = keep * d.hits + (i < right);
+            }
+        }
+    };
+
     /// Whether asking the MTP block for draft `n` pays under BOTH the separate MTP cumulative confidence policy
     /// (`DraftCumTable::Mtp`, Basalt c30aefe1) AND measured per-round cost-aware rate maximization (`Guesses`).
-    bool mtp_wants(int n) {
+    bool mtp_wants(int n, MtpTail* tail = nullptr) {
         if (n <= 0) return true;
         if (mtp_cum_ * draft_cum_acc(DraftCumTable::Mtp, 1.0f) < mtp_adapt_.th()) return false;
         if (fixed_ || !measured_) return true;
         const int to = n + 2;
+        if (measure_mtp_) {
+            const double best = mtp_cum_ * draft_cum_acc(DraftCumTable::Mtp, 1.f);
+            return pays_for_row(to, best, fresh(asked_at_) ? ask_ms_ : 0.);
+        }
         more_ = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.12, 0.85)
                           : std::clamp(estimate_step_ms(to) / std::max(1e-6, one_), 0.12, 0.85);
         const double ask = fresh(asked_at_) ? ask_ms_ : 0.0;
-        const double next_e = (double) mtp_cum_ * (double) draft_cum_acc(DraftCumTable::Mtp, 1.0f);
-        return next_e * (round_ms(to - 1) + round_ask_ms_) > tokens_ * (more_ * one_ + ask);
+        const double best = draft_cum_acc(DraftCumTable::Mtp, 1.f);
+        const double next_e = mtp_cum_ * best;
+        const double elapsed = round_ms(to - 1) + round_ask_ms_;
+        const bool pays = next_e * elapsed > tokens_ * (more_ * one_ + ask);
+        if (!pays || !tail || n >= int(tail->depth.size())) return pays;
+        auto& d = tail->depth[n];
+        // Start with four observations at the old optimistic bound. Charge each
+        // submitted row for all attempts, including those cut by mtp_takes().
+        constexpr double prior = 4.;
+        const double hit = std::min(best, (d.hits + prior * best) / (d.reached + prior));
+        const double per_sent = ask * (d.calls + prior) / (d.sent + prior);
+        // Probe one in eight vetoes so a change of topic can recover the full width.
+        if (mtp_cum_ * hit * elapsed > tokens_ * (more_ * one_ + per_sent)) return true;
+        return ++d.vetoes % MtpTail::kProbeEvery == 0;
     }
 
     /// Record MTP draft `n` (probability `p`, latency `ms`) and return whether it joins the verify window.
@@ -497,7 +547,10 @@ public:
         }
         mtp_cum_ *= draft_cum_acc(DraftCumTable::Mtp, (float) p);
         if (mtp_cum_ < mtp_adapt_.th()) return false;
-        if (!fixed_ && measured_) {
+        if (measure_mtp_) {
+            // The draft has already run. Charge only the extra verification row.
+            if (!pays_for_row(n + 2, mtp_cum_, 0.)) return false;
+        } else if (!fixed_ && measured_) {
             const int to = n + 2;
             const double m = knows(to) ? std::clamp((ms_[to] - round_ms(to - 1)) / one_, 0.12, 0.85)
                                        : std::clamp(estimate_step_ms(to) / std::max(1e-6, one_), 0.12, 0.85);
@@ -542,6 +595,10 @@ public:
         // ms_[t] tracks verify time without draft time so fused single-sync drafts do not inflate marginal verify cost
         const double fused_draft_ms = (fused && fresh(asked_at_)) ? ask_ms_ : 0.0;
         const double vms = std::max(0.0, ms - round_ask_ms_ - fused_draft_ms);
+        if (measure_mtp_) {
+            if (!std::isfinite(vms) || vms <= 0.) return 0.;
+            repeated_[t] = knows(t);
+        }
         const double sample = knows(t) ? std::min(vms, 2.0 * ms_[t]) : vms;
         ms_[t] = knows(t) ? ms_[t] + 0.1 * (sample - ms_[t]) : sample;
         at_[t] = round_;
@@ -550,12 +607,24 @@ public:
                                    ? std::min(round_ask_ms_, 2.0 * ask_ms_ * (at_once_ ? 1 : asked_))
                                    : round_ask_ms_;
         const double seen_ms = sample + ask_cap + fused_draft_ms;
-        if (blocks_) gate.saw(asked_ > 0, wrote, seen_ms);
+        // A final unassisted token is already a no-draft measurement. Reuse
+        // it instead of forcing an extra probe in the next reply. Lookup
+        // windows and rounds with a discarded draft are not such samples.
+        if (blocks_ || (measure_mtp_ && t == 1 && wrote == 1 && !asked_))
+            gate.saw(asked_ > 0, wrote, seen_ms);
         return seen_ms;
     }
 
 private:
     static constexpr int kMaxD = spec::DraftPolicy::kMaxT;
+    // Let confidence decide until both neighbouring widths have repeat timings.
+    // A discarded width becomes eligible for probing again once its sample expires.
+    bool pays_for_row(int to, double probability, double ask) const {
+        if (!knows(to) || !knows(to - 1) || !repeated_[to] || !repeated_[to - 1]) return true;
+        const double elapsed = ms_[to - 1] + round_ask_ms_;
+        const double extra = std::max(0., ms_[to] - ms_[to - 1]) + ask;
+        return probability * elapsed > tokens_ * extra;
+    }
     bool fresh(long long at) const { return at && round_ - at <= kFresh; }
     bool knows(int t) const { return t >= 1 && t <= spec::DraftPolicy::kMaxT && fresh(at_[t]); }
     double cal(int i) const { return std::clamp((acc_sum_[i] + 8.0) / (pred_sum_[i] + 8.0), 0.75, 1.15); }
@@ -634,6 +703,8 @@ private:
     bool blocks_ = false;
     bool at_once_ = false;
     bool fixed_ = false;
+    bool measure_mtp_ = false;
+    bool repeated_[kMaxD + 1] = {};
     int asked_ = 0;
     double round_ask_ms_ = 0.0;
     double one_ = 1.0, more_ = kUnmeasured, sure_ = 1.0, tokens_ = 1.0;

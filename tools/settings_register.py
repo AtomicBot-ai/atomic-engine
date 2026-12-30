@@ -638,6 +638,13 @@ def build(with_git=True):
     for nm in sorted(names):
         sites = reads[nm]
         kind, dstate, dflt = _merge_parse(sites)
+        # These Qwen4 readers parse the value after selecting a decode plan.
+        if nm == "STRATA_POLY_MTP_FIXED_COST":
+            kind = "string"  # 0, 1 or auto
+        elif nm in ("STRATA_POLY_Q4_GRAPH_WARM", "STRATA_POLY_QWEN4_HYBRID"):
+            kind = "int"
+        elif nm in ("STRATA_POLY_AUTO", "STRATA_POLY_Q4_AUTO", "STRATA_POLY_QWEN4_KEEP_PREFILL"):
+            kind = "flag"
         # Muse parses these values after selecting the device and placement.
         if nm in ("STRATA_MUSE_DF_IQ2_WARPS", "STRATA_MUSE_GPU_FFN_LAYERS",
                   "STRATA_MUSE_IQ2_SPLIT_K", "STRATA_MUSE_PI_FIXED_PCT"):

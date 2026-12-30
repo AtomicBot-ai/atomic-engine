@@ -1,7 +1,8 @@
 // src/poly/kernels.cu - see the header.  The reference for every formula is llama.cpp's graph of the model and the
 // ggml ops it builds.  Where a kernel takes several tokens, blockIdx.y is the token unless it says otherwise.
 #define STRATA_Q81_FASTMATH_DIV 1
-#include "strata/poly/kernels.hpp"
+#include "strata/poly/far_cache.hpp"
+#include "verify_pick.hpp"
 #include "bell.cuh"
 #include "bell_limits.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -3319,6 +3320,63 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest* 
     out->prob = (sum > 0.0f && isfinite(sum)) ? (1.0f / sum) : 0.0f;
 }
 
+#if !defined(STRATA_USE_HIP)
+// Preserve the first maximum, including -inf. NaNs never win and a row
+// containing only NaNs maps to ID zero, as in likeliest_kernel.
+__device__ __forceinline__ void take_pick(float v, int i, float& best, int& id) {
+    if (v > best || (v == best && i < id)) {
+        best = v;
+        id = i;
+    }
+}
+
+__device__ __forceinline__ void warp_pick(float& best, int& id) {
+#pragma unroll
+    for (int step = 16; step; step >>= 1) {
+        const float v = __shfl_down_sync(0xffffffffu, best, step);
+        const int i = __shfl_down_sync(0xffffffffu, id, step);
+        take_pick(v, i, best, id);
+    }
+}
+
+template<bool Merge>
+__global__ void verify_pick_kernel(const float* scores, int vocab, Likeliest* out, float* scratch) {
+    const int row = blockIdx.y, tid = threadIdx.x;
+    float* partial = scratch + 2 * kPickTiles * row;
+    float best = -INFINITY;
+    int id = vocab;
+    if constexpr (Merge) {
+        best = partial[tid];
+        id = __float_as_int(partial[kPickTiles + tid]);
+    } else {
+        scores += size_t(row) * vocab;
+#pragma unroll 4
+        for (int i = blockIdx.x * blockDim.x + tid; i < vocab; i += kPickTiles * blockDim.x)
+            take_pick(scores[i], i, best, id);
+    }
+    warp_pick(best, id);
+    __shared__ float vals[8];
+    __shared__ int ids[8];
+    if ((tid & 31) == 0) {
+        vals[tid >> 5] = best;
+        ids[tid >> 5] = id;
+    }
+    __syncthreads();
+    if (tid >= 32) return;
+    best = tid < blockDim.x / 32 ? vals[tid] : -INFINITY;
+    id = tid < blockDim.x / 32 ? ids[tid] : vocab;
+    warp_pick(best, id);
+    if (tid != 0) return;
+    if constexpr (Merge) {
+        out[row].token = id < vocab ? id : 0;
+        out[row].prob = 1.f;
+    } else {
+        partial[blockIdx.x] = best;
+        partial[kPickTiles + blockIdx.x] = __int_as_float(id);
+    }
+}
+#endif
+
 __global__ void mul_sigmoid_kernel(float* __restrict__ acc, const float* __restrict__ g, int n, int g_stride,
                                    bool one_gate) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4582,6 +4640,234 @@ void far_plan(const void* const* slots, const void* const* far, const int32_t* i
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("far_plan: ") + cudaGetErrorString(e));
 }
+
+#if !defined(STRATA_USE_HIP)
+// The regular launch reserves 16 blocks per possible miss. During decode
+// most windows miss only a few experts, often none. Keep one team per
+// launch and issue independent loads so PCIe latency can be hidden with
+// fewer active warps. Fetch destinations are distinct within the window.
+template<bool Compact>
+__global__ void far_direct_pull_kernel(const FarFetch* __restrict__ fetch, const int* __restrict__ count,
+                                       size_t n16, FarPullStats* stats, size_t offset16) {
+    const int nf = *count;
+    if (stats && !blockIdx.x && !blockIdx.y && !threadIdx.x) {
+        if (!offset16) {
+            ++stats->calls;
+            stats->empty += nf == 0;
+            stats->experts += nf;
+        }
+        stats->bytes += size_t(nf) * n16 * 16;
+    }
+    const size_t step = gridDim.x * blockDim.x;
+    for (int i = blockIdx.y; i < nf; i += gridDim.y) {
+        const uint4* src = (const uint4*) fetch[i].src + offset16;
+        uint4* dst = (uint4*) fetch[i].dst + offset16;
+        size_t k = blockIdx.x * blockDim.x + threadIdx.x;
+        if constexpr (Compact) {
+            for (; k + 3 * step < n16; k += 4 * step) {
+                const uint4 a = src[k], b = src[k + step], c = src[k + 2 * step], d = src[k + 3 * step];
+                dst[k] = a;
+                dst[k + step] = b;
+                dst[k + 2 * step] = c;
+                dst[k + 3 * step] = d;
+            }
+        }
+        for (; k < n16; k += step) dst[k] = src[k];
+    }
+}
+
+void far_direct_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, void* stream,
+                     bool compact, FarPullStats* stats, size_t offset) {
+    if (most <= 0) return;
+    if (!compact && !stats && !offset) return far_pull(fetch, count, most, bytes, stream);
+    if (compact)
+        far_direct_pull_kernel<true><<<16, 128, 0, cs(stream)>>>(fetch, count, bytes / 16, stats, offset / 16);
+    else
+        far_direct_pull_kernel<false><<<dim3(16, most), 256, 0, cs(stream)>>>(fetch, count, bytes / 16, stats, offset / 16);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("far_direct_pull: ") + cudaGetErrorString(e));
+}
+
+// One block, after ranking. A negative frequency marks a unique CPU pick.
+__device__ __forceinline__ int far_cache_split(const FarHybrid& h, int pick, int rr, int* freq, int* misses,
+                                               int nf, int take, void** tab, int* count) {
+    __shared__ int jobs;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        int n = 0;
+        const int cap = min(min(h.cpu_cap, kBellJobs), nf - max(0, h.min_fetch));
+        if (cap > 0 && nf > take && !bell_peek(&h.bell->abort)) {
+            int first = nf;
+            while (first > take && n < cap) {
+                const int in = misses[--first];
+                if (freq[in] != 1) continue;
+                freq[in] = -(++n);
+                tab[in] = h.zero;
+            }
+            // Close holes left by CPU picks, keeping repeated misses in score order for eviction.
+            int dst = first;
+            for (int i = first; i < nf; ++i) {
+                const int in = misses[i];
+                if (freq[in] > 0) misses[dst++] = in;
+            }
+        }
+        jobs = n;
+        *count = nf - n;
+        if (!n) h.seq[1] = 0;
+    }
+    __syncthreads();
+    if (!jobs) return nf;
+
+    ExpertBell* bell = h.bell;
+    // cpu_experts reduces consecutive jobs in row order. Publish in the original
+    // router order, even when the coldest miss belongs to the last row.
+    __shared__ unsigned masks[4];
+    __shared__ int single_row;
+    const int warp = tid / 32, lane = tid % 32;
+    const bool cpu = (unsigned) pick < 256 && freq[pick] < 0;
+    const unsigned mask = __ballot_sync(0xffffffffu, cpu);
+    if (warp < 4 && lane == 0) masks[warp] = mask;
+    if (jobs == 1 && cpu) single_row = tid / 8;
+    __syncthreads();
+    if (cpu) {
+        int j = __popc(mask & ((1u << lane) - 1));
+        for (int i = 0; i < warp; ++i) j += __popc(masks[i]);
+        bell->e[j] = pick;
+        bell->row[j] = tid / 8;
+        bell->w[j] = h.weights[tid];
+    }
+    const int rows = rr / 8;
+    const int begin = jobs == 1 ? single_row * h.dim : 0;
+    const int end = jobs == 1 ? begin + h.dim : rows * h.dim;
+    for (int i = begin + tid; i < end; i += blockDim.x) h.hx[i] = h.x[i];
+    // As in bell_ring_kernel, every writer makes its payload visible to the host before the ring.
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        bell->layer = h.layer;
+        bell->n = jobs;
+        bell->rows = rows;
+        __threadfence_system();
+        uint32_t s = ++h.seq[0];
+        if (s == 0) s = ++h.seq[0];
+        bell_poke(&bell->ring, s);
+        __threadfence_system();
+        h.seq[1] = s;
+    }
+    return nf - jobs;
+}
+
+template <typename Hybrid>
+__global__ void far_cache_plan_kernel(void** slots, const void* const* __restrict__ far,
+                                      const int32_t* __restrict__ ids, int rr, uint8_t* stage, size_t stride,
+                                      void** tab, FarFetch* fetch, int* count, float* scores, void* const* spare,
+                                      int* available, Hybrid hybrid, int32_t* picks) {
+    __shared__ int freq[256], order[2][128];
+    __shared__ unsigned priority[2][256];
+    __shared__ float updated[256];
+    __shared__ void* resident[256];
+    const int e = threadIdx.x;
+    const int pick = e < rr ? ids[e] : -1;
+    void* const slot = slots[e];
+    const float old = scores[e];
+    const int free_slots = *available;
+    freq[e] = 0;
+    __syncthreads();
+    if ((unsigned) pick < 256) atomicAdd(&freq[pick], 1);
+    __syncthreads();
+
+    const int uses = freq[e];
+    // One writer per expert on the decode stream. Count before splitting misses.
+    if (picks && uses) picks[e] += uses;
+    const float score = 0.92f * old + float(uses);
+    scores[e] = updated[e] = score;
+    tab[e] = resident[e] = slot;
+    const bool miss = uses && !slot;
+    // Nonnegative float bits sort as unsigned. Invert for coldest first. Zero excludes a candidate.
+    priority[0][e] = miss ? __float_as_uint(score) : 0u;
+    priority[1][e] = !uses && slot ? ~__float_as_uint(score) : 0u;
+    if (e < rr) order[1][e] = -1;
+    int nf = __syncthreads_count(miss);
+    if constexpr (std::is_same_v<Hybrid, FarHybrid>) {
+        if (!nf && e == 0) {
+            *count = 0;
+            hybrid.seq[1] = 0;
+        }
+    } else {
+        if (e == 0) *count = nf;
+    }
+    if (!nf) return;
+
+    // Rank misses and unpicked residents in parallel. Each lane owns the same eight entries throughout.
+    const int take = min(nf, free_slots);
+    if (e == 0) *available = free_slots - take;
+    const int warp = e / WARP, lane = e % WARP;
+    if (warp < 2) {
+        const int needed = warp == 0 ? nf : nf - take;
+        for (int k = 0; k < needed; ++k) {
+            unsigned best = 0;
+            int at = -1;
+#pragma unroll
+            for (int i = lane; i < 256; i += WARP) {
+                const unsigned p = priority[warp][i];
+                if (p > best) { best = p; at = i; }
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            const unsigned top = __reduce_max_sync(0xffffffffu, best);
+#else
+            unsigned top = best;
+#pragma unroll
+            for (int o = WARP / 2; o > 0; o >>= 1) top = max(top, __shfl_xor_sync(0xffffffffu, top, o));
+#endif
+            if (!top) break;
+            const int winner = __ffs(__ballot_sync(0xffffffffu, best == top)) - 1;
+            if (lane == winner) {
+                order[warp][k] = at;
+                priority[warp][at] = 0;
+            }
+        }
+    }
+    __syncthreads();
+    if constexpr (std::is_same_v<Hybrid, FarHybrid>)
+        nf = far_cache_split(hybrid, pick, rr, freq, order[0], nf, take, tab, count);
+    if (e >= nf) return;
+
+    // Pair hottest with coldest after popping the spares. Each miss and each victim occurs at most once.
+    const int in = order[0][e];
+    void* dst;
+    if (e < take) {
+        dst = spare[free_slots - 1 - e];
+        slots[in] = dst;
+    } else {
+        const int out = order[1][e - take];
+        if (out >= 0 && updated[in] >= updated[out] + 0.5f) {
+            dst = resident[out];
+            slots[out] = tab[out] = nullptr;
+            slots[in] = dst;
+        } else {
+            dst = stage + size_t(e) * stride;
+        }
+    }
+    tab[in] = dst;
+    fetch[e] = {far[in], dst};
+}
+
+void far_cache_plan(void** slots, const void* const* far, const int32_t* ids, int rr, uint8_t* stage, size_t stride,
+                    void** tab, FarFetch* fetch, int* count, float* scores, void* const* spare, int* available,
+                    void* stream, const FarHybrid* hybrid, int32_t* picks) {
+    if (hybrid) {
+        if (rr < 8 || rr > 15 * 8 || rr % 8)
+            throw std::invalid_argument("far_cache_plan: hybrid requires 1..15 rows of 8 picks");
+        far_cache_plan_kernel<<<1, 256, 0, cs(stream)>>>(slots, far, ids, rr, stage, stride, tab, fetch, count, scores,
+                                                         spare, available, *hybrid, picks);
+    } else {
+        far_cache_plan_kernel<<<1, 256, 0, cs(stream)>>>(slots, far, ids, rr, stage, stride, tab, fetch, count, scores,
+                                                         spare, available, nullptr, picks);
+    }
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("far_cache_plan: ") + cudaGetErrorString(e));
+}
+#endif
 
 void far_pull(const FarFetch* fetch, const int* count, int most, size_t bytes, void* stream) {
     if (most <= 0) return;
@@ -6157,6 +6443,13 @@ void likeliest(const float* logits, int n, Likeliest* out, void* stream) {
 void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) {
     likeliest_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, out);
 }
+
+#if !defined(STRATA_USE_HIP)
+void verify_pick_ids(const float* scores, int vocab, int rows, Likeliest* out, float* scratch, void* stream) {
+    verify_pick_kernel<false><<<dim3(kPickTiles, rows), 256, 0, cs(stream)>>>(scores, vocab, out, scratch);
+    verify_pick_kernel<true><<<dim3(1, rows), kPickTiles, 0, cs(stream)>>>(scores, vocab, out, scratch);
+}
+#endif
 
 void mul_sigmoid(float* acc, const float* g, int n, int rows, int g_stride, bool one_gate, void* stream) {
     for (int r = 0; r < rows; r += 65535)   // a grid has at most 65535 rows, and 4,096 tokens have 16 heads each

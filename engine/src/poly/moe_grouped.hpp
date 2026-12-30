@@ -3,7 +3,7 @@
 // Opt-in via STRATA_POLY_MOE_FUSED=1 (default OFF).  Zero edits to upstream Strata core.
 // Supports split-bank u32 LDS codebook staging + branchless SWAR sign negation for IQ2_XXS/XS/S, staged sign masks for
 // IQ3_XXS/S, staged grid for IQ1_S/M, plus IQ4_XS, Q2_K..Q6_K, and Q8_0 at n >= 1 on CUDA and wave32 HIP, with 16-warp
-// (NT=512) specialization for Qwen4 2048x512 on sm_89 and sm_120.
+// (NT=512) specialization for Qwen4 2048x512 when the packed row fits in L2.
 #pragma once
 
 #include <cstddef>
@@ -27,6 +27,7 @@ struct PolyMoeFusedArgs {
     int n_used = 0;                      ///< routed experts per token
     int n_embd = 0;                      ///< hidden width (<= 4096)
     int n_ff = 0;                        ///< expert intermediate width (<= 4096, multiple of 32)
+    void* down_ready = nullptr;          ///< CUDA event if down weights are still being loaded
 };
 
 /// True when STRATA_POLY_MOE_FUSED=1 (default false).
@@ -39,7 +40,7 @@ bool poly_moe_fused_supported(int gu_type, int d_type, int n_embd, int n_ff) noe
 /// Returns false without launching anything if preconditions are not met.
 bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& args, void* stream);
 
-/// Test / benchmark override for 16-warp NT=512 dispatch: -1 = auto (sm_89/sm_120 at 2048x512), 0 = NT=256, 1 = NT=512.
+/// Test / benchmark override for 16-warp NT=512 dispatch: -1 = auto (device resources and packed row size), 0 = NT=256, 1 = NT=512.
 void poly_moe_fused_set_nt512(int mode) noexcept;
 
 /// Test override for GPU expert dedup grouping: -1 = auto (n_tok > 1 && rr <= 64), 0 = off, 1 = force on when rr <= 64.

@@ -499,6 +499,16 @@ double DraftPolicy::lookup_rate(int match) const {
 double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
     if (cost_n_[bk_][t] > 0) return cost_[bk_][t];
+    if (measured_prices_ && !fixed_) {
+        // Unknown widths start equal. Interpolate between actual observations
+        // or use the nearest endpoint until a new width has run.
+        int lo = t - 1, hi = t + 1;
+        while (lo > 0 && !cost_n_[bk_][lo]) --lo;
+        while (hi <= kMaxT && !cost_n_[bk_][hi]) ++hi;
+        if (!lo) return hi <= kMaxT ? cost_[bk_][hi] : 1.;
+        if (hi > kMaxT) return cost_[bk_][lo];
+        return cost_[bk_][lo] + (cost_[bk_][hi] - cost_[bk_][lo]) * (t - lo) / (hi - lo);
+    }
     const double* shape = all_cached_ ? kShapeAllCached : kShape;
     // scale from the measured sizes, weighting each by how often it was seen
     double num = 0.0, den = 0.0;

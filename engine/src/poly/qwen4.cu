@@ -280,12 +280,13 @@ __device__ __forceinline__ uint16_t q4_snap_pack_f16(float v, bool& ovf) {
 
 // ---- 1. Fused Gated Residual Kernels ----
 
-template <bool WRITE_PREV, bool QUANT>
+template <bool WRITE_PREV, bool QUANT, bool FIXED_2048 = false>
 __global__ void __launch_bounds__(256)
 q4_gr_norm_kernel(float* r, const float* block_out,
                   const float* prev_inject, const float* __restrict__ w_norm,
                   float* xn, QB* xq,
-                  int n_embd, int hc, float eps, float* rs) {
+                  int width, int hc, float eps, float* rs) {
+    const int n_embd = FIXED_2048 ? 2048 : width;
     // rs (optional): each row's inverse RMS, for q4_gr_up_mean_tc_kernel, which then recomputes xn from r; xn may
     // then be nullptr (not written).  The quantized rows are the same bits either way.
     pdl_trigger();
@@ -312,8 +313,11 @@ q4_gr_norm_kernel(float* r, const float* block_out,
     if (n_embd <= 2048) {
         // Cache each thread's up-to-8 elements in registers (eliminates the second DRAM read of r_row).
         float cached[8];
+        // Exactly eight values per thread for width 2048 and 256 threads.
+        // A constant trip count lets nvcc scalarize cached[] into registers.
+        const int end = FIXED_2048 ? tid + 2048 : n_embd;
         int k = 0;
-        for (int i = tid; i < n_embd; i += 256, ++k) {
+        for (int i = tid; i < end; i += 256, ++k) {
             float v = r_row[i];
             if constexpr (WRITE_PREV) {
                 v = fmaf(bo[i], gw, v);
@@ -330,7 +334,7 @@ q4_gr_norm_kernel(float* r, const float* block_out,
             q_base = xq + ((size_t) t * hc + c) * (n_embd >> 5);
         }
         k = 0;
-        for (int i = tid; i < n_embd; i += 256, ++k) {
+        for (int i = tid; i < end; i += 256, ++k) {
             const float xi = cached[k] * inv * __ldg(wn + i);
             if (xn) xn_row[i] = xi;
             if constexpr (QUANT) q8_put(q_base, i, xi);
@@ -359,6 +363,20 @@ q4_gr_norm_kernel(float* r, const float* block_out,
         if (xn) xn_row[i] = xi;
         if constexpr (QUANT) q8_put(q_base, i, xi);
     }
+}
+
+template <bool WRITE_PREV, bool QUANT>
+auto gr_norm_pick(int width, int rows) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    if (width == 2048 && rows >= 32) {
+        static const bool enabled = [] {
+            const char* v = std::getenv("STRATA_POLY_Q4_NORM_2048");
+            return v && v[0] == '1' && !v[1];
+        }();
+        if (enabled) return q4_gr_norm_kernel<WRITE_PREV, QUANT, true>;
+    }
+#endif
+    return q4_gr_norm_kernel<WRITE_PREV, QUANT>;
 }
 
 __global__ void __launch_bounds__(256)
@@ -4060,11 +4078,11 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
-        launch_pdl(q4_gr_norm_kernel<false, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+        launch_pdl(gr_norm_pick<false, true>(n_embd, rows), dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) xq,
                    n_embd, hc, eps, (float*) nullptr);
     } else {
-        launch_pdl(q4_gr_norm_kernel<false, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
+        launch_pdl(gr_norm_pick<false, false>(n_embd, rows), dim3(rows * hc), dim3(256), 0, cs(stream),
                    const_cast<float*>(r), (const float*) nullptr, (const float*) nullptr, w_norm, xn, (QB*) nullptr,
                    n_embd, hc, eps, (float*) nullptr);
     }
@@ -4085,10 +4103,10 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
     if (xq) {
-        launch_pdl(q4_gr_norm_kernel<true, true>, dim3(rows * hc), dim3(256), 0, cs(stream),
+        launch_pdl(gr_norm_pick<true, true>(n_embd, rows), dim3(rows * hc), dim3(256), 0, cs(stream),
                    r, block_out, prev_inject, w_norm, xn, (QB*) xq, n_embd, hc, eps, (float*) nullptr);
     } else {
-        launch_pdl(q4_gr_norm_kernel<true, false>, dim3(rows * hc), dim3(256), 0, cs(stream),
+        launch_pdl(gr_norm_pick<true, false>(n_embd, rows), dim3(rows * hc), dim3(256), 0, cs(stream),
                    r, block_out, prev_inject, w_norm, xn, (QB*) nullptr, n_embd, hc, eps, (float*) nullptr);
     }
     launched("q4_gr_write_norm_quant");
@@ -4102,16 +4120,16 @@ void q4_gr_norm_rs_quant(float* r, const float* block_out, const float* prev_inj
     const dim3 grid(rows * hc), block(256);
     float* bo = const_cast<float*>(block_out);
     if (block_out && xq)
-        launch_pdl(q4_gr_norm_kernel<true, true>, grid, block, 0, cs(stream), r, bo, prev_inject, w_norm, xn, (QB*) xq,
+        launch_pdl(gr_norm_pick<true, true>(n_embd, rows), grid, block, 0, cs(stream), r, bo, prev_inject, w_norm, xn, (QB*) xq,
                    n_embd, hc, eps, rs);
     else if (block_out)
-        launch_pdl(q4_gr_norm_kernel<true, false>, grid, block, 0, cs(stream), r, bo, prev_inject, w_norm, xn,
+        launch_pdl(gr_norm_pick<true, false>(n_embd, rows), grid, block, 0, cs(stream), r, bo, prev_inject, w_norm, xn,
                    (QB*) nullptr, n_embd, hc, eps, rs);
     else if (xq)
-        launch_pdl(q4_gr_norm_kernel<false, true>, grid, block, 0, cs(stream), r, (const float*) nullptr,
+        launch_pdl(gr_norm_pick<false, true>(n_embd, rows), grid, block, 0, cs(stream), r, (const float*) nullptr,
                    (const float*) nullptr, w_norm, xn, (QB*) xq, n_embd, hc, eps, rs);
     else
-        launch_pdl(q4_gr_norm_kernel<false, false>, grid, block, 0, cs(stream), r, (const float*) nullptr,
+        launch_pdl(gr_norm_pick<false, false>(n_embd, rows), grid, block, 0, cs(stream), r, (const float*) nullptr,
                    (const float*) nullptr, w_norm, xn, (QB*) nullptr, n_embd, hc, eps, rs);
     launched("q4_gr_norm_rs_quant");
 }
