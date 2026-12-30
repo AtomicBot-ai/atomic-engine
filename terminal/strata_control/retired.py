@@ -19,6 +19,8 @@ from typing import Any, Iterable, Mapping
 #: the family and arch names setup and the server used for DeepSeek-V4.1-Flash
 FAMILY = "deepseek41"
 DS41_R2 = "ds41-r2"
+DS41_POLY = "poly-cuda"
+DS41_POLY_EXE = "strata-poly.exe" if os.name == "nt" else "strata-poly"
 DS41_WINDOWS = "windows-x64"
 DS41_WINDOWS_EXE = "atomic-engine-r2.exe"
 DS41_MODEL = "DeepSeek-V4.1-Flash-1214"
@@ -140,7 +142,13 @@ def is_ds41_r2(cfg: Any) -> bool:
     exe = Path(cfg["exe"])
     if exe.parent != Path(cfg["cwd"]):
         return False
-    if sys.platform == "win32":
+    if cfg.get("engine_platform") == DS41_POLY:
+        if (exe.name != DS41_POLY_EXE or cfg.get("env") or cfg.get("cuda") != 13 or cfg.get("backend") != "cuda"
+                or not isinstance(cfg.get("exe_sha256"), str) or not re.fullmatch("[0-9a-f]{64}", cfg["exe_sha256"])
+                or not isinstance(cfg.get("lib_dirs"), list)
+                or not all(isinstance(d, str) and Path(d).is_absolute() for d in cfg["lib_dirs"])):
+            return False
+    elif sys.platform == "win32":
         if (cfg.get("engine_platform") != DS41_WINDOWS or exe.name.lower() != DS41_WINDOWS_EXE
                 or cfg.get("cuda") != 13 or cfg.get("backend") != "cuda" or cfg.get("env")
                 or cfg.get("prior") != str(exe.with_name("prior-all.bin"))

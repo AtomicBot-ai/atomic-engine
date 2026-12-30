@@ -1854,14 +1854,18 @@ class StrataEngine:
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
                  max_active_decode: int | str | None = None, decode_quantum: int | None = None,
-                 *, ds41_r2: bool = False, ds41_windows: dict | None = None):
+                 *, ds41_r2: bool = False, ds41_windows: dict | None = None, ds41_poly: dict | None = None):
         # A reload or retry re-enters __init__ on this same instance.
         if ds41_r2:
             self.ds41_r2 = True
             self._ds41_windows = ds41_windows or {}
+            self._ds41_poly = ds41_poly
         if self.ds41_r2:
             from strata_control import ds41_package
-            if sys.platform == "win32":
+            if self._ds41_poly:
+                if lazy:
+                    ds41_package.validate_poly(Path(exe), self._ds41_poly)
+            elif sys.platform == "win32":
                 if lazy:
                     ds41_package.validate_windows(Path(exe), self._ds41_windows)
                 else:
@@ -1962,7 +1966,13 @@ class StrataEngine:
         spawned_at = time.monotonic()
         try:
             child_env = env
-            if self.ds41_r2 and sys.platform == "win32":
+            if self.ds41_r2 and self._ds41_poly:
+                ds41_package.validate_poly(Path(exe), self._ds41_poly)
+                from strata_control import ds41_setup
+                # MICRO and full-six both need all six candidates before selection.
+                child_env = dict(env if env is not None else os.environ, STRATA_ROUTE_TAIL_SKIP="0")
+                command = [exe, "--serve", "--auto", *ds41_setup.poly_args(args, child_env)]
+            elif self.ds41_r2 and sys.platform == "win32":
                 # Cleanup of an earlier process can take minutes. Hash the files after that wait.
                 ds41_package.validate_windows(Path(exe), self._ds41_windows)
                 # Keep spawn and retry inputs in launcher form. Native launch supplies --serve itself.
@@ -16034,12 +16044,14 @@ def start_model(cfg: dict, tok, lazy: bool = False):
                 raise ValueError("ds41-r2 needs one GPU without batch telemetry")
             silence = engine_silence_s(cfg)
             apply_ready_timeout(cfg)
-            windows = None
-            if sys.platform == "win32":
-                from strata_control import ds41_package
+            from strata_control import ds41_package
+            windows = shared = None
+            if cfg.get("engine_platform") == retired.DS41_POLY:
+                shared = ds41_package.poly_binding(cfg)
+            elif sys.platform == "win32":
                 windows = ds41_package.windows_binding(cfg)
             engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg["cwd"], log=cfg.get("log"),
-                                  env=env, lazy=lazy, ds41_r2=True, ds41_windows=windows)
+                                  env=env, lazy=lazy, ds41_r2=True, ds41_windows=windows, ds41_poly=shared)
         except (ValueError, OSError, ImportError) as exc:
             raise SystemExit(f"[strata] ds41-r2: {exc}") from exc
         engine.silence_s = silence

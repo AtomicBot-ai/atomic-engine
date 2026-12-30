@@ -52,21 +52,21 @@ class File:
                              "File left in place. Move it aside or replace it before retrying.")
 
 
-def plan(a, root: Path, endpoint: str, bundle: Path) -> list[File]:
+def plan(a, root: Path, endpoint: str, bundle: Path, *, shared=False) -> list[File]:
     """Fill only missing CLI paths. A wholly local Auto installation keeps the original full default."""
     from serve import ds41_tokenizer
 
     files = []
-    if sys.platform == "win32" and not a.ds41_package:
+    if not shared and sys.platform == "win32" and not a.ds41_package:
         raise ValueError("Windows requires --ds41-package PATH to a trusted local atomic-engine-r2.exe")
-    local = all((a.ds41_package, a.ds41_model, a.ds41_draft, a.ds41_tokenizer))
+    local = all((shared or a.ds41_package, a.ds41_model, a.ds41_draft, a.ds41_tokenizer))
     want_micro = a.ds41_mode in ("b35", "b40") or (not local and a.ds41_mode != "full")
-    if (bundle / "ds41-r2-bundle-v1").is_file():
+    if not shared and (bundle / "ds41-r2-bundle-v1").is_file():
         a.ds41_package = a.ds41_package or bundle / PACKAGE
         a.ds41_tokenizer = a.ds41_tokenizer or bundle / "tokenizer"
         if want_micro and not a.ds41_micro:
             a.ds41_micro = bundle / MICRO
-    if not a.ds41_package:
+    if not shared and not a.ds41_package:
         a.ds41_package = root / PACKAGE
         files.append(File(RELEASE + PACKAGE, a.ds41_package, *ds41_package._ARCHIVE))
     if not a.ds41_tokenizer:

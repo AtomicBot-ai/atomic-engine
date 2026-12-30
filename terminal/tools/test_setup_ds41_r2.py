@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -58,7 +59,7 @@ class DS41Setup(unittest.TestCase):
         argv = ["setup.py", "--family", "ds41-r2", "--yes", "--no-start", "--models-dir", str(models),
                 "--data-dir", str(root / "other")]
         data = {r2.SHARD.format(i): gguf(i) for i in range(1, 8)}
-        data.update({fetch.DRAFT: gguf(), fetch.PACKAGE: b"package", fetch.MICRO: b"micro",
+        data.update({fetch.DRAFT: gguf(), fetch.MICRO: b"micro",
                      "tokenizer.json": b"tokens", "chat_template.jinja": b"template"})
 
         def sha(name):
@@ -68,30 +69,40 @@ class DS41Setup(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data[path.name])
 
+        eng = root / "terminal" / setup.ENGINE_POLY_DIR
+        eng.mkdir(parents=True)
+        (eng / setup.POLY_EXE).write_bytes(b"worker")
+        probe = subprocess.CompletedProcess([], 0, "DS41_POLY 1 B40 VERIFY_SWAP\n", "")
         with mock.patch.object(sys, "argv", argv), mock.patch.object(r2, "check_platform"), \
                 mock.patch.multiple(setup, ROOT=root / "terminal", _JSON_ONLY=False, _RUN_CONFIGS=[], CONTROL=False,
                                     home=lambda: root, gpus=lambda: [card], cuda_lib_dirs=lambda _: [],
                                     ds41_dependencies=mock.DEFAULT, feed_models_setup=mock.DEFAULT), \
                 mock.patch.object(setup, "download", side_effect=download) as dl, \
-                mock.patch.object(ds41_package, "install", return_value=root / "engine-ds41-r2/atomic-engine"), \
-                mock.patch.object(ds41_package, "_ARCHIVE", (7, sha(fetch.PACKAGE))), \
+                mock.patch.object(ds41_package, "_POLY_RECORD", root / "marks" / "poly.json"), \
+                mock.patch.object(subprocess, "run", return_value=probe), \
+                mock.patch.object(setup, "get_poly_prebuilt"), mock.patch.object(setup, "get_llama_cpp"), \
+                mock.patch.object(setup, "build_engine_poly", return_value=eng), \
                 mock.patch.object(ds41_tokenizer, "_PINS", {k: sha(k) for k in fetch.TOKENIZER}), \
                 mock.patch.multiple(fetch, TOKENIZER={k: len(data[k]) for k in fetch.TOKENIZER},
                                     DRAFT_SHA=sha(fetch.DRAFT), SHARD_SHA=[sha(r2.SHARD.format(i)) for i in range(1, 8)]), \
                 mock.patch.multiple(r2, MICRO_SIZE=5, MICRO_SHA=sha(fetch.MICRO), check_libraries=mock.DEFAULT), \
-                mock.patch.object(fetch, "offline", side_effect=[False, True]), \
+                mock.patch.object(fetch, "offline", side_effect=[False, False, True]), \
                 mock.patch.dict(setup.os.environ, STRATA_ALLOW_UNPINNED="0"), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(setup.main(), 0)
             cfg = json.loads((root / "strata-ds41-r2.json").read_text())
             self.assertEqual(cfg["args"], ["--model", str(target / "IQ2_XXS" / self.model.name),
                                            "--draft", str(target / fetch.DRAFT), "--micro", str(target / fetch.MICRO)])
-            self.assertEqual(dl.call_count, 12)
+            self.assertEqual(dl.call_count, 11)
+            self.assertEqual(cfg["exe"], str(eng / setup.POLY_EXE))
+            self.assertEqual(cfg["engine_platform"], retired.DS41_POLY)
+            r2.check_saved(cfg)
             self.assertEqual([c.args[0] for c in dl.call_args_list if c.args[1].name == fetch.MICRO],
                              [f"{setup.hf_endpoint()}/{fetch.REPO}/resolve/{fetch.MICRO_REVISION}/MICRO/{fetch.MICRO}"])
             self.assertEqual(set(data), {c.args[1].name for c in dl.call_args_list})
             dl.reset_mock()
             self.assertEqual(setup.main(), 0)
             dl.assert_not_called()
+            setup.build_engine_poly.assert_called_once()
             setup.feed_models_setup.assert_not_called()
 
     def test_local_bundle_and_partial_paths(self):

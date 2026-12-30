@@ -7860,6 +7860,11 @@ void usage() {
         "  --qwen4-dflash2-probe   verify external guesses with STRATA_POLY_QWEN4_TAPS on a short text fixture\n"
         "  --qwen4-mtp            enable embedded draft, default lookup 0\n"
         "  --auto                 tune serial MTP and compatible Qwen4 memory and expert paths\n"
+#ifdef STRATA_DS41_R2_CUDA
+        "  --serve --auto --model FIRST --ds41-draft PATH   DeepSeek 1214 with DSpark (8192 tokens)\n"
+        "  --ds41-micro PATH      optional MICRO head for --ds41-mode b35 or b40 (default with MICRO)\n"
+        "  --ds41-no-dynamic-cache  disable B40 expert replacement during verification\n"
+#endif
         "  --mtp-hnorm MODE       auto, stream or pooled\n"
         "  --qwen4-dflash2 PATH   alias for --draft-model\n"
 #if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
@@ -10549,96 +10554,86 @@ int main(int argc, char** argv) {
     strata::poly::report_memory("before_load", [&](strata::poly::MemorySnapshot& s) {
         sample_process(s, Session::min_free_mib_to_bytes(cache.min_free_mib), nullptr);
     });
-#if defined(_WIN32) && defined(STRATA_DS41_R2_CUDA)
-    if (strata::poly::Ds41Schedule::enabled()) {
-        using Groups = strata::poly::Dsv41Groups;
-        const bool full = Groups::enabled("STRATA_POLY_DS41_FULL_SIX");
-        const bool swap = Groups::enabled("STRATA_POLY_DS41_VERIFY_SWAP");
-        const auto* profile = std::getenv("STRATA_POLY_DS41_PRELOAD_PROFILE");
-        const auto* cap = std::getenv("STRATA_POLY_DS41_MICRO_CAP");
-        if (!strata::poly::Ds41PrefillBatch::long_spark(o.max_context) ||
-            !Groups::enabled("STRATA_POLY_DS41_RD11_INPUT_GUARD") ||
-            o.gpu_experts || o.pool_uncached || o.batch || !o.draft ||
-            (full && strata::poly::Ds41PrefillBatch::micro_head()))
-            throw std::invalid_argument("DS41 R2 needs single-stream mapped 8K DSpark with input guard");
-        if (swap && (!profile || !*profile || !Groups::enabled("STRATA_POLY_DS41_NEW_PROMPT") ||
-                     !Groups::enabled("STRATA_POLY_DS41_RD09_ORDERED") ||
-                     strata::poly::Ds41Schedule::background()))
-            throw std::invalid_argument("DS41 VERIFY_SWAP needs ordered verification and synchronous startup profile");
-        std::fprintf(stderr,"DS41_R2 platform=windows schedule=1 background=%d idle=%d\n",
-                     int(strata::poly::Ds41Schedule::background()), int(strata::poly::Ds41Schedule::idle_only()));
-        std::fprintf(stderr,"DS41_AUTO mode=%s verify_swap=%d\n",
-                     full ? "full" : cap && !std::strcmp(cap,"35") ? "b35" : "b40", int(swap));
-    }
-#elif defined(__linux__)
-    if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_ADAPT")) {
-        const char* profile=std::getenv("STRATA_POLY_DS41_PRELOAD_PROFILE");
-        if (!strata::poly::Ds41Schedule::adapt() || strata::poly::Ds41Schedule::background() ||
-            !profile || !*profile)
-            throw std::invalid_argument("DS41 adaptive profile needs Linux R2 and a synchronous startup profile");
-    }
-    if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SCHEDULE")) {
-#ifndef STRATA_DS41_R2_CUDA
-        throw std::invalid_argument("DS41 needs a CUDA worker with x86 IQ kernels");
-#else
-        if (!strata::poly::Dsv41Memory::linux_requested() ||
-            !strata::poly::Ds41PrefillBatch::long_spark(o.max_context) ||
-            !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_RD11_INPUT_GUARD") ||
-            o.gpu_experts || o.pool_uncached || o.batch || !o.draft)
-            throw std::invalid_argument("DS41 R2 needs single-stream mapped 8K DSpark with input guard");
-        std::fprintf(stderr, "DS41_R2 platform=linux schedule=1 background=%d idle=%d\n",
-                     int(strata::poly::Ds41Schedule::background()), int(strata::poly::Ds41Schedule::idle_only()));
-#endif
-    }
-#endif
-    if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_RESIDENT") &&
-        (!strata::poly::Ds41Schedule::background() ||
-         !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_DEMAND") || o.batch))
-        throw std::invalid_argument("DS41 RAM filter requires single-stream scheduled demand fill");
-    if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_IDLE") &&
-        (!strata::poly::Ds41Schedule::idle_only() ||
-         !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_DEMAND") || o.batch))
-        throw std::invalid_argument("idle seed requires single-stream scheduled demand fill");
-    if (strata::poly::Ds41Schedule::enabled() &&
-        (!strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_AUTO_MEMORY") ||
-         o.max_context!=8192 || o.window!=6 || o.prompt_batch!=64 ||
-         strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_DECODE_FORECAST") ||
-         strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_TRIPLES") ||
-         strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_PREFILL_RELEASE")))
-        throw std::invalid_argument("adaptive R2 requires auto memory, 8K, 64/6 and no forecast");
-    if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_AUTO_MEMORY")) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP)
-        std::fprintf(stderr, "DS41 auto memory requires the CUDA backend\n");
-        return 2;
-#else
-        namespace budget = strata::poly::ds41_budget;
-        using Groups = strata::poly::Dsv41Groups;
-        if (!want_serve || o.graphs || !Groups::enabled("STRATA_POLY_DS41") ||
-            !Groups::enabled("STRATA_POLY_DS41_HYBRID") || !std::getenv("STRATA_POLY_DS41_DSPARK")) {
-            std::fprintf(stderr, "DS41 auto memory needs hybrid DSpark --serve --no-graphs\n");
-            return 2;
-        }
-        auto available = strata::core::available_host_bytes().value_or(0);
-        if (o.host_budget_bytes) available = std::min<uint64_t>(available, o.host_budget_bytes);
-        auto plan = budget::plan(available, uint64_t(cache.min_free_mib) << 20);
-        if (!plan) {
-            std::fprintf(stderr, "DS41 auto memory: insufficient free RAM for the reserve (%llu MiB available)\n",
-                         (unsigned long long)(available >> 20));
-            return 2;
-        }
-        cache.min_free_mib = plan.reserve >> 20;
-        if (!explicit_expert_ram) o.ram_experts_mib = int64_t(plan.experts >> 20);
-        budget::active = plan;
-        std::fprintf(stderr, "DS41_AUTO_RAM free=%llu floor=%lld guard=%llu experts=%lld MiB\n",
-                     (unsigned long long)(available >> 20), (long long)cache.min_free_mib,
-                     (unsigned long long)(plan.checkpoint() >> 20), (long long)o.ram_experts_mib);
-#endif
-    }
     const bool auto3 = o.spec_auto && o.auto_kv && o.window == 0;
     o.auto_window = auto3;
     bool enlarged_prompt = false;
     std::unique_ptr<Engine> loaded;
     try {
+#ifdef STRATA_DS41_R2_CUDA
+        if (strata::poly::Ds41Schedule::enabled()) {
+            using Groups = strata::poly::Dsv41Groups;
+            const bool full = Groups::enabled("STRATA_POLY_DS41_FULL_SIX");
+            const bool swap = Groups::enabled("STRATA_POLY_DS41_VERIFY_SWAP");
+            const auto* profile = std::getenv("STRATA_POLY_DS41_PRELOAD_PROFILE");
+            const auto* cap = std::getenv("STRATA_POLY_DS41_MICRO_CAP");
+            if ((!Groups::enabled("STRATA_POLY_DS41_KEEP_DECODE") && !Groups::enabled("STRATA_POLY_DS41_MAPPED")) ||
+                !strata::poly::Ds41PrefillBatch::long_spark(o.max_context) ||
+                !Groups::enabled("STRATA_POLY_DS41_RD11_INPUT_GUARD") ||
+                o.gpu_experts || o.pool_uncached || o.batch || !o.draft ||
+                (full && strata::poly::Ds41PrefillBatch::micro_head()))
+                throw std::invalid_argument("DS41 R2 needs single-stream mapped 8K DSpark with input guard");
+            if (swap && (!profile || !*profile || !Groups::enabled("STRATA_POLY_DS41_NEW_PROMPT") ||
+                         !Groups::enabled("STRATA_POLY_DS41_RD09_ORDERED") ||
+                         strata::poly::Ds41Schedule::background()))
+                throw std::invalid_argument("DS41 VERIFY_SWAP needs ordered verification and synchronous startup profile");
+            std::fprintf(stderr,"DS41_R2 schedule=1 background=%d idle=%d\n",
+                         int(strata::poly::Ds41Schedule::background()), int(strata::poly::Ds41Schedule::idle_only()));
+            std::fprintf(stderr,"DS41_AUTO mode=%s verify_swap=%d\n",
+                         full ? "full" : cap && !std::strcmp(cap,"35") ? "b35" : "b40", int(swap));
+        }
+#else
+        if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SCHEDULE"))
+            throw std::invalid_argument("DS41 needs a CUDA worker with x86 IQ kernels");
+#endif
+        if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_ADAPT")) {
+            const char* profile=std::getenv("STRATA_POLY_DS41_PRELOAD_PROFILE");
+            if (!strata::poly::Ds41Schedule::adapt() || strata::poly::Ds41Schedule::background() ||
+                !profile || !*profile)
+                throw std::invalid_argument("DS41 adaptive profile needs Linux R2 and a synchronous startup profile");
+        }
+        if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_RESIDENT") &&
+            (!strata::poly::Ds41Schedule::background() ||
+             !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_DEMAND") || o.batch))
+            throw std::invalid_argument("DS41 RAM filter requires single-stream scheduled demand fill");
+        if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_IDLE") &&
+            (!strata::poly::Ds41Schedule::idle_only() ||
+             !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_SEED_DEMAND") || o.batch))
+            throw std::invalid_argument("idle seed requires single-stream scheduled demand fill");
+        if (strata::poly::Ds41Schedule::enabled() &&
+            (!strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_AUTO_MEMORY") ||
+             o.max_context!=8192 || o.window!=6 || o.prompt_batch!=64 ||
+             strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_DECODE_FORECAST") ||
+             strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_TRIPLES") ||
+             strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_PREFILL_RELEASE")))
+            throw std::invalid_argument("adaptive R2 requires auto memory, 8K, 64/6 and no forecast");
+        if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_AUTO_MEMORY")) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP)
+            std::fprintf(stderr, "DS41 auto memory requires the CUDA backend\n");
+            return 2;
+#else
+            namespace budget = strata::poly::ds41_budget;
+            using Groups = strata::poly::Dsv41Groups;
+            if (!want_serve || o.graphs || !Groups::enabled("STRATA_POLY_DS41") ||
+                !Groups::enabled("STRATA_POLY_DS41_HYBRID") || !std::getenv("STRATA_POLY_DS41_DSPARK")) {
+                std::fprintf(stderr, "DS41 auto memory needs hybrid DSpark --serve --no-graphs\n");
+                return 2;
+            }
+            auto available = strata::core::available_host_bytes().value_or(0);
+            if (o.host_budget_bytes) available = std::min<uint64_t>(available, o.host_budget_bytes);
+            auto plan = budget::plan(available, uint64_t(cache.min_free_mib) << 20);
+            if (!plan) {
+                std::fprintf(stderr, "DS41 auto memory: insufficient free RAM for the reserve (%llu MiB available)\n",
+                             (unsigned long long)(available >> 20));
+                return 2;
+            }
+            cache.min_free_mib = plan.reserve >> 20;
+            if (!explicit_expert_ram) o.ram_experts_mib = int64_t(plan.experts >> 20);
+            budget::active = plan;
+            std::fprintf(stderr, "DS41_AUTO_RAM free=%llu floor=%lld guard=%llu experts=%lld MiB\n",
+                         (unsigned long long)(available >> 20), (long long)cache.min_free_mib,
+                         (unsigned long long)(plan.checkpoint() >> 20), (long long)o.ram_experts_mib);
+#endif
+        }
         o.ple_io_explicit = ple_set;
         const bool requested_auto = worker_auto || o.spec_auto;
         if (use_poly_auto(requested_auto, true) && !df2_auto && !check && !probe && images.empty())

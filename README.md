@@ -46,7 +46,7 @@ Each rate comes from one 128-token reply with embedded multi-token prediction (M
 
 ## Quick start
 
-Start a local HTTP server with **Qwen4-35B-A3B**. The experimental `qwen4-poly` setup handles text on one device, one request at a time. Use separate instructions for [NemoChonk Nano 95B](docs/NEMOCHONK.md) and [DeepSeek V4.1 Flash 1214](tools/maya/README.md).
+Start a local HTTP server with **Qwen4-35B-A3B**. The experimental `qwen4-poly` setup handles text on one device, one request at a time. Use separate instructions for [NemoChonk Nano 95B](docs/NEMOCHONK.md) and [DeepSeek V4.1 Flash 1214](docs/models/ds41-r2.md).
 
 <a id="what-you-need"></a>
 <a id="how-much-ram-it-keeps"></a>
@@ -250,7 +250,7 @@ Each build ran three 8,192-token prompts three times per GPU with 129 output tok
 | **Qwen4-35B-A3B** | Measured · Windows and Linux | Measured · M4 Max | [HTTP setup](#quick-start) |
 | **NemoChonk Nano 95B-A7B Preview** | Experimental · measured | Experimental | [Native worker and CLI](docs/NEMOCHONK.md) |
 | **Muse Glimmer 1.5 30B** | Experimental · Linux and Windows | Experimental · M4 Max | [Auto setup and model files](docs/MUSE_GLIMMER.md) |
-| **DeepSeek V4.1 Flash 1214** | atomic-engine R2 · Linux CUDA 13 tested on RTX 5090 · experimental [Windows build](docs/models/ds41-r2.md#windows-x64-experimental-build) | No R2 build | [Linux R2 package](https://github.com/AtomicBot-ai/atomic-engine/releases/tag/ds41-r2-v1) · [Setup and HTTP](docs/models/ds41-r2.md) · [Maya and Atomic Chat Core](tools/maya/README.md) |
+| **DeepSeek V4.1 Flash 1214** | Shared CUDA 13 worker on Windows and Linux x64 | Unsupported | [Setup and local files](docs/models/ds41-r2.md) |
 | Qwen3.6-35B-A3B | Measured | Measured · M5 Ultra | [Model guide](docs/models/qwen36.md) |
 | LFM2.5-24B-A2B | Measured | [Smoke test](docs/MAC.md#lfm25-real-weight-smoke-test) · M5 Ultra | [Model guide](docs/models/lfm25.md) |
 | Inkling 2 Mini | Experimental · measured | Measured · M5 Ultra | [Model guide](docs/models/inkling.md) |

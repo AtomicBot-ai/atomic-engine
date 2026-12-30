@@ -14196,12 +14196,17 @@ def install_ds41(a, ap) -> int:
             raise ValueError("ds41-r2 requires CUDA 13, one request at a time and context 8192")
         if CONTROL:
             raise ValueError("Use setup.py from a checkout or the HTTP bundle to install ds41-r2")
-        ds41_setup.check_platform()
+        # Old self-contained bundles and explicitly supplied R2 packages still
+        # use their pinned loaders. A normal checkout shares the CUDA worker.
+        shared = (a.ds41_package.name == POLY_EXE if a.ds41_package
+                  else not (ROOT.parent / "ds41-r2-bundle-v1").is_file())
+        ds41_setup.check_platform(shared=shared)
         cfg_path = home() / "strata-ds41-r2.json"
         old = retired.read_config(cfg_path)
         if cfg_path.exists() and not retired.is_ds41_r2(old):
             raise ValueError(f"Refusing to overwrite an unrelated or invalid config: {cfg_path}")
-        gpu = ds41_setup.choose_gpu(gpus(), int(a.gpu) if a.gpu is not None else None, MIN_DRIVER)
+        cards = gpus()
+        gpu = ds41_setup.choose_gpu(cards, int(a.gpu) if a.gpu is not None else None, MIN_DRIVER, shared=shared)
         cfg = {"arch": retired.FAMILY, "engine_profile": retired.DS41_R2, "model_name": retired.DS41_MODEL,
                "backend": "cuda", "cuda": 13, "gpu": gpu,
                "port": a.port or (old or {}).get("port", 8080), "log": str(cfg_path.with_suffix(".log"))}
@@ -14211,7 +14216,7 @@ def install_ds41(a, ap) -> int:
             elif old and key in old:
                 cfg[key] = old[key]
         ds41_setup.check_endpoint(cfg)
-        if WIN:
+        if WIN and not shared:
             # Probe only an explicitly chosen local EXE, before any network access or package substitution.
             cfg.update(ds41_package.probe_windows(a.ds41_package, [str(Path(p).resolve()) for p in cuda_lib_dirs(13)]))
         destination = home() / "engine-ds41-r2"
@@ -14220,7 +14225,7 @@ def install_ds41(a, ap) -> int:
         else:
             models = (Path(a.data_dir) if a.data_dir else data_folder_in_place()[0]) / "models"
         root = models.expanduser().resolve() / "ds41-r2"
-        files = ds41_fetch.plan(a, root, hf_endpoint(), ROOT.parent)
+        files = ds41_fetch.plan(a, root, hf_endpoint(), ROOT.parent, shared=shared)
         missing = ds41_fetch.preflight(files, destination, _hash_file)
         weights = [f for f in missing if f.weight]
         if missing:
@@ -14236,7 +14241,23 @@ def install_ds41(a, ap) -> int:
         ds41_fetch.fetch([f for f in missing if not f.weight], download, _hash_file)
         tokenizer = a.ds41_tokenizer.expanduser().resolve()
         validate_assets(tokenizer)
-        if not WIN:
+        if shared:
+            if a.ds41_package:
+                exe = a.ds41_package.expanduser().absolute()
+                dirs = [str(exe.parent), *cuda_lib_dirs(13)]
+            else:
+                card = next(c for c in cards if c["index"] == gpu)
+                eng = ROOT / ENGINE_POLY_DIR
+                if ds41_fetch.offline():
+                    if not (eng / POLY_EXE).is_file():
+                        raise ValueError(f"Offline and missing {eng / POLY_EXE}. Supply --ds41-package PATH")
+                else:
+                    get_poly_prebuilt(card)
+                    eng = build_engine_poly(card, a.yes, get_llama_cpp(), toolkit=13)
+                exe = eng / POLY_EXE
+                dirs = [str(eng), *(engine_lib_dirs(eng) if (eng / "BUILD.json").is_file() else cuda_lib_dirs(13))]
+            cfg.update(ds41_package.probe_poly(exe, dirs))
+        elif not WIN:
             exe = ds41_package.install(a.ds41_package.expanduser().absolute(), destination)
             cfg.update(exe=str(exe), cwd=str(exe.parent), lib_dirs=cuda_lib_dirs(13))
             ds41_setup.check_libraries(exe, cfg["lib_dirs"])
@@ -14246,7 +14267,9 @@ def install_ds41(a, ap) -> int:
         # Generic user_args merging can put unsupported engine flags back into the launcher.
         if old and old != cfg:
             shutil.copyfile(cfg_path, cfg_path.with_suffix(".json.bak"))
-        if WIN:
+        if shared:
+            ds41_package.remember_poly(cfg)
+        elif WIN:
             ds41_package.remember_windows(cfg)
         write_config(cfg_path, cfg)
         script = write_run_script(retired.DS41_R2, cfg_path, cfg["port"], cfg.get("open_browser") is True)
@@ -14258,14 +14281,15 @@ def install_ds41(a, ap) -> int:
 
 def start_ds41(cfg_path, cfg, port, gpu, open_browser, keep) -> int:
     """The package owns all engine arguments. Keep ordinary server overrides and the no-acquisition guard."""
-    from strata_control import ds41_setup
+    from strata_control import ds41_setup, retired
     try:
-        ds41_setup.check_platform()
+        shared = cfg.get("engine_platform") == retired.DS41_POLY
+        ds41_setup.check_platform(shared=shared)
         keep = {k: v for k, v in (keep or {}).items() if v is not None}
         if keep.keys() - {"host", "api_key", "open_browser"}:
             raise ValueError("ds41-r2 uses its own draft and memory settings")
         ds41_setup.check_endpoint({**cfg, **keep})
-        ds41_setup.choose_gpu(gpus(), gpu if gpu is not None else cfg.get("gpu"), MIN_DRIVER)
+        ds41_setup.choose_gpu(gpus(), gpu if gpu is not None else cfg.get("gpu"), MIN_DRIVER, shared=shared)
         ds41_dependencies(install=False)
         ds41_setup.check_saved(cfg)
         if any(cfg.get(k) != v for k, v in keep.items()):
@@ -14401,10 +14425,10 @@ def main() -> int:
                     help="with --data-dir: remember the new folder as the data folder without moving anything")
     ap.add_argument("--models-dir", help="where the GGUF files go (default: <data folder>/models)")
     ap.add_argument("--dsv41-package", metavar="FILE", help=argparse.SUPPRESS)      # DeepSeek's: answered with retired.NOT_OFFERED
-    ds41 = ap.add_argument_group("--family ds41-r2 (DeepSeek V4.1 Flash 1214, CUDA 13, Linux sm_120 or Windows x64)",
+    ds41 = ap.add_argument_group("--family ds41-r2 (DeepSeek V4.1 Flash 1214, CUDA 13, Linux and Windows x64)",
                                   "Setup fetches missing inputs (up to 257.5 GB of weights). Supply local files to skip their downloads.")
     ds41.add_argument("--ds41-package", type=Path, metavar="FILE",
-                      help="Linux archive or, on Windows, required trusted local atomic-engine-r2.exe with prior-all.bin beside it")
+                      help="trusted local strata-poly executable (optional), or a legacy R2 package")
     ds41.add_argument("--ds41-model", type=Path, metavar="FILE", help="first of seven GSQ-RCO IQ2_XXS GGUF shards")
     ds41.add_argument("--ds41-draft", type=Path, metavar="FILE", help="1214 DSpark MXFP4 GGUF")
     ds41.add_argument("--ds41-tokenizer", type=Path, metavar="DIR", help="folder with tokenizer.json and chat_template.jinja")

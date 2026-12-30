@@ -71,13 +71,13 @@ def check_weights(model: Path, draft: Path, micro: Path | None) -> None:
     check_micro(micro)
 
 
-def check_platform() -> None:
+def check_platform(*, shared=False) -> None:
     if sys.platform == "win32":
         if platform.machine().lower() not in ("amd64", "x86_64") or sys.maxsize <= 2**32:
             raise ValueError("The local ds41-r2 Windows build requires Windows x64 and 64-bit Python")
     elif sys.platform == "linux" and platform.machine() == "x86_64" and hasattr(os, "sched_getaffinity"):
         libc, version = platform.libc_ver()
-        if libc != "glibc" or tuple(map(int, version.split(".")[:2])) < (2, 38):
+        if not shared and (libc != "glibc" or tuple(map(int, version.split(".")[:2])) < (2, 38)):
             raise ValueError("This ds41-r2 package requires glibc 2.38 or newer")
     else:
         raise ValueError("ds41-r2 requires Linux x86-64 or a local Windows x64 build with CUDA 13")
@@ -85,16 +85,16 @@ def check_platform() -> None:
         raise ValueError("Clear STRATA_POLY_DS41* and MICRO_V2_CUTOFF overrides before using ds41-r2")
 
 
-def choose_gpu(cards: list, index: int | None, min_driver: int) -> int:
+def choose_gpu(cards: list, index: int | None, min_driver: int, *, shared=False) -> int:
     if index is not None and type(index) is not int:
         raise ValueError("ds41-r2 uses one GPU. Choose it with --gpu N")
     # Windows includes compute_75 PTX for JIT. The pinned Linux archive targets sm_120 only.
-    windows = sys.platform == "win32"
+    portable = shared or sys.platform == "win32"
     eligible = [g for g in cards if (index is None or g["index"] == index)
-                and (int(g["arch"]) >= 75 if windows else g["arch"] == "120")
+                and (int(g["arch"]) >= 75 if portable else g["arch"] == "120")
                 and int(g["driver"].split(".")[0]) >= min_driver]
     if not eligible:
-        capability = "7.5+" if windows else "12.0"
+        capability = "7.5+" if portable else "12.0"
         raise ValueError(f"ds41-r2 requires NVIDIA compute capability {capability} and driver {min_driver}+ (check nvidia-smi)")
     return max(eligible, key=lambda g: g["vram_gb"])["index"]
 
@@ -143,7 +143,9 @@ def check_saved(cfg: dict) -> None:
     if not retired.is_ds41_r2(cfg):
         raise ValueError("Invalid ds41-r2 launch configuration")
     exe = Path(cfg["exe"])
-    if sys.platform == "win32":
+    if cfg.get("engine_platform") == retired.DS41_POLY:
+        ds41_package.validate_poly(exe, ds41_package.poly_binding(cfg))
+    elif sys.platform == "win32":
         ds41_package.validate_windows(exe, ds41_package.windows_binding(cfg))
     else:
         ds41_package.validate(exe)
@@ -152,3 +154,19 @@ def check_saved(cfg: dict) -> None:
     args = cfg["args"]
     micro = Path(args[args.index("--micro") + 1]) if "--micro" in args else None
     check_weights(Path(args[1]), Path(args[3]), micro)
+
+
+def poly_args(args: list[str], env: dict | None) -> list[str]:
+    opts = retired.ds41_options(args)
+    if opts is None:
+        raise ValueError("Invalid DeepSeek 1214 arguments")
+    if any(k.upper().startswith("STRATA_POLY_DS41") or k.upper() == "MICRO_V2_CUTOFF"
+           for k in (env if env is not None else os.environ)):
+        raise ValueError("Clear inherited DS41 overrides before starting the shared worker")
+    if "--micro" in opts:
+        check_micro(Path(opts["--micro"]))
+    if "--expert-threads" in opts:
+        return list(args)
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (
+        getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+    return [*args, "--expert-threads", str(min(16, max(1, available)))]

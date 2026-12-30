@@ -118,6 +118,42 @@ class WindowsR2(unittest.TestCase):
                 package.probe_windows(self.exe, [])
         self.assertTrue(retired.config_reason({"exe": str(self.exe), "arch": "qwen"}))
 
+    def test_shared_cuda_worker(self):
+        tok = SimpleNamespace(pre="deepseek41")
+        for system, name in (("win32", "strata-poly.exe"), ("linux", "strata-poly")):
+            with self.subTest(system=system), mock.patch.object(sys, "platform", system), \
+                    mock.patch.object(retired, "DS41_POLY_EXE", name), \
+                    mock.patch.object(package, "_POLY_RECORD", self.root / "shared.json"):
+                exe = self.root / name
+                exe.write_bytes(b"shared worker")
+                info = subprocess.CompletedProcess([], 0, "DS41_POLY 1 B40 VERIFY_SWAP\n", "")
+                with mock.patch.object(subprocess, "run", return_value=info):
+                    binding = package.probe_poly(exe, [])
+                cfg = dict(binding, arch=retired.FAMILY, model_name=retired.DS41_MODEL, engine_profile="ds41-r2",
+                           tokenizer=str(self.root), backend="cuda", cuda=13, gpu=0, args=self.args.copy())
+                self.assertEqual(r2.choose_gpu([self.card], None, 580, shared=True), 0)
+                package.remember_poly(cfg)
+
+                def spawn(command, role, **kw):
+                    self.assertEqual(command[:7], [str(exe), "--serve", "--auto", *self.args])
+                    self.assertEqual(command.count("--serve"), 1)
+                    self.assertNotIn("STRATA_POLY_DS41", kw["env"])
+                    self.assertEqual(kw["env"]["STRATA_ROUTE_TAIL_SKIP"], "0")
+                    stub = "import sys; print('READY 8192 stop', flush=True); sys.stdin.read()"
+                    return subprocess.Popen([sys.executable, "-u", "-c", stub], **kw)
+
+                with mock.patch.object(server, "end_leftover_engines"), \
+                        mock.patch.object(server.lifeline, "popen", side_effect=spawn) as launched:
+                    engine = server.start_model(cfg, tok, lazy=True)[0]
+                    try:
+                        engine.restart(tries=1)
+                        exe.write_bytes(b"changed")
+                        with self.assertRaisesRegex(ValueError, "changed"):
+                            engine.restart(tries=1)
+                    finally:
+                        engine.close()
+                    launched.assert_called_once()
+
     def test_http_lazy_restart_and_tamper(self):
         for path in self.args[1::2]:
             Path(path).touch()

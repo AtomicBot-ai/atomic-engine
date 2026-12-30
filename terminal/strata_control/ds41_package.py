@@ -232,3 +232,57 @@ def install(package: Path, destination: Path) -> Path:
         validate(stage / "atomic-engine")
         stage.rename(root)
     return exe
+
+
+# Keep approval separate from the editable run config, just like the legacy
+# Windows kit. A model switch or a lazy reload may never approve an executable.
+_POLY_RECORD = _WINDOWS_RECORD.with_name("ds41-poly.json")
+
+
+def poly_binding(cfg: dict) -> dict:
+    return {k: cfg[k] for k in ("exe", "cwd", "engine_platform", "exe_sha256", "lib_dirs")}
+
+
+def _poly_digest(exe: Path) -> str:
+    if (not exe.is_absolute() or exe.name != retired.DS41_POLY_EXE or exe.is_symlink()
+            or not exe.is_file() or exe.resolve() != exe or exe.drive.startswith("\\\\")):
+        raise ValueError(f"Expected a local {retired.DS41_POLY_EXE} for DeepSeek 1214")
+    digest = hashlib.sha256()
+    with exe.open("rb") as src:
+        for chunk in iter(lambda: src.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def probe_poly(exe: Path, lib_dirs: list[str]) -> dict:
+    """Only setup probes the shared worker. The profile table is linked into it."""
+    exe = exe.expanduser().absolute()
+    digest = _poly_digest(exe)
+    env = os.environ.copy()
+    key = "PATH" if sys.platform == "win32" else "LD_LIBRARY_PATH"
+    dirs = list(dict.fromkeys(str(Path(d).resolve()) for d in lib_dirs))
+    env[key] = os.pathsep.join(dirs + ([env[key]] if env.get(key) else []))
+    try:
+        info = subprocess.run([str(exe), "--ds41-r2-info"], cwd=str(exe.parent), env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as e:
+        raise ValueError("DeepSeek 1214 worker probe timed out") from e
+    if info.returncode or info.stdout.splitlines() != ["DS41_POLY 1 B40 VERIFY_SWAP"]:
+        raise ValueError(f"{exe} needs a CUDA build with DeepSeek 1214 support and its CUDA libraries")
+    return dict(exe=str(exe), cwd=str(exe.parent), engine_platform=retired.DS41_POLY,
+                exe_sha256=digest, lib_dirs=dirs)
+
+
+def remember_poly(cfg: dict) -> None:
+    if (not retired.is_ds41_r2(cfg) or cfg.get("engine_platform") != retired.DS41_POLY
+            or _poly_digest(Path(cfg["exe"])) != cfg["exe_sha256"]):
+        raise ValueError("The DeepSeek 1214 worker changed during setup")
+    _POLY_RECORD.parent.mkdir(parents=True, exist_ok=True)
+    atomic.write_text(_POLY_RECORD, json.dumps(poly_binding(cfg)))
+
+
+def validate_poly(exe: Path, binding: dict) -> None:
+    if (not binding or binding.get("exe") != str(exe) or binding.get("engine_platform") != retired.DS41_POLY
+            or retired.read_config(_POLY_RECORD) != binding or _poly_digest(exe) != binding["exe_sha256"]):
+        raise ValueError("DeepSeek 1214 worker or libraries changed. Run setup again to approve this build.")
