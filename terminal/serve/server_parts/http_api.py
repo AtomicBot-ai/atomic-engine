@@ -327,7 +327,7 @@ SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "to
                "experimental_speed_projection")
 
 
-def load_shared_settings(path, warn=print) -> dict:
+def load_shared_settings(path, warn=print, *, ds41_r2: bool = False) -> dict:
     """The settings kept next to a config between starts, read so that one bad key cannot erase the others.
 
     The strict reader below belongs to POST /settings, where a client is there to be told which key is wrong and can
@@ -352,25 +352,32 @@ def load_shared_settings(path, warn=print) -> dict:
     out = {}
     for key, value in doc.items():
         try:
-            out.update(clean_shared_defaults({key: value}))
+            out.update(clean_shared_defaults({key: value}, ds41_r2=ds41_r2))
         except ValueError as e:
             warn(f"[strata] one Chat setting in {path} is skipped ({e}); the others still apply")
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False, qwen4: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, inkling: bool = False, qwen4: bool = False,
+                          *, ds41_r2: bool = False) -> dict:
     """The settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
     if not isinstance(d, dict):
         raise ValueError("defaults must be an object")
+    if ds41_r2:
+        from serve.server_parts import ds41
+        ds41.check_request(d)
     out = {}
     for key, value in d.items():
         if value is None or value == "":
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if inkling:
+            if ds41_r2:
+                if value not in (*ds41.EFFORTS, "off") and not (type(value) is int and 1 <= value <= 100):
+                    raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 1..100")
+            elif inkling:
                 if number:
                     if not (value == value and 0 <= value <= 0.99):
                         raise ValueError("reasoning_effort: none, minimal, low, medium, high, xhigh, max or 0..0.99")

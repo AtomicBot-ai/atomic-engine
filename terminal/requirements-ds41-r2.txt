@@ -1,0 +1,3 @@
+# Only for DeepSeek V4.1 Flash 1214 R2. Load the published tokenizer.json
+# directly so the three Split stages preceding ByteLevel are preserved.
+tokenizers==0.22.2

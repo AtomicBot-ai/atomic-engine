@@ -32,6 +32,7 @@ The installer's `--family` names (`START-HERE.bat --help`). Each model's sizes, 
 | Qwen3.8-Flash-Next and its variants (Coder, Swift 1.5, Unsloth, Gyro, NVFP4) | `strata` | `qwen`, `coder`, `swift`, `unsloth`, `gyro`, `nvfp4` | [qwen38.md](models/qwen38.md), [MODELS.md](MODELS.md) |
 | GLM 5.3 Flash | `strata-poly` | `glm` | [glm.md](models/glm.md) |
 | DeepSeek V4 Flash | `strata-poly` | `deepseek` | [deepseek.md](models/deepseek.md) |
+| DeepSeek V4.1 Flash 1214 | atomic-engine R2 (Linux CUDA 13, sm_120, or experimental local Windows x64 CUDA 13 build) | `ds41-r2` | [ds41-r2.md](models/ds41-r2.md) |
 | LFM2.5-24B-A2B | `strata-poly` | `lfm25` | [lfm25.md](models/lfm25.md) |
 | Flint 40B-A2.5B | `strata-poly` | `flint` | [flint.md](models/flint.md) |
 | Qwen4-35B-A3B (experimental, text only, source build) | `strata` | `qwen4` | [qwen4.md](models/qwen4.md) |
