@@ -23,6 +23,8 @@
 
 **atomic-engine** uses GPU memory, system RAM and SSD storage to run large mixture-of-experts models locally. Connect chat apps and coding agents through OpenAI- and Anthropic-compatible APIs.
 
+**New in r21** · [Automatic RAM and VRAM management](#automatic-memory-management) · [Faster Qwen4 on CUDA](#qwen4-on-an-8-gb-laptop-gpu) · [DeepSeek V4.1 Flash with MICRO and DSpark](#deepseek-v41-flash-1214)
+
 <a id="qwen4-cuda-results"></a>
 <a id="qwen4-35b-a3b--nvidia-cuda"></a>
 <a id="qwen4-35b-a3b--apple-silicon-metal"></a>
@@ -37,7 +39,7 @@ On an RTX 4070 laptop with **8 GB of VRAM and 16 GB of RAM**, Qwen4-35B-A3B gene
 | RTX 5090 Laptop · 24 GB VRAM · 32 GB RAM | AD-IQ2_XS | **158.6** | **154.6** |
 | M4 Max · 48 GB unified memory | AD-IQ3_S | **108.9** | **106.3** |
 
-Each rate comes from one 128-token reply with embedded multi-token prediction (MTP). TPS measures generation only. The [Windows CUDA test](docs/QWEN4_POLY.md#cuda-auto-measurements) (`3ecf0da55`) used repeated text without prefix reuse. The [Metal test](docs/QWEN4_POLY.md#metal-prompt-and-decode-changes-after-0ff479204) used a different file and build.
+These earlier measurements show what fits on each machine. Each rate covers generation of one 128-token reply with embedded multi-token prediction (MTP). The [Windows CUDA test](docs/QWEN4_POLY.md#cuda-auto-measurements) (`3ecf0da55`) used repeated text without prefix reuse. The [Metal test](docs/QWEN4_POLY.md#metal-prompt-and-decode-changes-after-0ff479204) used a different file and build. The [newer Qwen4 comparison](#qwen4-on-an-8-gb-laptop-gpu) used a laptop with 64 GB of RAM.
 
 <a id="atomic-engine-quick-start"></a>
 <a id="install"></a>
@@ -147,7 +149,33 @@ In [Atomic Chat](https://atomic.chat/), select **atomic-engine** for a supported
 
 ## Benchmarks
 
-[Qwen4 vs. llama.cpp](#qwen4-35b-on-seven-nvidia-gpus) · [Muse Glimmer](#muse-glimmer-15-on-eight-devices) · [Nano 95B](#nemochonk-nano-95b-on-seven-nvidia-gpus) · [Auto 3](#auto-3-results) · [Code, long prompts and DeepSeek](#more-measurements)
+[Qwen4](#qwen4-on-an-8-gb-laptop-gpu) · [DeepSeek and MICRO](#deepseek-v41-flash-1214) · [Qwen4 vs. llama.cpp](#qwen4-35b-on-seven-nvidia-gpus) · [Muse Glimmer](#muse-glimmer-15-on-eight-devices) · [Nano 95B](#nemochonk-nano-95b-on-seven-nvidia-gpus) · [Auto 3](#auto-3-results)
+
+**Prefill** measures how quickly the engine reads a prompt. **Generation** measures output tokens per second after the first token. The two comparisons below used development builds. The long-context check used the r21 source.
+
+### Qwen4 on an 8 GB laptop GPU
+
+On Windows 11 with an RTX 4070 Laptop, Core i7-14700HX and 64 GB of RAM, the updated CUDA Auto profile reused prompt buffers for **1,275 additional expert slots** during generation. Auto checks available memory and transfer speed before enabling this cache.
+
+| Qwen4-35B-A3B AD-IQ2_XS | Previous Auto | Updated Auto | Change |
+| --- | ---: | ---: | ---: |
+| Time to read 3,135 tokens, median of three | 1,648 ms | **1,278 ms** | 22.4% less time |
+| Generation across three 257-token replies | 77.12 TPS | **87.49 TPS** | 13.5% faster |
+
+Both runs used an 8,192-token context, embedded MTP and `--auto --lock-experts`. The pinned copy used 9.9 GiB of RAM. The long replies differed. [Test setup and per-request timings](docs/bench-results/2026-12-30-r21/README.md#qwen4)
+
+### DeepSeek V4.1 Flash 1214
+
+The [Windows and Linux CUDA 13 setup](docs/models/ds41-r2.md) downloads about **257.5 GB** of weights including DSpark. DSpark proposes tokens for the model to verify. The default download also enables **MICRO B40**, which predicts which expert computations to skip. This can change the answer. Use `--ds41-mode full` to keep all six selected experts.
+
+| Linux CUDA · IQ2_XXS with DSpark | Generation, full → B40 | Mean time to finish, full → B40 | Correct answers, full → B40 |
+| --- | ---: | ---: | ---: |
+| RTX 5090 32 GB · Ryzen 9 9950X | 31.22 → **46.41 TPS** | 25.32 → 22.97 s | 29 → 29 of 32 |
+| RTX 4090 24 GB · EPYC 7K62 | 24.19 → **35.17 TPS** | 35.21 → 32.01 s | 31 → 28 of 32 |
+
+Each R2 development run used the same 32 reasoning tasks, an 8,192-token context and up to 2,048 output tokens. B40 produced longer replies on average. In a separate RTX 5090 test with B40, refreshing the expert cache during generation raised throughput from **47.40 to 50.84 TPS** with identical output tokens on all 32 tasks. [Scores, timings and limits](docs/bench-results/2026-12-30-r21/README.md#micro-and-expert-caching)
+
+**Long context in r21.** Auto sizes the context at startup based on available RAM and VRAM. Set `--auto --max-context 32768` on the worker or `--context 32768` in setup to request a specific limit. On a Linux H100 NVL with IQ2_XXS, DSpark and B40, the r21 worker read **32,728 tokens in 340.5 seconds** and returned the exact phrase hidden near the beginning. The [two long-prompt checks](docs/bench-results/2026-12-30-r21/README.md#long-context) used a separate SM90 build. Windows long prompts with real weights remain untested.
 
 <a id="qwen4-35b-a3b-on-7-nvidia-gpus--atomic-engine-vs-llamacpp-vs-strata"></a>
 
@@ -223,7 +251,7 @@ The [8–16 GB](docs/bench-results/2026-12-28-nemochonk-vast/low-vram/README.md)
 
 ### Qwen4 Auto 3 generation speed
 
-Auto 3 increased generation speed by **14.9–52.4%** over r7 across four GPUs. The RTX 4070 Laptop in this test had **64 GB of RAM**.
+This earlier comparison measured **14.9–52.4%** higher generation speed with Auto 3 and a DFlash2 draft than with r7 and embedded MTP. The RTX 4070 Laptop in this test had **64 GB of RAM**.
 
 | Qwen4 IQ2_XS · GPU | r7 TPS | Auto 3 TPS | Gain |
 | --- | ---: | ---: | ---: |
@@ -238,7 +266,7 @@ Each build ran three 8,192-token prompts three times per GPU with 129 output tok
 
 - **Qwen4 on Python code.** A separate Auto 3 experiment on a Linux RTX 3090 (24 GB) reached **331.26 TPS** across three runs of the Python prompt and **227.12 TPS** across all nine requests. This used GSQ-RCO IQ3_XXS, DFlash2 and a 32 GiB worker budget on a host with more RAM. [All 54 runs and memory limits](docs/bench-results/2026-12-17-qwen4-auto3-ple/README.md)
 - **Qwen4 after 32K input tokens.** With AD-IQ3_S and embedded MTP, the RTX 5090 Laptop (24 GB VRAM, 32 GB RAM) reached a median **204.66 TPS** across three warm 128-token replies on Windows at `96b0aac5b`. A separate M4 Max run (48 GB unified memory) reached **106.27 TPS** on one reply. [CUDA results and range](docs/QWEN4_POLY.md#qwen4-iq3-context-comparison-on-msi) · [Metal results](docs/QWEN4_POLY.md#metal-prompt-and-decode-changes-after-0ff479204)
-- **DeepSeek V4.1 Flash 1214.** On a Linux RTX 5090 (32 GB VRAM, about 60 GiB host RAM), Maya with DSpark generated **28.8 TPS** on IQ1_M and **20.3 TPS** on IQ2_XXS. Each development run used one warm 512-token prose request through Atomic Chat Core. Rates exclude startup and prompt processing. [Maya test conditions](tools/maya/README.md#cache-and-drafting)
+- **DeepSeek with the separate Maya worker.** The [earlier Maya measurements](tools/maya/README.md#cache-and-drafting) used a warm prose request through Atomic Chat Core. For the shared CUDA worker, see [MICRO and DSpark](#deepseek-v41-flash-1214).
 
 <a id="which-model-should-i-pick"></a>
 <a id="model-coverage-by-backend"></a>
@@ -250,7 +278,7 @@ Each build ran three 8,192-token prompts three times per GPU with 129 output tok
 | **Qwen4-35B-A3B** | Measured · Windows and Linux | Measured · M4 Max | [HTTP setup](#quick-start) |
 | **NemoChonk Nano 95B-A7B Preview** | Experimental · measured | Experimental | [Native worker and CLI](docs/NEMOCHONK.md) |
 | **Muse Glimmer 1.5 30B** | Experimental · Linux and Windows | Experimental · M4 Max | [Auto setup and model files](docs/MUSE_GLIMMER.md) |
-| **DeepSeek V4.1 Flash 1214** | Shared CUDA 13 worker on Windows and Linux x64 | Unsupported | [Setup and local files](docs/models/ds41-r2.md) |
+| **DeepSeek V4.1 Flash 1214** | CUDA 13 · Linux measured · Windows startup and short requests with zero-filled weights | Unsupported | [Setup and local files](docs/models/ds41-r2.md) |
 | Qwen3.6-35B-A3B | Measured | Measured · M5 Ultra | [Model guide](docs/models/qwen36.md) |
 | LFM2.5-24B-A2B | Measured | [Smoke test](docs/MAC.md#lfm25-real-weight-smoke-test) · M5 Ultra | [Model guide](docs/models/lfm25.md) |
 | Inkling 2 Mini | Experimental · measured | Measured · M5 Ultra | [Model guide](docs/models/inkling.md) |
@@ -282,6 +310,16 @@ flowchart LR
     F[Model weights on SSD] --> E
     F --> D
 ```
+
+### Automatic memory management
+
+The worker checks RAM and GPU memory after loading and between requests, including for Muse Glimmer and NemoChonk Nano. If another app needs space, it can release temporary buffers, shrink the expert cache or drop cached state for an inactive chat. Active and pinned chats stay intact. The cache can grow again when memory is available. Resuming a chat may take longer if the worker has to read its history again.
+
+In a [Windows CUDA pressure test](docs/bench-results/2026-12-30-cuda-memory-auto/README.md), free VRAM rose from **396 to 668 MiB** on an RTX 4070 Laptop running Qwen4 AD-IQ2_XS with a 4,096-token context. The test simulated a shortfall. The worker released real allocations.
+
+Idle balancing is on by default. Set `STRATA_POLY_MEMORY=auto` for logs or `STRATA_POLY_MEMORY=off` to disable it, then restart the worker. [Backend limits and model-specific behavior](docs/BACKENDS.md#automatic-memory-balancing)
+
+### Prompt and generation memory
 
 On supported CUDA systems, the engine can lend spare VRAM to the expert cache between prompt batches. [BasinKV](docs/BASINKV_QSA.md) stores older context in INT8 and selects relevant history for attention. With embedded MTP, Qwen4 proposes and verifies several tokens at a time using its own weights.
 

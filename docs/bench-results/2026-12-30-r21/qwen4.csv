@@ -1,0 +1,13 @@
+auto,tag,n,out,pp_ms,tg_ms,accepted,draft,reused
+previous,log,3135,16,1746.4,236.2,5,10,0
+previous,log13,3135,16,1648.3,189.2,5,10,0
+previous,log14,3135,16,1647.4,296.4,4,10,0
+previous,code_long,103,257,210.7,3222.1,125,149,0
+previous,log_long,3135,257,1909.7,3440.9,124,231,0
+previous,design_long,173,257,271.5,3295.9,102,127,0
+direct,log,3135,16,1374.0,353.5,5,9,0
+direct,log13,3135,16,1274.8,154.9,6,8,0
+direct,log14,3135,16,1278.4,152.3,5,8,0
+direct,code_long,103,257,337.3,2932.5,130,163,0
+direct,log_long,3135,257,1426.8,3069.5,122,189,0
+direct,design_long,173,257,288.3,2775.9,116,140,0

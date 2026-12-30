@@ -1,0 +1,3 @@
+mode,ready,input,read,reused,phrase_offset,generated,prefill_ms,ttft_s,accepted,offered,exact_match,checkpoint
+auto,1048576,17437,17437,0,1964,9,178844.6,178.848,6,14,True,ok
+manual,32768,32728,32728,0,3658,9,340506.4,340.514,7,8,True,pressure
