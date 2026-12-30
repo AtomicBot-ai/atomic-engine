@@ -120,6 +120,9 @@ private:
         struct Copy { const void* src; void* gpu; };
         std::vector<Copy> copies;
         bool plan_cache = false, profile = false, use_cache = false;
+        // While decoding, leave room to allocate the next prompt layout
+        // before retiring the live six-row buffers.
+        size_t workspace_margin = size_t(128) << 20;
         size_t saved = 0;
         int staged = 0, hits = 0;
         double copy_ms = 0, sync_ms = 0, experts_ms = 0, embed_ms = 0;
@@ -135,6 +138,11 @@ private:
         int stride = 0;
         float eps = 0;
     } spark_;
+    void on_reset() override { spark_.captured = spark_.injected = 0; }
+    void on_after_keep(int64_t pos) override {
+        // Never expose rejected feature rows to a later RD12 checkpoint.
+        if (long41_ && spark_.file && spark_.captured > pos) spark_.captured = int(pos);
+    }
     void on_loaded() override;
     void load_block_drafter() override;
     bool own_blocks() const override { return !!spark_.file; }

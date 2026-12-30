@@ -94,6 +94,16 @@ void DeepSeek4::shift_rows(ptrdiff_t by) {
         attn_pre_ += by * kHc;
         ffn_pre_ += by * kHc;
     }
+    // Scalar verification visits all tokens of a layer before the next
+    // layer reuses their selection. Keep each token's staged KV and L20 picks.
+    if (long41_) {
+        stage41_ += by * idx_top_k_ * head_dim_;
+        slots_ += by * idx_top_k_;
+        if (shortlist_) {
+            shortlist_ += by * Ds41IndexLayout::blocks;
+            short_keys_ += by * Ds41IndexLayout::candidates * idx_dim_;
+        }
+    }
 }
 
 // The model's output for `rows` tokens from row `first` of the call: the streams mixed by their own weights, normed.
@@ -209,7 +219,7 @@ static bool ds41_partial_attention() {
         const char* mode = std::getenv("STRATA_POLY_DS41_ATTN_STREAM");
         return mode && !std::strcmp(mode, "12");
     }();
-    return partial;
+    return partial || ds41_budget::active.staged_attention == 12;
 #else
     return false;
 #endif
@@ -390,21 +400,26 @@ void DeepSeek4::warm_host() {
 #endif
 
 void DeepSeek4::geometry41() {
-    // Until the first 513th compressed row, every visible position is selected.
-    // Keep that build's path for short requests, including its weight footprint.
+    // Persistent DSpark also needs index keys and the replay tape below 513.
+    // Short no-draft and single-prompt release runs retain their original path.
+    const bool persistent = opt_.draft && Ds41PrefillBatch::long_spark(opt_.max_context);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    long41_ = opt_.max_context > idx_top_k_ && Dsv41Groups::enabled("STRATA_POLY_DS41_LONG");
+    long41_ = persistent || (opt_.max_context > idx_top_k_ && Dsv41Groups::enabled("STRATA_POLY_DS41_LONG"));
 #endif
-    if (opt_.max_context < 1 || idx_top_k_ != 512 || (!long41_ && opt_.max_context > idx_top_k_))
-        throw std::runtime_error("deepseek41: use --max-context 1..512 or opt into STRATA_POLY_DS41_LONG=1 on CUDA");
-    const bool long_draft = long41_ && Ds41PrefillBatch::long_spark(opt_.max_context) &&
-                            opt_.draft && opt_.window == 6 && opt_.prompt_batch == Ds41PrefillBatch::rows &&
+    if (opt_.max_context < 16 || idx_top_k_ != 512 || (!long41_ && opt_.max_context > idx_top_k_))
+        throw std::runtime_error("deepseek41: use --max-context 16..512 or opt into STRATA_POLY_DS41_LONG=1 on CUDA");
+    const bool long_draft = long41_ && persistent && opt_.window == 6 && opt_.prompt_batch == Ds41PrefillBatch::rows &&
                             !opt_.pool_uncached && !opt_.gpu_experts;
-    if (long41_ && (opt_.max_context > 1048576 || opt_.max_context > shape_i("context_length") ||
-                    opt_.graphs || (!long_draft && (opt_.draft || opt_.prompt_batch > 32)) || opt_.prompt_batch < 1 ||
+    if (long41_) {
+        const auto limit = std::min<int64_t>(Ds41IndexLayout::limit, meta_u("deepseek41.context_length", 0));
+        if (opt_.max_context > limit)
+            throw std::runtime_error("deepseek41: requested context " + std::to_string(opt_.max_context) +
+                                     " exceeds GGUF/CUDA limit " + std::to_string(limit));
+    }
+    if (long41_ && (opt_.graphs || (!long_draft && (opt_.draft || opt_.prompt_batch > 32)) || opt_.prompt_batch < 1 ||
                     std::getenv("STRATA_POLY_DS41_REPLAY")))
-        throw std::runtime_error("deepseek41: long context needs <=1048576, --no-graphs, no replay and either "
-                                 "--no-draft --prompt-batch 1..32 or the 8192 DSpark micro profile");
+        throw std::runtime_error("deepseek41: CUDA indexer needs --no-graphs, no STRATA_POLY_DS41_REPLAY and either "
+                                 "--no-draft --prompt-batch 1..32 or persistent DSpark full/MICRO");
     if (split_ || opt_.batch || draft_ || !opt_.draft_model.empty())
         throw std::runtime_error("deepseek41: use one GPU, one sequence and no draft model");
     if (n_layer_ != 40 || n_embd_ != 5120 || n_vocab_ != 129280 || head_dim_ != 512 || n_head_ != 64 ||
@@ -421,12 +436,13 @@ void DeepSeek4::geometry41() {
         return out;
     };
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    const bool stage = ds41_partial_attention() || Dsv41Groups::enabled("STRATA_POLY_DS41_ATTN_STREAM");
-    if (ds41_partial_attention() &&
+    const bool stage = ds41_partial_attention() || ds41_budget::active.staged_attention == 40 ||
+                       Dsv41Groups::enabled("STRATA_POLY_DS41_ATTN_STREAM");
+    if (ds41_partial_attention() && !long_draft &&
         (!Ds41PrefillBatch::enabled() || !Dsv41Groups::enabled("STRATA_POLY_DS41_PREFILL_RELEASE") ||
          !Dsv41Groups::enabled("STRATA_POLY_DS41_DRAFT_CACHE") || opt_.prompt_batch != 64 ||
          opt_.max_context != 384 || opt_.pool_uncached || n_layer_ != Dsv41Attention::layers))
-        throw std::invalid_argument("DS41 partial attention requires the 1214 single-prompt release profile");
+        throw std::invalid_argument("DS41 partial attention requires persistent DSpark or the 1214 single-prompt profile");
     const char* trunk = std::getenv("STRATA_POLY_DS41_TRUNK");
     if (trunk && *trunk && std::strcmp(trunk, "q5_k")) {
         if (stage) throw std::invalid_argument("DS41 trunk requantization requires resident attention");
@@ -455,8 +471,8 @@ void DeepSeek4::geometry41() {
         if (src != std::vector<uint64_t>{2, 8, 14, 20} || idx_heads_ != 32 || n_rot_ != 64 || window_ != 128 ||
             array("attention.indexer.source_layers", 8) != std::vector<uint64_t>{2, 8, 14, 20, 24, 28, 32, 36} ||
             shape_i("attention.indexer.candidate_source_layer") != 20 ||
-            shape_i("attention.indexer.candidate_top_k_blocks") != 2048 ||
-            shape_i("attention.indexer.candidate_block_size") != 8)
+            shape_i("attention.indexer.candidate_top_k_blocks") != Ds41IndexLayout::blocks ||
+            shape_i("attention.indexer.candidate_block_size") != Ds41IndexLayout::block_size)
             throw std::runtime_error("deepseek41: expected the 1214 two-stage indexer");
         // The metadata also includes three draft layers after the 40 text layers.
         // Layers 37..39 share the L36 selection and the L20 cache.
@@ -526,12 +542,7 @@ void DeepSeek4::geometry41() {
         }
     }
 #endif
-    if (long41_)
-        std::fprintf(stderr, "strata-poly: native deepseek41 text, two-stage selection, context %d, "
-                             "4 KV sources, 8 index sources, host KV=%zu MiB, device keys=%zu MiB\n", opt_.max_context,
-                             (3 * size_t(opt_.max_context / 2) + opt_.max_context) * 1024 >> 20,
-                             (3 * size_t(opt_.max_context / 2) + opt_.max_context) * 256 >> 20);
-    else
+    if (!long41_)
         std::fprintf(stderr, "strata-poly: native deepseek41 text, %zu KV sources, full selection through %d, "
                              "%zu Engram layers, mapped row %zu bytes\n", src.size(), opt_.max_context, eg.size(), eg_stride_);
 }
@@ -722,7 +733,7 @@ int DeepSeek4::widest() const {
 static bool device_prefix41(int context) {
 #ifdef STRATA_DS41_R2_CUDA
     static const bool on=Dsv41Groups::enabled("STRATA_POLY_DS41_DEVICE_PREFIX");
-    return on && context==8192;
+    return on && Ds41IndexLayout{context}.supported();
 #else
     (void)context;
     return false;
@@ -769,13 +780,22 @@ void DeepSeek4::alloc_caches() {
         if (B.ratio == 4) B.keys = (uint16_t*) kv_alloc((size_t) idx_dim_ * sizeof(uint16_t), 4);
     }
     if (long41_) {
+        const Ds41IndexLayout layout{opt_.max_context};
+        const size_t compressed = 3 * size_t(opt_.max_context / 2) + opt_.max_context;
+        std::fprintf(stderr, "strata-poly: native deepseek41 text, two-stage selection, context %d, "
+                             "4 KV sources, 8 index sources, %s KV=%zu bytes, device keys=%zu bytes, "
+                             "rows=%d scores=%zu maxima=%zu candidates=%zu bytes\n", opt_.max_context,
+                             device_prefix41(opt_.max_context) ? "device" : "host", compressed * 1024, compressed * 256,
+                             rows_, size_t(rows_) * opt_.max_context * sizeof(float),
+                             size_t(rows_) * layout.maxima_stride() * sizeof(float),
+                             rows_ * (layout.list_bytes() + layout.key_bytes(idx_dim_)));
         const size_t count = size_t(rows_) * idx_top_k_;
         stage41_ = (uint16_t*) dmalloc(count * head_dim_ * sizeof(uint16_t), "1214 selected KV");
         slots_ = (int32_t*) dmalloc(count * sizeof(int32_t), "1214 local slots");
         sel_ = (int32_t*) dmalloc(count * sizeof(int32_t), "1214 selected IDs");
-        if (opt_.max_context > 16384) {
-            shortlist_ = (int32_t*) dmalloc(size_t(rows_) * 2048 * sizeof(int32_t), "1214 candidate blocks");
-            short_keys_ = (uint16_t*) dmalloc(size_t(rows_) * 16384 * idx_dim_ * sizeof(uint16_t), "1214 candidate keys");
+        if (layout.sparse()) {
+            shortlist_ = (int32_t*) dmalloc(rows_ * layout.list_bytes(), "1214 candidate blocks");
+            short_keys_ = (uint16_t*) dmalloc(rows_ * layout.key_bytes(idx_dim_), "1214 candidate keys");
         }
     }
     if (v41_) return;
@@ -808,7 +828,8 @@ void DeepSeek4::assign_scratch() {
         // The last score used in this layer is consumed before the next projection.
         score_stride_ = opt_.max_context;
         score_rows_ = rows_;
-        if (opt_.max_context > 16384) max41_ = fbuf(n * ((score_stride_ + 7) / 8));
+        const Ds41IndexLayout layout{score_stride_};
+        max41_ = layout.sparse() ? fbuf(n * layout.maxima_stride()) : nullptr;
     }
     iq_ = fbuf(n * idx_heads_ * idx_dim_);
     iw_ = fbuf(n * idx_heads_);
@@ -838,7 +859,9 @@ void DeepSeek4::squeeze(Block& B, Squeeze& S, int64_t pos, int n) {
 // 2048 blocks of eight for L24/28/32/36. Indices stay in chronological order.
 void DeepSeek4::index41(Block& B, int64_t pos, int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if (recording_ || rows_of_ || n > rows_) throw std::logic_error("1214 long context requires eager execution");
+    if (recording_ || rows_of_ || n < 1 || n > score_rows_ || pos < 0 || pos > score_stride_ - n ||
+        score_stride_ != opt_.max_context || score_rows_ != rows_)
+        throw std::logic_error("1214 indexer outside eager context or workspace");
     const int ratio = B.ratio, first = int(pos / ratio), visible = int((pos + n) / ratio);
     const int fresh = visible - first;
     Block& owner = blocks_[B.source];
@@ -853,7 +876,10 @@ void DeepSeek4::index41(Block& B, int64_t pos, int n) {
     // At most top visible keys means the selector is the identity.
     // Still publish new index keys above for a possible later long query.
     if (device_prefix41(opt_.max_context) && visible<=idx_top_k_) return;
-    const bool sparse = B.index_layer > 20 && visible > 16384;
+    constexpr int candidates = Ds41IndexLayout::candidates;
+    const bool sparse = B.index_layer > 20 && visible > candidates;
+    if (B.index_layer >= 20 && visible > candidates && (!max41_ || !shortlist_ || !short_keys_))
+        throw std::logic_error("1214 missing candidate workspace");
     const int top = idx_top_k_;
     const float scale = 1.f / std::sqrt(float(idx_heads_ * idx_dim_));
     if (visible > top) {
@@ -867,8 +893,8 @@ void DeepSeek4::index41(Block& B, int64_t pos, int n) {
         for (int t = 0; t < n; ++t) {
             const int len = int(pos) + t + 1;
             // The final (possibly partial) block was pinned and is last after sorting.
-            const int count = len <= 16384 ? len : 16384 - (8 - len % 8) % 8;
-            const auto* keys = len <= 16384 ? owner.keys : short_keys_ + size_t(t) * 16384 * idx_dim_;
+            const int count = Ds41IndexLayout::visible_keys(len);
+            const auto* keys = len <= candidates ? owner.keys : short_keys_ + size_t(t) * candidates * idx_dim_;
             dsv4_idx_score(iq_ + size_t(t) * idx_heads_ * idx_dim_, iw_ + t * idx_heads_, keys, score_,
                            score_stride_, idx_dim_, idx_heads_, 1, count - 1, 1, scale, st_, nullptr, 0);
             dsv4_select(score_, score_stride_, sel_ + t * top, top, top, 1, count - 1, 1, st_, nullptr);
@@ -877,7 +903,7 @@ void DeepSeek4::index41(Block& B, int64_t pos, int n) {
         if (visible > top)
             dsv4_idx_score(iq_, iw_, owner.keys, score_, score_stride_, idx_dim_, idx_heads_, ratio, pos, n,
                            scale, st_, nullptr, 0);
-        if (B.index_layer == 20 && visible > 16384)
+        if (B.index_layer == 20 && visible > candidates)
             dsv41_candidates(score_, score_stride_, max41_, shortlist_, B.keys, short_keys_, int(pos), n, st_);
         dsv4_select(score_, score_stride_, sel_, top, top, ratio, pos, n, st_, nullptr);
     }
@@ -1349,6 +1375,7 @@ void DeepSeek4::load_extra(const uint8_t* src, int64_t pos) {
     if (v41_) {
         // A stored checkpoint contains trunk KV and Engram history only. Failing
         // closed avoids silently injecting features from a different conversation.
+        if (block_guess_ && pos == 0) on_reset();
         if (block_guess_ && pos > 0) {
 #ifdef STRATA_DS41_R2_CUDA
             const auto* t = Ds41TurnTape::loading;
@@ -1407,7 +1434,7 @@ size_t DeepSeek4::card_row_bytes() const {
 }
 
 void DeepSeek4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
-    if (first < 0 || n < 0 || first + n > opt_.max_context)
+    if (first < 0 || n < 0 || first > opt_.max_context || n > opt_.max_context - first)
         throw std::logic_error("save_rows: the rows are outside the context");
     ck(cudaStreamSynchronize(cs(st_)), "save rows");
     for (const Block& B : blocks_) {
@@ -1428,7 +1455,8 @@ void DeepSeek4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
 }
 
 void DeepSeek4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
-    if (from < 0 || first < from || n < 0 || first + n > from + count || first + n > opt_.max_context)
+    if (from < 0 || first < from || n < 0 || first > opt_.max_context || n > opt_.max_context - first ||
+        first - from > count || n > count - (first - from))
         throw std::logic_error("load_rows: the rows are outside what was saved");
     cover(first + n);
     ck(cudaStreamSynchronize(cs(st_)), "load rows");

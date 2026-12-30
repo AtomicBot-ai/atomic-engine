@@ -139,20 +139,37 @@ class WindowsR2(unittest.TestCase):
                     self.assertEqual(command.count("--serve"), 1)
                     self.assertNotIn("STRATA_POLY_DS41", kw["env"])
                     self.assertEqual(kw["env"]["STRATA_ROUTE_TAIL_SKIP"], "0")
-                    stub = "import sys; print('READY 8192 stop', flush=True); sys.stdin.read()"
+                    if "--max-context" in cfg["args"]:
+                        self.assertEqual(command.count("--max-context"), 1)
+                        self.assertEqual(command[command.index("--max-context") + 1], "65536")
+                        size = 65536
+                    else:
+                        self.assertNotIn("--max-context", command)
+                        size = 32768
+                    stub = f"import sys; print('READY {size} stop', flush=True); sys.stdin.read()"
                     return subprocess.Popen([sys.executable, "-u", "-c", stub], **kw)
 
                 with mock.patch.object(server, "end_leftover_engines"), \
                         mock.patch.object(server.lifeline, "popen", side_effect=spawn) as launched:
                     engine = server.start_model(cfg, tok, lazy=True)[0]
                     try:
+                        self.assertEqual(engine.max_context, 0)
                         engine.restart(tries=1)
+                        self.assertEqual(engine.max_context, 32768)
+                    finally:
+                        engine.close()
+                    cfg["args"].extend(["--max-context", "65536"])
+                    engine = server.start_model(cfg, tok, lazy=True)[0]
+                    try:
+                        self.assertEqual(engine.max_context, 65536)
+                        engine.restart(tries=1)
+                        self.assertEqual(engine.max_context, 65536)
                         exe.write_bytes(b"changed")
                         with self.assertRaisesRegex(ValueError, "changed"):
                             engine.restart(tries=1)
                     finally:
                         engine.close()
-                    launched.assert_called_once()
+                    self.assertEqual(launched.call_count, 2)
 
     def test_http_lazy_restart_and_tamper(self):
         for path in self.args[1::2]:
@@ -168,6 +185,7 @@ class WindowsR2(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "not approved"):
             server.start_model(cfg, tok, lazy=True)
         package.remember_windows(cfg)
+        self.assertFalse(retired.is_ds41_r2(dict(cfg, args=[*cfg["args"], "--max-context", "32768"])))
         children = []
 
         def spawn(command, role, **kw):

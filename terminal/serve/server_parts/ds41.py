@@ -1,12 +1,31 @@
-"""The Linux CUDA DS41 R2 launcher's fixed, single-sequence text protocol."""
+"""The CUDA DS41 R2 launcher's single-sequence text protocol."""
 from __future__ import annotations
 
 from serve.frontend import Event, OutputParser
+from serve.server_parts.engines import EngineDied
+from strata_control import retired
 
-CONTEXT = 8192
 BOS, EOS = 0, 1
 ASSISTANT, THINK, END_THINK = 128804, 128821, 128822
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+class InvalidReady(EngineDied):
+    """Retrying the same command cannot fix a worker protocol mismatch."""
+
+
+def requested_context(cfg):
+    return retired.ds41_context(cfg["args"], shared=cfg.get("engine_platform") == retired.DS41_POLY)
+
+
+def ready_context(fields, expected, batch_slots):
+    context = retired.ds41_context_value(fields[1]) if len(fields) >= 2 else None
+    if (fields[0] != "READY" or context is None or (expected is not None and context != expected)
+            or "stop" not in fields[2:] or batch_slots):
+        size = expected if expected is not None else f"{retired.DS41_MIN_CONTEXT}..{retired.DS41_MAX_CONTEXT}"
+        raise InvalidReady(f"ds41-r2 expected READY {size} stop without batch slots, "
+                           f"got {' '.join(fields)[:120]} (batch_slots={batch_slots})")
+    return context
 
 
 def check_binding(host, key):
@@ -17,8 +36,10 @@ def check_binding(host, key):
 def check_settings(cfg):
     if cfg.get("parallel", 1) != 1 or cfg.get("replicas") or cfg.get("split_serve"):
         raise ValueError("ds41-r2 runs one request at a time on one GPU")
-    if cfg.get("max_context", CONTEXT) != CONTEXT or cfg.get("window", 6) != 6:
-        raise ValueError("ds41-r2 requires context 8192 and window 6")
+    if cfg.get("window", 6) != 6:
+        raise ValueError("ds41-r2 requires window 6")
+    if "max_context" in cfg and (type(cfg["max_context"]) is not int or cfg["max_context"] != requested_context(cfg)):
+        raise ValueError("ds41-r2 max_context must match the launch command. Use setup --family ds41-r2 --context N")
     for key in ("vision", "images", "max_active_decode", "decode_quantum", "warm_start",
                 "pin_dir", "cache_dir", "pin_cache_mib", "shared_prefix_mib", "shared_prefix_dir",
                 "radix_prefix", "prefill_cache_bias", "prefill_cache_bias_max", "prefill_prefetch",

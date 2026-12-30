@@ -12,6 +12,7 @@ constexpr uint64_t GiB = 1024 * MiB;
 struct Plan {
     uint64_t reserve = 0;
     uint64_t experts = 0;
+    int staged_attention = 0;  // 1214 Q5_K layer pairs copied from pinned RAM
     explicit operator bool() const { return reserve != 0; }
     uint64_t checkpoint() const { return reserve ? reserve - GiB : 18 * GiB; }
     uint64_t ahead() const { return reserve ? reserve : 16 * GiB; }
@@ -21,11 +22,15 @@ inline Plan active{};
 
 // Keep a 1 GiB gap between reclaim and the hard boundary, at least
 // 8 GiB after a layer, and another 2 GiB for load-time host allocations.
-inline Plan plan(uint64_t available, uint64_t requested_floor = 0) {
+inline uint64_t host_floor(uint64_t available, uint64_t requested_floor) {
     const uint64_t target = std::clamp<uint64_t>(available / 3, 9 * GiB, 20 * GiB);
-    const uint64_t floor = std::max(requested_floor, target / (256 * MiB) * (256 * MiB));
-    if (available < 12 * GiB || floor > available - 3 * GiB) return {};
-    return {floor, (available - floor - 2 * GiB) / MiB * MiB};
+    return std::max(requested_floor, target / (256 * MiB) * (256 * MiB));
+}
+inline Plan plan(uint64_t available, uint64_t requested_floor = 0, uint64_t occupied = 0) {
+    const uint64_t floor = host_floor(available, requested_floor);
+    if (available < 12 * GiB || floor > available - 3 * GiB || occupied > available - floor - 3 * GiB)
+        return {};
+    return {floor, (available - floor - 2 * GiB - occupied) / MiB * MiB};
 }
 
 // cudaMemGetInfo is sampled after dense, KV, draft and prefill allocations.

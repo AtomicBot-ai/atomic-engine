@@ -44,6 +44,31 @@ static void residency() {
     CHECK(!std::fclose(f));
 }
 
+static void context() {
+    using Batch = P::Ds41PrefillBatch;
+    using Index = P::Ds41IndexLayout;
+    CHECK(!Batch::long_spark(15) && !Batch::long_spark(1048577));
+    for (int c : {16, 63, 64, 384, 512, 513, 8192, 8193, 16384, 16385, 32768, 65536, 1048575, 1048576}) {
+        CHECK(Batch::long_spark(c));
+        CHECK(Batch::prompt_rows(c) == std::min(64, c));
+        const Index layout{c};
+        CHECK(layout.maxima_stride() == (c > 16384 ? (c + 7) / 8 : 0));
+        CHECK(layout.list_bytes() + layout.key_bytes(128) == (c > 16384 ? 4202496u : 0u));
+    }
+    // A mixed prefill or verification tile can begin on any alignment.
+    for (int n : {6, 64}) {
+        for (int t = 0; t < n; ++t) {
+            const int end = 16384 - n / 2 + t + 1;
+            const int skipped = std::max(0, (end + 7) / 8 - 2048);
+            CHECK(Index::visible_keys(end) == end - 8 * skipped);
+        }
+    }
+    CHECK(Index::visible_keys(1048575) == 16383 && Index::visible_keys(1048576) == 16384);
+    CHECK(!setenv("STRATA_POLY_DS41_PREFILL_RELEASE", "1", 1));
+    CHECK(!Batch::long_spark(384));
+    CHECK(!setenv("STRATA_POLY_DS41_PREFILL_RELEASE", "0", 1));
+}
+
 static void schedule() {
     for (const char* name : {"SCHEDULE","AUTO_MEMORY","ASYNC_SEED","SEED_IDLE","SEED_DEMAND",
                              "SEED_RESIDENT","PREFILL_WIDE","HYBRID","EXPERT_RAM_TRACE",
@@ -60,7 +85,7 @@ static void schedule() {
     int owner;
     P::Dsv41Memory m(&owner, true);
     CHECK(m.active == &m && m.direct_vram && !m.forecast);
-    CHECK(P::Ds41PrefillBatch::long_spark(8192) && !P::Ds41PrefillBatch::long_spark(384));
+    context();
     CHECK(P::Ds41PrefillBatch::phase_head(0) && P::Ds41PrefillBatch::phase_head(1));
     P::Ds41Schedule small, large;
     CHECK(small.enabled() && small.background() && small.idle_only());

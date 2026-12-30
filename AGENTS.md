@@ -37,6 +37,16 @@ backend compatible.
 
 ### Auto and performance coverage
 
+Context length must remain adjustable for every model, including Auto with a speculative draft.
+Accept `--max-context N` alongside `--auto` and propagate setup's `--context N` through the saved
+profile, worker and HTTP server. Honor the requested size or report the limiting constraint clearly.
+Without an override, select a context from the model metadata, actual backend capabilities and
+available RAM and VRAM, including the draft, temporary buffers and safety reserves. Never turn
+a benchmark size or a release preset into a fixed context limit. Keep model and kernel safety checks.
+Use the worker's actual context for request validation and advertised limits. Before release, test
+Auto, a manual size above the previous default, boundary requests and out-of-budget handling.
+Disclose real limits and any untested operating systems, hardware and context sizes.
+
 Design Auto for every supported model and backend. Choose optimizations by the available operations,
 input layout, precision, memory headroom and workload. Do not gate a performance policy on OS macros,
 processor names or GPU marketing names. Isolate necessary platform APIs and instruction-set checks

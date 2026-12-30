@@ -25,6 +25,9 @@ DS41_WINDOWS = "windows-x64"
 DS41_WINDOWS_EXE = "atomic-engine-r2.exe"
 DS41_MODEL = "DeepSeek-V4.1-Flash-1214"
 DS41_MODES = ("auto", "full", "b35", "b40")
+DS41_LEGACY_CONTEXT = 8192
+DS41_MIN_CONTEXT = 16
+DS41_MAX_CONTEXT = 1048576
 ENGINE_NAMES = ("strata-dsv41", "strata-dsv41.exe")
 #: the model sizes setup and `strata launch` offered under --family deepseek41 (lower case); "UD-IQ1_M" and "UD-IQ1_S" are not here: they are also
 #: Unsloth Qwen names
@@ -158,12 +161,19 @@ def is_ds41_r2(cfg: Any) -> bool:
             return False
     elif exe.name != "atomic-engine" or cfg.get("engine_platform") == DS41_WINDOWS:
         return False
-    return ds41_options(cfg.get("args")) is not None
+    return ds41_options(cfg.get("args"), shared=cfg.get("engine_platform") == DS41_POLY) is not None
 
 
-def ds41_options(args: Any) -> dict[str, str] | None:
+def ds41_context_value(value: str) -> int | None:
+    """Canonical decimal tokens only, including when reading an untrusted run config."""
+    if re.fullmatch(r"[1-9][0-9]{0,6}", value) and DS41_MIN_CONTEXT <= int(value) <= DS41_MAX_CONTEXT:
+        return int(value)
+    return None
+
+
+def ds41_options(args: Any, *, shared: bool = False) -> dict[str, str] | None:
     """Parse the saved launcher contract identically at setup and native spawn."""
-    if (not isinstance(args, list) or not 4 <= len(args) <= 11
+    if (not isinstance(args, list) or not 4 <= len(args) <= (13 if shared else 11)
             or not all(isinstance(s, str) and "\0" not in s for s in args)
             or args[0] != "--model" or args[2] != "--draft"
             or not Path(args[1]).is_absolute() or not Path(args[3]).is_absolute()):
@@ -171,9 +181,14 @@ def ds41_options(args: Any) -> dict[str, str] | None:
     opts = {}
     it = iter(args[4:])
     for flag in it:
-        if flag in opts or flag not in ("--micro", "--mode", "--no-dynamic-cache", "--expert-threads"):
+        if flag in opts:
             return None
         value = "1" if flag == "--no-dynamic-cache" else next(it, "")
+        if flag == "--max-context" and shared:
+            if ds41_context_value(value) is None:
+                return None
+        elif flag not in ("--micro", "--mode", "--no-dynamic-cache", "--expert-threads"):
+            return None
         if ((flag == "--micro" and not Path(value).is_absolute())
                 or (flag == "--mode" and value not in DS41_MODES)
                 or (flag == "--expert-threads" and not re.fullmatch(r"[1-9]|[1-5][0-9]|6[0-4]", value))):
@@ -182,6 +197,16 @@ def ds41_options(args: Any) -> dict[str, str] | None:
     if opts.get("--mode") in ("b35", "b40") and "--micro" not in opts:
         return None
     return opts
+
+
+def ds41_context(args: list[str], *, shared: bool) -> int | None:
+    """The launcher's required context, or None when the shared worker decides at each start."""
+    opts = ds41_options(args, shared=shared)
+    if opts is None:
+        raise ValueError("Invalid DS41 R2 launcher arguments")
+    if not shared:
+        return DS41_LEGACY_CONTEXT
+    return int(opts["--max-context"]) if "--max-context" in opts else None
 
 
 def config_reason(cfg: Any) -> str | None:

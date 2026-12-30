@@ -13,14 +13,14 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import frontend, runconfig, server  # noqa: E402
-from strata_control import ds41_package  # noqa: E402
+from strata_control import ds41_package, retired  # noqa: E402
 
 ASSETS = Path(os.environ.get("DS41_R2_TOKENIZER", Path(__file__).resolve().parents[2] / "build/ds41-r2/micro-v2/assets")).resolve()
 STUB = r"""
 import json, sys, struct
 replies = iter(json.loads(sys.argv[1]))
 print("INFO grammar=1 logit_bias=1 batch_slots=0 bin_tok=1")
-print("READY 8192 stop", flush=True)
+print("READY", sys.argv[2] if len(sys.argv) > 2 else "8192", "stop", flush=True)
 while True:
     line = sys.stdin.buffer.readline().decode().strip()
     if not line or line == "QUIT":
@@ -108,6 +108,79 @@ class DS41HTTP(unittest.TestCase):
                 server.model_settings({**cfg, **field})
         with self.assertRaisesRegex(ValueError, "logprobs"):
             server.ds41.check_request({"logprobs": 0})
+
+    def shared_cfg(self, *args):
+        return dict(self.cfg, engine_platform=retired.DS41_POLY, cuda=13, lib_dirs=[], exe_sha256="a" * 64,
+                    exe=str(self.root / retired.DS41_POLY_EXE), args=[*self.cfg["args"], *args])
+
+    def test_auto_context_lazy_reload_and_boundary(self):
+        cfg = self.shared_cfg()
+        contexts = iter([32768, 16384])
+        prompt = [0, 128803, 100, 128804, 128822]
+        tok = SimpleNamespace(pre="deepseek41", encode=lambda *a, **kw: prompt, token_bytes=lambda i: b"x")
+
+        def spawn(name, cmd, **kwargs):
+            self.assertEqual(cmd[1:3], ["--serve", "--auto"])
+            self.assertNotIn("--max-context", cmd)
+            return subprocess.Popen([sys.executable, "-u", "-c", STUB, "[[100,1]]", str(next(contexts))], **kwargs)
+
+        with mock.patch.object(ds41_package, "validate_poly"), mock.patch.object(server, "end_leftover_engines"), \
+                mock.patch.object(server, "popen", spawn):
+            engine, _, defaults, _, _ = server.start_model(cfg, tok, lazy=True)
+            self.addCleanup(engine.close)
+            tpl = self.root / "chat_template.jinja"
+            tpl.write_text("test prompt", encoding="utf-8")
+            svc = server.Service(engine, tok, server.ChatTemplate(tpl), cfg["model_name"],
+                                 sampling_defaults=defaults, fit_max_tokens=False)
+            svc.api_key = "test"
+            svc.models_root = self.root
+            svc.config_path = self.root / "strata-ds41-r2.json"
+            svc.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+            self.assertFalse(svc.loaded())
+            self.assertNotIn("context_length", svc.v1_models()[0])
+            for size in (32768, 16384):
+                room = size - len(prompt) - 8
+                status, result = self.post(svc)
+                self.assertEqual(status, 200, result)
+                self.assertEqual(json.loads((self.root / "requests").read_text().splitlines()[-1]), [room, prompt])
+                self.assertEqual(svc.models()[0]["context"], size)
+                model = svc.v1_models()[0]
+                self.assertEqual(model["context_length"], size)
+                self.assertEqual(model["meta"]["n_ctx"], size)
+                self.assertEqual(self.post(svc, max_tokens=room + 1)[0], 400)
+                with self.assertRaisesRegex(ValueError, f"8 <= {size}"):
+                    next(engine.generate(prompt, room + 1, {}, None))
+                engine.unload()
+            self.assertEqual(len((self.root / "requests").read_text().splitlines()), 2)
+
+    def test_context_mismatch_on_restart(self):
+        cfg = self.shared_cfg("--max-context", "65536")
+        for change in ({"max_context": 8192}, {"window": 2}):
+            with self.assertRaises(ValueError):
+                server.model_settings(dict(cfg, **change))
+        sizes = iter(["65536", "8192"])
+
+        def spawn(name, cmd, **kwargs):
+            self.assertEqual(cmd[cmd.index("--max-context") + 1], "65536")
+            return subprocess.Popen([sys.executable, "-u", "-c", STUB, "[]", next(sizes)], **kwargs)
+
+        with mock.patch.object(ds41_package, "validate_poly"), mock.patch.object(server, "end_leftover_engines"), \
+                mock.patch.object(server, "popen", spawn):
+            engine = server.start_model(cfg, SimpleNamespace(pre="deepseek41"))[0]
+            self.addCleanup(engine.close)
+            with self.assertRaisesRegex(server.EngineDied, "READY 65536.*READY 8192"):
+                engine.restart()
+            self.assertFalse(engine.alive())
+            self.assertEqual(engine.max_context, 0)
+            self.assertEqual(engine.known_ctx, 65536)
+
+    def test_invalid_ready(self):
+        for line, expected, slots in (("READY 32768 stop", 8192, 0), ("READY 0 stop", None, 0),
+                                      ("READY 15 stop", None, 0), ("READY 1048577 stop", None, 0),
+                                      ("READY NaN stop", None, 0), ("READY", None, 0),
+                                      ("READY 32768", None, 0), ("READY 32768 stop", None, 1)):
+            with self.subTest(line=line), self.assertRaises(server.EngineDied):
+                server.ds41.ready_context(line.split(), expected, slots)
 
     @unittest.skipUnless((ASSETS / "tokenizer.json").exists(), "optional official 1214 assets")
     def test_automatic_tool_after_thinking(self):

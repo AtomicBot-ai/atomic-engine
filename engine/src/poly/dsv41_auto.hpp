@@ -15,6 +15,7 @@ namespace strata::poly {
 struct Ds41Auto {
     std::vector<std::string> args;
     std::vector<char*> pointers;
+    int requested_context = 0;  // omitted, never a valid CLI value
 
     static void preset(const std::string& name, const std::string& value) {
         if (std::getenv(name.c_str())) return;
@@ -51,7 +52,12 @@ struct Ds41Auto {
                 if (parsed.ec != std::errc{} || parsed.ptr != end || workers < 1 || workers > 64)
                     throw std::invalid_argument("DS41 expert threads must be in 1..64");
             } else if (flag == "--max-context") {
-                if (value() != "8192") throw std::invalid_argument("DS41 requires context 8192");
+                if (requested_context) throw std::invalid_argument("duplicate DS41 --max-context");
+                const auto n = value();
+                const char* end = n.data() + n.size();
+                const auto parsed = std::from_chars(n.data(), end, requested_context);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || requested_context < 16 || requested_context > 1048576)
+                    throw std::invalid_argument("DS41 --max-context must be an integer in 16..1048576, within the GGUF limit");
             } else if (flag == "--ram-experts-mib" || flag == "--vram-reserve-mib" ||
                        flag == "--pin-workers" || flag == "--host-budget-mib") {
                 extra.push_back(flag);
@@ -83,7 +89,7 @@ struct Ds41Auto {
                        "PARALLEL_ENGRAM","PARALLEL_HEAD","GROUP_OUTPUT","PAIR_QKV","JOIN","ROUTE_SYNC",
                        "SHORT_ATTN","MIX_BLOCKS","PREFER_RESIDENT","BATCH_RESIDENT","SPARSE_ENGRAM",
                        "QUICK_GPU","R2_DEVICE_ACT","SKIP_VERIFY_SAMPLES"}) set(k);
-        for (auto k : {"ATTN_STREAM","EXPERT_TILES","HYBRID_AHEAD","HYBRID_TRIPLES","PREFILL_RELEASE",
+        for (auto k : {"EXPERT_TILES","HYBRID_AHEAD","HYBRID_TRIPLES","PREFILL_RELEASE",
                        "RD11_TRIM","MICRO_COST"}) set(k, "0");
         set("DENSE","q4_0");
         set("TRUNK","q5_k");
@@ -105,10 +111,11 @@ struct Ds41Auto {
             set("VERIFY_SWAP_MAX","16");
             set("VERIFY_SWAP_TOTAL","256");
         }
-        args = {argv[0], "--model", model, "--serve", "--max-context", "8192", "--no-graphs",
+        args = {argv[0], "--model", model, "--serve", "--no-graphs",
                 "--threads", std::to_string(workers), "--window", "6", "--no-gpu-experts", "--no-pool-uncached",
                 "--prompt-batch", "64", "--stage-mib", "40", "--stage-read-mib", "0",
                 "--conversation-cache-mib", "0", "--prompt-cache", "0", "--no-radix-prefix", "--lookup", "0"};
+        if (requested_context) args.insert(args.end(), {"--max-context", std::to_string(requested_context)});
         if (std::find(extra.begin(), extra.end(), "--vram-reserve-mib") == extra.end())
             args.insert(args.end(), {"--vram-reserve-mib","1024"});
         args.insert(args.end(), extra.begin(), extra.end());

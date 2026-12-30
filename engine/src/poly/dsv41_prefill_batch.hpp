@@ -1,12 +1,29 @@
 #pragma once
 
 #include "dsv41_groups.hpp"
+#include <cstddef>
 #include <cstring>
 #include "dsv41_phase.hpp"
 
 #include <vector>
 
 namespace strata::poly {
+// 1214 L20 selects whole blocks. Later indexers score the selected keys,
+// excluding the unfilled tail of the final (always retained) block.
+struct Ds41IndexLayout {
+    int context;
+    static constexpr int limit = 1048576;
+    static constexpr int blocks = 2048, block_size = 8, candidates = blocks * block_size;
+    constexpr bool supported() const { return context >= 16 && context <= limit; }
+    constexpr bool sparse() const { return context > candidates; }
+    constexpr int maxima_stride() const { return sparse() ? (context + block_size - 1) / block_size : 0; }
+    constexpr size_t list_bytes() const { return sparse() ? blocks * sizeof(int32_t) : 0; }
+    constexpr size_t key_bytes(int dim) const { return sparse() ? size_t(candidates) * dim * sizeof(uint16_t) : 0; }
+    static constexpr int visible_keys(int length) {
+        return length <= candidates ? length : candidates - (block_size - length % block_size) % block_size;
+    }
+};
+
 // The draft tape belongs only to a single in-process checkpoint. Nothing
 // changes in the disk/pin format or the normal DSpark load_state guard.
 struct Ds41TurnTape {
@@ -29,10 +46,11 @@ struct Ds41PrefillBatch {
     static constexpr int rows = 64, used = 6;
     static constexpr int routes = rows * used;
 
-    // The CUDA long indexer must run eagerly. Keep the existing short profile
-    // and the independent no-draft long-context research path unchanged.
+    // Use the same indexer and replay tape even for short persistent sessions.
+    // PREFILL_RELEASE remains the separate single-prompt 384-token profile.
+    static constexpr int prompt_rows(int context) { return context < rows ? context : rows; }
     static bool long_spark(int context) {
-        return context == 8192 && enabled() &&
+        return Ds41IndexLayout{context}.supported() && enabled() &&
                (micro_head() || Dsv41Groups::enabled("STRATA_POLY_DS41_FULL_SIX")) &&
                Dsv41Groups::enabled("STRATA_POLY_DS41_LONG") &&
                Dsv41Groups::enabled("STRATA_POLY_DS41_GPU_BATCH") &&

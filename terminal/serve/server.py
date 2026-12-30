@@ -1896,8 +1896,13 @@ class StrataEngine:
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
         self._pump_terminated = False
-        self.max_context = ds41.CONTEXT if self.ds41_r2 else (
-            int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096)
+        if self.ds41_r2:
+            # Auto has no limit to advertise before READY. Re-read the launch request on
+            # restart: the previous worker's memory budget does not constrain the new one.
+            expected_ctx = retired.ds41_context(args, shared=bool(self._ds41_poly))
+            self.max_context = expected_ctx or 0
+        else:
+            self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
@@ -2012,21 +2017,26 @@ class StrataEngine:
                     start_info[k] = int(v) if v.lstrip("-").isdigit() else v
             if line.startswith("READY"):
                 f = line.split()
-                self.max_context = int(f[1])
+                if self.ds41_r2:
+                    try:
+                        self.max_context = ds41.ready_context(f, expected_ctx, start_info.get("batch_slots", 0))
+                    except ds41.InvalidReady:
+                        loading.set()
+                        proc.kill()
+                        proc.wait()
+                        proc.stdin.close()
+                        proc.stdout.close()
+                        if log:
+                            self.log.close()
+                        raise
+                else:
+                    self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
                 self.can_hold = "hold" in f[2:]
                 self.can_hold_batch = "holdb" in f[2:]
                 break
         loading.set()
         if self.ds41_r2 and self.max_context > 0:
-            if self.max_context != ds41.CONTEXT or not self.can_stop or start_info.get("batch_slots", 0):
-                proc.kill()
-                proc.wait()
-                proc.stdin.close()
-                proc.stdout.close()
-                if log:
-                    self.log.close()
-                raise RuntimeError("ds41-r2 expected READY 8192 stop without batch slots")
             # INFO advertises the generic binary's features, including host logits
             # and grammar. DSpark 1214 cannot use these with its greedy verifier.
             start_info.update(grammar=0, grammar_tool=0, logit_bias=0, sessions=0, disk_pins=0)
@@ -2521,6 +2531,8 @@ class StrataEngine:
                 try:
                     self.__init__(*self.spawn)
                     break
+                except ds41.InvalidReady:
+                    raise
                 except RuntimeError:
                     try:
                         self.proc.wait(timeout=60)
@@ -5143,8 +5155,8 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         if self.ds41_r2:
             ds41.check_request(sampling or {})
-            if embeddings or prefill_only or not ids or max_new < 1 or len(ids) + max_new + CTX_SLACK > ds41.CONTEXT:
-                raise ValueError("ds41-r2 requires text with prompt + max_new + 8 <= 8192")
+            if embeddings or prefill_only or not ids or max_new < 1 or len(ids) + max_new + CTX_SLACK > self.max_context:
+                raise ValueError(f"ds41-r2 requires text with prompt + max_new + {CTX_SLACK} <= {self.max_context}")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
         if getattr(self, "batch", 0) and not prefill_only:
@@ -8632,6 +8644,8 @@ class Service:
             e["current"] = mine is not None and Path(e["config"]).resolve() == mine
             if e["current"]:
                 e["status"] = "loaded" if self.loaded() else "unloaded"
+                if self.ds41_r2:
+                    e["context"] = self.reported_ctx() or None
             elif self.gate.switching == config_key(e["config"]):
                 e["status"] = "loading"                   # #38: a switch to it runs now
         return out
@@ -8648,6 +8662,8 @@ class Service:
             raise KeyError(name)
         if target["current"]:
             self.load()
+            if self.ds41_r2:
+                target["context"] = self.reported_ctx()
             return {**target, "status": "loaded"}
         if target["status"] == "unavailable":
             raise ValueError(f"{target['id']} cannot be loaded: {target['problem']}")
@@ -8911,7 +8927,8 @@ class Service:
         # the context size under the names other APIs use too (vLLM's max_model_len, OpenRouter's context_length), so
         # a client that sizes its window from /v1/models reads it
         model = {"id": self.model, "object": "model", "status": {"value": "loaded"},
-                 "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx, "meta": {"n_ctx": ctx},
+                 **({"max_model_len": ctx, "context_length": ctx, "max_context_length": ctx, "meta": {"n_ctx": ctx}}
+                    if ctx or not self.ds41_r2 else {}),
                  "architecture": {"input_modalities": ["text", "image"] if self.vision is not None or self.has_vision() else ["text"],
                                   "output_modalities": ["text"]}}
         efforts = self.supported_reasoning_efforts()
@@ -16732,7 +16749,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         effort_end = None
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
-            max_context=ds41.CONTEXT if r2 else 32768,
+            max_context=(ds41.requested_context(cfg) or 32768) if r2 else 32768,
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
@@ -16942,8 +16959,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.start_idle_unload()
     svc.start_vision_idle()
     here = "[::1]" if a.host == "::" else "127.0.0.1" if a.host in ("0.0.0.0", "") else f"[{a.host}]" if ":" in a.host else a.host
+    context_label = "Auto on load" if r2 and not engine.max_context else f"{engine.max_context} tokens"
     print(f"ready: http://{here}:{bound_port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
-          f"context {engine.max_context} tokens{', images on' if svc.has_vision() else ''}"
+          f"context {context_label}{', images on' if svc.has_vision() else ''}"
           f"{', API key required' if svc.api_key else ''})", flush=True)
     print(f"       Monitor: http://{here}:{bound_port}/ in a browser; close this window to stop the model", flush=True)
     if a.host not in ("127.0.0.1", "localhost", "::1"):

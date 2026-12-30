@@ -119,7 +119,7 @@ def check_endpoint(cfg: dict) -> None:
         raise ValueError("Supply --api-key when serving ds41-r2 outside localhost")
 
 
-def launcher_args(a) -> list[str]:
+def launcher_args(a, *, shared: bool = False) -> list[str]:
     """Format the paths already checked or fetched by setup."""
     if a.ds41_mode in ("b35", "b40") and not a.ds41_micro:
         raise ValueError(f"--ds41-mode {a.ds41_mode} requires --ds41-micro")
@@ -133,6 +133,8 @@ def launcher_args(a) -> list[str]:
         args += ["--mode", a.ds41_mode]
     if a.ds41_no_dynamic_cache:
         args.append("--no-dynamic-cache")
+    if shared and a.context is not None:
+        args += ["--max-context", str(a.context)]
     return args
 
 
@@ -157,7 +159,7 @@ def check_saved(cfg: dict) -> None:
 
 
 def poly_args(args: list[str], env: dict | None) -> list[str]:
-    opts = retired.ds41_options(args)
+    opts = retired.ds41_options(args, shared=True)
     if opts is None:
         raise ValueError("Invalid DeepSeek 1214 arguments")
     if any(k.upper().startswith("STRATA_POLY_DS41") or k.upper() == "MICRO_V2_CUTOFF"

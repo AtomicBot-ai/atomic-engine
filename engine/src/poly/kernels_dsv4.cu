@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -994,17 +995,21 @@ __global__ void candidate_max_kernel(const float* score, int stride, float* maxi
     if (8 * b >= end) return;
     float m = -INFINITY;
     if (8 * (b + 1) >= end) m = INFINITY;
-    else for (int i = 0; i < 8; ++i) m = fmaxf(m, score[size_t(t) * stride + 8 * b + i]);
+    else {
+        for (int i = 0; i < 8; ++i) m = fmaxf(m, score[size_t(t) * stride + 8 * b + i]);
+        // Reserve +inf for the pinned tail, even if a projected score overflowed.
+        m = fminf(m, FLT_MAX);
+    }
     maxima[size_t(t) * ((stride + 7) / 8) + b] = m;
 }
 
 __global__ void candidate_keys_kernel(const uint4* keys, const int32_t* picks, uint4* compact, int pos) {
     const int t = blockIdx.y, b = blockIdx.x;
     const int end = pos + t + 1;
-    if (end <= 16384) return;   // may cross the boundary inside a batch
-    const int src = picks[t * 2048 + b] * 8;
+    const size_t block = size_t(t) * 2048 + b;
+    const int src = picks[block] * 8;
     const int i = threadIdx.x;  // 8 rows of 128 halves
-    if (src + i / 16 < end) compact[(t * 2048 + b) * 128 + i] = keys[src * 16 + i];
+    if (src + i / 16 < end) compact[block * 128 + i] = keys[size_t(src) * 16 + i];
 }
 
 __global__ void stage41_kernel(const uint4* src, const int32_t* sel, const int32_t* picks, uint4* dst,
@@ -1013,7 +1018,7 @@ __global__ void stage41_kernel(const uint4* src, const int32_t* sel, const int32
     if (i >= visible) return;
     const int slot = t * 512 + i;
     const int k = sel[slot];
-    const int row = picks && visible > 16384 ? picks[t * 2048 + k / 8] * 8 + k % 8 : k;
+    const int row = picks && visible > 16384 ? picks[size_t(t) * 2048 + k / 8] * 8 + k % 8 : k;
     dst[size_t(slot) * 64 + threadIdx.x] = src[size_t(row) * 64 + threadIdx.x];
     if (!threadIdx.x) slots[slot] = slot;
 }
@@ -1045,7 +1050,19 @@ void dsv41_fp4(float* values, uint16_t* keys, int count, void* stream) {
 
 void dsv41_candidates(const float* scores, int stride, float* maxima, int32_t* picks, const uint16_t* keys,
                       uint16_t* compact, int pos, int n, void* stream) {
+    if (n < 1 || pos < 0 || stride > 1048576 || n > stride || pos > stride - n)
+        throw std::invalid_argument("1214 candidate rows outside context");
+    // In a mixed tile, the dense prefix still uses the owner's original
+    // keys. Keep the sparse suffix at its original row offsets for L24..36.
+    const int skip = std::clamp(16384 - pos, 0, n);
+    if (skip == n) return;
     const int pitch = (stride + 7) / 8;
+    scores += size_t(skip) * stride;
+    maxima += size_t(skip) * pitch;
+    picks += size_t(skip) * 2048;
+    compact += size_t(skip) * 16384 * IDX_DIM;
+    pos += skip;
+    n -= skip;
     candidate_max_kernel<<<dim3(grid((pos + n + 7) / 8, 256), n), 256, 0, cs(stream)>>>(scores, stride, maxima, pos);
     ck("1214 block scores");
     // floor((p + 7 + 1) / 8) is the ceiling of the length in blocks.

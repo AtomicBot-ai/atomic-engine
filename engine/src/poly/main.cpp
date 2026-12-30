@@ -33,6 +33,7 @@
 #ifdef STRATA_DS41_R2_CUDA
 #include "deepseek4.hpp"
 #include "dsv41_auto.hpp"
+#include "dsv41_context_cuda.hpp"
 #endif
 #include "dsv41_prefill_batch.hpp"
 #include "runtime.hpp"
@@ -1749,7 +1750,7 @@ struct Session {
             r.resume = kept.resume(ids, prefill_only);
         } else {
             if (!greedy || prefill_only || grammar || !pictures.at.empty() || !co_read.empty() ||
-                calibration || engine.max_context() != 8192 || !engine.has_own_blocks() ||
+                calibration || !strata::poly::Ds41IndexLayout{engine.max_context()}.supported() || !engine.has_own_blocks() ||
                 engine.meta_u("deepseek41.block_count", 0) != 40 || engine.max_window() != 6 ||
                 engine.sequences() != 1 || flags.o.radix_prefix ||
                 !strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_LONG") ||
@@ -7861,7 +7862,8 @@ void usage() {
         "  --qwen4-mtp            enable embedded draft, default lookup 0\n"
         "  --auto                 tune serial MTP and compatible Qwen4 memory and expert paths\n"
 #ifdef STRATA_DS41_R2_CUDA
-        "  --serve --auto --model FIRST --ds41-draft PATH   DeepSeek 1214 with DSpark (8192 tokens)\n"
+        "  --serve --auto --model FIRST --ds41-draft PATH [--max-context N]   DeepSeek 1214 with DSpark\n"
+        "                         omit N to size from RAM and VRAM, or require 16..min(GGUF limit, 1048576)\n"
         "  --ds41-micro PATH      optional MICRO head for --ds41-mode b35 or b40 (default with MICRO)\n"
         "  --ds41-no-dynamic-cache  disable B40 expert replacement during verification\n"
 #endif
@@ -7903,7 +7905,7 @@ void usage() {
                  "  --shard PATH           further GGUF file of the model, repeatable: a renamed or\n"
                  "                         metadata-stripped split the loader cannot derive from the\n"
                  "                         split metadata (each named file is opened as a shard)\n"
-                 "  --max-context N        tokens the attention caches hold (default 8192)\n"
+                 "  --max-context N        tokens the attention caches hold (model-specific in Auto)\n"
                  "  --threads N            CPU threads for the experts that are not in VRAM (default: 70%% of the usable\n"
                  "                         CPUs; all of them in a container with a CPU quota)\n"
                  "  --vram-reserve-mib N   VRAM left free beside the expert cache, 256 at least (default: a\n"
@@ -9107,7 +9109,7 @@ static void configure_qwen4_auto(Options& o, const strata::poly::Qwen4Overrides&
                  std::getenv("STRATA_POLY_Q4_DRAFT_SPARE") ? std::getenv("STRATA_POLY_Q4_DRAFT_SPARE") : "0");
 }
 
-#if defined(STRATA_POLY_NEMOCHONK) || defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_NEMOCHONK) || defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL) || defined(STRATA_DS41_R2_CUDA)
 // Only Nano has a separate argument parser. Never send an unknown architecture
 // or an unreadable shard to Nano. Engine::open owns the general model registry.
 static std::unique_ptr<strata::GgufFile> auto_target(const std::string& path, bool& nano, bool* ds41 = nullptr) {
@@ -9495,7 +9497,7 @@ int main(int argc, char** argv) {
         (argc > 2 && std::strcmp(argv[1], "--serve") == 0 && std::strcmp(argv[2], "--nemochonk") == 0))
         return nemochonk_main(argc, argv);
 #endif
-#if defined(STRATA_POLY_NEMOCHONK) || defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_POLY_NEMOCHONK) || defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL) || defined(STRATA_DS41_R2_CUDA)
     std::unique_ptr<strata::GgufFile> muse_file;
     bool nano = false;
     if (std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; })) {
@@ -10559,7 +10561,17 @@ int main(int argc, char** argv) {
     bool enlarged_prompt = false;
     std::unique_ptr<Engine> loaded;
     try {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        strata::poly::ds41_budget::Plan context_plan;
+        uint64_t ds41_available = 0;
+#endif
 #ifdef STRATA_DS41_R2_CUDA
+        if (!ds41_args.args.empty()) {
+            if (!strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_AUTO_MEMORY"))
+                throw std::invalid_argument("DS41 Auto requires STRATA_POLY_DS41_AUTO_MEMORY=1");
+            context_plan = strata::poly::ds41_budget::configure_context(
+                o, ds41_args.requested_context, uint64_t(cache.min_free_mib) << 20, ds41_available);
+        }
         if (strata::poly::Ds41Schedule::enabled()) {
             using Groups = strata::poly::Dsv41Groups;
             const bool full = Groups::enabled("STRATA_POLY_DS41_FULL_SIX");
@@ -10571,7 +10583,7 @@ int main(int argc, char** argv) {
                 !Groups::enabled("STRATA_POLY_DS41_RD11_INPUT_GUARD") ||
                 o.gpu_experts || o.pool_uncached || o.batch || !o.draft ||
                 (full && strata::poly::Ds41PrefillBatch::micro_head()))
-                throw std::invalid_argument("DS41 R2 needs single-stream mapped 8K DSpark with input guard");
+                throw std::invalid_argument("DS41 R2 needs single-stream mapped DSpark with input guard");
             if (swap && (!profile || !*profile || !Groups::enabled("STRATA_POLY_DS41_NEW_PROMPT") ||
                          !Groups::enabled("STRATA_POLY_DS41_RD09_ORDERED") ||
                          strata::poly::Ds41Schedule::background()))
@@ -10601,11 +10613,11 @@ int main(int argc, char** argv) {
             throw std::invalid_argument("idle seed requires single-stream scheduled demand fill");
         if (strata::poly::Ds41Schedule::enabled() &&
             (!strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_AUTO_MEMORY") ||
-             o.max_context!=8192 || o.window!=6 || o.prompt_batch!=64 ||
+             !strata::poly::Ds41IndexLayout{o.max_context}.supported() || o.window!=6 || o.prompt_batch!=64 ||
              strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_DECODE_FORECAST") ||
              strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_TRIPLES") ||
              strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_PREFILL_RELEASE")))
-            throw std::invalid_argument("adaptive R2 requires auto memory, 8K, 64/6 and no forecast");
+            throw std::invalid_argument("adaptive R2 requires auto memory, supported DSpark context, 64/6 and no forecast");
         if (strata::poly::Dsv41Groups::enabled("STRATA_POLY_DS41_AUTO_MEMORY")) {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP)
             std::fprintf(stderr, "DS41 auto memory requires the CUDA backend\n");
@@ -10618,19 +10630,22 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "DS41 auto memory needs hybrid DSpark --serve --no-graphs\n");
                 return 2;
             }
-            auto available = strata::core::available_host_bytes().value_or(0);
-            if (o.host_budget_bytes) available = std::min<uint64_t>(available, o.host_budget_bytes);
-            auto plan = budget::plan(available, uint64_t(cache.min_free_mib) << 20);
+            if (!context_plan) {
+                ds41_available = strata::core::available_host_bytes().value_or(0);
+                if (o.host_budget_bytes) ds41_available = std::min(ds41_available, o.host_budget_bytes);
+            }
+            auto plan = context_plan ? context_plan : budget::plan(ds41_available, uint64_t(cache.min_free_mib) << 20);
             if (!plan) {
                 std::fprintf(stderr, "DS41 auto memory: insufficient free RAM for the reserve (%llu MiB available)\n",
-                             (unsigned long long)(available >> 20));
+                             (unsigned long long)(ds41_available >> 20));
                 return 2;
             }
             cache.min_free_mib = plan.reserve >> 20;
-            if (!explicit_expert_ram) o.ram_experts_mib = int64_t(plan.experts >> 20);
+            if (!explicit_expert_ram || context_plan) o.ram_experts_mib = int64_t(plan.experts >> 20);
+            if (o.host_budget_bytes && context_plan) o.host_physical_floor = plan.reserve;
             budget::active = plan;
             std::fprintf(stderr, "DS41_AUTO_RAM free=%llu floor=%lld guard=%llu experts=%lld MiB\n",
-                         (unsigned long long)(available >> 20), (long long)cache.min_free_mib,
+                         (unsigned long long)(ds41_available >> 20), (long long)cache.min_free_mib,
                          (unsigned long long)(plan.checkpoint() >> 20), (long long)o.ram_experts_mib);
 #endif
         }
@@ -10686,6 +10701,13 @@ int main(int argc, char** argv) {
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
+#ifdef STRATA_DS41_R2_CUDA
+        if (!ds41_args.args.empty()) {
+            if (engine.max_context() != o.max_context)
+                throw std::runtime_error("DS41 worker context differs from the selected --max-context");
+            std::fprintf(stderr, "DS41_CONTEXT_LOADED actual=%d\n", engine.max_context());
+        }
+#endif
         if (o.deterministic && engine.guesses_at_once())
             throw std::invalid_argument("--deterministic supports native MTP only, disable block guessing");
         cache.o.host_budget = engine.host_budget();

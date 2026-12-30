@@ -1156,7 +1156,7 @@ void DeepSeek4::spark_hybrid() {
     size_t avail = 0, total = 0;
     ck(cudaMemGetInfo(&avail, &total), "DS41 expert budget");
     const size_t reserve = size_t(std::max({1024, opt_.vram_reserve_mib, asked_reserve_mib_})) << 20;
-    const size_t floor = reserve + (size_t(128) << 20) + Lane::extra;
+    const size_t floor = reserve + spark_.workspace_margin + Lane::extra;
     const size_t bytes = avail > floor ? std::min(avail - floor, size_t(4096) << 20) : 0;
     // Paired trials can hold target residency fixed across different
     // drafter footprints. A cap cannot spend the reserved headroom.

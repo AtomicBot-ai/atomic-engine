@@ -696,6 +696,13 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_include_directories(poly_dsv4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                    ${_strata_gpu_include_directories})
   target_link_libraries(poly_dsv4_test PRIVATE ${_strata_gpu_runtime_target})
+  if(STRATA_ENABLE_CUDA AND STRATA_CPU_X86)
+    add_executable(poly_dsv41_context_test src/poly/dsv41_context_test.cpp)
+    target_include_directories(poly_dsv41_context_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME poly_dsv41_context_test COMMAND poly_dsv41_context_test)
+    add_executable(poly_dsv41_candidate_test EXCLUDE_FROM_ALL src/poly/dsv41_candidate_test.cu)
+    target_link_libraries(poly_dsv41_candidate_test PRIVATE strata_poly_kernels ${_strata_gpu_runtime_target})
+  endif()
   # Inkling 2's kernels (inkling2.cu) against the same arithmetic on the host, and the fused launches against the
   # calls they stand for; needs a card (77 without one)
   add_executable(poly_inkling2_test src/poly/inkling2_test.cu src/poly/inkling2.cu src/poly/kernels.cu)

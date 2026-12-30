@@ -14410,7 +14410,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                  !Ds41PrefillBatch::long_spark(opt_.max_context)) ||
                 opt_.tail_renorm || opt_.tail_skip || opt_.skip_weight > 0.f || opt_.gpu_skip_weight > 0.f || opt_.route_top > 0 ||
                 opt_.gpu_route_top > 0)
-                throw std::logic_error("DS41 predictor requires mapped 1214 release or persistent 8192 profile");
+                throw std::logic_error("DS41 predictor requires mapped 1214 release or persistent DSpark full/MICRO");
         }
         if (full_six) micro_kept = 6 * m;
         if (head_path && !full_six) {

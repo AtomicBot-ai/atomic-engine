@@ -9055,7 +9055,8 @@ def choices_from_config(cfg_path: Path) -> dict:
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
     from strata_control import retired
     if retired.is_ds41_r2(cfg):
-        return {"family": retired.DS41_R2, "model": retired.DS41_MODEL, "context": 8192, "kv": None,
+        context = retired.ds41_context(cfg["args"], shared=cfg.get("engine_platform") == retired.DS41_POLY)
+        return {"family": retired.DS41_R2, "model": retired.DS41_MODEL, "context": context, "kv": None,
                 "vision": "none", "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None, "cuda": 13, "vram_reserve_mib": None}
     tag = cfg_path.stem[len("strata-"):]
@@ -14192,14 +14193,18 @@ def install_ds41(a, ap) -> int:
         for key, value in vars(a).items():
             if key not in allowed and not key.startswith("ds41_") and value != ap.get_default(key):
                 raise ValueError(f"--{key.replace('_', '-')} is not supported by ds41-r2")
-        if a.backend not in (None, "cuda") or a.cuda == "12" or a.parallel not in (None, 1) or a.context not in (None, 8192):
-            raise ValueError("ds41-r2 requires CUDA 13, one request at a time and context 8192")
+        if a.backend not in (None, "cuda") or a.cuda == "12" or a.parallel not in (None, 1):
+            raise ValueError("ds41-r2 requires CUDA 13 and one request at a time")
         if CONTROL:
             raise ValueError("Use setup.py from a checkout or the HTTP bundle to install ds41-r2")
         # Old self-contained bundles and explicitly supplied R2 packages still
         # use their pinned loaders. A normal checkout shares the CUDA worker.
         shared = (a.ds41_package.name == POLY_EXE if a.ds41_package
                   else not (ROOT.parent / "ds41-r2-bundle-v1").is_file())
+        if shared and a.context is not None and not retired.DS41_MIN_CONTEXT <= a.context <= retired.DS41_MAX_CONTEXT:
+            raise ValueError(f"ds41-r2 --context must be in {retired.DS41_MIN_CONTEXT}..{retired.DS41_MAX_CONTEXT}")
+        if not shared and a.context not in (None, retired.DS41_LEGACY_CONTEXT):
+            raise ValueError("Standalone ds41-r2 packages require context 8192")
         ds41_setup.check_platform(shared=shared)
         cfg_path = home() / "strata-ds41-r2.json"
         old = retired.read_config(cfg_path)
@@ -14263,7 +14268,7 @@ def install_ds41(a, ap) -> int:
             ds41_setup.check_libraries(exe, cfg["lib_dirs"])
         ds41_dependencies(install=True)
         ds41_fetch.fetch(weights, download, _hash_file)
-        cfg.update(args=ds41_setup.launcher_args(a), tokenizer=str(tokenizer))
+        cfg.update(args=ds41_setup.launcher_args(a, shared=shared), tokenizer=str(tokenizer))
         # Generic user_args merging can put unsupported engine flags back into the launcher.
         if old and old != cfg:
             shutil.copyfile(cfg_path, cfg_path.with_suffix(".json.bak"))
@@ -14354,7 +14359,7 @@ def main() -> int:
          *(m for f in PREVIEW_FAMILIES.values() for m in f["models"]),
          *(m for f in HY4_FAMILIES.values() for m in f["models"]),
          *(m for f in QWEN4_FAMILIES.values() for m in f["models"])])))
-    ap.add_argument("--context", type=int)
+    ap.add_argument("--context", "--max-context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
                          "interpolation) or yarn - llama.cpp's types. Omitted with a scaled context, the setup "
@@ -14426,7 +14431,9 @@ def main() -> int:
     ap.add_argument("--models-dir", help="where the GGUF files go (default: <data folder>/models)")
     ap.add_argument("--dsv41-package", metavar="FILE", help=argparse.SUPPRESS)      # DeepSeek's: answered with retired.NOT_OFFERED
     ds41 = ap.add_argument_group("--family ds41-r2 (DeepSeek V4.1 Flash 1214, CUDA 13, Linux and Windows x64)",
-                                  "Setup fetches missing inputs (up to 257.5 GB of weights). Supply local files to skip their downloads.")
+                                  "Setup fetches missing inputs (up to 257.5 GB of weights). Supply local files to skip their downloads. "
+                                  "The shared worker chooses context at startup unless you set --context N (16..1048576). "
+                                  "Standalone R2 packages require 8192.")
     ds41.add_argument("--ds41-package", type=Path, metavar="FILE",
                       help="trusted local strata-poly executable (optional), or a legacy R2 package")
     ds41.add_argument("--ds41-model", type=Path, metavar="FILE", help="first of seven GSQ-RCO IQ2_XXS GGUF shards")

@@ -95,15 +95,48 @@ class DS41Setup(unittest.TestCase):
             self.assertEqual(dl.call_count, 11)
             self.assertEqual(cfg["exe"], str(eng / setup.POLY_EXE))
             self.assertEqual(cfg["engine_platform"], retired.DS41_POLY)
+            self.assertIsNone(setup.choices_from_config(root / "strata-ds41-r2.json")["context"])
             r2.check_saved(cfg)
             self.assertEqual([c.args[0] for c in dl.call_args_list if c.args[1].name == fetch.MICRO],
                              [f"{setup.hf_endpoint()}/{fetch.REPO}/resolve/{fetch.MICRO_REVISION}/MICRO/{fetch.MICRO}"])
             self.assertEqual(set(data), {c.args[1].name for c in dl.call_args_list})
             dl.reset_mock()
+            argv.extend(["--max-context", "65536"])
             self.assertEqual(setup.main(), 0)
+            saved = root / "strata-ds41-r2.json"
+            manual = json.loads(saved.read_text())
+            self.assertEqual(manual["args"], [*cfg["args"], "--max-context", "65536"])
+            self.assertEqual(setup.choices_from_config(saved)["context"], 65536)
+            r2.check_saved(manual)
             dl.assert_not_called()
             setup.build_engine_poly.assert_called_once()
             setup.feed_models_setup.assert_not_called()
+
+    def test_context_rejected_before_download(self):
+        for package, size, error in ((setup.POLY_EXE, "15", "16..1048576"),
+                                     (setup.POLY_EXE, "1048577", "16..1048576"),
+                                     (fetch.PACKAGE, "32768", "8192"),
+                                     ("atomic-engine-r2.exe", "32768", "8192")):
+            argv = ["setup.py", "--family", "ds41-r2", "--ds41-package", package, "--context", size]
+            with self.subTest(package=package, size=size), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(setup, "CONTROL", False), mock.patch.object(r2, "check_platform") as check, \
+                    mock.patch.object(setup, "fail", side_effect=ValueError) as fail, self.assertRaises(ValueError):
+                setup.main()
+            self.assertIn(error, fail.call_args.args[0])
+            check.assert_not_called()
+
+    def test_context_command_contract(self):
+        args = ["--model", str(self.model), "--draft", str(self.draft), "--micro", str(self.root / "head"),
+                "--mode", "b40", "--no-dynamic-cache", "--expert-threads", "64"]
+        for size in ("16", "1048576"):
+            command = [*args, "--max-context", size]
+            self.assertIsNone(retired.ds41_options(command))
+            self.assertEqual(retired.ds41_context(command, shared=True), int(size))
+        for suffix in (["--max-context"], ["--max-context", "16", "--max-context", "16"], ["--auto"],
+                       ["--max-context=16"], ["--serve"], ["--mode", "b35"], ["--expert-threads", "65"],
+                       *(["--max-context", s] for s in ("0", "15", "1048577", "0016", "+16", "16x", "16 ", "1_6", "１６", 16))):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                r2.poly_args(args[:4] + suffix, {})
 
     def test_local_bundle_and_partial_paths(self):
         root = self.root
@@ -196,6 +229,8 @@ class DS41Setup(unittest.TestCase):
             self.assertEqual(cfg["args"], ["--model", str(self.model), "--draft", str(self.draft),
                                            "--mode", "auto", "--no-dynamic-cache"])
             self.assertEqual(setup.choices_from_config(config)["family"], "ds41-r2")
+            self.assertEqual(setup.choices_from_config(config)["context"], 8192)
+            self.assertFalse(retired.is_ds41_r2(dict(cfg, args=[*cfg["args"], "--max-context", "8192"])))
             legacy = root / "strata-old.json"
             legacy.write_text(json.dumps(dict(cfg, exe=str(root / "strata-dsv41"))))
             self.assertEqual(setup.installed_configs(), [config])

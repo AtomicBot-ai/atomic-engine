@@ -240,7 +240,7 @@ void DeepSeek4::spark_cache() {
     size_t avail = 0, total = 0;
     ck(cudaMemGetInfo(&avail, &total), "DSpark cache budget");
     const size_t reserve = size_t(std::max({1024, opt_.vram_reserve_mib, asked_reserve_mib_})) << 20;
-    const size_t floor = reserve + (size_t(128) << 20);  // leave space for CUDA graphs
+    const size_t floor = reserve + d.workspace_margin;
     size_t budget = avail > floor ? avail - floor : 0;
     // On 8 GiB cards the draft cache alone can take all available space.
     // Share that space, never the configured reserve or the graph margin.
@@ -380,12 +380,18 @@ void DeepSeek4::spark_ffn(SparkLayer& l) {
 void DeepSeek4::spark_workspace(bool direct, bool grow) {
     const auto start = SparkClock::now();
     auto& d = spark_;
-    const int wide = grow ? opt_.window : Ds41PrefillBatch::rows;
-    const int target_rows = grow ? Ds41PrefillBatch::rows : opt_.window;
+    const int prompt = Ds41PrefillBatch::prompt_rows(opt_.max_context);
+    const int wide = grow ? opt_.window : prompt;
+    const int target_rows = grow ? prompt : opt_.window;
+    const Ds41IndexLayout index{opt_.max_context};
+    const auto matches = [&](int count) {
+        return score_ && score_rows_ == count && score_stride_ == index.context &&
+               bool(max41_) == index.sparse() && bool(shortlist_) == index.sparse() &&
+               bool(short_keys_) == index.sparse();
+    };
     if (grow && !direct) throw std::logic_error("unexpected workspace growth");
     const bool compatible = direct ? long41_ && Ds41PrefillBatch::long_spark(opt_.max_context) &&
-          !opt_.graphs && opt_.max_context==8192 && !shortlist_ && !short_keys_ && !max41_ &&
-          score_rows_==wide && score_stride_==8192 && idx_top_k_>0 && head_dim_>0 &&
+          !opt_.graphs && matches(wide) && idx_top_k_==512 && head_dim_==512 && idx_dim_==128 &&
           !Dsv41Groups::enabled("STRATA_POLY_DS41_PREFILL_RELEASE") :
           !long41_ && opt_.max_context==384;
     if (!v41_ || !compatible || opt_.batch || opt_.gpu_experts ||
@@ -405,9 +411,14 @@ void DeepSeek4::spark_workspace(bool direct, bool grow) {
         // allocation heads may be retired. B.raw, B.rows, B.keys and the
         // uncommitted compressor rings are separate persistent allocations.
         retired.insert(retired.end(), {stage41_, slots_, sel_});
+        // max41_ and score_ are views into scratch_. Keep the candidate
+        // buffers at prompt capacity so replay never needs a second copy.
+        if (index.sparse() && (!owns(shortlist_) || !owns(short_keys_)))
+            throw std::logic_error("RD12 candidate buffer ownership");
         for (void* p : retired) {
             if (!p || !owns(p) || std::count(retired.begin(),retired.end(),p)!=1 ||
-                p==d.features || p==eg_host_) throw std::logic_error("RD12 buffer ownership");
+                p==d.features || p==eg_host_ || p==shortlist_ || p==short_keys_)
+                throw std::logic_error("RD12 buffer ownership");
             for (const auto& b:blocks_)
                 if (p==b.raw || p==b.keys || p==b.rows || p==b.comp.kv || p==b.comp.score ||
                     p==b.idx.kv || p==b.idx.score) throw std::logic_error("RD12 permanent storage");
@@ -434,34 +445,48 @@ void DeepSeek4::spark_workspace(bool direct, bool grow) {
     };
     const size_t stage_row = direct ? size_t(idx_top_k_)*head_dim_*sizeof(uint16_t) : 0;
     const size_t index_row = direct ? size_t(idx_top_k_)*sizeof(int32_t) : 0;
-    const size_t aux_row = stage_row+2*index_row;
+    const size_t aux_row = stage_row + 2*index_row;
     const size_t bytes = layout(target_rows, nullptr);
     const size_t reserve = size_t(std::max({1024, opt_.vram_reserve_mib, asked_reserve_mib_})) << 20;
     if (layout(wide, old) != old_bytes || !bytes || (grow ? bytes <= old_bytes : bytes >= old_bytes) ||
         before < reserve + bytes + target_rows * (eg_row + aux_row) + (size_t(8) << 20))
         throw std::runtime_error("DS41 decode layout or VRAM headroom");
-    // Allocate first so a failed allocation leaves both original buffers valid.
-    auto* compact = static_cast<float*>(dmalloc(bytes, "DS41 workspace"));
-    auto* eg = static_cast<float*>(dmalloc(target_rows * eg_row, "DS41 Engram inputs"));
+    // Do not publish new pointers until the complete replacement fits.
+    const size_t first_new = dev_allocs_.size();
     size_t peak_free = before;
-    if (direct) {
-        auto* next_stage = static_cast<uint16_t*>(dmalloc(target_rows*stage_row,"RD12 selected KV"));
-        auto* next_slots = static_cast<int32_t*>(dmalloc(target_rows*index_row,"RD12 local slots"));
-        auto* next_sel = static_cast<int32_t*>(dmalloc(target_rows*index_row,"RD12 selected IDs"));
-        ck(cudaMemGetInfo(&peak_free,&total),"RD12 transient headroom");
-        if (peak_free<reserve) throw std::runtime_error("RD12 transient headroom");
-        stage41_=next_stage;
-        slots_=next_slots;
-        sel_=next_sel;
+    try {
+        auto* compact = static_cast<float*>(dmalloc(bytes, "DS41 workspace"));
+        auto* eg = static_cast<float*>(dmalloc(target_rows * eg_row, "DS41 Engram inputs"));
+        auto* next_stage = stage41_;
+        auto* next_slots = slots_;
+        auto* next_sel = sel_;
+        if (direct) {
+            next_stage = static_cast<uint16_t*>(dmalloc(target_rows * stage_row, "RD12 selected KV"));
+            next_slots = static_cast<int32_t*>(dmalloc(target_rows * index_row, "RD12 local slots"));
+            next_sel = static_cast<int32_t*>(dmalloc(target_rows * index_row, "RD12 selected IDs"));
+            ck(cudaMemGetInfo(&peak_free,&total),"RD12 transient headroom");
+            if (peak_free<reserve) throw std::runtime_error("RD12 transient headroom");
+        }
+        if (layout(target_rows, compact) != bytes || (direct && !matches(target_rows)))
+            throw std::logic_error("DS41 decode layout drift");
+        eg_input_ = eg;
+        stage41_ = next_stage;
+        slots_ = next_slots;
+        sel_ = next_sel;
+    } catch (...) {
+        layout(wide, old);
+        while (dev_allocs_.size() > first_new) retire_device_buffer(dev_allocs_.back());
+        throw;
     }
-    if (layout(target_rows, compact) != bytes || (direct && (score_rows_!=target_rows || score_stride_!=8192)))
-        throw std::logic_error("DS41 decode layout drift");
-    eg_input_ = eg;
     for (void* p : retired) {
         retire_device_buffer(p);
     }
     ck(cudaMemGetInfo(&after, &total), "DS41 decode free");
     if (direct) {
+        // Expert and draft caches can outlive this turn. The next replay
+        // may need a full prompt allocation alongside the compact one.
+        if (!grow) d.workspace_margin = std::max(d.workspace_margin,
+            old_bytes + wide * (eg_row + aux_row) + (size_t(16) << 20));
         if (after<reserve || (!grow && after<=before)) throw std::runtime_error("RD12 no usable VRAM");
         std::fprintf(stderr,"R2_WORKSPACE grow=%d old_aux=%zu new_aux=%zu peak_free=%zu reserve=%zu before=%zu after=%zu\n",
                      int(grow),wide*aux_row,target_rows*aux_row,peak_free,reserve,before,after);
@@ -508,7 +533,8 @@ void DeepSeek4::guess_block(int32_t token) {
         ds41_sched.workspace(free,size_t(std::max({1024,opt_.vram_reserve_mib,asked_reserve_mib_}))<<20);
     }
     if (ds41_sched.compact) {
-        if (!Ds41PrefillBatch::enabled() || (rows_ != opt_.window && rows_ != Ds41PrefillBatch::rows))
+        if (!Ds41PrefillBatch::enabled() ||
+            (rows_ != opt_.window && rows_ != Ds41PrefillBatch::prompt_rows(opt_.max_context)))
             throw std::logic_error("adaptive R2 unexpected row layout");
         if (rows_ != opt_.window) spark_workspace(true, false);
     } else if (d.plan_cache && d.plan_hybrid && Ds41PrefillBatch::enabled() &&
