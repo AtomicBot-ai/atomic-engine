@@ -8355,7 +8355,7 @@ static void configure_qwen4_auto(Options& o, const strata::poly::Qwen4Overrides&
     if (!cli.swaps && !o.swap_adaptive) o.expert_swaps = 64;
     o.stage_ring = o.stage_next = true;
     if (plan.spare && !cli.stage_read) o.stage_read_mib = 512;
-    if (plan.spare && !cli.boost && !std::getenv("STRATA_DRAFT_CACHE_BOOST")) o.draft_cache_boost = 2.f;
+    if (plan.spare && !cli.boost) o.draft_cache_boost = 2.f;
     for (const char* key : {"STRATA_POLY_QWEN4_FUSED", "STRATA_POLY_QWEN4_KEEP_PREFILL",
                             "STRATA_POLY_QWEN4_SHARE_MOE", "STRATA_POLY_CARD_FAR",
                             "STRATA_POLY_QWEN4_DIRECT_CACHE", "STRATA_POLY_Q4_VERIFY_PICK",
@@ -8884,7 +8884,8 @@ int main(int argc, char** argv) {
         }
         o.snap_dtype = dt;
     }
-    if (const char* v = std::getenv("STRATA_DRAFT_CACHE_BOOST"); v && *v) {
+    const char* boost_env = std::getenv("STRATA_DRAFT_CACHE_BOOST");
+    if (const char* v = boost_env; v && *v) {
         char* end = nullptr;
         const float x = std::strtof(v, &end);
         if (end == v || *end != '\0' || !std::isfinite(x) || x < 1.f || x > 16.f) {
@@ -8893,6 +8894,7 @@ int main(int argc, char** argv) {
         }
         o.draft_cache_boost = x;
     }
+    q4_cli.boost = boost_env != nullptr;  // Even an empty setting suppresses the Auto preset.
     if (const char* v = std::getenv("STRATA_RADIX_PREFIX"); v && *v) {
         bool on = false;
         if (!parse_bool_flag(v, on)) {

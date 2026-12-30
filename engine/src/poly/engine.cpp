@@ -17017,7 +17017,7 @@ void Engine::build_mirror() {
             // Do not change prompt routing or the standalone draft step.
             if (h_bell_ && d_bell_seq_ && zero_slot_ && workers_ && !pool_ && !split_ &&
                 !opt_.tail_skip && !opt_.route_top && opt_.skip_weight == 0.f && opt_.defer_rank < 0) {
-                const auto setting = [](const char* name, int fallback, int limit) {
+                const auto env_int = [](const char* name, int fallback, int limit) {
                     const char* s = std::getenv(name);
                     if (!s || !*s) return fallback;
                     char* end;
@@ -17025,9 +17025,9 @@ void Engine::build_mirror() {
                     if (*end || v < 0 || v > limit) throw std::invalid_argument(std::string("invalid ") + name);
                     return (int) v;
                 };
-                hybrid_cap_ = setting("STRATA_POLY_QWEN4_HYBRID", 0, 8);
+                hybrid_cap_ = env_int("STRATA_POLY_QWEN4_HYBRID", 0, 8);
                 if (hybrid_cap_) {
-                    hybrid_min_fetch_ = setting("STRATA_POLY_QWEN4_MIN_FETCH", 1, 120);
+                    hybrid_min_fetch_ = env_int("STRATA_POLY_QWEN4_MIN_FETCH", 1, 120);
 #if defined(STRATA_POLY_HAVE_CPU_IQ8)
                     // The shared expert chooses its epilogue before the routed experts run.
                     // Enable it only when every layer can scatter unweighted CPU results.
