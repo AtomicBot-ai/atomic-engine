@@ -340,6 +340,9 @@ void Ds41CudaExperts::execute_resident_routes(int capacity) {
         down.done.record(st);
         ck(cudaMemcpyAsync(hout_, dout_, size_t(n) * width * sizeof(float), cudaMemcpyDeviceToHost, st),
            "DS41 packed output");
+        // The last CUDA batch is in flight. Hint only the CPU's matrices
+        // while it computes, without delaying any remaining kernel launch.
+        if (i == prompt_jobs_.size()) readahead_.issue(b, &split_);
         ck(cudaStreamSynchronize(st), "DS41 packed output sync");
         for (int r = 0; r < n; ++r)
             std::memcpy(split_.output + ids[r] * width, hout_ + r * width, width * sizeof(float));
@@ -395,6 +398,7 @@ void Ds41CudaExperts::execute_prompt() {
             finish_gu();
             execute_down();
         }
+        if (resident_verify_ && i == prompt_jobs_.size()) readahead_.issue(batch_, &split_);
         return_rows();
         if (resident_verify_) {
             resident_verify_->gu_activation_ms += gu_->activation_ms;

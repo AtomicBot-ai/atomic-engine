@@ -56,21 +56,25 @@ class DS41HTTP(unittest.TestCase):
 
     def test_profile_guard(self):
         tok = SimpleNamespace(pre="deepseek41")
-        with mock.patch.object(server, "popen") as start, mock.patch.object(ds41_package, "validate",
+        # The standalone POSIX launcher is not a valid Windows profile.
+        cfg = self.shared_cfg() if sys.platform == "win32" else self.cfg
+        validator = "validate_poly" if sys.platform == "win32" else "validate"
+        binding = (ds41_package.poly_binding(cfg),) if sys.platform == "win32" else ()
+        with mock.patch.object(server, "popen") as start, mock.patch.object(ds41_package, validator,
                                                                             side_effect=ValueError("damaged")) as check:
             for change in ({"exe": str(self.root / "strata-dsv41")}, {"engine_profile": None},
-                           {"args": self.cfg["args"] + ["--serve"]}, {"parallel": 2}, {"sampling": {"temperature": 1}}):
+                           {"args": cfg["args"] + ["--serve"]}, {"parallel": 2}, {"sampling": {"temperature": 1}}):
                 with self.assertRaises(SystemExit):
-                    server.start_model({**self.cfg, **change}, tok)
+                    server.start_model({**cfg, **change}, tok)
             check.assert_not_called()
             with self.assertRaisesRegex(SystemExit, "damaged"):
-                server.start_model(self.cfg, tok)
-            check.assert_called_once_with(Path(self.cfg["exe"]))
+                server.start_model(cfg, tok)
+            check.assert_called_once_with(Path(cfg["exe"]), *binding)
             start.assert_not_called()
         with self.assertRaises(ValueError):
-            runconfig.apply(self.cfg, {"vram_reserve_mib": 1000})
+            runconfig.apply(cfg, {"vram_reserve_mib": 1000})
         config = self.root / "ds41.json"
-        config.write_text(json.dumps(self.cfg), encoding="utf-8")
+        config.write_text(json.dumps(cfg), encoding="utf-8")
         with mock.patch.object(server, "Server") as bind, mock.patch.dict("os.environ", {}, clear=True):
             self.assertEqual(server._main(["--config", str(config), "--engine", "strata", "--host", "0.0.0.0"]), 2)
             bind.assert_not_called()
@@ -95,7 +99,7 @@ class DS41HTTP(unittest.TestCase):
         return 200, [json.loads(x[6:])["choices"][0] for x in data if x.startswith("data: {")]
 
     def test_r2_settings(self):
-        cfg = {**self.cfg, "reasoning_effort": 37}
+        cfg = {**self.shared_cfg(), "reasoning_effort": 37}
         self.assertEqual(server.model_settings(cfg)["config_effort"], 37)
         settings = self.root / "shared.json"
         settings.write_text('{"reasoning_effort":"max","top_k":8}', encoding="utf-8")
