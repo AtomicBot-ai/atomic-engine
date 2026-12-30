@@ -9057,6 +9057,7 @@ def choices_from_config(cfg_path: Path) -> dict:
     if retired.is_ds41_r2(cfg):
         context = retired.ds41_context(cfg["args"], shared=cfg.get("engine_platform") == retired.DS41_POLY)
         return {"family": retired.DS41_R2, "model": retired.DS41_MODEL, "context": context, "kv": None,
+                "ds41_quant": cfg.get("ds41_quant", retired.DS41_DEFAULT_QUANT),
                 "vision": "none", "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None, "cuda": 13, "vram_reserve_mib": None}
     tag = cfg_path.stem[len("strata-"):]
@@ -14184,6 +14185,29 @@ def ds41_dependencies(install: bool) -> None:
     from tokenizers import Tokenizer  # noqa: F401  Check that the native extension loads in this Python.
 
 
+def ds41_shared_worker(a, card) -> dict:
+    from strata_control import ds41_fetch, ds41_package, retired
+
+    if a.ds41_package:
+        exe = a.ds41_package.expanduser().absolute()
+        dirs = [str(exe.parent), *cuda_lib_dirs(13)]
+    else:
+        eng = ROOT / ENGINE_POLY_DIR
+        if ds41_fetch.offline():
+            if not (eng / POLY_EXE).is_file():
+                raise ValueError(f"Offline and missing {eng / POLY_EXE}. Supply --ds41-package PATH")
+        elif a.ds41_quant == retired.DS41_DEFAULT_QUANT:
+            get_poly_prebuilt(card)
+            eng = build_engine_poly(card, a.yes, get_llama_cpp(), toolkit=13)
+        else:
+            # Bypass both the release download and an installed release. The
+            # builder can reuse a local build matching this checkout and GPU.
+            eng = build_engine_poly(card, a.yes, get_llama_cpp(), toolkit=13, force_build=True)
+        exe = eng / POLY_EXE
+        dirs = [str(eng), *(engine_lib_dirs(eng) if (eng / "BUILD.json").is_file() else cuda_lib_dirs(13))]
+    return ds41_package.probe_poly(exe, dirs, a.ds41_quant)
+
+
 def install_ds41(a, ap) -> int:
     from strata_control import ds41_fetch, ds41_package, ds41_setup, retired
     from serve.ds41_tokenizer import validate_assets
@@ -14235,33 +14259,25 @@ def install_ds41(a, ap) -> int:
         weights = [f for f in missing if f.weight]
         if missing:
             size = sum(f.size for f in missing) / 1e9
-            say(f"  ds41-r2: download {len(missing)} files ({size:.3f} GB) to {root}")
+            say(f"  ds41-r2 {a.ds41_quant}: download {len(missing)} files ({size:.3f} GB) to {root}")
             if weights and not a.yes:
                 if not sys.stdin.isatty():
                     raise ValueError("Downloading the model weights requires confirmation. Pass --yes or supply local files.")
                 if ask("Download the missing weights? (y/n)", ["y", "n"], "n", False) != "y":
                     say("  Cancelled before downloading.")
                     return 1
-        # Fail early on broken runtime inputs, before transferring up to 257.5 GB of weights.
+        # Check new packs before fetching even the optional MICRO head. Keep
+        # the original tokenizer-first order for IQ2_XXS and standalone kits.
+        if shared:
+            card = next(c for c in cards if c["index"] == gpu)
+            if a.ds41_quant != retired.DS41_DEFAULT_QUANT:
+                cfg.update(ds41_shared_worker(a, card))
         ds41_fetch.fetch([f for f in missing if not f.weight], download, _hash_file)
         tokenizer = a.ds41_tokenizer.expanduser().resolve()
         validate_assets(tokenizer)
         if shared:
-            if a.ds41_package:
-                exe = a.ds41_package.expanduser().absolute()
-                dirs = [str(exe.parent), *cuda_lib_dirs(13)]
-            else:
-                card = next(c for c in cards if c["index"] == gpu)
-                eng = ROOT / ENGINE_POLY_DIR
-                if ds41_fetch.offline():
-                    if not (eng / POLY_EXE).is_file():
-                        raise ValueError(f"Offline and missing {eng / POLY_EXE}. Supply --ds41-package PATH")
-                else:
-                    get_poly_prebuilt(card)
-                    eng = build_engine_poly(card, a.yes, get_llama_cpp(), toolkit=13)
-                exe = eng / POLY_EXE
-                dirs = [str(eng), *(engine_lib_dirs(eng) if (eng / "BUILD.json").is_file() else cuda_lib_dirs(13))]
-            cfg.update(ds41_package.probe_poly(exe, dirs))
+            if a.ds41_quant == retired.DS41_DEFAULT_QUANT:
+                cfg.update(ds41_shared_worker(a, card))
         elif not WIN:
             exe = ds41_package.install(a.ds41_package.expanduser().absolute(), destination)
             cfg.update(exe=str(exe), cwd=str(exe.parent), lib_dirs=cuda_lib_dirs(13))
@@ -14278,7 +14294,7 @@ def install_ds41(a, ap) -> int:
             ds41_package.remember_windows(cfg)
         write_config(cfg_path, cfg)
         script = write_run_script(retired.DS41_R2, cfg_path, cfg["port"], cfg.get("open_browser") is True)
-        ok(f"{retired.DS41_MODEL} ready. Start with {'START-HERE.bat' if WIN else './setup.sh'} or {script.name}")
+        ok(f"{retired.DS41_MODEL} {a.ds41_quant} ready. Start with {'START-HERE.bat' if WIN else './setup.sh'} or {script.name}")
     except (OSError, ValueError, ImportError) as e:
         fail(f"ds41-r2: {e}")
     return 0 if a.no_start else start(cfg_path, a.port, yes=a.yes)
@@ -14431,12 +14447,14 @@ def main() -> int:
     ap.add_argument("--models-dir", help="where the GGUF files go (default: <data folder>/models)")
     ap.add_argument("--dsv41-package", metavar="FILE", help=argparse.SUPPRESS)      # DeepSeek's: answered with retired.NOT_OFFERED
     ds41 = ap.add_argument_group("--family ds41-r2 (DeepSeek V4.1 Flash 1214, CUDA 13, Linux and Windows x64)",
-                                  "Setup fetches missing inputs (up to 257.5 GB of weights). Supply local files to skip their downloads. "
+                                  "Setup fetches missing inputs (up to 312.3 GB of weights). Supply local files to skip their downloads. "
                                   "The shared worker chooses context at startup unless you set --context N (16..1048576). "
                                   "Standalone R2 packages require 8192.")
     ds41.add_argument("--ds41-package", type=Path, metavar="FILE",
                       help="trusted local strata-poly executable (optional), or a legacy R2 package")
-    ds41.add_argument("--ds41-model", type=Path, metavar="FILE", help="first of seven GSQ-RCO IQ2_XXS GGUF shards")
+    ds41.add_argument("--ds41-quant", choices=retired.DS41_QUANTS,
+                      help="GSQ-RCO pack (default IQ2_XXS, or inferred from --ds41-model). Other packs require the shared CUDA worker.")
+    ds41.add_argument("--ds41-model", type=Path, metavar="FILE", help="first of seven GSQ-RCO GGUF shards with IQ4_NL Engram")
     ds41.add_argument("--ds41-draft", type=Path, metavar="FILE", help="1214 DSpark MXFP4 GGUF")
     ds41.add_argument("--ds41-tokenizer", type=Path, metavar="DIR", help="folder with tokenizer.json and chat_template.jinja")
     ds41.add_argument("--ds41-micro", type=Path, metavar="FILE", help="original calibrated Predictor1214 MICRO head")

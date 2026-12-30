@@ -38,9 +38,8 @@ const Dsv41Hybrid::Split* Ds41CudaExperts::submit_prompt(const Batch& b) {
 const Dsv41Hybrid::Split* Ds41CudaExperts::submit_resident(const Batch& b, Dsv41HybridStats* verify) {
     static_assert(Ds41PrefillBatch::routes <= Split::capacity);
     if (running_) throw std::logic_error("overlapping DS41 prompt submissions");
-    const auto supported_dot = [](int type) { return type == 16 || type == 17 || type == 29; };
     if (!ceiling_ || !down_only_ || !gu_ ||
-        !supported_dot(b.gate_type) || !supported_dot(b.down_type) ||
+        !ordered_type(b.gate_type) || !ordered_type(b.down_type) ||
         !b.input_q8k || !b.down_q8k || !b.quantize || b.groups < 1 ||
         b.groups > Split::capacity || b.rows < 1 || b.rows > Ds41PrefillBatch::rows ||
         !b.gate_bytes || b.gate_bytes > stride_ || !b.down_bytes || b.down_bytes > stride_)
@@ -90,8 +89,13 @@ const Dsv41Hybrid::Split* Ds41CudaExperts::submit_resident(const Batch& b, Dsv41
         const auto& e = b.jobs[b.by[start]];
         const int down = find(e.gate);
         if (down < 0) continue;
+        // Packed seed entries, including the mutable tail, are always
+        // installed and trimmed as triples. Avoid a second full scan.
+        const bool paired = compact_end_ && size_t(down) < seed_count_;
+        const size_t first_pair = paired ? size_t(down) : 0;
+        const size_t last_pair = paired ? first_pair+1 : resident_.size();
         int pair = -1;
-        for (size_t j = 0; j < resident_.size(); ++j) {
+        for (size_t j = first_pair; j < last_pair; ++j) {
             const auto& r = resident_[j];
             if (r.gate == e.gate && r.up == e.up && r.down == e.down && r.bytes == b.gate_bytes) {
                 pair = int(j);
@@ -202,7 +206,8 @@ void Ds41CudaExperts::after_verify(int kept) {
         const auto id = seed_id(i,*a.prompt_layers);
         if (id == ds41_budget::max_entries) return report("unpaired");
         auto& count = v.counts[id];
-        if (!count && !r.busy && !d.busy && victims.size() < limit) victims.push_back(i);
+        if (i >= compact_end_ && !count && !r.busy && !d.busy && victims.size() < limit)
+            victims.push_back(i);
         count = 0;
     }
     if (victims.empty()) return report("slots");
@@ -335,6 +340,9 @@ void Ds41CudaExperts::execute_resident_routes(int capacity) {
         down.done.record(st);
         ck(cudaMemcpyAsync(hout_, dout_, size_t(n) * width * sizeof(float), cudaMemcpyDeviceToHost, st),
            "DS41 packed output");
+        // The last CUDA batch is in flight. Hint only the CPU's matrices
+        // while it computes, without delaying any remaining kernel launch.
+        if (i == prompt_jobs_.size()) readahead_.issue(b, &split_);
         ck(cudaStreamSynchronize(st), "DS41 packed output sync");
         for (int r = 0; r < n; ++r)
             std::memcpy(split_.output + ids[r] * width, hout_ + r * width, width * sizeof(float));
@@ -356,7 +364,7 @@ void Ds41CudaExperts::execute_prompt() {
     const int capacity = gu_limit_ == max_groups ? max_routes : std::min(max_routes,narrow_routes);
 #ifdef STRATA_DS41_R2_CUDA
     // ordered_projection forces IQ2_XXS runs of 5/6 into 4 + remainder,
-    // so every verifier dot uses ordered=true for all three formats.
+    // so every verifier dot uses the single-row reduction.
     if (resident_verify_ && ordered_ && batch_.rows <= 6) {
         static const bool batch_resident = Dsv41Groups::enabled("STRATA_POLY_DS41_BATCH_RESIDENT");
         if (batch_resident && std::all_of(prompt_jobs_.begin(), prompt_jobs_.end(),
@@ -390,6 +398,7 @@ void Ds41CudaExperts::execute_prompt() {
             finish_gu();
             execute_down();
         }
+        if (resident_verify_ && i == prompt_jobs_.size()) readahead_.issue(batch_, &split_);
         return_rows();
         if (resident_verify_) {
             resident_verify_->gu_activation_ms += gu_->activation_ms;

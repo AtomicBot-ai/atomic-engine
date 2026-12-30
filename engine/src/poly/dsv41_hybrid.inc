@@ -7,6 +7,14 @@ void ds41_r2_swiglu(const float*,float*,int,int,float,void*);
 #endif
 namespace {
 
+// A synchronous seed can return the remaining CPU experts in profile order.
+struct Ds41CpuPrior {
+    std::vector<size_t> rank;
+    std::vector<size_t> uploaded;
+    size_t gpu = 0, seed_bytes = 0, page = 0;
+    uint64_t reclaimed = 0;
+};
+
 struct Ds41Stream {
     cudaStream_t p = nullptr;
     Ds41Stream() { ck(cudaStreamCreateWithFlags(&p, cudaStreamNonBlocking), "DS41 expert stream"); }
@@ -180,6 +188,99 @@ class Ds41CudaExperts final : public Dsv41Hybrid {
     Aside worker_;
     const std::function<void()> launch_ = [this] { execute(); };
 
+    // The CUDA worker borrows the current split until join()/drain(). If
+    // there is no GPU job the caller issues hints before the CPU pool starts.
+    // Never queue a user address or keep a reference to a previous batch.
+    struct ExpertReadahead {
+#if defined(STRATA_DS41_R2_CUDA) && defined(__linux__) && defined(MADV_WILLNEED)
+        // One layer at a time, at most 32 MiB even with all groups cold.
+        static constexpr size_t chunk = 512 * 1024;
+        static constexpr int max_hints = 64;
+        static size_t configure() noexcept {
+            if (!Dsv41Groups::enabled("STRATA_POLY_DS41_EXPERT_READAHEAD")) return 0;
+            const auto active = [](const char* key) {
+                const char* v = std::getenv(key);
+                return v && *v && std::strcmp(v, "0");
+            };
+            const long page = ::sysconf(_SC_PAGESIZE);
+            if (page <= 0 || chunk % size_t(page) ||
+                active("STRATA_POLY_DS41_EXPERT_PAGES") || active("STRATA_POLY_DS41_COLD_TOUCH") ||
+                active("STRATA_POLY_DS41_HYBRID_AHEAD")) {
+                std::fprintf(stderr, "DS41_EXPERT_READAHEAD active=0 reason=page_size_or_other_reader\n");
+                return 0;
+            }
+            return size_t(page);
+        }
+        size_t page = configure();
+        size_t batches = 0, workers = 0, hot = 0, cold = 0, hints = 0, advised = 0, capped = 0;
+
+        void issue(const Batch& b, const Split* split) noexcept {
+            if (!page) return;
+            int calls = max_hints;
+            const char* error = "none";
+            const auto offer = [&](const uint8_t* src, size_t bytes) {
+                if (!page || !calls || !src || !bytes) return;
+                const auto p = reinterpret_cast<uintptr_t>(src);
+                if (bytes - 1 > UINTPTR_MAX - p) return;
+                // A midpoint hit can hide partial eviction. Let the usual
+                // CPU loads handle that case without scanning a warm matrix.
+                const auto mid = p + bytes / 2;
+                unsigned char flags = 0;
+                if (::mincore(reinterpret_cast<void*>(mid - mid % page), page, &flags)) {
+                    error = "mincore";
+                    page = 0;
+                    return;
+                }
+                if (flags & 1) { ++hot; return; }
+                ++cold;
+                // WILLNEED targets the file cache, without a second copy or
+                // a touch pass. Charge the first and last partial pages too.
+                const auto base = p - p % page;
+                const auto last = p + (bytes - 1);
+                const auto end = last - last % page;
+                for (auto at = base; calls; ) {
+                    const size_t n = std::min(chunk - page, size_t(end - at)) + page;
+                    if (::madvise(reinterpret_cast<void*>(at), n, MADV_WILLNEED)) {
+                        error = "madvise";
+                        page = 0;
+                        return;
+                    }
+                    ++hints;
+                    advised += n;
+                    --calls;
+                    if (end - at < n) break;
+                    at += n;
+                }
+            };
+            // Same order as the CPU gate/up jobs, followed by down. Each
+            // selected group already accounts for all repeated token uses.
+            for (int pass = 0; pass < 2; ++pass) {
+                const uint8_t* prev = nullptr;
+                for (int u = 0; u < b.groups && page && calls; ++u) {
+                    if (split && split->on_gpu[u] &&
+                        (pass || !split->down_only || split->gpu_gate[u])) continue;
+                    const auto& e = b.jobs[b.by[b.starts[u]]];
+                    if (e.gate == prev) continue;
+                    prev = e.gate;
+                    if (pass) offer(e.down, b.down_bytes);
+                    else {
+                        offer(e.gate, b.gate_bytes);
+                        offer(e.up, b.gate_bytes);
+                    }
+                }
+            }
+            ++batches;
+            workers += split != nullptr;
+            capped += !calls;
+            if (batches == 1 || batches % 256 == 0 || !page)
+                std::fprintf(stderr, "DS41_EXPERT_READAHEAD active=%d batches=%zu worker=%zu hot=%zu "
+                             "cold=%zu hints=%zu advised_bytes=%zu capped=%zu error=%s\n",
+                             int(page != 0), batches, workers, hot, cold, hints, advised, capped, error);
+        }
+#else
+        void issue(const Batch&, const Split*) noexcept {}
+#endif
+    } readahead_;
 
     static double units(int uses) { return 1. + .55 * (uses - 1); }
     static void update(double& value, double sample) {
@@ -235,7 +336,7 @@ class Ds41CudaExperts final : public Dsv41Hybrid {
     int admit(const Candidate& a) const {
         if (resident_.empty()) return gu_count_;  // original transient staging
         if (a.gu_slot >= 0) return a.gu_slot;
-        if (seed_count_ || (Ds41Schedule::enabled() && ds41_sched.stall>.06)) return -1;
+        if (seed_count_ || compact_end_ || (Ds41Schedule::enabled() && ds41_sched.stall>.06)) return -1;
         // A single busy window is not a reason to evict a frequent pair.
         // Require prior demand and a one-route advantage over the victim.
         // Spare capacity may hold a newly routed group. Only displace
@@ -262,7 +363,7 @@ class Ds41CudaExperts final : public Dsv41Hybrid {
     int victim() const {
         int best = -1;
         unsigned coldest = ~0u;
-        for (size_t i = seed_count_; i < slots_.size(); ++i) {
+        for (size_t i = std::max(seed_count_,compact_end_); i < slots_.size(); ++i) {
             const Slot& s = slots_[i];
             if (s.busy) continue;
             if (!s.key) return int(i);
@@ -352,8 +453,10 @@ class Ds41CudaExperts final : public Dsv41Hybrid {
     }
     void finish_gu();
 public:
-    // The slot size is resolved from the loaded model, per expert.
-    static bool supported(int type) {
+    // HYBRID_DOWN (including resident triples) runs the DS41 Q8_K kernels.
+    // The manual whole-expert experiment instead dispatches native Q8_1.
+    static bool supported(int type, bool q8k = true) {
+        if (q8k) return ordered_type(type);
         using Type = strata::quant::Type;
         switch (static_cast<Type>(type)) {
         case Type::IQ1_M: case Type::IQ1_S: case Type::IQ2_XXS: case Type::IQ2_XS: case Type::IQ2_S:
@@ -362,6 +465,26 @@ public:
             return kernels::native_mmvq_ids_supported(type);
         default: return false;
         }
+    }
+    static size_t cache_stride(const std::vector<Layer>& layers, bool down_only) {
+        size_t stride = 0;
+        for (const auto& l : layers) {
+            if (!l.moe || l.mixed() || !supported(int(l.gu_type), down_only) ||
+                !supported(int(l.d_type), down_only)) continue;
+            // Even in HYBRID_DOWN, a hot pair owns two strides. Down may
+            // use a smaller block format than gate/up in the same layer.
+            stride = std::max(stride, ds41_budget::expert_stride(l.gu_bytes, l.u_bytes, l.d_bytes, down_only));
+        }
+        return stride;
+    }
+    bool cacheable_triple(const Layer& l) const {
+        return l.moe && !l.mixed() && l.exp_gate && l.exp_up && l.exp_down &&
+               supported(int(l.gu_type)) && supported(int(l.d_type)) &&
+               l.gu_bytes == spark_matrix_bytes(l.gu_type, width, hidden) &&
+               l.d_bytes == spark_matrix_bytes(l.d_type, hidden, width) &&
+               l.gu_bytes && l.d_bytes && l.gu_bytes == l.u_bytes &&
+               l.gu_stride >= l.gu_bytes && l.u_stride >= l.u_bytes &&
+               l.gu_bytes <= stride_ && l.d_bytes <= stride_;
     }
     static constexpr size_t x_bytes = 6 * width * sizeof(float);
     static_assert(max_routes * q8k_bytes <= x_bytes && max_gu * 6 * input_bytes <= x_bytes);
@@ -451,7 +574,8 @@ public:
     bool adapt_idle(const std::vector<Layer>& layers, unsigned request, bool resume, uint64_t available);
 #endif
     void seed(const std::vector<Layer>& layers, int experts, const char* path,
-              const std::function<bool(size_t)>& host_ready, Workers* pool = nullptr);
+              const std::function<bool(size_t)>& host_ready, Workers* pool = nullptr,
+              Ds41CpuPrior* cpu = nullptr);
     const Split* submit(const Batch&, Dsv41HybridStats&) override;
     const Split* submit_prompt(const Batch&) override;
     void copy_gate_tile(int task) noexcept override {
@@ -540,9 +664,7 @@ void Ds41CudaExperts::prepare_profile(const std::vector<Layer>& layers, int expe
     for (size_t i = 0; i < keep; ++i) {
         const auto& layer = layers[ids[i] / experts];
         const size_t e = size_t(ids[i] % experts);
-        if (!layer.moe || layer.mixed() || !layer.exp_gate || !layer.exp_up || !layer.exp_down ||
-            !supported(int(layer.gu_type)) || !supported(int(layer.d_type)) ||
-            layer.u_bytes != layer.gu_bytes || layer.gu_bytes > stride_ || layer.d_bytes > stride_)
+        if (!cacheable_triple(layer))
             throw std::invalid_argument("unsupported DS41 static expert layout");
         const auto* gate = layer.exp_gate + e * layer.gu_stride;
         const auto* up = layer.exp_up + e * layer.u_stride;
@@ -564,7 +686,8 @@ void Ds41CudaExperts::prepare_profile(const std::vector<Layer>& layers, int expe
 const Dsv41Hybrid::Split* Ds41CudaExperts::submit(const Batch& b, Dsv41HybridStats& stats) {
     if (running_) throw std::logic_error("overlapping DS41 expert submissions");
     publish_seed();
-    if (b.groups < 2 || b.groups > max_routes || !supported(b.gate_type) || !supported(b.down_type))
+    if (b.groups < 2 || b.groups > max_routes ||
+        !supported(b.gate_type, down_only_) || !supported(b.down_type, down_only_))
         return nullptr;
     if (down_only_ && !b.down_q8k) return nullptr;
     batch_ = b;
@@ -635,6 +758,7 @@ const Dsv41Hybrid::Split* Ds41CudaExperts::submit(const Batch& b, Dsv41HybridSta
             ds41_sched.stall>.08 || ds41_sched.stage > 2*ds41_sched.copy) {
             ++clock_;
             ++stats.calls;
+            if (!hit) readahead_.issue(b, nullptr);
             return hit;
         }
     }
@@ -807,7 +931,10 @@ const Dsv41Hybrid::Split* Ds41CudaExperts::submit(const Batch& b, Dsv41HybridSta
             stats.hit_routes += a.uses;
         } else stats.bytes += bytes();
     }
-    if (!count_) return nullptr;
+    if (!count_) {
+        readahead_.issue(b, nullptr);
+        return nullptr;
+    }
     stats_ = &stats;
     ++stats.split;
     stats.groups += count_;
@@ -931,6 +1058,7 @@ void Ds41CudaExperts::execute_down() {
     // All transfers for this layer have been queued. No activation is read
     // until the CPU pool has finished the last gate, up and quantization job.
     if (!prompt_running_) {
+        readahead_.issue(batch_, &split_);
         gate_state_.wait(0, std::memory_order_acquire);
         if (gate_state_.load(std::memory_order_acquire) != 1)
             throw std::runtime_error("DS41 down cancelled");
@@ -1146,13 +1274,8 @@ void DeepSeek4::spark_hybrid() {
         n_embd_ != Lane::width || n_ff_exp_ != Lane::hidden || n_layer_ != 40)
         throw std::invalid_argument("DS41 hybrid needs one GPU, mapped CPU experts, no pool, mirror, LUT or profile");
     const bool down_only = Dsv41Groups::enabled("STRATA_POLY_DS41_HYBRID_DOWN");
-    size_t max_bytes = 0;
-    for (const auto& layer : layers_) {
-        if (layer.moe && !layer.mixed() && Lane::supported(int(layer.gu_type)) && Lane::supported(int(layer.d_type)))
-            max_bytes = std::max(max_bytes, (down_only ? 0 : layer.gu2()) + layer.d_bytes);
-    }
-    if (!max_bytes) throw std::runtime_error("DS41 hybrid has no supported routed tensors");
-    const size_t stride = (max_bytes + 4096 + 255) / 256 * 256;
+    const size_t stride = Lane::cache_stride(layers_, down_only);
+    if (!stride) throw std::runtime_error("DS41 hybrid has no supported routed tensors");
     size_t avail = 0, total = 0;
     ck(cudaMemGetInfo(&avail, &total), "DS41 expert budget");
     const size_t reserve = size_t(std::max({1024, opt_.vram_reserve_mib, asked_reserve_mib_})) << 20;

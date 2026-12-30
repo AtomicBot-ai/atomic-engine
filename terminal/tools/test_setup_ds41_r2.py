@@ -21,14 +21,14 @@ from serve import ds41_tokenizer
 from strata_control import ds41_fetch as fetch, ds41_package, ds41_setup as r2, retired
 
 
-def gguf(index=0):
+def gguf(index=0, expert=16):
     def string(s):
         return struct.pack("<Q", len(s)) + s.encode()
 
     if index:
         name = "per_layer_token_embd.weight" if index == 2 else f"blk.{index}.ffn_exps.weight"
         data = (struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
-                + string(name) + struct.pack("<IQIQ", 1, 256, 20 if index == 2 else 16, 0))
+                + string(name) + struct.pack("<IQIQ", 1, 256, 20 if index == 2 else expert, 0))
         return data + bytes(-len(data) % 32 + 144)
     data = (struct.pack("<4sIQQ", b"GGUF", 3, 1, 3)
             + string("general.architecture") + struct.pack("<I", 8) + string("dflash")
@@ -38,18 +38,44 @@ def gguf(index=0):
     return data + bytes(-len(data) % 32 + 17)
 
 
+class DS41Pins(unittest.TestCase):
+    def test_download_plans_match_published_pins(self):
+        manifest = json.loads((ROOT.parent / "docs/ds41-r2-weights.json").read_text())
+        self.assertEqual(manifest["repo"], fetch.REPO)
+        self.assertEqual(set(retired.DS41_QUANTS), {"IQ2_XXS", *manifest["variants"]})
+        for quant in retired.DS41_QUANTS:
+            with self.subTest(quant=quant):
+                pack = manifest if quant == "IQ2_XXS" else manifest["variants"][quant]
+                a = SimpleNamespace(ds41_quant=quant, ds41_model=None, ds41_draft=None, ds41_tokenizer=None,
+                                    ds41_package=None, ds41_micro=None, ds41_mode="b40")
+                files = fetch.plan(a, ROOT, "https://example.invalid", ROOT, shared=True)
+                shards = [f for f in files if f.path.parent == ROOT / quant]
+                self.assertEqual(len(shards), 7)
+                self.assertEqual(a.ds41_model, shards[0].path)
+                self.assertEqual(r2.select_quant(None, a.ds41_model, shared=True), quant)
+                self.assertEqual([[f.path.relative_to(ROOT).as_posix(), f.size, f.sha] for f in shards], pack["base"])
+                prefix = f'https://example.invalid/{fetch.REPO}/resolve/{pack["revision"]}/'
+                self.assertEqual([f.url for f in shards], [prefix + row[0] for row in pack["base"]])
+
+
 class DS41Setup(unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.root = root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        self.model = root / r2.SHARD.format(1)
+        self.model = root / retired.ds41_shard("IQ2_XXS", 1)
         self.draft = root / "DSpark.gguf"
         for i in range(1, 8):
-            (root / r2.SHARD.format(i)).write_bytes(gguf(i))
+            (root / retired.ds41_shard("IQ2_XXS", i)).write_bytes(gguf(i))
         self.draft.write_bytes(gguf())
-        stack.enter_context(mock.patch.multiple(r2, SIZES=tuple(len(gguf(i)) for i in range(1, 8)),
-                            FIRST_SHA=hashlib.sha256(gguf(1)).hexdigest(), DRAFT_SIZE=len(gguf())))
+        packs = {}
+        for quant, code, kind in (("IQ2_XXS", 16, "IQ2_XXS"), ("Q2_K-Fast", 10, "Q2_K")):
+            shards = [gguf(i, code) for i in range(1, 8)]
+            types = {f"blk.{i}.ffn_exps.weight": kind for i in range(1, 8) if i != 2}
+            types["per_layer_token_embd.weight"] = "IQ4_NL"
+            packs[quant] = r2.ModelPack(r2.PACKS[quant].revision, r2.types_sha256(types),
+                                       tuple((len(b), hashlib.sha256(b).hexdigest()) for b in shards))
+        stack.enter_context(mock.patch.multiple(r2, PACKS={**r2.PACKS, **packs}, DRAFT_SIZE=len(gguf())))
 
     def test_download_and_cached_install(self):
         root = self.root
@@ -58,7 +84,7 @@ class DS41Setup(unittest.TestCase):
         card = dict(index=0, arch="120", driver="580.1", vram_gb=32)
         argv = ["setup.py", "--family", "ds41-r2", "--yes", "--no-start", "--models-dir", str(models),
                 "--data-dir", str(root / "other")]
-        data = {r2.SHARD.format(i): gguf(i) for i in range(1, 8)}
+        data = {retired.ds41_shard("IQ2_XXS", i): gguf(i) for i in range(1, 8)}
         data.update({fetch.DRAFT: gguf(), fetch.MICRO: b"micro",
                      "tokenizer.json": b"tokens", "chat_template.jinja": b"template"})
 
@@ -73,20 +99,21 @@ class DS41Setup(unittest.TestCase):
         eng.mkdir(parents=True)
         (eng / setup.POLY_EXE).write_bytes(b"worker")
         probe = subprocess.CompletedProcess([], 0, "DS41_POLY 1 B40 VERIFY_SWAP\n", "")
+        quants = subprocess.CompletedProcess([], 0, "IQ2_XXS IQ1_M IQ2_XS Q2_K-Fast\n", "")
         with mock.patch.object(sys, "argv", argv), mock.patch.object(r2, "check_platform"), \
                 mock.patch.multiple(setup, ROOT=root / "terminal", _JSON_ONLY=False, _RUN_CONFIGS=[], CONTROL=False,
                                     home=lambda: root, gpus=lambda: [card], cuda_lib_dirs=lambda _: [],
                                     ds41_dependencies=mock.DEFAULT, feed_models_setup=mock.DEFAULT), \
                 mock.patch.object(setup, "download", side_effect=download) as dl, \
                 mock.patch.object(ds41_package, "_POLY_RECORD", root / "marks" / "poly.json"), \
-                mock.patch.object(subprocess, "run", return_value=probe), \
+                mock.patch.object(subprocess, "run", side_effect=[probe, probe, probe, quants]) as run, \
                 mock.patch.object(setup, "get_poly_prebuilt"), mock.patch.object(setup, "get_llama_cpp"), \
                 mock.patch.object(setup, "build_engine_poly", return_value=eng), \
                 mock.patch.object(ds41_tokenizer, "_PINS", {k: sha(k) for k in fetch.TOKENIZER}), \
                 mock.patch.multiple(fetch, TOKENIZER={k: len(data[k]) for k in fetch.TOKENIZER},
-                                    DRAFT_SHA=sha(fetch.DRAFT), SHARD_SHA=[sha(r2.SHARD.format(i)) for i in range(1, 8)]), \
+                                    DRAFT_SHA=sha(fetch.DRAFT)), \
                 mock.patch.multiple(r2, MICRO_SIZE=5, MICRO_SHA=sha(fetch.MICRO), check_libraries=mock.DEFAULT), \
-                mock.patch.object(fetch, "offline", side_effect=[False, False, True]), \
+                mock.patch.object(fetch, "offline", side_effect=[False, False, True, False, False]), \
                 mock.patch.dict(setup.os.environ, STRATA_ALLOW_UNPINNED="0"), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(setup.main(), 0)
             cfg = json.loads((root / "strata-ds41-r2.json").read_text())
@@ -109,8 +136,99 @@ class DS41Setup(unittest.TestCase):
             self.assertEqual(setup.choices_from_config(saved)["context"], 65536)
             r2.check_saved(manual)
             dl.assert_not_called()
-            setup.build_engine_poly.assert_called_once()
+            self.assertNotIn("ds41_quant", manual)
+            self.assertEqual([c.args[0][-1] for c in run.call_args_list], ["--ds41-r2-info"] * 2)
+            self.assertNotIn("ds41_quant", json.loads(ds41_package._POLY_RECORD.read_text()))
+            quant = "Q2_K-Fast"
+            edited = dict(manual, ds41_quant=quant, args=manual["args"].copy())
+            edited["args"][1] = str(target / quant / retired.ds41_shard(quant, 1))
+            with self.assertRaisesRegex(ValueError, "Run setup again"):
+                r2.check_saved(edited)
+            argv.extend(["--ds41-quant", quant])
+            data.update({retired.ds41_shard(quant, i): gguf(i, 10) for i in range(1, 8)})
+            self.assertEqual(setup.main(), 0)
+            updated = json.loads(saved.read_text())
+            self.assertEqual(updated["ds41_quant"], quant)
+            self.assertEqual(setup.choices_from_config(saved)["ds41_quant"], quant)
+            self.assertEqual(updated["args"][1], str(target / quant / retired.ds41_shard(quant, 1)))
+            self.assertEqual(updated["args"][2:], manual["args"][2:])
+            self.assertEqual(dl.call_count, 7)
+            self.assertTrue(Path(manual["args"][1]).is_file())
+            r2.check_saved(updated)
+            self.assertFalse(retired.is_ds41_r2(dict(updated, ds41_quant="IQ1_M")))
+            setup.get_poly_prebuilt.assert_called_once_with(card)
+            self.assertEqual(setup.build_engine_poly.call_args_list, [
+                mock.call(card, True, setup.get_llama_cpp.return_value, toolkit=13),
+                mock.call(card, True, setup.get_llama_cpp.return_value, toolkit=13, force_build=True)])
+            self.assertEqual([c.args[0][-1] for c in run.call_args_list[2:]], ["--ds41-r2-info", "--ds41-r2-quants"])
             setup.feed_models_setup.assert_not_called()
+
+    def test_explicit_old_worker_rejected_before_fetch(self):
+        exe = self.root / setup.POLY_EXE
+        exe.write_bytes(b"old worker")
+        argv = ["setup.py", "--family", "ds41-r2", "--yes", "--no-start", "--models-dir", str(self.root),
+                "--ds41-package", str(exe), "--ds41-quant", "IQ2_XS"]
+        card = dict(index=0, arch="89", driver="580.1", vram_gb=24)
+        info = subprocess.CompletedProcess([], 0, "DS41_POLY 1 B40 VERIFY_SWAP\n", "")
+        old = subprocess.CompletedProcess([], 1, "", "unknown option")
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(r2, "check_platform"), \
+                mock.patch.multiple(setup, home=lambda: self.root, CONTROL=False, _JSON_ONLY=False,
+                                    gpus=lambda: [card], cuda_lib_dirs=lambda _: [], download=mock.DEFAULT,
+                                    get_poly_prebuilt=mock.DEFAULT, build_engine_poly=mock.DEFAULT,
+                                    get_llama_cpp=mock.DEFAULT) as calls, \
+                mock.patch.object(fetch, "preflight", side_effect=lambda files, *_: files), \
+                mock.patch.object(setup, "fail", side_effect=ValueError) as fail, \
+                mock.patch.object(subprocess, "run", side_effect=[info, old]) as run, \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+            setup.main()
+        self.assertRegex(fail.call_args.args[0], "IQ2_XS.*Rebuild")
+        self.assertEqual(run.call_args.args[0], [str(exe), "--ds41-r2-quants"])
+        for call in calls.values():
+            call.assert_not_called()
+        self.assertFalse((self.root / "strata-ds41-r2.json").exists())
+
+    def test_offline_worker_requires_explicit_quant_support(self):
+        eng = self.root / setup.ENGINE_POLY_DIR
+        eng.mkdir()
+        exe = eng / setup.POLY_EXE
+        exe.write_bytes(b"worker")
+        a = SimpleNamespace(ds41_package=None, ds41_quant="IQ2_XS", yes=True)
+        info = subprocess.CompletedProcess([], 0, "DS41_POLY 1 B40 VERIFY_SWAP\n", "")
+        with mock.patch.object(fetch, "offline", return_value=True), \
+                mock.patch.multiple(setup, ROOT=self.root, cuda_lib_dirs=lambda _: [], get_llama_cpp=mock.DEFAULT,
+                                    get_poly_prebuilt=mock.DEFAULT, build_engine_poly=mock.DEFAULT) as calls:
+            for output in ("IQ2_XXS IQ1_M", "IQ2_XS\nwarning", "unsupported IQ2_XS", ""):
+                reply = subprocess.CompletedProcess([], 0, output, "")
+                with self.subTest(output=output), mock.patch.object(subprocess, "run", side_effect=[info, reply]), \
+                        self.assertRaisesRegex(ValueError, "IQ2_XS.*Rebuild"):
+                    setup.ds41_shared_worker(a, {})
+            reply = subprocess.CompletedProcess([], 0, "IQ2_XXS IQ1_M IQ2_XS Q2_K-Fast\n", "")
+            with mock.patch.object(subprocess, "run", side_effect=[info, reply]):
+                binding = setup.ds41_shared_worker(a, {})
+            self.assertEqual(binding["exe"], str(exe))
+            self.assertEqual(binding["ds41_quant"], "IQ2_XS")
+            for call in calls.values():
+                call.assert_not_called()
+
+    def test_select_local_quant_and_reject_mixed_shards(self):
+        quant = "Q2_K-Fast"
+        for i in range(1, 8):
+            (self.root / retired.ds41_shard(quant, i)).write_bytes(gguf(i, 10))
+        model = self.root / retired.ds41_shard(quant, 1)
+        a = SimpleNamespace(ds41_model=model, ds41_draft=self.draft, ds41_mode="auto", ds41_package=None,
+                            ds41_tokenizer=self.root, ds41_micro=None, ds41_quant=None)
+        self.assertEqual(fetch.plan(a, self.root, "", self.root, shared=True), [])
+        self.assertEqual(a.ds41_quant, quant)
+        a.ds41_quant = "IQ1_M"
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            fetch.plan(a, self.root, "", self.root, shared=True)
+        with self.assertRaisesRegex(ValueError, "Standalone"):
+            r2.select_quant(None, model, shared=False)
+        with self.assertRaisesRegex(ValueError, "first"):
+            r2.select_quant(None, self.root / retired.ds41_shard(quant, 2), shared=True)
+        (self.root / retired.ds41_shard(quant, 7)).write_bytes(gguf(7))
+        with self.assertRaisesRegex(ValueError, "tensor layout"):
+            r2.check_model(model)
 
     def test_context_rejected_before_download(self):
         for package, size, error in ((setup.POLY_EXE, "15", "16..1048576"),
@@ -153,7 +271,7 @@ class DS41Setup(unittest.TestCase):
         for mode in ("b35", "b40"):
             self.assertEqual(plan(ds41_mode=mode)[1], [fetch.MICRO])
         self.assertEqual(plan(ds41_draft=None, ds41_mode="full")[1], [fetch.DRAFT])
-        self.assertEqual(plan(ds41_model=None)[1], [fetch.MICRO, *(r2.SHARD.format(i) for i in range(1, 8))])
+        self.assertEqual(plan(ds41_model=None)[1], [fetch.MICRO, *(retired.ds41_shard("IQ2_XXS", i) for i in range(1, 8))])
         (root / "ds41-r2-bundle-v1").touch()
         (root / fetch.MICRO).write_bytes(b"micro")
         with mock.patch.multiple(r2, MICRO_SIZE=5, MICRO_SHA=hashlib.sha256(b"micro").hexdigest()):
@@ -245,7 +363,7 @@ class DS41Setup(unittest.TestCase):
             setup.feed_models_setup.assert_not_called()
 
     def test_wrong_shard_draft_and_micro(self):
-        shard = self.root / r2.SHARD.format(6)
+        shard = self.root / retired.ds41_shard("IQ2_XXS", 6)
         shard.unlink()
         with self.assertRaisesRegex(ValueError, "6/7"):
             r2.check_weights(self.model, self.draft, None)

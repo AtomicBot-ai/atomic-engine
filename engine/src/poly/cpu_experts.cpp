@@ -1,5 +1,8 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#if defined(STRATA_DS41_R2_CUDA) && defined(STRATA_POLY_HAVE_CPU_IQ8)
+#include "../quant/registry.hpp"
+#endif
 #include "dsv41_groups.hpp"
 #include "dsv41_prefill_batch.hpp"
 #include "cpu_iq_avx2_8row.hpp"
@@ -43,8 +46,12 @@ namespace strata::poly {
 #if defined(STRATA_DS41_R2_CUDA) && defined(STRATA_POLY_HAVE_CPU_IQ8)
 namespace detail {
 extern const Dsv41Dots ds41_gather_avx2;
+extern const Dsv41Dots ds41_fast_avx2;
+void ds41_q2_one_avx2(int, float*, const void*, const void*);
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
 extern const Dsv41Dots ds41_gather_vnni;
+extern const Dsv41Dots ds41_fast_vnni;
+void ds41_q2_one_vnni(int, float*, const void*, const void*);
 #endif
 }
 #endif
@@ -139,13 +146,54 @@ struct Rows {
     Q::DotX4Fn x4 = nullptr;       // four weight rows against one activation row, each value dot's bits, where there is one
     ActFn act = nullptr;
     bool iq2_window = false;
+    bool ds41_ordered_dot = false; // Keep the single-row AVX2 reduction even when weights are shared.
     int weight_type = 0;   // GGML weight type id (for opt-in STRATA_POLY_CPU_IQ8=1 8-token AVX2/VNNI dispatch)
     int blck = 1;          // values a block of the weights
     int act_blck = 1;      // values a block of the activations
     size_t act_block = 4;  // bytes a block of the activations
     int act_type = 0;      // which activations: two types with the same one share a row of them
     size_t row(int64_t n) const { return (size_t) (n / act_blck) * act_block; }
+
+    void ds41_rows(int n, int m, float* out, const void* w, const void* const* a) const {
+        if (!ds41_ordered_dot || (m > 1 && dots)) return dots(n, m, out, w, a);
+        for (int k = 0; k < m; ++k) dot(n, out + k, w, a[k]);
+    }
 };
+
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+bool ds41_avx2() {
+    return Q::default_arith() == Q::Arith::Avx2 && Q::isa_ok(Q::Isa::Avx2);
+}
+
+#ifdef STRATA_DS41_R2_CUDA
+// The CUDA projection of each extended format follows the one-row AVX2
+// reduction. IQ8 can pair different lanes for Q3_K, Q4_K and IQ2_S. Pin
+// the same dot on hits and misses, including the tail of a prompt tile.
+bool ds41_select(Rows& t) {
+    if (!Dsv41Hybrid::ordered_type(t.weight_type) || t.act_type != (int) Q::Type::Q8_K) return false;
+    if (!Dsv41Hybrid::extended_type(t.weight_type)) return true;
+    const auto* one = Q::dot_kernel(static_cast<Q::Type>(t.weight_type), Q::Arith::Avx2, Q::Isa::Avx2);
+    if (!one || one->isa != Q::Isa::Avx2 || one->act != Q::Type::Q8_K) return false;
+    // rows_of already queried the AVX2 row kernel. Only share weights
+    // when its original single-row dot is the one pinned for CUDA parity.
+    // Keep IQ8 and x4 out of this path, including on a short final tile.
+    static const bool allow_rows = [] {
+        const char* v = std::getenv("STRATA_QUANT_ROWS4");
+        return !(v && v[0] == '0');
+    }();
+    const auto type = static_cast<Q::Type>(t.weight_type);
+    if (!allow_rows || t.dot != one->fn) t.dots = nullptr;
+    else if (type == Q::Type::IQ1_S || type == Q::Type::Q2_K)
+        t.dots = Q::ds41_avx2_rows(type, one->fn);
+    else if (type != Q::Type::Q3_K && type != Q::Type::IQ2_S && type != Q::Type::Q4_K)
+        t.dots = nullptr;
+    t.dot = one->fn;
+    t.x4 = nullptr;
+    t.ds41_ordered_dot = true;
+    return true;
+}
+#endif
+#endif
 
 Rows rows_of(int type) {
     Rows r;
@@ -253,8 +301,8 @@ int cpu_iq8_min_m(int type, bool has_dots) noexcept {
 
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
-    if (t.iq2_window) {
-        for (int q = 0; q < nr; ++q) t.dots(n, m, s[q], w + (size_t) q * row_bytes, a);
+    if (t.iq2_window || t.ds41_ordered_dot) {
+        for (int q = 0; q < nr; ++q) t.ds41_rows(n, m, s[q], w + (size_t) q * row_bytes, a);
         return;
     }
     if (t.act_type >= 0 && m >= cpu_iq8_min_m(t.weight_type, t.dots != nullptr) && (n % 256) == 0 && cpu_iq8_enabled() &&
@@ -649,8 +697,8 @@ bool cpu_expert_types_ok(int gu_type, int d_type, int n_embd, int n_ff, std::str
     return true;
 }
 
-// The opt-in mapped prompt path reuses the verifier team but never
-// installs a verification scope or changes the prompt's dot kernels.
+// The opt-in mapped prompt path reuses the verifier team without
+// installing a verification scope.
 static Workers& ds41_workers(Workers& normal, Dsv41Groups* scope, bool wide_prompt) {
     if (!wide_prompt && (!scope || (scope->cpu_probe >= 0 && !(scope->cpu_probe & 1)))) return normal;
     static const int requested = [] {
@@ -703,9 +751,20 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
 #endif
     }
 #endif
-    const bool can_group = scope && Q::default_arith() == Q::Arith::Avx2 && Q::isa_ok(Q::Isa::Avx2);
+    const bool can_group = scope && ds41_avx2();
 #ifdef STRATA_DS41_R2_CUDA
     static const bool new_cpu = Dsv41Groups::enabled("STRATA_POLY_DS41_NEW_CPU");
+    static const bool cpu_fast = Dsv41Groups::enabled("STRATA_POLY_DS41_CPU_FAST");
+    // Q2_K benefits from the single-use kernel. The IQ2 variants are
+    // workload-dependent and remain available with an explicit CPU_FAST=1.
+    static const bool auto_q2 = [] {
+        const char* v = std::getenv("STRATA_POLY_DS41_CPU_FAST");
+        return v && std::strcmp(v, "auto") == 0;
+    }();
+    // Keep an explicit gather selection. Vector scales reuse the ordered
+    // IQ2 dispatch below, including its IQ8 and activation layout checks.
+    const bool vector_scales = (cpu_fast || auto_q2) && !new_cpu && can_group && ordered_verify && rows > 0 &&
+                               Dsv41Memory::active && Dsv41Memory::active->phase == 1;
     if (new_cpu && can_group && ordered_verify && Dsv41Memory::active &&
         Dsv41Memory::active->phase == 1) {
         kernel = &detail::ds41_gather_avx2;
@@ -717,6 +776,11 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
             std::fprintf(stderr, "DS41_NEW_CPU gather=1\n");
             reported = true;
         }
+    } else if (vector_scales && cpu_fast) {
+        kernel = &detail::ds41_fast_avx2;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+        if (Q::isa_ok(Q::Isa::AvxVnni)) kernel = &detail::ds41_fast_vnni;
+#endif
     }
 #endif
     if (can_group && scope->iq2 && (rows <= 6 || tiles_of_six) && cpu_iq8_enabled() &&
@@ -791,6 +855,39 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
             any_raw_d = true;
         }
     }
+#if defined(STRATA_DS41_WINDOW_PAGES) && defined(STRATA_POLY_HAVE_CPU_IQ8)
+    // Prefill has no verification scope. Decide before the split so that
+    // CPU arithmetic does not depend on the current cache contents.
+    const bool verify_q8k = can_group && (ordered_verify || scope->hybrid) &&
+        n_embd == Dsv41Hybrid::width && n_ff == Dsv41Hybrid::hidden && rows > 0 && rows <= 6;
+    bool prompt_q8k = false;
+    if ((verify_q8k || (wide_prompt && ds41_avx2())) && !any_lut_gu && !any_lut_d &&
+        gu_type == u_type && !own_act && !gelu && situ_beta <= 0.f && !per_job && !late) {
+        const bool gate_ok = ds41_select(tg);
+        const bool down_ok = ds41_select(td);
+        if (vector_scales && (gu_type == (int) Q::Type::Q2_K || d_type == (int) Q::Type::Q2_K)) {
+            // A non-null rows kernel confirms ds41_select matched the
+            // registered AVX2 dot and the user kept ordered rows enabled.
+            DotFn one = detail::ds41_q2_one_avx2;
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+            if (Q::isa_ok(Q::Isa::AvxVnni)) one = detail::ds41_q2_one_vnni;
+#endif
+            for (Rows* t : {&tg, &td})
+                if (t->ds41_ordered_dot && t->dots && t->weight_type == (int) Q::Type::Q2_K)
+                    t->dot = one;
+        }
+        if (tg.ds41_ordered_dot) tu = tg;
+        // Only the legacy IQ2 prompt kernels depend on the IQ8 cutovers.
+        // CUDA prompt XS always uses the grouped reduction for multiple uses.
+        const auto prompt_order = [](int type) {
+            if (type != (int) Q::Type::IQ2_XXS && type != (int) Q::Type::IQ2_XS) return true;
+            if (type == (int) Q::Type::IQ2_XS && Dsv41Groups::enabled("STRATA_POLY_CPU_IQ2XS_EXACT"))
+                return false;
+            return cpu_iq8_enabled() && cpu_iq8_min_m(type, true) == (type == (int) Q::Type::IQ2_XS ? 2 : 5);
+        };
+        prompt_q8k = wide_prompt && gate_ok && down_ok && prompt_order(gu_type) && prompt_order(d_type);
+    }
+#endif
     const Q::TmacIsa tmac_isa = (any_lut_gu || any_lut_d) ? Q::tmac_best_isa() : Q::TmacIsa::Scalar;
     const bool own_lut_u = any_lut_gu && (lut_u_grp != lut_g_grp);
     const size_t x_lut_b = any_lut_gu ? Q::tmac_lut_bytes(n_embd) : 0;
@@ -955,9 +1052,9 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
         const uint8_t* input_q8k = nullptr;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (can_group && td.act_type == (int) Q::Type::Q8_K && h_bytes == Dsv41Hybrid::q8k_bytes &&
-            (td.iq2_window || (iq1_down && scope->fast))) down_q8k = hqp;
+            (td.ds41_ordered_dot || td.iq2_window || (iq1_down && scope->fast))) down_q8k = hqp;
         if (scope->allow_gu && down_q8k && !own_act && tg.act_type == (int) Q::Type::Q8_K &&
-            a_bytes == Dsv41Hybrid::input_bytes && (tg.iq2_window || (iq1_gu && scope->fast)))
+            a_bytes == Dsv41Hybrid::input_bytes && (tg.ds41_ordered_dot || tg.iq2_window || (iq1_gu && scope->fast)))
             input_q8k = actp;
 #endif
         work = scope->hybrid->submit({experts, byp, runp, x, n_run, rows, gu_type, d_type,
@@ -969,11 +1066,8 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
         }
     }
 #if defined(STRATA_DS41_WINDOW_PAGES) && defined(STRATA_POLY_HAVE_CPU_IQ8)
-    if (wide_prompt && memory41 && memory41->prompt_lane && !rd09_cpu && !gelu && situ_beta <= 0.f &&
-        !any_lut_gu && !any_lut_d && !own_act && gu_type == u_type &&
-        tg.act_type == (int) Q::Type::Q8_K && td.act_type == (int) Q::Type::Q8_K &&
-        a_bytes == Dsv41Hybrid::input_bytes && h_bytes == Dsv41Hybrid::q8k_bytes &&
-        cpu_iq8_enabled() && cpu_iq8_min_m(16,true) == 5 && cpu_iq8_min_m(17,true) == 2) {
+    if (prompt_q8k && memory41 && memory41->prompt_lane && !rd09_cpu &&
+        a_bytes == Dsv41Hybrid::input_bytes && h_bytes == Dsv41Hybrid::q8k_bytes) {
         static_assert(kUses == Dsv41Hybrid::prompt_tile);
         work = memory41->prompt_lane->submit_prompt({experts,byp,runp,x,n_run,rows,gu_type,d_type,
             gu_row*n_ff,d_row*n_embd,limit,hqp,actp,hq_from});
@@ -1050,15 +1144,31 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
         const char* v = std::getenv("STRATA_EXPERIMENT_DOWN_MULTIROW");
         return !(v && v[0] == '0');
     }();
+    // The tiled down path also calls ds41_rows directly.
+    if (td.ds41_ordered_dot && !multirow_down) td.dots = nullptr;
     int gate_jobs = n_run * gu_tasks, down_jobs = 0;
 #if defined(STRATA_DS41_WINDOW_PAGES) && defined(STRATA_POLY_HAVE_CPU_IQ8)
+    if (trace && (tg.ds41_ordered_dot || td.ds41_ordered_dot)) {
+        // Report dispatch once per weight format, outside the worker loops.
+        const auto report = [](const Rows& t, bool down) {
+            static thread_local unsigned seen[2]{};
+            if (!t.ds41_ordered_dot) return;
+            const unsigned bit = 1u << t.weight_type;
+            if (seen[down] & bit) return;
+            seen[down] |= bit;
+            std::fprintf(stderr, "DS41_ORDERED_CPU type=%d matrix=%s avx2=1 multirow=%d\n",
+                         t.weight_type, down ? "down" : "gate_up", int(t.dots != nullptr));
+        };
+        report(tg, false);
+        report(td, true);
+    }
     // Resident verification only. No staging, CPU-gate dependency on CUDA,
     // late jobs, page readers or diagnostics that require separate phases.
     static const bool lean_enabled = Dsv41Groups::enabled("STRATA_POLY_DS41_LEAN");
     bool lean = lean_enabled && work && !work->down_only && !copies && !reads &&
         ordered_verify && memory41 && memory41->phase == 1 &&
-        pages.mode == Ds41ExpertPages::disabled && multirow_down && td.dots &&
-        (td.iq2_window || (iq1_down && td.dots == kernel->iq1m_rows && !td.x4));
+        pages.mode == Ds41ExpertPages::disabled && multirow_down &&
+        (td.ds41_ordered_dot || td.iq2_window || (iq1_down && td.dots == kernel->iq1m_rows && !td.x4));
     int host[Dsv41Hybrid::max_routes], hosts = 0;
     for (int u = 0; lean && u < n_run; ++u) {
         if (work->on_gpu[u]) {
@@ -1157,7 +1267,7 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
             } else {
                 for (int q = 0; q < strip; ++q) {
                     float vals[6];
-                    td.dots(n_ff, m, vals, weight + size_t(q) * d_row, a);
+                    td.ds41_rows(n_ff, m, vals, weight + size_t(q) * d_row, a);
                     for (int k = 0; k < m; ++k) dst[k][q] = vals[k];
                 }
             }
@@ -1315,8 +1425,8 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
     bool tile_down = false;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
     tile_down = scope && scope->tiles && n_embd == 5120 && n_ff == 2304 && rows > 0 && rows <= 6 &&
-                n > 0 && n <= 6 * rows && !any_lut_d && td.dots &&
-                (td.iq2_window || td.dots == kernel->iq1m_rows);
+                n > 0 && n <= 6 * rows && !any_lut_d &&
+                (td.ds41_ordered_dot || td.iq2_window || td.dots == kernel->iq1m_rows);
     for (int u = 0; tile_down && u < n_run; ++u)
         tile_down = runp[u + 1] - runp[u] <= 6;
 #endif
@@ -1344,7 +1454,7 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
             }
             for (int q = 0; q < tile; ++q) {
                 float vals[6];
-                td.dots(n_ff, m, vals, weight + (size_t) q * d_row, a);
+                td.ds41_rows(n_ff, m, vals, weight + (size_t) q * d_row, a);
                 for (int k = 0; k < m; ++k) dst[k][q] = vals[k];
             }
         });
@@ -1446,7 +1556,8 @@ void cpu_experts(Workers& normal, const CpuExpert* experts, int n, int rows, int
 
         static thread_local std::vector<float> one;   // an output value of every use across this task's rows [r0, r1)
         one.resize((size_t) span * (size_t) n);
-        const bool iq8_down = td.act_type >= 0 && (n_ff % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(d_type);
+        const bool iq8_down = !td.ds41_ordered_dot && td.act_type >= 0 && (n_ff % 256) == 0 &&
+                              cpu_iq8_enabled() && cpu_iq8_supported(d_type);
         // Stream all `span` contiguous weight rows of one expert u before moving to expert u + 1, keeping u's
         // quantized hidden vector(s) hot in L1d and avoiding cross-expert DRAM page thrashing when td.x4 is null.
         for (int u = 0; u < n_run; ++u) {

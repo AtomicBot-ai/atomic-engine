@@ -87,14 +87,15 @@ public:
         }
         pending_.at(id)+=uses;
     }
-    std::vector<Move> prompt_plan(unsigned request, const std::vector<size_t>& slots) const {
+    std::vector<Move> prompt_plan(unsigned request, const std::vector<size_t>& slots, size_t fixed = 0) const {
         std::vector<Move> moves;
         if (!request || turn_!=request) return moves;
         std::vector<bool> live(prior_.size());
         std::vector<size_t> victims, candidates;
         for (size_t j=0;j<slots.size();++j) {
             live.at(slots[j])=true;
-            if (!pending_[slots[j]]) victims.push_back(j);
+            // Keep the fixed prefix live so it cannot become a candidate.
+            if (j >= fixed && !pending_[slots[j]]) victims.push_back(j);
         }
         for (size_t id=0;id<live.size();++id)
             if (!live[id] && pending_[id]>=2) candidates.push_back(id);
@@ -108,7 +109,8 @@ public:
         for (size_t j=0;j<count;++j) moves.push_back({victims[j],candidates[j]});
         return moves;
     }
-    std::vector<Move> finish(unsigned request, const std::vector<size_t>& slots, size_t limit, bool steady = false) {
+    std::vector<Move> finish(unsigned request, const std::vector<size_t>& slots, size_t limit,
+                             bool steady = false, size_t fixed = 0) {
         std::vector<Move> moves;
         if (!request || request!=turn_ || request==committed_) return moves;
         committed_=request;
@@ -116,7 +118,7 @@ public:
         std::vector<size_t> victims, candidates;
         for (size_t i=0;i<slots.size();++i) {
             live.at(slots[i])=true;
-            victims.push_back(i);
+            if (i >= fixed) victims.push_back(i);
         }
         for (size_t i=0;i<prior_.size();++i) {
             // Balance recent turns so one long answer cannot immediately

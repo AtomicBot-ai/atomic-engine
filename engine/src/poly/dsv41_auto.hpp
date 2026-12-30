@@ -1,10 +1,12 @@
 // DeepSeek V4.1 Flash 1214. Resolve the profile before the normal parser and
 // before any worker caches its process-local settings. No child executable.
 #pragma once
+#include "memory_snapshot.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -99,11 +101,25 @@ struct Ds41Auto {
         set("RD12_REUSE","2");
         set("DSPARK",draft);
         set("PRELOAD_PROFILE",":builtin:");
+        // CPU dispatch selects by matrix format, even within a mixed pack.
+        set("CPU_FAST","auto");
         if (mode == "full") set("FULL_SIX");
         else {
             set("MICRO_HEAD",micro);
             set("MICRO_CAP",mode.substr(1));
             set("MICRO_PHASE","both");
+        }
+        // The preloader checks the number of extra complete blocks that fit.
+        // Keep explicit zeros, fixed placement and custom seed schedules.
+        const auto* async = std::getenv("STRATA_POLY_DS41_ASYNC_SEED");
+        if (dynamic && memory_auto() && (!async || std::strcmp(async,"1"))) {
+            set("COMPACT");
+            if (mode == "b40") {
+                set("SEED_READAHEAD");
+                set("EXPERT_READAHEAD");
+                set("PARTIAL_PREFAULT");
+                set("RECLAIM_SEED");
+            }
         }
         if (mode == "b40" && dynamic) {
             set("VERIFY_SWAP");

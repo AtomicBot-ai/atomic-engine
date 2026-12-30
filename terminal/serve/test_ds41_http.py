@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import frontend, runconfig, server  # noqa: E402
-from strata_control import ds41_package, retired  # noqa: E402
+from strata_control import ds41_package, ds41_setup, retired  # noqa: E402
 
 ASSETS = Path(os.environ.get("DS41_R2_TOKENIZER", Path(__file__).resolve().parents[2] / "build/ds41-r2/micro-v2/assets")).resolve()
 STUB = r"""
@@ -56,21 +56,25 @@ class DS41HTTP(unittest.TestCase):
 
     def test_profile_guard(self):
         tok = SimpleNamespace(pre="deepseek41")
-        with mock.patch.object(server, "popen") as start, mock.patch.object(ds41_package, "validate",
+        # The standalone POSIX launcher is not a valid Windows profile.
+        cfg = self.shared_cfg() if sys.platform == "win32" else self.cfg
+        validator = "validate_poly" if sys.platform == "win32" else "validate"
+        binding = (ds41_package.poly_binding(cfg),) if sys.platform == "win32" else ()
+        with mock.patch.object(server, "popen") as start, mock.patch.object(ds41_package, validator,
                                                                             side_effect=ValueError("damaged")) as check:
             for change in ({"exe": str(self.root / "strata-dsv41")}, {"engine_profile": None},
-                           {"args": self.cfg["args"] + ["--serve"]}, {"parallel": 2}, {"sampling": {"temperature": 1}}):
+                           {"args": cfg["args"] + ["--serve"]}, {"parallel": 2}, {"sampling": {"temperature": 1}}):
                 with self.assertRaises(SystemExit):
-                    server.start_model({**self.cfg, **change}, tok)
+                    server.start_model({**cfg, **change}, tok)
             check.assert_not_called()
             with self.assertRaisesRegex(SystemExit, "damaged"):
-                server.start_model(self.cfg, tok)
-            check.assert_called_once_with(Path(self.cfg["exe"]))
+                server.start_model(cfg, tok)
+            check.assert_called_once_with(Path(cfg["exe"]), *binding)
             start.assert_not_called()
         with self.assertRaises(ValueError):
-            runconfig.apply(self.cfg, {"vram_reserve_mib": 1000})
+            runconfig.apply(cfg, {"vram_reserve_mib": 1000})
         config = self.root / "ds41.json"
-        config.write_text(json.dumps(self.cfg), encoding="utf-8")
+        config.write_text(json.dumps(cfg), encoding="utf-8")
         with mock.patch.object(server, "Server") as bind, mock.patch.dict("os.environ", {}, clear=True):
             self.assertEqual(server._main(["--config", str(config), "--engine", "strata", "--host", "0.0.0.0"]), 2)
             bind.assert_not_called()
@@ -95,7 +99,7 @@ class DS41HTTP(unittest.TestCase):
         return 200, [json.loads(x[6:])["choices"][0] for x in data if x.startswith("data: {")]
 
     def test_r2_settings(self):
-        cfg = {**self.cfg, "reasoning_effort": 37}
+        cfg = {**self.shared_cfg(), "reasoning_effort": 37}
         self.assertEqual(server.model_settings(cfg)["config_effort"], 37)
         settings = self.root / "shared.json"
         settings.write_text('{"reasoning_effort":"max","top_k":8}', encoding="utf-8")
@@ -115,16 +119,20 @@ class DS41HTTP(unittest.TestCase):
 
     def test_auto_context_lazy_reload_and_boundary(self):
         cfg = self.shared_cfg()
+        cfg["ds41_quant"] = "IQ2_XS"
+        cfg["args"][1] = str(self.root / retired.ds41_shard("IQ2_XS", 1))
         contexts = iter([32768, 16384])
         prompt = [0, 128803, 100, 128804, 128822]
         tok = SimpleNamespace(pre="deepseek41", encode=lambda *a, **kw: prompt, token_bytes=lambda i: b"x")
 
         def spawn(name, cmd, **kwargs):
             self.assertEqual(cmd[1:3], ["--serve", "--auto"])
+            self.assertEqual(cmd[3:5], cfg["args"][:2])
             self.assertNotIn("--max-context", cmd)
             return subprocess.Popen([sys.executable, "-u", "-c", STUB, "[[100,1]]", str(next(contexts))], **kwargs)
 
         with mock.patch.object(ds41_package, "validate_poly"), mock.patch.object(server, "end_leftover_engines"), \
+                mock.patch.object(ds41_setup, "check_weights"), \
                 mock.patch.object(server, "popen", spawn):
             engine, _, defaults, _, _ = server.start_model(cfg, tok, lazy=True)
             self.addCleanup(engine.close)
@@ -138,12 +146,15 @@ class DS41HTTP(unittest.TestCase):
             svc.config_path.write_text(json.dumps(cfg), encoding="utf-8")
             self.assertFalse(svc.loaded())
             self.assertNotIn("context_length", svc.v1_models()[0])
+            self.assertEqual(svc.v1_models()[0]["quantization"], "IQ2_XS")
             for size in (32768, 16384):
                 room = size - len(prompt) - 8
                 status, result = self.post(svc)
                 self.assertEqual(status, 200, result)
                 self.assertEqual(json.loads((self.root / "requests").read_text().splitlines()[-1]), [room, prompt])
                 self.assertEqual(svc.models()[0]["context"], size)
+                self.assertEqual(svc.models()[0]["quantization"], "IQ2_XS")
+                self.assertEqual(self.post(svc, ds41_quant="IQ1_M")[0], 400)
                 model = svc.v1_models()[0]
                 self.assertEqual(model["context_length"], size)
                 self.assertEqual(model["meta"]["n_ctx"], size)
@@ -165,6 +176,7 @@ class DS41HTTP(unittest.TestCase):
             return subprocess.Popen([sys.executable, "-u", "-c", STUB, "[]", next(sizes)], **kwargs)
 
         with mock.patch.object(ds41_package, "validate_poly"), mock.patch.object(server, "end_leftover_engines"), \
+                mock.patch.object(ds41_setup, "check_weights"), \
                 mock.patch.object(server, "popen", spawn):
             engine = server.start_model(cfg, SimpleNamespace(pre="deepseek41"))[0]
             self.addCleanup(engine.close)
