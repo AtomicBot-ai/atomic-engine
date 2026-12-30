@@ -5042,6 +5042,14 @@ std::unique_ptr<Engine> Engine::open(const Options& given) {
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
     const bool qwen4 = name == "qwen4exp";
+    if (!o.lora_files.empty()) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+        throw std::runtime_error("--lora is supported on CUDA and HIP builds only in v1");
+#endif
+        if (!qwen4)
+            throw std::runtime_error("--lora is supported only for qwen4exp models in v1; this is a '" + name +
+                                     "' model");
+    }
     if (!o.ple_gguf.empty() && !qwen4)
         throw std::runtime_error("--ple-gguf is supported only for qwen4exp; this is a '" + name + "' model");
     if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
@@ -9435,6 +9443,10 @@ void Engine::load(const Options& o) {
                 poly_batch_df2_mode() != PolyBatchDf2Mode::Off)) {
         fused = Qwen4Fused::all;  // the GGUF reader validates each available fused tensor
     }
+    // --lora: an adapter names the fused GDN matrices (attn_qkv_gate, ssm_beta_alpha) as the GGUF stores them,
+    // so keep those fused views when the reader would otherwise expose only their split attn_qkv/attn_gate and
+    // ssm_alpha/ssm_beta halves.  LoRA only; without it the reader and the kernels see the split views.
+    if (!opt_.lora_files.empty() && fused == Qwen4Fused::none) fused = Qwen4Fused::gdn;
 #endif
     gg_ = std::make_unique<Shards>(opt_.model, opt_.shards, !opt_.ple_gguf.empty(), embedded_mtp, fused);
     if (draft_gguf)
@@ -12382,11 +12394,149 @@ void Engine::dbg(const char* name, int il, const float* dev, int n) {
                  il, name, n, sum, abs, h[0], h[1], h[2]);
 }
 
+void Engine::lora_attach(const void* w, const float* a_host, const float* b_host, int n_in, int n_out, int rank,
+                         float scale) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    (void) w, (void) a_host, (void) b_host, (void) n_in, (void) n_out, (void) rank, (void) scale;
+    throw std::runtime_error("--lora is supported on CUDA and HIP builds only in v1");
+#else
+    if (!w || !a_host || !b_host || n_in <= 0 || n_out <= 0 || rank <= 0) return;
+    if (rank > 256) throw std::runtime_error("--lora: LoRA rank above 256 is not supported");
+    const size_t a_bytes = (size_t) rank * (size_t) n_in * sizeof(float);
+    const size_t b_bytes = (size_t) n_out * (size_t) rank * sizeof(float);
+    float* da = (float*) dmalloc(a_bytes, "a LoRA A matrix");
+    float* db = (float*) dmalloc(b_bytes, "a LoRA B matrix");
+    ck(cudaMemcpy(da, a_host, a_bytes, cudaMemcpyHostToDevice), "LoRA A upload");
+    ck(cudaMemcpy(db, b_host, b_bytes, cudaMemcpyHostToDevice), "LoRA B upload");
+    LoraTarget t;
+    t.a = da;
+    t.b = db;
+    t.n_in = n_in;
+    t.n_out = n_out;
+    t.rank = rank;
+    t.scale = scale;
+    lora_targets_[w].push_back(t);
+#endif
+}
+
+void Engine::lora_reset_weight(const void* w) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (w) lora_targets_.erase(w);
+#else
+    (void) w;
+#endif
+}
+
+void Engine::lora_exps_attach(int il, const float* a_host, const float* b_host, int n_in, int n_out, int rank,
+                              int n_expert, float scale) {
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
+    (void) il, (void) a_host, (void) b_host, (void) n_in, (void) n_out, (void) rank, (void) n_expert, (void) scale;
+    throw std::runtime_error("--lora routed-expert adapters are supported on CUDA and HIP builds only");
+#else
+    if (il < 0 || !a_host || !b_host || n_in <= 0 || n_out <= 0 || rank <= 0 || n_expert <= 0) return;
+    if (rank > 256) throw std::runtime_error("--lora: LoRA rank above 256 is not supported");
+    auto& layers = lora_exps_layers_;
+    if ((size_t) il >= layers.size()) layers.resize((size_t) il + 1);
+    LoraExpsLayer& ly = layers[(size_t) il];
+    LoraExpsLayer::Adapter ad;
+    ad.n_in = n_in;
+    ad.n_out = n_out;
+    ad.rank = rank;
+    ad.n_expert = n_expert;
+    ad.scale = scale;
+    const size_t an = (size_t) n_expert * (size_t) rank * (size_t) n_in;
+    const size_t bn = (size_t) n_expert * (size_t) n_out * (size_t) rank;
+    ad.a.assign(a_host, a_host + an);
+    ad.b.assign(b_host, b_host + bn);
+    ad.da = (uint16_t*) dmalloc(an * sizeof(uint16_t), "exps LoRA A");
+    ad.db = (uint16_t*) dmalloc(bn * sizeof(uint16_t), "exps LoRA B");
+    std::vector<uint16_t> tmp(an > bn ? an : bn);
+    for (size_t i = 0; i < an; ++i) tmp[i] = LoraSet::float_to_half(a_host[i]);
+    ck(cudaMemcpy(ad.da, tmp.data(), an * sizeof(uint16_t), cudaMemcpyHostToDevice), "exps LoRA A upload");
+    for (size_t i = 0; i < bn; ++i) tmp[i] = LoraSet::float_to_half(b_host[i]);
+    ck(cudaMemcpy(ad.db, tmp.data(), bn * sizeof(uint16_t), cudaMemcpyHostToDevice), "exps LoRA B upload");
+    ly.ads.push_back(std::move(ad));
+    // Host views for cpu_experts() and the device descriptor array are rebuilt so no pointer goes stale.
+    ly.cpu.clear();
+    ly.cpu.reserve(ly.ads.size());
+    ly.rank_max = 0;
+    for (const auto& e : ly.ads) {
+        ExpertLoraCpu c;
+        c.a = e.a.data();
+        c.b = e.b.data();
+        c.n_in = e.n_in;
+        c.n_out = e.n_out;
+        c.rank = e.rank;
+        c.n_expert = e.n_expert;
+        c.scale = e.scale;
+        ly.cpu.push_back(c);
+        ly.rank_max = std::max(ly.rank_max, e.rank);
+    }
+    std::vector<LoraExpsDev> hd;
+    hd.reserve(ly.ads.size());
+    for (const auto& e : ly.ads) {
+        LoraExpsDev d{};
+        d.a = e.da;
+        d.b = e.db;
+        d.n_in = e.n_in;
+        d.n_out = e.n_out;
+        d.rank = e.rank;
+        d.n_expert = e.n_expert;
+        d.scale = e.scale;
+        hd.push_back(d);
+    }
+    LoraExpsDev* nd =
+        (LoraExpsDev*) dmalloc(hd.size() * sizeof(LoraExpsDev), "exps LoRA descriptors");
+    ck(cudaMemcpy(nd, hd.data(), hd.size() * sizeof(LoraExpsDev), cudaMemcpyHostToDevice),
+       "exps LoRA descriptors upload");
+    if (ly.d_ads) cudaFree(ly.d_ads);
+    ly.d_ads = nd;
+#endif
+}
+
+const Engine::LoraExpsLayer* Engine::lora_exps_layer(int il) const noexcept {
+    if (il < 0 || (size_t) il >= lora_exps_layers_.size()) return nullptr;
+    const LoraExpsLayer& ly = lora_exps_layers_[(size_t) il];
+    return ly.ads.empty() ? nullptr : &ly;
+}
+
+void Engine::cpu_lora_tag(CpuExpert& c, int il, int e) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const LoraExpsLayer* ly = lora_exps_layer(il);
+    if (ly && !ly->cpu.empty() && e >= 0) {
+        c.lora = ly->cpu.data();
+        c.lora_n = (int) ly->cpu.size();
+        c.lora_expert = e;
+    }
+#else
+    (void) c, (void) il, (void) e;
+#endif
+}
+
 // y = w x for n tokens.  xq is x already in Q8_1, when the caller has it.  rows_per_x below n_out gives each group
 // of rows its own input (see gemv_f32); only the float types take it.
 void Engine::lin(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x) {
     lin_raw(w, x, y, n, xq, rows_per_x, false);
     if (w.scale != 1.0f) axpy(y, w.scale, y, n * w.n_out, false, st_);
+    // --lora: the matrix's delta, added after the product.  With xq it reads the Q8_1 input (fused kernels may keep
+    // only that); else the fp32 x.
+    if (rows_per_x == 0) lora_apply(w, x, y, n, xq);
+}
+
+void Engine::lora_apply(const Dev& w, const float* x, float* y, int n, const void* xq) {
+    if (lora_targets_.empty() || !w.p) return;
+    const auto it = lora_targets_.find(w.p);
+    if (it == lora_targets_.end()) return;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    for (const LoraTarget& t : it->second) {
+        if (xq && (t.n_in % 32) == 0)
+            lora_add_q8(x, xq, y, t.a, t.b, n, t.n_in, t.n_out, t.rank, t.scale, st_);
+        else
+            lora_add(x, y, t.a, t.b, n, t.n_in, t.n_out, t.rank, t.scale, st_);
+    }
+#else
+    (void) x, (void) y, (void) xq;
+#endif
 }
 
 void Engine::lin_half(const Dev& w, const float* x, float* y, int n, const void* x_h, int rows_per_x) {
@@ -12413,6 +12563,14 @@ const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool req
 // matrix's rows after the first's (a recurrent layer's 8,192 rows of queries, keys and values and 4,096 of its
 // output gate).  A small matrix alone leaves most of the card idle for its launch.
 void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq) {
+    lin_pair_impl(w1, w2, x, y1, y2, n, xq);
+    if (!lora_targets_.empty()) {
+        lora_apply(w1, x, y1, n, xq);
+        lora_apply(w2, x, y2, n, xq);
+    }
+}
+
+void Engine::lin_pair_impl(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq) {
 #if !defined(STRATA_GPU_METAL)
 #if !defined(STRATA_GPU_SYCL)
     const bool any_q8p =
@@ -14007,7 +14165,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     continue;
                 }
 #if !defined(STRATA_GPU_METAL)
-                if (const uint8_t* s = ecard_ ? ecard_->slot(il, (int) e) : nullptr) {
+                if (const uint8_t* s = (ecard_ && !lora_has_exps(il)) ? ecard_->slot(il, (int) e) : nullptr) {
                     card2[n_far++] = {s, we, t, (int) e};
                     w_kept[t] += rk;
                     continue;
@@ -14022,6 +14180,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 else
                     host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
                                       we, t, gs, us};
+                cpu_lora_tag(host[n_host - 1], il, (int) e);
             }
         }
         // Strata's STRATA_ROUTE_TAIL_SKIP: an expert outside VRAM that every token here ranks at tail_skip or later
@@ -14178,6 +14337,9 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             int own_at = n_cached;
             while (own >= 0 && own_at > 0 && cached[own_at - 1].e == own) --own_at;
             const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            const LoraExpsLayer* const lora_ly = lora_exps_layer(il);
+#endif
             // the scratch holds rows_ experts' values, and a launch's down rows stay inside one add_scaled's kSumRows
             const int most = kernels::native_mmvq_slots_wide() ? kSlots : 8;
             const int per = rows_ >= most ? most : rows_ >= 8 ? 8 : 1;
@@ -14230,6 +14392,21 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                     sum.w[k] = c.w;
                     if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, n_embd_, st_);
                 }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                if (lora_ly) {
+                    LoraExpsMeta lm{};
+                    lm.n = m;
+                    for (int j = 0; j < m; ++j) {
+                        const Cached& c = cached[i0 + j];
+                        lm.row[j] = c.row;
+                        lm.expert[j] = c.e;
+                        lm.weight[j] = c.w;
+                    }
+                    lora_exps_meta(h_, m, n_ff_exp_, lm, fo_, n_embd_,
+                                   (const LoraExpsDev*) lora_ly->d_ads, (int) lora_ly->ads.size(),
+                                   lora_ly->rank_max, st_);
+                }
+#endif
             }
 #if defined(STRATA_GPU_METAL)
             if (opt_.metal_optimize && n_host > 0)
@@ -14496,7 +14673,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
                 continue;
             }
 #if !defined(STRATA_GPU_METAL)
-            if (const uint8_t* s = ecard_ ? ecard_->slot(il, (int) e) : nullptr) {
+            if (const uint8_t* s = (ecard_ && !lora_has_exps(il)) ? ecard_->slot(il, (int) e) : nullptr) {
                 card2.push_back({s, we, t, (int) e});
                 w_kept[t] += rk;
                 continue;
@@ -14512,6 +14689,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
             else
                 host.push_back({L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes,
                                 we, t, gs, us});
+            cpu_lora_tag(host.back(), il, (int) e);
         }
     }
     int n_host = (int) host.size();
@@ -14678,6 +14856,9 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
         int own_at = n_cached;
         while (own >= 0 && own_at > 0 && cached[(size_t) own_at - 1].e == own) --own_at;
         const size_t ff = (size_t) n_ff_exp_, q8_row = kernels::native_q8_1_bytes(n_ff_exp_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        const LoraExpsLayer* const lora_ly = lora_exps_layer(il);
+#endif
         const int most = kernels::native_mmvq_slots_wide() ? kSlots : 8;
         const int per = rows_ >= most ? most : rows_ >= 8 ? 8 : 1;
         ScaledRows sum{};
@@ -14726,6 +14907,21 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
                 sum.w[k] = c.w;
                 if (k == kSumRows - 1 || i0 + j == n_cached - 1) add_scaled(sum, k + 1, n_embd_, st_);
             }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (lora_ly) {
+                LoraExpsMeta lm{};
+                lm.n = m;
+                for (int j = 0; j < m; ++j) {
+                    const Cached& c = cached[(size_t) (i0 + j)];
+                    lm.row[j] = c.row;
+                    lm.expert[j] = c.e;
+                    lm.weight[j] = c.w;
+                }
+                lora_exps_meta(h_, m, n_ff_exp_, lm, fo_, n_embd_,
+                               (const LoraExpsDev*) lora_ly->d_ads, (int) lora_ly->ads.size(),
+                               lora_ly->rank_max, st_);
+            }
+#endif
         }
 #if defined(STRATA_GPU_METAL)
         if (opt_.metal_optimize && (n_imm > 0 || n_def > 0))
@@ -15099,6 +15295,13 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
                       bool pre_rung, bool pulled) {
     (void) pulled;
     const int rr = n * n_used_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const bool lora_ex = lora_has_exps(il);
+    const LoraExpsLayer* const lora_ly = lora_exps_layer(il);
+#else
+    const bool lora_ex = false;
+    (void) lora_ex;
+#endif
     const void* const* table = d_slots_ + (size_t) il * n_expert_;
 #if defined(STRATA_GPU_METAL)
     (void) defer_active, (void) prev_pass, (void) defer_cur, (void) pre_rung;
@@ -15200,7 +15403,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     bool fused_done = false;
-    if (L.mxfp8_slots && !(situ_beta_ > 0) && n >= 1 && n <= 16 && mxfp8_dec_x_ && mxfp8_dec_h_) {
+    if (!lora_ex && L.mxfp8_slots && !(situ_beta_ > 0) && n >= 1 && n <= 16 && mxfp8_dec_x_ && mxfp8_dec_h_) {
         moe_mxfp8::quantize_act_f32(xn_, n, n_embd_, n_embd_, mxfp8_dec_x_, st_);
         moe_mxfp8::DecodeArgs gu{};
         gu.table = table;
@@ -15239,7 +15442,7 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             moe_left_scale_ = nullptr;
         }
     }
-    if (!fused_done && poly_moe_fused_enabled() && !L.mixed() && !(situ_beta_ > 0) && !gelu_ &&
+    if (!fused_done && !lora_ex && poly_moe_fused_enabled() && !L.mixed() && !(situ_beta_ > 0) && !gelu_ &&
         poly_moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_)) {
         const ExpertScales es = expert_scales(L, d_ids_);
         moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
@@ -15328,16 +15531,21 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         }
 
 #if !defined(STRATA_GPU_METAL)
-        const bool fused_swiglu_q8 = swiglu_q8_ && !(situ_beta_ > 0) && !gelu_ && (n_ff_exp_ % 32 == 0);
+        const bool fused_swiglu_q8 = !lora_ex && swiglu_q8_ && !(situ_beta_ > 0) && !gelu_ && (n_ff_exp_ % 32 == 0);
 #endif
         // SiTU's rows come out quantized too (situ_rows()), the bytes native_quantize_q8_1() gives them
         if (situ_beta_ > 0) {
 #if defined(STRATA_GPU_METAL)
             situ_rows(g_, nullptr, n_ff_exp_, rr, situ_beta_, situ_lb_, st_, q8_, &es);
-#else
-            situ_rows(g_, h_, n_ff_exp_, rr, situ_beta_, situ_lb_, st_, q8_, &es);
-#endif
             fused_q8 = true;
+#else
+            if (lora_ex) {
+                situ_rows(g_, h_, n_ff_exp_, rr, situ_beta_, situ_lb_, st_, nullptr, &es);   // keep h_ float for LoRA
+            } else {
+                situ_rows(g_, h_, n_ff_exp_, rr, situ_beta_, situ_lb_, st_, q8_, &es);
+                fused_q8 = true;
+            }
+#endif
         } else if (gelu_) {
             geglu_rows(g_, h_, n_ff_exp_, rr, st_, &es);
         } else {
@@ -15383,7 +15591,18 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
     }
 #endif
     if (moe_sum_later(n)) moe_left_ = true;
-    else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+    else {
+        moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (lora_ly) {
+            // Doorbell host jobs (experts absent from the card's slot table) get their delta from the CPU path.
+            const void* const* mask = rings ? (d_slots_ + (size_t) il * n_expert_) : nullptr;
+            lora_exps_ids(h_, rr, d_ids_, d_wts_, n_used_, n_expert_, fo_, n_embd_, n_ff_exp_,
+                                   (const LoraExpsDev*) lora_ly->d_ads, (int) lora_ly->ads.size(),
+                                   lora_ly->rank_max, mask, st_);
+        }
+#endif
+    }
 #if defined(STRATA_GPU_METAL)
     if (rings_metal) {
         ck(metal_bell::record_wait(static_cast<gpu::Stream>(st_), (uint64_t) (2 * bell_slot + 2)),
@@ -15656,6 +15875,7 @@ void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
                     else
                         host[n_ok] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride,
                                       L.exp_down + e * L.d_bytes, w, row, gs, us};
+                    cpu_lora_tag(host[n_ok], il, (int) e);
                     if (cold_lut_active() && attach_cold_lut(il, (int) e, host[n_ok])) ++stats_.tmac_cpu_experts;
                     ++n_ok;
                 }
@@ -15953,6 +16173,7 @@ void Engine::bell_job_defer(uint32_t seq) {
             out = {m, m + L.gu_bytes, m + L.gu2(), w, row, gs, us};
         else
             out = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes, w, row, gs, us};
+        cpu_lora_tag(out, il, (int) e);
         if (cold_lut_active() && attach_cold_lut(il, (int) e, out)) ++stats_.tmac_cpu_experts;
         clear_host_dropped(il, e);
         return true;
@@ -16031,7 +16252,7 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
         const size_t e = (size_t) id;
         const float w = L.h_s_down.empty() ? bell->w[j] : bell->w[j] * L.h_s_down[e];   // NVFP4's down scale
 #if !defined(STRATA_GPU_METAL)
-        if (const uint8_t* s = ecard_ ? ecard_->slot(il, (int) e) : nullptr) {
+        if (const uint8_t* s = (ecard_ && !lora_has_exps(il)) ? ecard_->slot(il, (int) e) : nullptr) {
             card2[n_far++] = {s, w, row, (int) e};
             continue;
         }
@@ -16042,6 +16263,7 @@ bool Engine::bell_job_one(ExpertBell* bell, uint32_t seq, const float* hx, float
         else
             host[n_host++] = {L.exp_gate + e * L.gu_stride, L.exp_up + e * L.u_stride, L.exp_down + e * L.d_bytes, w,
                               row, gs, us};
+        cpu_lora_tag(host[n_host - 1], il, (int) e);
         if (cold_lut_active() && attach_cold_lut(il, (int) e, host[n_host - 1])) ++stats_.tmac_cpu_experts;
         clear_host_dropped(il, e);
     }
@@ -18418,6 +18640,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                                  w[i], i / n_used_, gs, us});
                 clear_host_dropped(il, e);
             }
+            cpu_lora_tag(host_.back(), il, (int) e);
             if (cold_lut_active() && attach_cold_lut(il, (int) e, host_.back())) ++stats_.tmac_cpu_experts;
             w[i] = 0.f;
             continue;
@@ -18541,10 +18764,16 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const float limit = clamp_exp_[(size_t) il];
     const int gt = (int) L.gu_type, ut = (int) L.u_type, dt = (int) L.d_type;
     const bool guard = half_sum_guard_ && Mmq::half_sums(dt);   // the down rows keep their sums in halves
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const LoraExpsLayer* const lora_ly = lora_exps_layer(il);
+    const bool lora_ex = lora_ly != nullptr;
+#else
+    const bool lora_ex = false;
+#endif
     const int64_t ff = n_ff_exp_, ff2 = 2 * ff;
     // swiglu's rows quantized for down as they are made, where down takes them as int8 (the same numbers, and
     // neither the floats between the two kernels nor a launch: a 2,048-token batch of LFM2.5 writes and reads 50 MB)
-    const bool fused = !gelu_ && situ_beta_ <= 0 && !guard && Mmq::int8(dt, ff);
+    const bool fused = !lora_ex && !gelu_ && situ_beta_ <= 0 && !guard && Mmq::int8(dt, ff);
     // A mixed layer multiplies gate and up apart, n_ff rows each, up's into the second half of a row: its rows
     // quantized for up's type too, since quantize() writes them for the matrix type they meet.
     const int64_t gu_rows = L.mixed() ? ff : ff2;
@@ -18770,7 +18999,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
             } else {
                 bool act_half = false;
-                if (!guard) {
+                if (!guard && !lora_ex) {
                     if (situ_beta_ > 0) act_half = situ_half_rows(gu_, mq2_, n_ff_exp_, rc, situ_beta_, situ_lb_, st_, &es);
                     else if (gelu_) act_half = geglu_half_rows(gu_, mq2_, n_ff_exp_, rc, st_, &es);
                     else act_half = swiglu_clamp_half_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
@@ -18904,7 +19133,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     swiglu_clamp_i8_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, limit, st_, &er);
                 } else {
                     bool act_half = false;
-                    if (!guard) {
+                    if (!guard && !lora_ex) {
                         if (situ_beta_ > 0)
                             act_half = situ_half_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, situ_beta_,
                                                       situ_lb_, st_, &er);
@@ -19106,7 +19335,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 swiglu_clamp_i8_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, limit, st_, &er);
             } else {
                 bool act_half = false;
-                if (!guard) {
+                if (!guard && !lora_ex) {
                     if (situ_beta_ > 0)
                         act_half = situ_half_rows(gu_ + (size_t) r0 * ff2, mq2_, n_ff_exp_, rows, situ_beta_, situ_lb_, st_, &er);
                     else if (gelu_)
@@ -19272,6 +19501,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #endif
         moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
     if (n_cpu > 0) moe_add(n);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (lora_ly && rg > 0) {
+        lora_exps_rows(hx_, d_ex_, d_tok, d_place, d_w, rg, fo_, n_embd_, n_ff_exp_,
+                                (const LoraExpsDev*) lora_ly->d_ads, (int) lora_ly->ads.size(),
+                                lora_ly->rank_max, st_);
+    }
+#endif
     if (ahead && holds >= 0) {
         staged_.assign(group_.begin() + round_[(size_t) holds], group_.begin() + round_[(size_t) holds + 1]);
         staged_il_ = il;

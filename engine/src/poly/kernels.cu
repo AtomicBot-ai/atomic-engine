@@ -4576,6 +4576,207 @@ void axpy(const float* x, float a, float* acc, int n, bool add, void* stream) {
     axpy_kernel<<<grid(n, 256), 256, 0, cs(stream)>>>(x, a, acc, n, add);
 }
 
+// LoRA delta of a lin() product: y[t][o] += scale * sum_r B[o][r] * (sum_i A[r][i] * x[t][i]).  One block per token:
+// the dot of each rank row of A is reduced across the block, then each thread adds its share of the n_out rows.
+__global__ void lora_add_kernel(const float* __restrict__ x, float* __restrict__ y, const float* __restrict__ a,
+                                const float* __restrict__ b, int n_in, int n_out, int rank, float scale) {
+    extern __shared__ float smem[];
+    float* part = smem;              // each warp's partial dot for a rank row: part[warp * rank + r]
+    float* dot = smem + 32 * rank;   // the block's dot for a rank row: dot[r]
+    const int t = blockIdx.x;
+    const float* xt = x + (size_t) t * n_in;
+    float* yt = y + (size_t) t * n_out;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int r = 0; r < rank; ++r) {
+        const float* ar = a + (size_t) r * n_in;
+        float acc = 0.0f;
+        for (int i = threadIdx.x; i < n_in; i += blockDim.x) acc += ar[i] * xt[i];
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) part[warp * rank + r] = acc;
+    }
+    __syncthreads();
+    const int nw = blockDim.x >> 5;
+    if (threadIdx.x < rank) {
+        float s = 0.0f;
+        for (int w = 0; w < nw; ++w) s += part[w * rank + threadIdx.x];
+        dot[threadIdx.x] = s;
+    }
+    __syncthreads();
+    for (int o = threadIdx.x; o < n_out; o += blockDim.x) {
+        const float* bo = b + (size_t) o * rank;
+        float acc = 0.0f;
+        for (int r = 0; r < rank; ++r) acc += bo[r] * dot[r];
+        yt[o] += scale * acc;
+    }
+}
+
+void lora_add(const float* x, float* y, const float* a, const float* b, int n, int n_in, int n_out, int rank,
+              float scale, void* stream) {
+    if (n <= 0 || n_in <= 0 || n_out <= 0 || rank <= 0) return;
+    const size_t smem = (size_t) (32 * rank + rank) * sizeof(float);
+    lora_add_kernel<<<n, 256, smem, cs(stream)>>>(x, y, a, b, n_in, n_out, rank, scale);
+}
+
+// The same delta reading x as Q8_1 blocks when xq is given (x is never read then), else as floats.
+__device__ __forceinline__ float lora_x_value(const float* x, const Q81Block* xq, int i) {
+    if (xq) {
+        const Q81Block& b = xq[i >> 5];
+        return (float) b.qs[i & 31] * __low2float(b.ds);
+    }
+    return x[i];
+}
+
+__global__ void lora_add_q8_kernel(const float* __restrict__ x, const Q81Block* __restrict__ xq,
+                                   float* __restrict__ y, const float* __restrict__ a, const float* __restrict__ b,
+                                   int n_in, int n_out, int rank, float scale) {
+    extern __shared__ float smem[];
+    float* part = smem;
+    float* dot = smem + 32 * rank;
+    const int t = blockIdx.x;
+    const float* xt = x ? x + (size_t) t * n_in : nullptr;
+    const Q81Block* xqt = xq ? xq + (size_t) t * (n_in >> 5) : nullptr;
+    float* yt = y + (size_t) t * n_out;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int r = 0; r < rank; ++r) {
+        const float* ar = a + (size_t) r * n_in;
+        float acc = 0.0f;
+        for (int i = threadIdx.x; i < n_in; i += blockDim.x) acc += ar[i] * lora_x_value(xt, xqt, i);
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) part[warp * rank + r] = acc;
+    }
+    __syncthreads();
+    const int nw = blockDim.x >> 5;
+    if (threadIdx.x < rank) {
+        float s = 0.0f;
+        for (int w = 0; w < nw; ++w) s += part[w * rank + threadIdx.x];
+        dot[threadIdx.x] = s;
+    }
+    __syncthreads();
+    for (int o = threadIdx.x; o < n_out; o += blockDim.x) {
+        const float* bo = b + (size_t) o * rank;
+        float acc = 0.0f;
+        for (int r = 0; r < rank; ++r) acc += bo[r] * dot[r];
+        yt[o] += scale * acc;
+    }
+}
+
+void lora_add_q8(const float* x, const void* xq, float* y, const float* a, const float* b, int n, int n_in,
+                 int n_out, int rank, float scale, void* stream) {
+    if (n <= 0 || n_in <= 0 || n_out <= 0 || rank <= 0) return;
+    if (xq && (n_in & 31) != 0) xq = nullptr;
+    const size_t smem = (size_t) (32 * rank + rank) * sizeof(float);
+    lora_add_q8_kernel<<<n, 256, smem, cs(stream)>>>(x, (const Q81Block*) xq, y, a, b, n_in, n_out, rank, scale);
+}
+
+// Routed-expert LoRA: one block per row of hidden activations (n_ff values).  Each adapter's rank rows of A are
+// dotted with the row (warp-reduced into shared memory), then every output row of B adds weight * scale * B_e (A_e h)
+// to fo_[token] with atomics (several experts of a token may run in different blocks).
+__device__ __forceinline__ void lora_exps_row_add(const float* __restrict__ hrow, float* __restrict__ fo, int token,
+                                                  int e, float weight, int n_embd, int n_ff, int rank_max,
+                                                  const LoraExpsDev* __restrict__ ads, int n_ads,
+                                                  float* smem) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    float* part = smem;
+    float* dot = smem + 32 * rank_max;
+    for (int ad = 0; ad < n_ads; ++ad) {
+        const LoraExpsDev L = ads[ad];
+        if (L.rank <= 0 || L.rank > rank_max || L.n_in != n_ff || e < 0 || e >= L.n_expert) continue;
+        const uint16_t* ae = L.a + (size_t) e * (size_t) L.rank * (size_t) L.n_in;
+        for (int q = 0; q < L.rank; ++q) {
+            const __half* aq = reinterpret_cast<const __half*>(ae + (size_t) q * (size_t) L.n_in);
+            float acc = 0.0f;
+            for (int i = threadIdx.x; i < L.n_in; i += blockDim.x) acc += __half2float(aq[i]) * hrow[i];
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+            if (lane == 0) part[warp * rank_max + q] = acc;
+        }
+        __syncthreads();
+        if (threadIdx.x < L.rank) {
+            float s = 0.0f;
+            for (int w = 0; w < nw; ++w) s += part[w * rank_max + threadIdx.x];
+            dot[threadIdx.x] = s;
+        }
+        __syncthreads();
+        const uint16_t* be = L.b + (size_t) e * (size_t) L.n_out * (size_t) L.rank;
+        const float ws = weight * L.scale;
+        if (token >= 0 && ws != 0.0f && n_embd > 0) {
+            float* ot = fo + (size_t) token * (size_t) n_embd;
+            const int nout = L.n_out < n_embd ? L.n_out : n_embd;
+            for (int o = threadIdx.x; o < nout; o += blockDim.x) {
+                const __half* bo = reinterpret_cast<const __half*>(be + (size_t) o * (size_t) L.rank);
+                float s = 0.0f;
+                for (int q = 0; q < L.rank; ++q) s += __half2float(bo[q]) * dot[q];
+                atomicAdd(ot + o, ws * s);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void lora_exps_meta_kernel(const float* __restrict__ h, float* __restrict__ fo, int n_embd, int n_ff,
+                                      int rank_max, LoraExpsMeta meta, const LoraExpsDev* __restrict__ ads,
+                                      int n_ads) {
+    const int j = blockIdx.x;
+    if (j >= meta.n) return;
+    extern __shared__ float smem[];
+    lora_exps_row_add(h + (size_t) j * n_ff, fo, meta.row[j], meta.expert[j], meta.weight[j], n_embd, n_ff,
+                      rank_max, ads, n_ads, smem);
+}
+
+void lora_exps_meta(const float* h, int m, int n_ff, const LoraExpsMeta& meta, float* fo, int n_embd,
+                    const LoraExpsDev* ads, int n_ads, int rank_max, void* stream) {
+    if (m <= 0 || m > 32 || n_ads <= 0 || rank_max <= 0) return;
+    const size_t smem = (size_t) (32 * rank_max + rank_max) * sizeof(float);
+    lora_exps_meta_kernel<<<m, 256, smem, cs(stream)>>>(h, fo, n_embd, n_ff, rank_max, meta, ads, n_ads);
+}
+
+__global__ void lora_exps_ids_kernel(const float* __restrict__ h, const int32_t* __restrict__ ids,
+                                     const float* __restrict__ wts, int rr, int n_used, int n_expert,
+                                     float* __restrict__ fo, int n_embd, int n_ff, int rank_max,
+                                     const LoraExpsDev* __restrict__ ads, int n_ads,
+                                     const void* const* __restrict__ slots) {
+    const int r = blockIdx.x;
+    if (r >= rr) return;
+    const int e = ids[r];
+    // A doorbell host job (expert absent from the card's slot table) has its delta added by the CPU path.
+    if (e < 0 || e >= n_expert) return;
+    if (slots && !slots[e]) return;
+    extern __shared__ float smem[];
+    const int token = n_used > 0 ? r / n_used : r;
+    lora_exps_row_add(h + (size_t) r * n_ff, fo, token, e, wts[r], n_embd, n_ff, rank_max, ads, n_ads, smem);
+}
+
+void lora_exps_ids(const float* h, int rr, const int32_t* ids, const float* wts, int n_used, int n_expert,
+                   float* fo, int n_embd, int n_ff, const LoraExpsDev* ads, int n_ads, int rank_max,
+                   const void* const* slots, void* stream) {
+    if (rr <= 0 || n_ads <= 0 || rank_max <= 0) return;
+    const size_t smem = (size_t) (32 * rank_max + rank_max) * sizeof(float);
+    lora_exps_ids_kernel<<<rr, 256, smem, cs(stream)>>>(h, ids, wts, rr, n_used, n_expert, fo, n_embd, n_ff,
+                                                        rank_max, ads, n_ads, slots);
+}
+
+__global__ void lora_exps_rows_kernel(const float* __restrict__ h, const int32_t* __restrict__ ex,
+                                      const int32_t* __restrict__ tok, const int32_t* __restrict__ place,
+                                      const float* __restrict__ w, int rows, float* __restrict__ fo, int n_embd,
+                                      int n_ff, int rank_max, const LoraExpsDev* __restrict__ ads, int n_ads) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const int e = ex[r];
+    const int token = tok[r];
+    const int i = place[r];
+    if (e < 0 || token < 0 || i < 0) return;
+    extern __shared__ float smem[];
+    lora_exps_row_add(h + (size_t) r * n_ff, fo, token, e, w[i], n_embd, n_ff, rank_max, ads, n_ads, smem);
+}
+
+void lora_exps_rows(const float* h, const int32_t* ex, const int32_t* tok, const int32_t* place, const float* w,
+                    int rows, float* fo, int n_embd, int n_ff, const LoraExpsDev* ads, int n_ads, int rank_max,
+                    void* stream) {
+    if (rows <= 0 || n_ads <= 0 || rank_max <= 0) return;
+    const size_t smem = (size_t) (32 * rank_max + rank_max) * sizeof(float);
+    lora_exps_rows_kernel<<<rows, 256, smem, cs(stream)>>>(h, ex, tok, place, w, rows, fo, n_embd, n_ff,
+                                                           rank_max, ads, n_ads);
+}
+
 __global__ void gather_pieces_kernel(const GatherPiece* __restrict__ p, int n) {
     for (int i = blockIdx.y; i < n; i += gridDim.y) {
         const uint4* src = (const uint4*) p[i].src;

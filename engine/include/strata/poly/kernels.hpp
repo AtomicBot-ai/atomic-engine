@@ -358,6 +358,43 @@ void gather_half(const void* src_f16, const int32_t* row_ids, void* dst_f16,
 #endif
 /// acc = x * a, or acc += x * a when `add`.
 void axpy(const float* x, float a, float* acc, int n, bool add, void* stream);
+/// LoRA delta on a lin() product (llama.cpp adapter): for each token t, y[t][o] += scale * sum_r B[o][r] *
+/// (sum_i A[r][i] * x[t][i]).  A is rank rows of n_in floats, B is n_out rows of rank floats (the adapter file's
+/// order).  CUDA and HIP only.
+void lora_add(const float* x, float* y, const float* a, const float* b, int n, int n_in, int n_out, int rank,
+              float scale, void* stream);
+/// The same delta when x is already Q8_1 (native_q8_1_bytes(n_in) per token, n_in a multiple of 32) and x may be
+/// absent; xq is read instead of x.
+void lora_add_q8(const float* x, const void* xq, float* y, const float* a, const float* b, int n, int n_in,
+                 int n_out, int rank, float scale, void* stream);
+/// One routed-expert LoRA adapter (ffn_down_exps) on the card: a is half [n_expert][rank][n_in], b is half
+/// [n_expert][n_out][rank].  The delta for expert e on output row o is scale * sum_q b[e][o][q] * (A_e[q] . h).
+struct LoraExpsDev {
+    const uint16_t* a;
+    const uint16_t* b;
+    int n_in, n_out, rank, n_expert;
+    float scale;
+};
+/// Cached-path metadata of one moe launch: up to 16 rows of h (row j -> token row[j], expert expert[j], weight
+/// weight[j]); the caller fills only the first n.
+struct LoraExpsMeta {
+    int n;
+    int row[32];
+    int expert[32];
+    float weight[32];
+};
+/// Add the routed-expert LoRA deltas of m rows of h (m <= 32) to fo_ (fo_[token][o] += weight * scale * B_e(A_e h)).
+void lora_exps_meta(const float* h, int m, int n_ff, const LoraExpsMeta& meta, float* fo, int n_embd,
+                    const LoraExpsDev* ads, int n_ads, int rank_max, void* stream);
+/// Add the deltas of rr rows of h (row r -> token r / n_used, expert ids[r], weight wts[r]).  A row whose expert is
+/// not in `slots` (when given) is skipped (an expert of the host's doorbell jobs).
+void lora_exps_ids(const float* h, int rr, const int32_t* ids, const float* wts, int n_used, int n_expert,
+                   float* fo, int n_embd, int n_ff, const LoraExpsDev* ads, int n_ads, int rank_max,
+                   const void* const* slots, void* stream);
+/// Add the deltas of rows [0, rows) of h (row r -> token tok[r], expert ex[r], weight w[place[r]]).
+void lora_exps_rows(const float* h, const int32_t* ex, const int32_t* tok, const int32_t* place, const float* w,
+                    int rows, float* fo, int n_embd, int n_ff, const LoraExpsDev* ads, int n_ads, int rank_max,
+                    void* stream);
 /// y = x for two runs of 4-byte words, n0 and n1 of them, in one launch.  Pinned host memory is the card's to read
 /// and write too, and a kernel's copy to or from it has none of the wait that a copy engine's has on Windows,
 /// some 25 microseconds between it and the launches beside it.

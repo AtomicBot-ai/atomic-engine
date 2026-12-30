@@ -7637,6 +7637,10 @@ void usage() {
                  "                         (0 to 1, default 0 = off; Inkling 2: STRATA_INK_LOOPCD_HIDDEN=F overrides it)\n"
                  "  --loop-adapter PATH    Qwen4 (opt-in): Looped Qwen4 pure-recurrence sidecar (dir with\n"
                  "                         loop_adapter_mlx.json + loop_adapter_mlx.safetensors, or .safetensors)\n"
+                 "  --lora PATH[:SCALE]    Qwen4 (opt-in): llama.cpp-format LoRA GGUF adapter; repeatable (stacked).\n"
+                 "                         Targets: ssm_out, attn_output, ffn_down_shexp, attn_q/k/v, ffn_gate/up_shexp,\n"
+                 "                         attn_qkv_gate, ssm_beta_alpha, ffn_down_exps.  CUDA and HIP builds; a new\n"
+                 "                         adapter needs a restart.\n"
                  "  --loop-passes N        Qwen4: override loop pass count T (alias --loop-depth N; 1 = stock T=1 control)\n"
                  "  --loopcd-ref MODE      Qwen4: LoopCD-Hidden reference state ('first' = s_0 or 'prev' = s_{T-2})\n"
                  "  --prompt-int8          Inkling 2, Gemma 4, or Qwen4 on an RTX 20 (Turing): prompt products on the\n"
@@ -9111,6 +9115,25 @@ int main(int argc, char** argv) {
         if (a == "--model") o.model = val();
         else if (a == "--shard") o.shards.push_back(val());
         else if (a == "--control-vector") o.cvec_files.push_back({val(), 1.0f});
+        else if (a == "--lora") {
+            const std::string item = val();
+            std::string path = item;
+            float sc = 1.0f;
+            const size_t colon = item.rfind(':');
+            if (colon != std::string::npos && colon != 1 && colon + 1 < item.size()) {
+                char* end = nullptr;
+                const float v = std::strtof(item.c_str() + colon + 1, &end);
+                if (end != item.c_str() + colon + 1 && end && *end == '\0') {
+                    path = item.substr(0, colon);
+                    sc = v;
+                }
+            }
+            if (path.empty()) {
+                std::fprintf(stderr, "strata-poly: --lora: expected FILE[:SCALE], got '%s'\n", item.c_str());
+                return 2;
+            }
+            o.lora_files.push_back({path, sc});
+        }
         else if (a == "--control-vector-scaled") {
             std::stringstream list(val());
             std::string item;
