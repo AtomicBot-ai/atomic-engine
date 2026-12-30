@@ -1,0 +1,102 @@
+diff -U2 -r a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+--- a/engine/src/poly/engine.cpp	2026-12-30 00:09:55
++++ b/engine/src/poly/engine.cpp	2026-12-30 00:09:55
+@@ -17682,4 +17682,15 @@
+         for (int j = 0; j < n_cpu; ++j) on_cpu_[(size_t) spare_[(size_t) j]] = 1;
+     }
++    static const bool probe_rows = std::getenv("Q4_PROBE") != nullptr;
++    if (probe_rows) {
++        uint64_t route = 14695981039346656037ULL, cpu = route, gpu = route;
++        for (int j = 0; j < rr; ++j) route = (route ^ uint32_t(ids_[j])) * 1099511628211ULL;
++        for (int j = 0; j < n_expert_; ++j) {
++            if (on_cpu_[j]) cpu = (cpu ^ uint32_t(j)) * 1099511628211ULL;
++            if (L.slot[j]) gpu = (gpu ^ uint32_t(j)) * 1099511628211ULL;
++        }
++        std::fprintf(stderr,"PROBE PF %d %d %d %d %d %016llx %016llx %016llx\n",
++            il,n,int(ahead),n_spare,n_cpu,(unsigned long long)route,(unsigned long long)cpu,(unsigned long long)gpu);
++    }
+ #if defined(STRATA_GPU_METAL) && defined(STRATA_HAS_METAL_SME)
+     bool sme_active = false;
+@@ -20604,4 +20615,12 @@
+     // workers from inside the launches, which bell_serve() answers once they are all handed to the card.
+     finish_async_loan_return(false);
++    static const bool probe_run = std::getenv("Q4_PROBE") != nullptr;
++    if (probe_run && n == 1) {
++        uint64_t h = 14695981039346656037ULL;
++        for (size_t il = 0; il < layers_.size(); ++il)
++            for (size_t e = 0; e < layers_[il].slot.size(); ++e)
++                if (layers_[il].slot[e]) h = (h ^ (il * 65536 + e)) * 1099511628211ULL;
++        std::fprintf(stderr, "PROBE STEP %lld %d %016llx\n", (long long)pos_, cached_, (unsigned long long)h);
++    }
+     bell_ = bell_on(n);
+     bell_chunk_rows_ = (bell_ && n * n_used_ > kBellJobs) ? std::max(1, kBellJobs / std::max(1, n_used_)) : 0;
+diff -U2 -r a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+--- a/engine/src/poly/main.cpp	2026-12-30 00:09:55
++++ b/engine/src/poly/main.cpp	2026-12-30 00:09:55
+@@ -1602,4 +1602,19 @@
+         SpecAuto::Choice choice{};
+         const bool greedy = Sampler::greedy(s);
++        const bool probe = std::getenv("Q4_PROBE") != nullptr;
++        const bool read_scores = probe && !engine.drafts();
++        if (probe) std::fprintf(stderr, "PROBE GEN %d %.9g\n", int(greedy), s.temperature);
++        auto score = [&](const float* x, int tok, int step) {
++            int a = -1, b = -1;
++            uint64_t h = 14695981039346656037ULL;
++            for (int i = 0; i < engine.n_vocab(); ++i) {
++                uint32_t v;
++                std::memcpy(&v, x+i, sizeof(v));
++                h = (h ^ v) * 1099511628211ULL;
++                if (a < 0 || x[i] > x[a]) { b = a; a = i; }
++                else if (b < 0 || x[i] > x[b]) b = i;
++            }
++            std::fprintf(stderr,"PROBE TOP %d %d %d %.9g %d %.9g %016llx\n",step,tok,a,x[a],b,x[b],(unsigned long long)h);
++        };
+         bool learn = calibration && !follow && !grammar && !prefill_only;
+         bool target_only = !calibration && auto_target && !select_dflash2(n, false);
+@@ -1867,4 +1882,5 @@
+                 tok = (int32_t) sampler.pick(logits, engine.n_vocab(), s, history, rng, gmask);
+             }
++            if (probe && (read_scores || !r.produced)) score(logits, tok, int(r.produced));
+             if (grammar) grammar->accept(tok);
+             return tok;
+@@ -1872,4 +1888,5 @@
+         const auto pick_picked_eval = [&]() -> int32_t {
+             const int32_t g = engine.picked(0);
++            if (read_scores) score(engine.logits_picked(), g, int(r.produced));
+             if (!grammar || grammar->try_accept_greedy(g)) return g;
+             return pick(engine.logits_picked());
+@@ -2160,5 +2177,5 @@
+ #endif
+                 if (target_only) {
+-                    if (card_picks) engine.eval_picks(grammar != nullptr);
++                    if (card_picks) engine.eval_picks(read_scores || grammar != nullptr);
+                     engine.eval(&t, 1, true);
+                     kept.read(&t, 1);
+@@ -2733,5 +2750,5 @@
+                 if (use.t == 1) {
+                     engine.clear_fused_draft();
+-                    if (card_picks) engine.eval_picks(grammar != nullptr);
++                    if (card_picks) engine.eval_picks(read_scores || grammar != nullptr);
+                     engine.eval(&t, 1, true);
+                     kept.read(&t, 1);
+@@ -2912,5 +2929,5 @@
+                 }
+                 if (card_picks) {
+-                    engine.eval_picks(grammar != nullptr);
++                    engine.eval_picks(read_scores || grammar != nullptr);
+                     const bool can_fuse_grammar = !grammar || grammar->can_fuse_window(w, use.t);
+                     if (can_fuse_grammar && engine.can_fuse_draft() && active_tree == nullptr && !use.lookup && match < 6 &&
+@@ -2946,5 +2963,5 @@
+                         if (use.t == 1) {
+                             engine.clear_fused_draft();
+-                            if (card_picks) engine.eval_picks(grammar != nullptr);
++                            if (card_picks) engine.eval_picks(read_scores || grammar != nullptr);
+                             engine.eval(&t, 1, true);
+                             kept.read(&t, 1);
+@@ -2954,5 +2971,5 @@
+                             break;
+                         }
+-                        if (card_picks) engine.eval_picks(grammar != nullptr);
++                        if (card_picks) engine.eval_picks(read_scores || grammar != nullptr);
+                     }
+                 }

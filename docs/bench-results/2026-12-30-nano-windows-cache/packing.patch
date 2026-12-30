@@ -1,0 +1,113 @@
+--- a/engine/src/poly/nemochonk.cu
++++ b/engine/src/poly/nemochonk.cu
+@@ -675,10 +675,9 @@
+         cudaStreamDestroy(stream);
+     }
+ 
+-    template<class T> T* alloc(size_t count, const void* src = nullptr, bool optional = false) {
+-        size_t bytes = count * sizeof(T);
++    Byte* allocate_bytes(size_t bytes, bool optional) {
+         require(bytes <= available, "allocation would exceed the VRAM budget");
+-        T* p = nullptr;
++        Byte* p = nullptr;
+         const auto status = cudaMalloc(&p, bytes);
+         if (optional && status == cudaErrorMemoryAllocation) {
+             cudaGetLastError();
+@@ -687,6 +686,27 @@
+         check(status);
+         allocations.push_back(p);
+         available -= bytes;
++        return p;
++    }
++
++    // Only used during construction. Scratch, uploads and expert caches
++    // have independent lifetimes and must stay outside the layer allocation.
++    strata::poly::nano_auto::FixedLayout layout;
++    Byte* layer_base = nullptr;
++    size_t layer_bytes = 0;
++    bool sizing = false;
++
++    template<class T> T* alloc(size_t count, const void* src = nullptr, bool optional = false) {
++        require(count <= SIZE_MAX / sizeof(T), "Nano allocation size overflow");
++        const size_t bytes = count * sizeof(T);
++        if (sizing) {
++            layout.take(bytes, SIZE_MAX);
++            return nullptr;
++        }
++        Byte* storage = layer_base ? layer_base + layout.take(bytes, layer_bytes)
++                                   : allocate_bytes(bytes, optional);
++        if (!storage) return nullptr;
++        T* p = reinterpret_cast<T*>(storage);
+         if (src) check(cudaMemcpyAsync(p, src, bytes, cudaMemcpyHostToDevice, stream));
+         else check(cudaMemsetAsync(p, 0, bytes, stream));
+         return p;
+@@ -1427,7 +1447,7 @@
+     Matrix matrix(const std::string& name, int in, int out) {
+         auto t = tensor(name, in, out, 1, -1);
+         require(t.type == 8 || t.type == 12 || t.type == 14, "expected Q8_0, Q4_K or Q6_K in " + name);
+-        if (strata::poly::memory_auto()) uploaded_sources.push_back({t.data, t.bytes});
++        if (!gpu.sizing && strata::poly::memory_auto()) uploaded_sources.push_back({t.data, t.bytes});
+         return {in, out, gpu.alloc<Byte>(t.bytes, t.data), t.type};
+     }
+     ExpertBank bank(const std::string& name, int in, int out) {
+@@ -1506,6 +1526,22 @@
+         l.down = matrix(prefix + "ffn_down_shexp.weight", Wide, D);
+     }
+ 
++    void load_packed(int i) {
++        // Count using the same GGUF shapes and optional KV/lookup branches.
++        // No device work or page registration occurs during this pass.
++        gpu.sizing = true;
++        gpu.layout = {};
++        load(i);
++        gpu.sizing = false;
++        gpu.layer_bytes = gpu.layout.used;
++        gpu.layout = {};
++        if (gpu.layer_bytes <= gpu.available)
++            gpu.layer_base = gpu.allocate_bytes(gpu.layer_bytes, true);
++        load(i); // Fall back to individual tensors if the block did not fit.
++        require(!gpu.layer_base || gpu.layout.used == gpu.layer_bytes, "Nano fixed layout changed");
++        gpu.layer_base = nullptr;
++    }
++
+     bool can_drop_cache() const {
+ #ifdef STRATA_POLY_HAVE_CPU_IQ8
+         // A CPU miss changes the arithmetic backend. GPU-only misses just
+@@ -2727,7 +2763,12 @@
+         head = matrix("output.weight", D, Vocab);
+         norm_head = vector_f32("output_norm.weight", D);
+         read_head = vector_f32("hc_head_read.weight", 3);
+-        for (int i = 0; i < Layers; ++i) load(i);
++        const bool pack = options.auto_iq && gpu.iq_budget && opts.threads &&
++                          !options.deterministic && strata::poly::memory_auto();
++        for (int i = 0; i < Layers; ++i) {
++            if (pack) load_packed(i);
++            else load(i);
++        }
+         stream_mx = !mx_prefill && !depth && draft_path.empty() && strata::poly::nano_auto::stream_mx() &&
+             std::all_of(layers.begin(), layers.end(), [](const Layer& l) {
+                 return !l.shortcut || (l.up_experts.type == 39 && l.down_experts.type == 39);
+--- a/engine/src/poly/nemochonk_auto.hpp
++++ b/engine/src/poly/nemochonk_auto.hpp
+@@ -62,6 +62,21 @@
+ inline size_t cache_room(size_t ledger, size_t free, size_t reserve) {
+     return std::min(ledger, segment_room(free, reserve));
+ }
++
++// Lay out the permanent CUDA tensors twice, once to size the allocation
++// and once to bind it. Keep cudaMalloc's 256-byte alignment for each view.
++struct FixedLayout {
++    size_t used = 0;
++    size_t take(size_t bytes, size_t limit) {
++        const size_t pad = (256 - used % 256) % 256;
++        if (used > limit || pad > limit-used || bytes > limit-used-pad)
++            throw std::runtime_error("Nano fixed tensors exceed allocation");
++        const size_t offset = used + pad;
++        used = offset + bytes;
++        return offset;
++    }
++};
++
+ inline size_t upload_bytes(size_t largest) {
+     return 64*(largest/512);  // two 32-expert slots
+ }

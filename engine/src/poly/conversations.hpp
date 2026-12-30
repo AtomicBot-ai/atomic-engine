@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "conv_disk_writer.hpp"
+#include "memory_snapshot.hpp"
 #include "spill.hpp"
 
 #ifndef STRATA_POLY_HAVE_DISK_STORE
@@ -228,6 +229,34 @@ public:
     /// Alias of max_reach() for callers checking whether resume() already reaches past a batch slot.
     int64_t best_reach(const std::vector<int32_t>& ids, bool allow_exact = false) const {
         return max_reach(ids, allow_exact);
+    }
+
+    // Only the active slot owns the live KV rows. Never resume a generated
+    // tail, a session imported from disk or a differently sized final batch.
+    // A short batch can be reused only if it ends just before the last ID
+    // in both prompts. Full reads have the same shape on either branch.
+    int64_t resume_deterministic(const std::vector<int32_t>& ids, int64_t stride) {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        Slot& s = cur();
+        const int64_t end = (int64_t) ids.size() - 1;
+        const int64_t limit = std::min(end, common(s.seq, ids));
+        int64_t at = 0;
+        for (const Checkpoint& m : s.marks) {
+            if (m.pos > limit) break;
+            if (m.canonical && m.state && (m.pos == end || m.pos % stride == 0)) at = m.pos;
+        }
+        if (!at) {
+            drop();
+            e_.reset();
+            return 0;
+        }
+        cut(s, at);
+        turn_ = prefix_ = -1;
+        reset_radix_request();
+        due_.clear();
+        after_.clear();
+        e_.load_state(state_at(s, at), at);
+        return at;
     }
 
     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
@@ -579,14 +608,17 @@ public:
     /// Before the engine reads the token at `at`; `last` says it is the prompt's last.  Takes a checkpoint if one is
     /// due.  One sits before the last token of every prompt, so coming back to it leaves a token to read and the
     /// logits that come with it.
-    void before(int64_t at, bool last) {
+    void before(int64_t at, bool last, bool canonical = false) {
         std::lock_guard<std::recursive_mutex> lk(m_);
         if (o_.checkpoints < 1 || at < 1) return;
         const bool is_extra = is_extra_mark(at);
-        if (!last && at != turn_ && at != prefix_ && at != fork_ && !is_extra &&
+        if (!canonical && !last && at != turn_ && at != prefix_ && at != fork_ && !is_extra &&
             (o_.every < 1 || at % o_.every != 0))
             return;
-        if (const BlobPtr b = mark(at, is_extra)) e_.save_state(b->data());
+        if (const BlobPtr b = mark(at, is_extra)) {
+            e_.save_state(b->data());
+            if (canonical) cur().marks.back().canonical = true;
+        }
         if (at == turn_ && has_mark(cur(), at)) cur().last_turn = at;
         if (at == prefix_ && has_mark(cur(), at)) cur().last_prefix = at;
         if (at == fork_ && has_mark(cur(), at)) cur().last_fork = at;
@@ -1821,6 +1853,31 @@ public:
         return evicted;
     }
 
+    /// One idle pressure step. Count evicted slots, not bytes (blobs may still be shared).
+    size_t memory_evict_one() {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        try {
+            drain_disk_convs_locked();
+            const size_t out = pick_eviction_victim(slots_.size(), /*heap_only=*/true).index;
+            if (out == slots_.size() || !slot_has_heap(slots_[out])) return 0;
+            // Same disk paths as evict_to_ram_budget(), with a single heap victim.
+#if STRATA_POLY_HAVE_DISK_STORE
+            if (prefault_) prefault_->drain();
+            if (disk_ && disk_->enabled()) {
+                spill_slot_to_disk_async(slots_[out], out);
+            } else
+#endif
+            if (o_.spill_disk_conv) {
+                (void) spill_slot_to_disk(out, /*sync_heap=*/true, /*nonblocking_io=*/true);
+            }
+            slots_[out] = Slot{};
+            ++evictions_;
+            return 1;
+        } catch (const std::bad_alloc&) {
+            return 0;  // Keep the slot if preparing its disk snapshot ran out of RAM.
+        }
+    }
+
     /// The parked conversations, the bytes they hold, and how many were pushed out so far.
     size_t parked() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -1829,6 +1886,33 @@ public:
     size_t parked_bytes() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
         return held(slots_.size()).bytes;
+    }
+    /// Logical cache payloads, including Spill bytes that may now be file-backed. Never fault them in.
+    void memory_snapshot(MemorySnapshot& s) const {
+        std::lock_guard<std::recursive_mutex> lk(m_);
+        s.chat_limit = uint64_t(std::max<int64_t>(0, o_.park_mib)) << 20;
+        try {
+            // held() counts each blob once, excluding pins and automatic prefixes. Charge a blob
+            // shared by parked and active slots to parking, as in parked_bytes() and the cache log.
+            const Held parked = held(slots_.size());
+            uint64_t active = held(cur_).bytes - parked.bytes;
+            // inside() allocates fresh states. read() transfers them to cur() under this same lock.
+            for (const Checkpoint& m : due_)
+                if (m.state) active += m.state->bytes();
+            s.chat_parked_count = parked.count;
+            s.chat_parked = parked.bytes;
+            s.chat_active = active;
+            s.chat_pinned = pinned_bytes_excluding(nullptr);
+            s.chat_prefix = auto_prefix_bytes_locked();  // excludes pinned blobs, includes CoW snapshots
+        } catch (const std::bad_alloc&) {
+            // A failed deduplication must not leave a mix of old and new measurements.
+            s.chat_active.reset();
+            s.chat_parked.reset();
+            s.chat_parked_count.reset();
+            s.chat_pinned.reset();
+            s.chat_prefix.reset();
+            s.incomplete = true;
+        }
     }
     size_t evictions() const {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -2079,6 +2163,7 @@ private:
         int64_t pos;
         BlobPtr state;
         bool explicit_mark = false;   // carried into a later branch even if the client omits cache_control
+        bool canonical = false;      // local, exact snapshot at a deterministic text read boundary
     };
     // The blob holds `count` rows from row `first`; the first `keep` of them are this conversation's.
     struct Rows {

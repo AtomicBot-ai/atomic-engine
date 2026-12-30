@@ -1,6 +1,7 @@
 // Muse Glimmer text GGUF. Tensor names and operator order follow the pinned
 // graph in third_party/strata-llama/src/models/muse-glimmer.cpp.
 #include "muse_cuda.hpp"
+#include "memory_snapshot.hpp"
 #include "runtime.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/quantized.hpp"
@@ -13,16 +14,23 @@
 #if defined(STRATA_MUSE_CUDA)
 #include "strata/quant/isa.hpp"
 #include "muse_auto.hpp"
-#if defined(__linux__)
-#include "muse_prefill.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
+#include "muse_prefill.hpp"
 #include "muse_cpu.hpp"
 #include "muse_mmvq.hpp"
 #include <chrono>
 #include "muse_pi_fixed.hpp"
 #include <fstream>
+#include <new>
 #include <numeric>
 #include <algorithm>
+#include <type_traits>
+#include <utility>
 namespace strata::kernels {
 void muse_pi_pair(const void*, const void*, const void*, const uint32_t*, float*, float*, void*);
 }
@@ -35,6 +43,114 @@ void muse_pi_pair(const void*, const void*, const void*, const uint32_t*, float*
 namespace strata::poly {
 
 #if defined(STRATA_MUSE_CUDA)
+void MuseGlimmer::muse_memory_snapshot(MemorySnapshot& s) const {
+    s.cpu_tiles = cpu_tile_bytes_;
+#if defined(STRATA_POLY_HAVE_CPU_IQ8_VNNI)
+    s.cpu_tiles_reclaimable = can_trim_tiles() ? cpu_tile_bytes_ : 0;
+#endif
+    s.host_ffn = host_ffn_bytes_;  // pinned weights already included in the engine's host allocations
+}
+
+#if defined(STRATA_POLY_HAVE_CPU_IQ8_VNNI)
+// One complete output row per worker, at most 18 KiB of IQ tiles.
+static constexpr int kMuseRowBlocks = 128;
+
+bool MuseGlimmer::can_trim_tiles() const {
+    return cpu_ffn_ && iq_input_ && !pi_heads_ && !split_ &&
+           std::max(n_embd_, n_ff_) / 256 <= kMuseRowBlocks;
+}
+#endif
+
+bool MuseGlimmer::memory_balance_tiles(uint64_t target, const MemorySnapshot& s) {
+#if defined(STRATA_POLY_HAVE_CPU_IQ8_VNNI)
+    if (!memory_auto() || !can_trim_tiles() || in_read_ || in_step_ ||
+        recording_ || graph_recording_ || block_pass_ || win_ ||
+        !step_seqs_.empty() || !step_batch_seqs_.empty()) return false;
+    // The ordinary tile allocations are not charged to HostBudget. Dropping
+    // them cannot resolve a budget-only deficit.
+    if (target && s.host_limit && s.host_charged && *s.host_charged > *s.host_limit &&
+        s.ram_available.value_or(0) >= s.ram_reserve.value_or(0) &&
+        s.host_commit_free.value_or(0) >= s.commit_reserve.value_or(0)) return false;
+    for (auto& cache : iq_cache_) {
+        if (!cache.blocks) continue;
+        const size_t bytes = cache.bytes();
+        if (target) {
+            if (!cache.full && !cache.packed) continue;
+            cache.full.reset();
+            cache.packed.reset();
+            cpu_tile_bytes_ -= bytes;
+            ++retired_matrices_;
+            pending_split_ = nullptr;
+            return true;
+        }
+        if (cache.full || cache.packed) continue;
+        // Leave a second matrix's worth of headroom beyond the configured floors.
+        const auto room = [bytes](uint64_t free, uint64_t floor) {
+            return free >= floor && (free - floor) / 2 >= bytes;
+        };
+        if (s.incomplete || !s.ram_available || !s.ram_reserve || !room(*s.ram_available, *s.ram_reserve) ||
+            (s.commit_reserve && !s.host_commit_free) ||
+            (s.host_commit_free && !room(*s.host_commit_free, s.commit_reserve.value_or(0))) ||
+            (s.host_limit && (!s.host_charged || !room(*s.host_limit, *s.host_charged)))) continue;
+        try {
+            fill_tiles(cache);
+            --retired_matrices_;
+        } catch (const std::bad_alloc&) {
+            return false;  // The pinned rows remain usable without a cache.
+        }
+        return true;
+    }
+#else
+    (void) target;
+    (void) s;
+#endif
+    return false;
+}
+
+// Owner thread, between requests. Advise each whole GGUF source page at most once.
+// Neither the pinned FFN weights nor the CPU decode tiles are part of these ranges.
+bool MuseGlimmer::memory_balance_host(uint64_t target) {
+    if (!target || ffn_sources_.empty() || in_read_ || in_step_ || recording_ || graph_recording_ ||
+        block_pass_ || win_ || !step_seqs_.empty() || !step_batch_seqs_.empty()) return false;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const long page_size = info.dwPageSize;
+#else
+    const long page_size = sysconf(_SC_PAGESIZE);
+#endif
+    if (page_size <= 0) return false;
+    const size_t page = size_t(page_size);
+    bool advised = false;
+    while (target && !ffn_sources_.empty()) {
+        FfnSource& src = ffn_sources_.back();
+        const size_t skip = (page - uintptr_t(src.data) % page) % page;
+        const size_t pages = src.bytes > skip ? (src.bytes - skip) / page : 0;
+        if (!pages) {
+            ffn_sources_.pop_back();
+            continue;
+        }
+        const size_t bytes = size_t(std::min<uint64_t>(pages, 1 + (target - 1) / page)) * page;
+        void* start = const_cast<uint8_t*>(src.data + skip);
+#ifdef _WIN32
+        // VirtualUnlock trims unlocked file pages and reports ERROR_NOT_LOCKED.
+        const bool ok = VirtualUnlock(start, bytes) || GetLastError() == ERROR_NOT_LOCKED;
+#else
+        const bool ok = madvise(start, bytes, MADV_DONTNEED) == 0;
+#endif
+        if (!ok) {
+            ffn_sources_.pop_back();  // Do not retry a rejected mapping one page at a time.
+            continue;
+        }
+        advised = true;
+        target -= std::min<uint64_t>(target, bytes);
+        src.data += skip + bytes;
+        src.bytes -= skip + bytes;
+        if (src.bytes < page) ffn_sources_.pop_back();
+    }
+    return advised;
+}
+
 // RTX 4070 Laptop, Muse 30B. Use the short-window specialization only
 // where native time / candidate time reached 1.04 in poly_muse_gpu_test.
 // Gate and up share their activation even when the file mixes formats.
@@ -87,11 +203,9 @@ void MuseGlimmer::load_extra(const uint8_t* src, int64_t pos) {
 
 MuseGlimmer::~MuseGlimmer() {
     if (graph_last_pos_) report_graph();
-#if defined(__linux__)
     if (fast_swa_ || fast_xxs_)
         std::fprintf(stderr, "Muse fast prefill used SWA=%d IQ2_XXS 128x128 gate/up=%d down=%d\n",
                      int(used_swa_), int(used_gate_up_), int(used_down_));
-#endif
     if (verify_exec_) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(verify_exec_));
     if (graph_step_) cudaFree(graph_step_);
     if (fuse_tree_) std::fprintf(stderr, "Muse fused tree calls %d\n", fused_tree_calls_);
@@ -401,6 +515,8 @@ void MuseGlimmer::load_geometry() {
                 auto_overlap_ = std::strcmp(pct, "auto") == 0;
                 if (auto_overlap_) {
                     overlap_pct_ = muse::Overlap::minimum;
+                    // Keep the initial split instead of learning it from prior timings.
+                    if (opt_.deterministic) auto_overlap_ = false;
                 } else {
                     char* tail = nullptr;
                     const long value = std::strtol(pct, &tail, 10);
@@ -527,12 +643,16 @@ void MuseGlimmer::load_layer(int il) {
                 if (tiled) packed_bytes_ = size_t(in / 256) * (out / 8) * sizeof(muse::Tile);
                 pinned_bytes_ += tiled ? packed_bytes_ : bytes;
             } else {
-                pinned = hmalloc(tiled ? packed_bytes_ : bytes, "Muse host FFN");
+                const size_t weight_bytes = tiled ? packed_bytes_ : bytes;
+                pinned = hmalloc(weight_bytes, "Muse host FFN");
+                host_ffn_bytes_ += weight_bytes;
+                const uint8_t* source = gg_->data(*t);
 #if defined(STRATA_POLY_HAVE_CPU_IQ8_VNNI)
-                if (tiled) muse::pack(static_cast<muse::Tile*>(pinned), gg_->data(*t), in, 0, out);
+                if (tiled) muse::pack(static_cast<muse::Tile*>(pinned), source, in, 0, out);
                 else
 #endif
-                    std::memcpy(pinned, gg_->data(*t), bytes);
+                    std::memcpy(pinned, source, bytes);
+                if (memory_auto()) ffn_sources_.push_back({source, bytes});
             }
             return Dev{pinned, t->type, in, out};
         }
@@ -560,10 +680,9 @@ void MuseGlimmer::project(const Dev& w, const float* x, float* y, int n, const v
         // Pack the input once for both projections.
         Mmq::quantize(x, nullptr, prompt_x_, w.type, w.n_in, w.n_in, n, st_);
         const auto mul = [&](const Dev& a, float* out) {
-#if defined(STRATA_MUSE_CUDA) && defined(__linux__)
+#if defined(STRATA_MUSE_CUDA)
             // Only full GGUF tiles. The original MMQ packing above is shared by gate and up.
-            if (fast_xxs_ && n == 512 && prefill_request_tokens() >= fast_prefill_min_ && a.type == 16 &&
-                ((a.n_in == 6656 && a.n_out == 19968) || (a.n_in == 19968 && a.n_out == 6656))) {
+            if (fast_xxs_ && muse::xxs_projection(n, a.type, a.n_in, a.n_out)) {
                 muse::prefill_xxs(a.p, prompt_x_, a.n_in, out, st_);
                 (a.n_in == 6656 ? used_gate_up_ : used_down_) = true;
                 return;
@@ -834,7 +953,7 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
         bool flash = false;
 #if defined(STRATA_MUSE_CUDA)
 #if defined(__linux__)
-        if (fast_swa_ && prefill_request_tokens() >= fast_prefill_min_ &&
+        if (fast_swa_ && prefill_request_tokens() >= fast_swa_min_ &&
             B.swa && window == 2048 && ring == 2560 && B.dim == 128 && B.n_kv == 2 &&
             n_head_ == 32 && n == 512 && pos_ >= 0 && pos_ <= 16384 - n) {
             muse::prefill_swa(q_, B.keys, B.vals, att_, pos_, scale, st_);
@@ -1005,13 +1124,46 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
 }
 
 #if defined(STRATA_MUSE_CUDA) && defined(STRATA_POLY_HAVE_CPU_IQ8_VNNI)
+// An evicted matrix still uses its original kernel and pitch. Reconstruct
+// each complete row locally without allocating or splitting its reduction.
+template<class Tile, class Pack, class Product>
+static void muse_tile_rows(const Tile* tiles, const uint8_t* src, size_t stride, const Dev& mat,
+                           float* dst, int first, int end, Pack pack, Product product) {
+    if (tiles) {
+        product(tiles, dst, first, end);
+        return;
+    }
+    Tile row[kMuseRowBlocks];
+    const int blocks = mat.n_in / 256;
+    for (int r = first; r < end; ++r) {
+        pack(mat.type, row, src + size_t(r) * blocks * stride, blocks);
+        product(row, dst + r, 0, 1);
+    }
+}
+
+void MuseGlimmer::fill_tiles(IqCache& cache) {
+    // Publish only after every worker has finished, including on idle recovery.
+    const auto fill = [&](auto& dst, auto pack) {
+        using Tile = typename std::decay_t<decltype(dst)>::element_type;
+        std::unique_ptr<Tile[]> tiles(new Tile[cache.blocks]);
+        constexpr int batch = 1024;
+        on_threads(int((cache.blocks + batch - 1) / batch), [&](int task) {
+            const size_t offset = size_t(task) * batch;
+            pack(cache.type, tiles.get() + offset, cache.source + offset * cache.stride,
+                 int(std::min<size_t>(batch, cache.blocks - offset)));
+        });
+        dst = std::move(tiles);
+    };
+    if (cache.compact) fill(cache.packed, muse::pack_compact);
+    else fill(cache.full, muse::pack_iq);
+    cpu_tile_bytes_ += cache.bytes();
+}
+
 // Keep the original pinned GGUF bytes for prompt DMA. This optional
-// decode cache lives in ordinary RAM and is built once by the CPU pool.
+// decode cache lives in ordinary RAM and can be rebuilt by the CPU pool.
 void MuseGlimmer::on_loaded() {
     if ((!cache_iq_ && !cache_iq3s_) || !iq_cache_.empty()) return;
     iq_cache_.resize(3 * n_layer_);
-    if (compact_) compact_cache_.resize(3 * n_layer_);
-    size_t bytes = 0;
     for (int il = resident_; il < n_layer_; ++il) {
         const auto& layer = blocks_[il];
         int slot = 3 * il;
@@ -1026,34 +1178,18 @@ void MuseGlimmer::on_loaded() {
             const size_t stride = matrix_size(*w) / (blocks + skip);
             // Choose one input layout for both matrices, even when their scales differ.
             const auto eligible = [&](int type) { return compact_iq2_ ? muse::iq2(type) : type == 16; };
-            if (compact_ && eligible(w->type) && (w == &layer.ffn_down ||
-                (eligible(layer.ffn_gate.type) && eligible(layer.ffn_up.type)))) {
-                auto& packed = compact_cache_[slot-1];
-                packed.reset(new muse::CompactIq2Tile[blocks]);
-                bytes += blocks * sizeof(muse::CompactIq2Tile);
-                constexpr int batch = 1024;
-                on_threads(int((blocks + batch - 1) / batch), [&](int task) {
-                    const size_t offset = size_t(task) * batch;
-                    muse::pack_compact(w->type, packed.get() + offset,
-                                   static_cast<const uint8_t*>(w->p) + (skip + offset) * stride,
-                                   int(std::min<size_t>(batch, blocks - offset)));
-                });
-                continue;
-            }
-            cache.reset(new muse::IqTile[blocks]);
-            bytes += blocks * sizeof(muse::IqTile);
-            constexpr int batch = 1024;
-            on_threads(int((blocks + batch - 1) / batch), [&](int task) {
-                const size_t offset = size_t(task) * batch;
-                muse::pack_iq(w->type, cache.get() + offset,
-                              static_cast<const uint8_t*>(w->p) + (skip + offset) * stride,
-                              int(std::min<size_t>(batch, blocks - offset)));
-            });
+            cache.compact = compact_ && eligible(w->type) && (w == &layer.ffn_down ||
+                (eligible(layer.ffn_gate.type) && eligible(layer.ffn_up.type)));
+            cache.type = w->type;
+            cache.source = static_cast<const uint8_t*>(w->p) + skip * stride;
+            cache.blocks = blocks;
+            cache.stride = stride;
+            fill_tiles(cache);
         }
     }
-    if (bytes) {
+    if (cpu_tile_bytes_) {
         iq_input_.reset(new muse::IqInput[size_t(max_block) * std::max(n_embd_, n_ff_) / 256]);
-        std::fprintf(stderr, "strata-poly: Muse CPU IQ cache %zu MiB\n", bytes >> 20);
+        std::fprintf(stderr, "strata-poly: Muse CPU IQ cache %zu MiB\n", cpu_tile_bytes_ >> 20);
     }
 }
 
@@ -1110,7 +1246,9 @@ void MuseGlimmer::host_project(const Block& B, int il, int n, bool masked) {
             const auto key = std::make_tuple(n, int(a.type), b ? int(b->type) : 0);
             auto& state = splits_.try_emplace(key, int(a.type)).first->second;
             split = muse::Overlap::rows(rows, n_ff_, state.percent());
-            if (split && state.begin()) sample = &state;
+            // Both the prefetcher and the product keep using the learned split.
+            // Don't train it on temporary costs of repacking evicted CPU rows.
+            if (split && !retired_matrices_ && state.begin()) sample = &state;
         }
         const bool margin = balance_iq2_ && n == 8 && muse::iq2(a.type) && (!b || muse::iq2(b->type));
         const bool pipeline_pair = margin && b && split;
@@ -1176,10 +1314,12 @@ void MuseGlimmer::host_project(const Block& B, int il, int n, bool masked) {
         // A gate/up pair can have two different formats in one layer.
         if (is_iq4(a.type) || (b && is_iq4(b->type))) muse::prepare(x, cpu_q_, groups);
         const int slot = 3*il + (b ? 0 : 2);
-        const auto* ca = iq_input_ ? iq_cache_[slot].get() : nullptr;
-        const auto* cb = iq_input_ && b ? iq_cache_[slot+1].get() : nullptr;
-        const bool packed = compact_ && !compact_cache_.empty() && compact_cache_[slot] &&
-                            (!b || compact_cache_[slot+1]);
+        const auto* ca = iq_input_ && iq_cache_[slot].source ? &iq_cache_[slot] : nullptr;
+        const auto* cb = iq_input_ && b && iq_cache_[slot+1].source ? &iq_cache_[slot+1] : nullptr;
+        const bool packed = ca && ca->compact && (!b || (cb && cb->compact));
+        // A lone compact matrix cannot use the pair's full-tile layout.
+        if (!packed && ca && ca->compact) ca = nullptr;
+        if (!packed && cb && cb->compact) cb = nullptr;
         if (packed && compact_iq2_ && n == 8) {
             const auto count = [&](int type) { ++compact_matrices_[type == 16 ? 0 : type == 17 ? 1 : 2]; };
             count(a.type);
@@ -1187,7 +1327,7 @@ void MuseGlimmer::host_project(const Block& B, int il, int n, bool masked) {
         }
         const bool tile8 = xxs8_ && n == 8 && a.type == 16 && (!b || b->type == 16) &&
                            (packed || (ca && (!b || cb)));
-        const bool wide = iq2_8_ && n == max_block && ca && muse::iq2(a.type) &&
+        const bool wide = !packed && iq2_8_ && n == max_block && ca && muse::iq2(a.type) &&
                           (!b || (cb && muse::iq2(b->type)));
         if (tile8) {
             xxs8_matrices_ += b ? 2 : 1;
@@ -1214,19 +1354,23 @@ void MuseGlimmer::host_project(const Block& B, int il, int n, bool masked) {
                         for (int t = 0; t < n; ++t) std::fill_n(dst + t*rows + j, 8, 0.f);
                     } else muse::mul(w, x, dst, mat.n_in, rows, n, j, j+8);
                 }
-            } else if (packed) {
-                muse::mul_compact(mat.type, tile8, compact_cache_[slot + (task >= pieces)].get(), iq_input_.get(),
-                                  dst + cached_first, mat.n_in, rows, n, start - cached_first, end - cached_first);
             } else if (const auto* cache = task < pieces ? ca : cb) {
-                if (tile8)
-                    muse::mul_xxs8(cache, iq_input_.get(), dst + cached_first, mat.n_in, rows,
-                                   start - cached_first, end - cached_first);
-                else if (wide)
-                    muse::mul_iq2_8(mat.type, cache, iq_input_.get(), dst + cached_first, mat.n_in, rows,
-                                    start - cached_first, end - cached_first);
-                else
-                    muse::mul_iq(mat.type, cache, iq_input_.get(), dst + cached_first, mat.n_in, rows, n,
-                                 start - cached_first, end - cached_first);
+                const int first = start - cached_first, last = end - cached_first;
+                if (packed) {
+                    muse_tile_rows(cache->packed.get(), cache->source, cache->stride, mat,
+                                   dst + cached_first, first, last, muse::pack_compact,
+                                   [&](const auto* w, float* y, int lo, int hi) {
+                        muse::mul_compact(mat.type, tile8, w, iq_input_.get(), y, mat.n_in, rows, n, lo, hi);
+                    });
+                } else {
+                    muse_tile_rows(cache->full.get(), cache->source, cache->stride, mat,
+                                   dst + cached_first, first, last, muse::pack_iq,
+                                   [&](const auto* w, float* y, int lo, int hi) {
+                        if (tile8) muse::mul_xxs8(w, iq_input_.get(), y, mat.n_in, rows, lo, hi);
+                        else if (wide) muse::mul_iq2_8(mat.type, w, iq_input_.get(), y, mat.n_in, rows, lo, hi);
+                        else muse::mul_iq(mat.type, w, iq_input_.get(), y, mat.n_in, rows, n, lo, hi);
+                    });
+                }
             } else if (is_iq4(mat.type)) {
                 muse::mul(static_cast<const muse::Tile*>(mat.p), x, dst, mat.n_in, rows, n, start, end);
             } else {
@@ -1277,29 +1421,31 @@ void MuseGlimmer::load_block_drafter() {
             throw std::runtime_error("Muse DFlash2 IQ2 needs a resident eight-row tree and 1, 2 or 8 warps");
         df_iq2_warps_ = static_cast<unsigned char>(*w - '0');
     }
+    // Full prompt rows use GGUF layout even with a packed verifier. Probe
+    // both kernels before any graph capture. A miss keeps ordinary MMQ.
+    const char* fast = std::getenv("STRATA_MUSE_FAST_PREFILL");
+    const bool requested = fast && muse::fast_projection_requested(fast, opt_.prompt_batch, host_ffn_, bool(prompt_mm_));
 #if defined(__linux__)
-    if (df_iq2_warps_ || (repeat_tree_ && !host_ffn_ && std::getenv("STRATA_MUSE_REPEAT_NET"))) {
-        // Select the attention kernel independently of the IQ2 block size.
+    const bool verifier = df_iq2_warps_ || (repeat_tree_ && !host_ffn_ && std::getenv("STRATA_MUSE_REPEAT_NET"));
+#else
+    constexpr bool verifier = false;
+#endif
+    if (requested || verifier) {
         int device = 0;
         cudaDeviceProp prop{};
-        const char* fast = std::getenv("STRATA_MUSE_FAST_PREFILL");
-        const bool auto_prefill = fast && !std::strcmp(fast, "auto");
-        const bool requested = fast && (auto_prefill || !std::strcmp(fast, "1")) &&
-                               (df_iq2_warps_ == 8 || df_iq2_warps_ == 2) && prompt_mm_;
         auto status = cudaGetDevice(&device);
         if (status == cudaSuccess) status = cudaGetDeviceProperties(&prop, device);
-        if (requested) ck(status, "Muse prefill device");
-        if (status == cudaSuccess) {
-            if (requested && muse::fast_prefill_profile(prop.name, opt_.max_context, opt_.prompt_batch)) {
-                if (prop.major == 12 && prop.minor == 0 && df_iq2_warps_ == 8) {
-                    fast_prefill_min_ = auto_prefill ? int(muse::wide_threshold) : 0;
-                    fast_swa_ = muse::prepare_swa(prop.sharedMemPerBlockOptin);
-                    fast_xxs_ = muse::prepare_xxs(prop.sharedMemPerBlockOptin);
-                } else if (prop.major == 8 && prop.minor == 6 && df_iq2_warps_ == 2) {
-                    // RTX 3090 uses only dense IQ2_XXS tiles, even with explicit opt-in.
-                    fast_prefill_min_ = int(muse::wide_threshold);
-                    fast_xxs_ = muse::prepare_xxs(prop.sharedMemPerBlockOptin, 86);
-                }
+        if (requested) {
+            ck(status, "Muse prefill device");
+            if (prop.major >= 8 && prop.warpSize == 32 && prop.maxThreadsPerBlock >= 512)
+                fast_xxs_ = muse::prepare_xxs(prop.sharedMemPerBlockOptin);
+        }
+#if defined(__linux__)
+        if (verifier && status == cudaSuccess) {
+            if (requested && prop.major == 12 && prop.minor == 0 &&
+                muse::checked_swa(prop.name, opt_.max_context, opt_.prompt_batch, df_iq2_warps_)) {
+                fast_swa_min_ = !std::strcmp(fast, "auto") ? int(muse::wide_threshold) : 0;
+                fast_swa_ = muse::prepare_swa(prop.sharedMemPerBlockOptin);
             }
             const char* graph = std::getenv("STRATA_MUSE_FULL_GRAPH");
             // Pair FFN outputs only with the measured IQ2 attention block size.
@@ -1314,8 +1460,8 @@ void MuseGlimmer::load_block_drafter() {
             share_short_prefix_ = measured_warps == 1 || measured_warps == 8 || graph_last_pos_;
             share_long_prefix_ = measured_warps != 0;
         }
-    }
 #endif
+    }
     if (const char* mode = std::getenv("STRATA_MUSE_IQ2_DECODE"); df_iq2_warps_ || (mode && !std::strcmp(mode, "1"))) {
         if (n_layer_ != 52 || blocks_.size() != 52 || !gpu_mmvq_ ||
             (host_ffn_ && (cpu_ffn_ || !repeat_tree_ || resident_ < 50)) ||

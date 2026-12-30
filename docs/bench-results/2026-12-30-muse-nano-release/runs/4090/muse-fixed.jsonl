@@ -1,0 +1,13 @@
+{"case": "startup", "args": ["/root/stage/pkg/strata-poly", "--serve", "--model", "/root/stage/Muse-Glimmer-1.5-30B-GSQ-RCO-7460M-IQ2_XXS_XS.gguf", "--auto", "--max-context", "4096", "--eos-ids", "200008,200001", "--deterministic"], "context": 4096, "ready_ms": 1015}
+{"case": "baseline", "n": 1025, "limit": 64, "generated": 8, "ids": [198, 695, 16691, 460, 695, 3333, 42, 200008], "ttft": 509.33, "wall": 596.97, "pp": 508.9, "tg": 87.7, "reused": 0, "read": 1025, "reason": "stop", "proposed": 0, "stop_ms": null}
+{"case": "cancel-prefill", "n": 3600, "limit": 160, "generated": 0, "ids": [], "ttft": null, "wall": 96.12, "pp": 95.7, "tg": 0.0, "reused": 0, "read": 0, "reason": "cancel", "proposed": 0, "stop_ms": 18.47}
+{"case": "after-prefill", "n": 1025, "limit": 64, "generated": 8, "ids": [198, 695, 16691, 460, 695, 3333, 42, 200008], "ttft": 513.46, "wall": 602.13, "pp": 513.1, "tg": 88.7, "reused": 0, "read": 1025, "reason": "stop", "proposed": 0, "stop_ms": null}
+{"case": "cancel-decode", "n": 1027, "limit": 160, "generated": 5, "ids": [198, 220, 220, 30, 26], "ttft": 454.87, "wall": 506.07, "pp": 454.4, "tg": 51.2, "reused": 0, "read": 1027, "reason": "cancel", "proposed": 0, "stop_ms": 12.77}
+{"case": "after-decode", "n": 1025, "limit": 64, "generated": 8, "ids": [198, 695, 16691, 460, 695, 3333, 42, 200008], "ttft": 432.46, "wall": 521.73, "pp": 432.0, "tg": 89.3, "reused": 0, "read": 1025, "reason": "stop", "proposed": 0, "stop_ms": null}
+{"case": "cancel-match", "match": true}
+{"case": "vram", "before": 15989, "allocated": 15369, "low": 619, "idle": 619}
+{"case": "constrained", "n": 1025, "limit": 64, "generated": 8, "ids": [198, 695, 16691, 460, 695, 3333, 42, 200008], "ttft": 17.07, "wall": 106.1, "pp": 16.7, "tg": 89.0, "reused": 1024, "read": 1, "reason": "stop", "proposed": 0, "stop_ms": null}
+{"case": "pressure-match", "match": true}
+{"case": "released", "n": 1025, "limit": 64, "generated": 8, "ids": [198, 695, 16691, 460, 695, 3333, 42, 200008], "ttft": 17.07, "wall": 106.05, "pp": 16.6, "tg": 89.0, "reused": 1024, "read": 1, "reason": "stop", "proposed": 0, "stop_ms": null}
+{"case": "release-match", "match": true}
+{"case": "exit", "rc": 0}

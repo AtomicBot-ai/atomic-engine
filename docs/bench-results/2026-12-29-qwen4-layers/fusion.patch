@@ -1,0 +1,104 @@
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -145,7 +145,7 @@
+     static void check(cudaError_t code) {
+         if (code != cudaSuccess) throw std::runtime_error(cudaGetErrorString(code));
+     }
+-    LayerTimer(cudaStream_t s, int packs, int turns) : pts((size_t)packs * turns * 28 + 2), stream(s) {
++    LayerTimer(cudaStream_t s, int packs, int turns) : pts((size_t)packs * turns * 40 + 2), stream(s) {
+         for (auto& p : pts) check(cudaEventCreate(&p.ev));
+     }
+     ~LayerTimer() { for (auto& p : pts) cudaEventDestroy(p.ev); }
+@@ -174,6 +174,7 @@
+                          tokens, t.first.first, t.first.second.c_str(), t.second.first, t.second.second);
+     }
+ };
++thread_local bool bench_fuse = false;
+ static thread_local LayerTimer* current_timer = nullptr;
+ void layer_tick(const char* name) {
+     if (current_timer) current_timer->mark(name);
+@@ -23823,7 +23824,8 @@
+     const char* plan = std::getenv("BENCH_PLAN");
+     if (!plan || read_index >= std::strlen(plan)) throw std::runtime_error("BENCH_PLAN exhausted");
+     const char mode = plan[read_index++];
+-    if (!std::strchr("aAtTwW", mode)) throw std::runtime_error("unknown BENCH_PLAN mode");
++    if (!std::strchr("aAtTwWfF", mode)) throw std::runtime_error("unknown BENCH_PLAN mode");
++    bench_fuse = (mode == 'F' || mode == 'f');
+     staged_tiles_.clear();
+     if (mode == 'T' || mode == 't') staged_tiles_ = {32, 64};
+     q4_qsa_union_override(mode == 'W' || mode == 'w' ? 0 : -1);
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -59,6 +59,7 @@
+ 
+ namespace strata::poly {
+ void layer_tick(const char* name);
++extern thread_local bool bench_fuse;
+ 
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+ namespace {
+@@ -2924,7 +2925,9 @@
+     }
+     if (!down_done) {
+         if (w.down_inject.p) {
++            layer_tick("other_gr_down_inject");
+             lin(w.down_inject, gr_xn_, gr_lo_inj_, n, q_first ? q8_ : nullptr);
++            layer_tick("other_gr_silu");
+             q4_gr_split_silu_quant(gr_lo_inj_, gr_lo_, lo_xq_buf, out_inj, hc_lr_, hc_, n, st_, r_fused ? gr_lob_ : nullptr);
+         } else {
+             lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
+@@ -2947,6 +2950,7 @@
+         return;
+     }
+ #endif
++    layer_tick(r_fused ? "other_gr_fused" : "other_gr_up");
+     if (r_fused && gr_up_fused(w, r_fused, out_mixed, out_xq, n)) return;
+     lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
+ #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
+@@ -2957,6 +2961,7 @@
+ #else
+     (void) r_xn;
+ #endif
++    layer_tick("other_gr_mean");
+     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+ }
+ 
+@@ -2964,7 +2969,7 @@
+ // (rows x hc x n_embd) is never written or read back.  The up matrix is dequantized to BF16 for the call.
+ bool Qwen4::gr_up_fusable(const GrWeights& w, int n) const {
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+-    return hc_up_fused_switch() && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
++    return bench_fuse && hc_up_fused_switch() && n >= kStageRows && hc_ == 4 && gr_inv_ && gr_lob_ && gr_wup_ && w.norm.p && w.up.p &&
+            w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&
+            strata::kernels::dequant_bf16_supported((int) w.up.type);
+ #else
+@@ -3126,12 +3131,14 @@
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+     if (gr_up_fusable(w, n)) {
+         float* r = const_cast<float*>(r_in);
++        layer_tick("other_gr_norm");
+         q4_gr_norm_rs_quant(r, nullptr, nullptr, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n,
+                             rms_eps_, st_);
+         gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r);
+         return;
+     }
+ #endif
++    layer_tick("other_gr_norm");
+     q4_gr_norm_quant(r_in, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n, rms_eps_, st_);
+     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
+ }
+@@ -3188,12 +3195,14 @@
+ #endif
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+     if (gr_up_fusable(w, n)) {
++        layer_tick("other_gr_write_norm");
+         q4_gr_norm_rs_quant(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, gr_xn_, q_first ? q8_ : nullptr, n_embd_,
+                             hc_, n, rms_eps_, st_);
+         gr_finish(w, q_first, out_mixed, out_xq, out_inj, n, nullptr, r_io);
+         return;
+     }
+ #endif
++    layer_tick("other_gr_write_norm");
+     q4_gr_write_norm_quant(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr,
+                            n_embd_, hc_, n, rms_eps_, st_);
+     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);

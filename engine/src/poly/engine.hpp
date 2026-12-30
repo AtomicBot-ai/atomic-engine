@@ -13,6 +13,7 @@
 // the one the caller holds: it runs its layers, hands the rows of the residual on to the next one through host
 // memory, and the next one goes on from them.
 #pragma once
+#include "auto_prefill.hpp"
 
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
@@ -67,6 +68,7 @@ struct ModelFileEdges {
 
 class Shards;
 class DenseTc;
+struct MemorySnapshot;
 struct Likeliest;
 struct ColdLutMapping;
 struct ColdLutLayer;
@@ -167,7 +169,9 @@ struct Options {
                                   ///< the copy of a round (and of the next layer's first) goes on while the round before
                                   ///< it is multiplied, where one buffer holds the card until a layer's rounds are done
                                   ///< (on with Metal optimization, --stage-ring 0|1 overrides both environment settings)
-    bool stage_ring_explicit = false; ///< distinguish --stage-ring 0 from the automatic Metal default
+    bool stage_ring_explicit = false;
+    bool stage_next_explicit = false;
+    bool stage_size_explicit = false; ///< manual size or threshold, even if equal to the default
     bool stage_next = false;      ///< with stage_ring, in a read of one or two calls: the staging buffer is two layers
                                   ///< wide while the read lasts, and a layer's experts go to one half while the next
                                   ///< layer's are copied into the other, so the bus does not wait for the host to
@@ -337,6 +341,7 @@ struct Options {
     bool hc_fp8 = false;          ///< opt-in Qwen4 row-scaled FP8 E4M3 Hyper-Connection rows (--hc-fp8 / STRATA_POLY_HC_FP8=1)
     std::vector<int> stage_vram_pool_mib; ///< optional per-stage VRAM pool caps (MiB) for --layer-split elastic KV
     size_t ple_park_bytes = 0;    ///< optional room for parked conversations while warming Qwen4's PLE table
+    bool deterministic = false;  ///< keep load-time expert placement even across serve VRAM requests
 };
 
 /// A thing a model's file may call by other names than the engine does: converters differ.
@@ -518,6 +523,12 @@ struct StageKvCeiling {
 
 class Engine {
 public:
+    /// Sample on the engine's owning thread between calls. Each stage reports only its own card.
+    void memory_snapshot(MemorySnapshot& s) const;
+    Engine* memory_next() { return next_.get(); }
+    const Engine* memory_next() const { return next_.get(); }
+    /// Idle owner only. Release target bytes on this card, or let its normal policy recover at zero.
+    bool memory_balance_gpu(size_t target, bool allow_growth);
     std::shared_ptr<HostBudget> host_budget() const { return host_budget_; }
     std::string host_status(const char* outcome, const char* reason, size_t requested = 0) const;
     Engine();
@@ -569,6 +580,7 @@ public:
     void reset();
     /// STRATA_FREEZE_EXPERTS: lift the freeze for the caller's own cache change (the serve VRAM
     /// resize); refreeze_experts() puts it back, and the resized cache is what every request reads.
+    /// Deterministic placement and STRATA_GPU_EXPERTS stay frozen even during that resize.
     void unfreeze_experts();
     void refreeze_experts();
     /// The most tokens one eval() takes.
@@ -731,6 +743,11 @@ public:
     /// every expert: the block runs the whole model, and with experts on the CPU it cost more than its right guesses
     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
+    // save_state() heals a missing draft tail with zeros. Such a checkpoint
+    // must not stand in for the state produced by an uninterrupted read.
+    bool prompt_draft_ready() const {
+        return (!draft_ || draft_pos_ == pos_) && (!next_ || next_->prompt_draft_ready());
+    }
     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
     /// True when the active model family supplies its own block drafter (e.g. DFlash2), independent of all_cached().
@@ -1724,13 +1741,19 @@ protected:
     void ring_stage(const Layer& L, const int32_t* experts, int m, void* stream, bool alone, unsigned slot);
     void stage_rest(const Layer& L, const int32_t* experts, const std::vector<int>& which, int m, void* stream,
                     bool alone, size_t at = 0);
-    bool stage_ring_enabled() const noexcept { return opt_.stage_ring || metal_stage_ring_; }
+    bool stage_ring_enabled() const noexcept { return opt_.stage_ring || metal_stage_ring_ || auto_stage_read_; }
+    bool stage_next_enabled() const noexcept { return opt_.stage_next || (auto_stage_read_ && opt_.deterministic); }
+    int stage_ahead_rows() const noexcept;
     bool ring_plan(int* half);
     bool ring_plan_for(const Layer& L, int* half);
     void drop_ring_next();
     void reset_call_state();
 #if defined(STRATA_GPU_METAL)
     static int parse_metal_moe_dq_min_rows_env(const char* raw);
+    // Deterministic aggregation uses the same round sizes with either copy schedule.
+    bool metal_fit_halves() const {
+        return stage_ring_enabled() || (opt_.deterministic && opt_.moe_agg && supports_moe_agg());
+    }
     void fit_metal_stage();
     struct MetalStageJob {
         const Layer* L = nullptr;
@@ -1842,13 +1865,13 @@ protected:
         int per = 1;
     };
     void vmm_reserve(Mapped& m, size_t bytes);
-    void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what);
+    void vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what, bool idle_recovery = false);
     void vmm_unmap(Mapped& m, size_t bytes);
     void vmm_settle();
     void vmm_free(Mapped& m);
     /// The pool (Options::vram_pool): handles of pg_ bytes, claimed once, that the maps take from and the unmaps give to.
-    void vpool_claim(size_t bytes);
-    bool vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed);
+    void vpool_claim(size_t bytes, bool idle_recovery = false);
+    bool vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed, bool idle_recovery = false);
     bool vpool_release(size_t target_bytes, size_t* released_out = nullptr);
     size_t vpool_bytes() const { return vpool_.size() * pg_; }
     size_t kv_step_bytes() const;
@@ -1859,7 +1882,7 @@ protected:
     VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
     bool ensure_vram_for_kv(size_t more, bool allow_reclaim);
     void shrink_cache(size_t bytes);
-    int grow_cache(size_t bytes, bool later = false);
+    int grow_cache(size_t bytes, bool later = false, bool idle_recovery = false);
     /// The buffers only a prompt's calls use (alloc()): mapped apart, and the expert cache's between prompts.
     Mapped prompt_map_;
     size_t prompt_bytes_ = 0;
@@ -1922,7 +1945,9 @@ protected:
     void narrow_stage();
     void trim_stage();
     void resize_card_cache(int mib);   ///< resize_cache() and mind_vram() for this engine's card
-    bool mind_card_vram(bool allow_grow = true);
+    bool supports_idle_balance() const;
+    size_t release_card_vram(size_t target, const VramBudgetSnapshot& snap);
+    bool mind_card_vram(bool allow_grow = true, bool idle_recovery = false);
     /// demote_kv(): on HIP a claimed pool holds the VRAM a cut gave back (the card and Windows count it as used already), and
     /// mind_card_vram()'s pressure answer may not grow the expert cache into it: this does, as that function's own growth from the pool.
     int grow_from_pool();
@@ -1990,7 +2015,12 @@ protected:
     void metal_sync_memory();
     void metal_cover(int64_t end);
     virtual void metal_resize_cache(size_t limit);
-    bool metal_mind_memory(bool allow_grow = true);
+    struct MetalIdleShrink {
+        size_t reclaimable;  ///< maximum net bytes returned if no experts remain
+        size_t limit;        ///< cache limit before fill_expert_cache reserves staging and swap pins
+    };
+    MetalIdleShrink metal_idle_shrink(size_t target) const;
+    bool metal_mind_memory(bool allow_grow = true, bool growth_only = false);
     size_t metal_cache_limit_ = SIZE_MAX;
     size_t metal_cache_bytes_ = 0;
     size_t metal_warm_bytes_ = 0;
@@ -2170,6 +2200,8 @@ protected:
     std::map<void*, size_t> host_sizes_;
     void require_host(HostUse category, size_t bytes);
     std::vector<void*> dev_allocs_, host_allocs_;
+    struct MemoryTracking;
+    std::unique_ptr<MemoryTracking> memory_tracking_;
     std::vector<void*> graphs_;   ///< every recorded graph, to destroy
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()
@@ -2697,6 +2729,10 @@ protected:
     size_t stage_wide1_ = 0;                      ///< stage_ring: a read's width for one layer (STRATA_POLY_STAGE_NEXT's fallback)
     bool stage_two_ = false;                      ///< stage_ring: the read widened the buffer to two layers (widen_stage())
     bool ring_next_read_ = false;                 ///< stage_ring: a read whose layers may copy the next one's experts
+    auto_prefill::Plan auto_stage_ = auto_prefill::Plan::off;
+    bool auto_stage_read_ = false;                ///< scoped to a qualifying Engine::read
+    bool qwen4_prompt_ring_ = false;              ///< fixed CUDA placement, only trunk layers use the batched ring
+    bool single_ring_read_ = false;               ///< no later pack can reference this layer's staging halves
     // --stage-next without the ring (next_copy()): a layer's last call of a read copies the next layer's experts that go
     // ahead (plan_ahead()) into the staging buffer on the upload stream, and the next layer's first call finds them there.
     // Without a pinned copy of the experts (HIP, Windows) a thread gathers them meanwhile into a pinned buffer of two.

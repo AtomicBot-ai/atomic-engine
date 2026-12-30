@@ -1,0 +1,5 @@
+name, memory.total [MiB], pcie.link.gen.max, pcie.link.width.max, driver_version
+NVIDIA GeForce RTX 5070, 12227 MiB, 4, 16, 610.57.04
+model name	: AMD Ryzen 9 3950X 16-Core Processor
+Cuda compilation tools, release 12.8, V12.8.93
+Build cuda_12.8.r12.8/compiler.35583870_0

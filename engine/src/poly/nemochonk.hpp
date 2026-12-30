@@ -8,6 +8,7 @@
 namespace strata::poly {
 
 namespace nano_auto { struct Inputs; }
+struct MemorySnapshot;
 
 // Nano's three-stream recurrence and latent experts currently support one
 // sequence. The caller supplies the complete prompt for each new request.
@@ -35,6 +36,9 @@ struct NemoChonk {
     virtual ~NemoChonk() = default;
     virtual void reset() = 0;
     virtual void report() = 0;
+    virtual void memory_snapshot(MemorySnapshot& s) const = 0;
+    // Owner thread only, between requests. Needs are byte deficits.
+    virtual bool memory_balance(uint64_t host_need, uint64_t gpu_need, bool allow_growth) = 0;
     // A STOP belongs to requests read before it, even when another GEN is already queued.
     // Return the number of prompt tokens processed before cancellation.
     virtual int prefill(const int* ids, int count, int batch,
@@ -60,9 +64,10 @@ struct NemoChonk {
         int context_length = context;
 #ifdef STRATA_GPU_METAL
         bool chat_cache = false;
-        uint64_t working_set_limit = 0;
 #endif
+        uint64_t working_set_limit = 0;
         bool iq2s_tc = false, async_load = false, gpu_pick = false, mx_prefill = false;
+        bool deterministic = false, auto_iq = false;
     };
     struct CpuOptions {
         int threads = 0, limit = 0;

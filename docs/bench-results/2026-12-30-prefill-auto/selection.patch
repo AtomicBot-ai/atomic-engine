@@ -1,0 +1,9 @@
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -24038,4 +24038,6 @@
+         !opt_.basinkv && auto_prefill::use(auto_stage_, all, all_cached(), n_co != 0, tiled_read_end_ != 0) &&
+         ring_plan(&stage_half));
++    std::fprintf(stderr, "SELECT rows=%d plan=%d active=%d half=%d batch=%d ahead=%d\n",
++                 all, (int) auto_stage_, (int) auto_stage_read_, stage_half, rows_, stage_ahead_rows());
+     if (auto_stage_read_) {
+         // A preceding ordinary call used the whole buffer. Order the first

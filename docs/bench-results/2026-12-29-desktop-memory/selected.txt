@@ -1,0 +1,228 @@
+[q32]
+strata-poly: the 7002 experts outside VRAM in 6.6 GiB of pinned memory in 21.2 s (direct I/O cache-less, direct=0.0 MiB, bounce=6670.4 MiB)
+strata-poly: loaded in 25.2 s; 4354 of 10496 routed experts in VRAM (4.0 GiB), 13 CPU threads
+MEM_TRIM mirror=7136694272 both=841175040 cold=6229540864 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4311744512 pool=0 prompt_work=0 stage_vmm=136314880
+strata serve: prompt 3072 tokens = 0 reused + 3072 read in 2249 ms (1365.7 tok/s), 16 generated in 265 ms (60.3 tok/s)
+MEM_TRIM mirror=7136694272 both=620527616 cold=6106767360 marks=0 residual_before_free=134217728 kv_vmm=115343360 arena=4311744512 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 3216 tokens = 3087 reused + 129 read in 185 ms (699.1 tok/s), 16 generated in 173 ms (92.7 tok/s), drafts accepted 8 of 9
+MEM_TRIM mirror=7136694272 both=531202048 cold=6111805440 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4311744512 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 1536 tokens = 0 reused + 1536 read in 940 ms (1633.3 tok/s), 16 generated in 173 ms (92.6 tok/s), drafts accepted 5 of 5
+MEM_TRIM mirror=7136694272 both=260374528 cold=6104530944 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4305453056 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=1 bytes=289159192
+strata serve: prompt 3296 tokens = 3215 reused + 81 read in 198 ms (410.0 tok/s), 16 generated in 188 ms (85.3 tok/s), drafts accepted 7 of 16
+MEM_TRIM mirror=7136694272 both=151093248 cold=6104530944 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4305453056 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=1 bytes=109433864
+strata serve: prompt 31744 tokens = 0 reused + 31744 read in 15483 ms (2050.2 tok/s), 16 generated in 106 ms (151.2 tok/s), drafts accepted 14 of 14
+MEM_TRIM mirror=7136694272 both=151093248 cold=6333829120 marks=331041320 residual_before_free=1073741824 kv_vmm=784334848 arena=3607101440 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=2 bytes=467054120
+strata serve: prompt 256 tokens = 0 reused + 256 read in 648 ms (395.3 tok/s), 16 generated in 172 ms (92.8 tok/s), drafts accepted 5 of 5
+MEM_TRIM mirror=7136694272 both=151093248 cold=6394073088 marks=331041320 residual_before_free=0 kv_vmm=784334848 arena=3594518528 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=3 bytes=1758186584
+strata-poly: the attention caches gave back 0.62 GiB that this request and the one before do not reach; the expert cache 3709 -> 4346 experts
+strata serve: prompt 256 tokens = 0 reused + 256 read in 383 ms (668.2 tok/s), 16 generated in 190 ms (84.1 tok/s), drafts accepted 3 of 3
+MEM_TRIM mirror=7136694272 both=151093248 cold=5889277952 marks=331041320 residual_before_free=0 kv_vmm=115343360 arena=4242538496 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=3 bytes=1758186584
+strata-poly: VRAM 2048 MiB kept free: the expert cache 4344 -> 2476 of 4354 experts (2.27 of 4.01 GiB), 2126 MiB free now, in 1756 ms
+strata serve: prompt 336 tokens = 271 reused + 65 read in 422 ms (154.2 tok/s), 16 generated in 222 ms (72.2 tok/s), drafts accepted 8 of 11
+MEM_TRIM mirror=7136694272 both=144293888 cold=5896077312 marks=331041320 residual_before_free=0 kv_vmm=115343360 arena=2445279232 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=3 bytes=1758186584
+strata-poly: 6573 of 43712 prompt tokens were not read again (15.0%); 3 conversations parked in 1676 MiB, 0 pushed out; 2116 MiB of VRAM free at the end
+INFO context=32768 expert_slots=4354 experts=10496 all_cached=0 expert_cache_mib=4109 pool_workers=13 conversation_cache_mib=8192 conversation_cache_slots=4 conversation_cache_min_free_mib=2560 reserve_mib=384 vram_free_mib=460 vram_used_mib=0 vram_elastic=1 batch_slots=0 slot_cache=0 co_read=0 sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=0 pinned_slots=0 disk_pins=1 shared_prefix_mib=0 prefix_at=0 shared_prefix_persist=0 radix_prefix=0 prefill_cache_bias=0 prefill_cache_bias_max=256 prefill_prefetch=0 grammar=1 grammar_tool=1 stage_fit=0 moe_agg=0 engine=0.1.66
+READY 32768 stop
+DONE 16 3072 2249.4 265.2 length 0 0 0 3793 5240 0 0 0.0 3072 0
+CSTAT expert_slots=4409 experts=10496 all_cached=0 expert_cache_mib=4111 vram_free_mib=426 vram_used_mib=0
+DONE 16 3216 184.5 172.6 length 8 9 3087 4608 9137 0 0 0.0 129 0
+DONE 16 1536 940.4 172.9 length 5 5 0 4490 5176 0 0 0.0 1536 0
+CSTAT expert_slots=4396 experts=10496 all_cached=0 expert_cache_mib=4105 vram_free_mib=392 vram_used_mib=0
+DONE 16 3296 197.6 187.5 length 7 16 3215 7695 10045 0 0 0.0 81 0
+DONE 16 31744 15483.4 105.8 length 14 14 0 3882 5120 0 0 0.0 31744 0
+CSTAT expert_slots=3730 experts=10496 all_cached=0 expert_cache_mib=3439 vram_free_mib=400 vram_used_mib=0
+DONE 16 256 647.6 172.4 length 5 5 0 5063 12476 0 0 0.0 256 0
+CSTAT expert_slots=3709 experts=10496 all_cached=0 expert_cache_mib=3427 vram_free_mib=392 vram_used_mib=0
+CSTAT expert_slots=4346 experts=10496 all_cached=0 expert_cache_mib=4045 vram_free_mib=412 vram_used_mib=0
+DONE 16 256 383.1 190.3 length 3 3 0 4507 9415 0 0 0.0 256 0
+CSTAT expert_slots=4344 experts=10496 all_cached=0 expert_cache_mib=4045 vram_free_mib=412 vram_used_mib=0
+VRAM reserve_mib=2048 expert_slots=2476 expert_slots_full=4354 experts=10496 all_cached=0 expert_cache_mib=2329 expert_cache_full_mib=4110 vram_free_mib=2126 prompt_chunk=1024
+DONE 16 336 421.7 221.7 length 8 11 271 4799 7856 0 0 0.0 65 0
+
+[m4]
+strata-poly: Muse Auto: WDDM 7584 MiB physical free, 7068 MiB CUDA free, 6771 MiB target
+strata-poly: Muse Auto: 4096 context, 10 MiB above 4K for KV and scratch, 4726 MiB weight budget, prompt batch 128, MMQ 1
+strata-poly: Muse Auto: 7068 MiB free, 4726 MiB weight budget, 31/52 GPU FFN, AVX-VNNI, window 1, context 4096
+strata-poly: Muse CUDA host FFN, 2141 MiB pinned, 31 resident layers, VNNI 1, 40 MiB per device slot
+strata-poly: Muse CPU IQ cache 3957 MiB
+strata-poly: loaded in 3.4 s; 0 of 0 routed experts in VRAM (0.0 GiB), 13 CPU threads
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=54525952 arena=0 pool=0 prompt_work=0 stage_vmm=0
+strata serve: prompt 3072 tokens = 0 reused + 3072 read in 7788 ms (394.4 tok/s), 16 generated in 1400 ms (11.4 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=54525952 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 3216 tokens = 3087 reused + 129 read in 416 ms (309.8 tok/s), 16 generated in 1409 ms (11.4 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=54525952 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 1536 tokens = 0 reused + 1536 read in 3805 ms (403.7 tok/s), 16 generated in 1388 ms (11.5 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=54525952 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=1 bytes=288164864
+strata serve: prompt 3296 tokens = 3215 reused + 81 read in 436 ms (185.9 tok/s), 16 generated in 1389 ms (11.5 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=54525952 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=1 bytes=102222848
+strata-poly: VRAM 0 MiB kept free: the expert cache 0 -> 0 of 0 experts (0.00 of 0.00 GiB), 2050 MiB free now, in 0 ms
+strata serve: prompt 3376 tokens = 3311 reused + 65 read in 691 ms (94.0 tok/s), 16 generated in 1412 ms (11.3 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=54525952 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=1 bytes=102222848
+strata-poly: 9613 of 14496 prompt tokens were not read again (66.3%); 1 conversations parked in 97 MiB, 0 pushed out; 2050 MiB of VRAM free at the end
+INFO context=4096 expert_slots=0 experts=0 all_cached=0 expert_cache_mib=0 pool_workers=13 conversation_cache_mib=8192 conversation_cache_slots=4 conversation_cache_min_free_mib=2560 reserve_mib=0 vram_free_mib=2052 vram_used_mib=0 vram_elastic=1 batch_slots=0 slot_cache=0 co_read=0 sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=0 pinned_slots=0 disk_pins=1 shared_prefix_mib=0 prefix_at=0 shared_prefix_persist=0 radix_prefix=0 prefill_cache_bias=0 prefill_cache_bias_max=256 prefill_prefetch=0 grammar=1 grammar_tool=1 stage_fit=0 moe_agg=0 engine=0.1.66
+READY 4096 stop
+DONE 16 3072 7788.4 1399.7 length 0 0 0 0 0 0 0 0.0 3072 0
+DONE 16 3216 416.4 1409.4 length 0 0 3087 0 0 0 0 0.0 129 0
+DONE 16 1536 3804.6 1388.1 length 0 0 0 0 0 0 0 0.0 1536 0
+DONE 16 3296 435.7 1389.2 length 0 0 3215 0 0 0 0 0.0 81 0
+VRAM reserve_mib=0 expert_slots=0 expert_slots_full=0 experts=0 all_cached=0 expert_cache_mib=0 expert_cache_full_mib=0 vram_free_mib=2050 prompt_chunk=128
+DONE 16 3376 691.2 1412.4 length 0 0 3311 0 0 0 0 0.0 65 0
+
+[m32]
+strata-poly: Muse Auto: 32768 context, 950 MiB above 4K for KV and scratch, 3786 MiB weight budget, prompt batch 512, MMQ 1
+strata-poly: Muse Auto: 7068 MiB free, 3786 MiB weight budget, 21/52 GPU FFN, AVX-VNNI, window 1, context 32768
+strata-poly: Muse CUDA host FFN, 3130 MiB pinned, 21 resident layers, VNNI 1, 40 MiB per device slot
+strata-poly: Muse CPU IQ cache 5842 MiB
+strata-poly: loaded in 3.8 s; 0 of 0 routed experts in VRAM (0.0 GiB), 13 CPU threads
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+strata serve: prompt 3072 tokens = 0 reused + 3072 read in 5294 ms (580.3 tok/s), 16 generated in 1833 ms (8.7 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 3216 tokens = 3087 reused + 129 read in 504 ms (255.9 tok/s), 16 generated in 1820 ms (8.8 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 1536 tokens = 0 reused + 1536 read in 2509 ms (612.1 tok/s), 16 generated in 1795 ms (8.9 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=1 bytes=288164864
+strata serve: prompt 3296 tokens = 3215 reused + 81 read in 540 ms (149.9 tok/s), 16 generated in 1793 ms (8.9 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=1 bytes=102222848
+strata-poly: VRAM 0 MiB kept free: the expert cache 0 -> 0 of 0 experts (0.00 of 0.00 GiB), 2410 MiB free now, in 0 ms
+strata serve: prompt 3376 tokens = 3311 reused + 65 read in 730 ms (89.0 tok/s), 16 generated in 1784 ms (9.0 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=1 bytes=102222848
+strata-poly: 9613 of 14496 prompt tokens were not read again (66.3%); 1 conversations parked in 97 MiB, 0 pushed out; 2410 MiB of VRAM free at the end
+INFO context=32768 expert_slots=0 experts=0 all_cached=0 expert_cache_mib=0 pool_workers=13 conversation_cache_mib=8192 conversation_cache_slots=4 conversation_cache_min_free_mib=2560 reserve_mib=0 vram_free_mib=2412 vram_used_mib=0 vram_elastic=1 batch_slots=0 slot_cache=0 co_read=0 sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=0 pinned_slots=0 disk_pins=1 shared_prefix_mib=0 prefix_at=0 shared_prefix_persist=0 radix_prefix=0 prefill_cache_bias=0 prefill_cache_bias_max=256 prefill_prefetch=0 grammar=1 grammar_tool=1 stage_fit=0 moe_agg=0 engine=0.1.66
+READY 32768 stop
+DONE 16 3072 5293.9 1832.8 length 0 0 0 0 0 0 0 0.0 3072 0
+DONE 16 3216 504.1 1819.5 length 0 0 3087 0 0 0 0 0.0 129 0
+DONE 16 1536 2509.3 1794.6 length 0 0 0 0 0 0 0 0.0 1536 0
+DONE 16 3296 540.3 1793.3 length 0 0 3215 0 0 0 0 0.0 81 0
+VRAM reserve_mib=0 expert_slots=0 expert_slots_full=0 experts=0 all_cached=0 expert_cache_mib=0 expert_cache_full_mib=0 vram_free_mib=2410 prompt_chunk=512
+DONE 16 3376 730.3 1784.4 length 0 0 3311 0 0 0 0 0.0 65 0
+
+[q4]
+strata-poly: the 7002 experts outside VRAM in 6.6 GiB of pinned memory in 21.4 s (direct I/O cache-less, direct=0.0 MiB, bounce=6670.4 MiB)
+strata-poly: loaded in 25.4 s; 4354 of 10496 routed experts in VRAM (4.0 GiB), 13 CPU threads
+MEM_TRIM mirror=7136694272 both=841175040 cold=6229540864 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4311744512 pool=0 prompt_work=0 stage_vmm=136314880
+strata serve: prompt 3072 tokens = 0 reused + 3072 read in 2239 ms (1372.1 tok/s), 16 generated in 272 ms (58.9 tok/s)
+MEM_TRIM mirror=7136694272 both=620527616 cold=6106767360 marks=0 residual_before_free=134217728 kv_vmm=115343360 arena=4311744512 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 3216 tokens = 3087 reused + 129 read in 183 ms (704.5 tok/s), 16 generated in 219 ms (73.0 tok/s), drafts accepted 6 of 10
+MEM_TRIM mirror=7136694272 both=513146880 cold=6110711808 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4311744512 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 1536 tokens = 0 reused + 1536 read in 951 ms (1615.4 tok/s), 16 generated in 176 ms (90.7 tok/s), drafts accepted 6 of 6
+MEM_TRIM mirror=7136694272 both=254672896 cold=6062092288 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4284481536 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=1 bytes=289159192
+strata serve: prompt 3296 tokens = 3215 reused + 81 read in 216 ms (375.3 tok/s), 16 generated in 103 ms (155.2 tok/s), drafts accepted 10 of 10
+MEM_TRIM mirror=7136694272 both=190054400 cold=6067130368 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4284481536 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=1 bytes=109433864
+strata-poly: VRAM 2048 MiB kept free: the expert cache 4380 -> 2503 of 4354 experts (2.28 of 4.01 GiB), 2126 MiB free now, in 1909 ms
+strata serve: prompt 3376 tokens = 3311 reused + 65 read in 267 ms (243.5 tok/s), 16 generated in 258 ms (62.1 tok/s), drafts accepted 9 of 16
+MEM_TRIM mirror=7136694272 both=107487232 cold=6146613248 marks=0 residual_before_free=0 kv_vmm=115343360 arena=2453667840 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=1 bytes=109433864
+strata-poly: 9613 of 14496 prompt tokens were not read again (66.3%); 1 conversations parked in 104 MiB, 0 pushed out; 2126 MiB of VRAM free at the end
+INFO context=4096 expert_slots=4354 experts=10496 all_cached=0 expert_cache_mib=4109 pool_workers=13 conversation_cache_mib=8192 conversation_cache_slots=4 conversation_cache_min_free_mib=2560 reserve_mib=384 vram_free_mib=460 vram_used_mib=0 vram_elastic=1 batch_slots=0 slot_cache=0 co_read=0 sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=0 pinned_slots=0 disk_pins=1 shared_prefix_mib=0 prefix_at=0 shared_prefix_persist=0 radix_prefix=0 prefill_cache_bias=0 prefill_cache_bias_max=256 prefill_prefetch=0 grammar=1 grammar_tool=1 stage_fit=0 moe_agg=0 engine=0.1.66
+READY 4096 stop
+DONE 16 3072 2238.8 271.8 length 0 0 0 3793 5240 0 0 0.0 3072 0
+CSTAT expert_slots=4409 experts=10496 all_cached=0 expert_cache_mib=4111 vram_free_mib=426 vram_used_mib=0
+DONE 16 3216 183.1 219.1 length 6 10 3087 5486 10357 0 0 0.0 129 0
+DONE 16 1536 950.8 176.5 length 6 6 0 4927 5496 0 0 0.0 1536 0
+CSTAT expert_slots=4380 experts=10496 all_cached=0 expert_cache_mib=4085 vram_free_mib=390 vram_used_mib=0
+DONE 16 3296 215.8 103.1 length 10 10 3215 4624 6710 0 0 0.0 81 0
+VRAM reserve_mib=2048 expert_slots=2503 expert_slots_full=4354 experts=10496 all_cached=0 expert_cache_mib=2337 expert_cache_full_mib=4110 vram_free_mib=2126 prompt_chunk=1024
+DONE 16 3376 266.9 257.8 length 9 16 3311 6426 11042 0 0 0.0 65 0
+
+[leanM]
+strata-poly: Muse Auto: 32768 context, 950 MiB above 4K for KV and scratch, 3786 MiB weight budget, prompt batch 512, MMQ 1
+strata-poly: Muse Auto: 7068 MiB free, 3786 MiB weight budget, 21/52 GPU FFN, AVX-VNNI, window 1, context 32768
+strata-poly: Muse CUDA host FFN, 3130 MiB pinned, 21 resident layers, VNNI 1, 40 MiB per device slot
+strata-poly: loaded in 2.9 s; 0 of 0 routed experts in VRAM (0.0 GiB), 13 CPU threads
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+strata serve: prompt 3072 tokens = 0 reused + 3072 read in 5254 ms (584.7 tok/s), 16 generated in 1839 ms (8.7 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 3216 tokens = 3087 reused + 129 read in 496 ms (259.9 tok/s), 16 generated in 1794 ms (8.9 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 1536 tokens = 0 reused + 1536 read in 2524 ms (608.5 tok/s), 16 generated in 1781 ms (9.0 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=1 bytes=288164864
+strata serve: prompt 3296 tokens = 3215 reused + 81 read in 539 ms (150.3 tok/s), 16 generated in 1801 ms (8.9 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=1 bytes=102222848
+strata-poly: VRAM 0 MiB kept free: the expert cache 0 -> 0 of 0 experts (0.00 of 0.00 GiB), 2410 MiB free now, in 0 ms
+strata serve: prompt 3376 tokens = 3311 reused + 65 read in 778 ms (83.5 tok/s), 16 generated in 1778 ms (9.0 tok/s)
+MEM_TRIM mirror=0 both=0 cold=0 marks=0 residual_before_free=0 kv_vmm=436207616 arena=0 pool=0 prompt_work=0 stage_vmm=0
+MEM_CHAT count=1 bytes=102222848
+strata-poly: 9613 of 14496 prompt tokens were not read again (66.3%); 1 conversations parked in 97 MiB, 0 pushed out; 2410 MiB of VRAM free at the end
+INFO context=32768 expert_slots=0 experts=0 all_cached=0 expert_cache_mib=0 pool_workers=13 conversation_cache_mib=8192 conversation_cache_slots=4 conversation_cache_min_free_mib=2560 reserve_mib=0 vram_free_mib=2412 vram_used_mib=0 vram_elastic=1 batch_slots=0 slot_cache=0 co_read=0 sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=0 pinned_slots=0 disk_pins=1 shared_prefix_mib=0 prefix_at=0 shared_prefix_persist=0 radix_prefix=0 prefill_cache_bias=0 prefill_cache_bias_max=256 prefill_prefetch=0 grammar=1 grammar_tool=1 stage_fit=0 moe_agg=0 engine=0.1.66
+READY 32768 stop
+DONE 16 3072 5254.0 1839.1 length 0 0 0 0 0 0 0 0.0 3072 0
+DONE 16 3216 496.4 1793.6 length 0 0 3087 0 0 0 0 0.0 129 0
+DONE 16 1536 2524.2 1781.0 length 0 0 0 0 0 0 0 0.0 1536 0
+DONE 16 3296 538.9 1801.3 length 0 0 3215 0 0 0 0 0.0 81 0
+VRAM reserve_mib=0 expert_slots=0 expert_slots_full=0 experts=0 all_cached=0 expert_cache_mib=0 expert_cache_full_mib=0 vram_free_mib=2410 prompt_chunk=512
+DONE 16 3376 778.2 1778.1 length 0 0 3311 0 0 0 0 0.0 65 0
+
+[leanQ]
+strata-poly: the 6142 experts outside VRAM in 5.9 GiB of pinned memory in 18.9 s (direct I/O cache-less, direct=0.0 MiB, bounce=5876.9 MiB)
+strata-poly: loaded in 22.8 s; 4354 of 10496 routed experts in VRAM (4.0 GiB), 13 CPU threads
+MEM_TRIM mirror=6295519232 both=0 cold=6229540864 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4311744512 pool=0 prompt_work=0 stage_vmm=136314880
+strata serve: prompt 3072 tokens = 0 reused + 3072 read in 2199 ms (1397.0 tok/s), 16 generated in 262 ms (61.1 tok/s)
+MEM_TRIM mirror=6295519232 both=0 cold=5948387328 marks=0 residual_before_free=134217728 kv_vmm=115343360 arena=4311744512 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 3216 tokens = 3087 reused + 129 read in 323 ms (399.1 tok/s), 16 generated in 143 ms (111.8 tok/s), drafts accepted 11 of 11
+MEM_TRIM mirror=6295519232 both=0 cold=5954949120 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4311744512 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=0 bytes=0
+strata serve: prompt 1536 tokens = 0 reused + 1536 read in 1099 ms (1398.1 tok/s), 16 generated in 230 ms (69.6 tok/s), drafts accepted 5 of 8
+MEM_TRIM mirror=6295519232 both=0 cold=5927989248 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4305453056 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=1 bytes=289159192
+strata serve: prompt 3296 tokens = 3215 reused + 81 read in 309 ms (262.2 tok/s), 16 generated in 115 ms (138.5 tok/s), drafts accepted 11 of 12
+MEM_TRIM mirror=6295519232 both=0 cold=5932363776 marks=0 residual_before_free=0 kv_vmm=115343360 arena=4305453056 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=1 bytes=109433864
+strata serve: prompt 31744 tokens = 0 reused + 31744 read in 15557 ms (2040.5 tok/s), 16 generated in 98 ms (163.8 tok/s), drafts accepted 14 of 14
+MEM_TRIM mirror=6295519232 both=0 cold=6004240384 marks=331041320 residual_before_free=1073741824 kv_vmm=784334848 arena=3594518528 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=2 bytes=467054120
+strata serve: prompt 256 tokens = 0 reused + 256 read in 714 ms (358.6 tok/s), 16 generated in 242 ms (66.0 tok/s)
+MEM_TRIM mirror=6295519232 both=0 cold=6079508480 marks=331041320 residual_before_free=0 kv_vmm=784334848 arena=3584032768 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=3 bytes=1758186584
+strata-poly: the attention caches gave back 0.62 GiB that this request and the one before do not reach; the expert cache 3699 -> 4346 experts
+strata serve: prompt 256 tokens = 0 reused + 256 read in 531 ms (482.1 tok/s), 16 generated in 213 ms (75.1 tok/s), drafts accepted 3 of 3
+MEM_TRIM mirror=6295519232 both=0 cold=5579608064 marks=331041320 residual_before_free=0 kv_vmm=115343360 arena=4242538496 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=3 bytes=1758186584
+strata-poly: VRAM 2048 MiB kept free: the expert cache 4343 -> 2466 of 4354 experts (2.27 of 4.01 GiB), 2126 MiB free now, in 1772 ms
+strata serve: prompt 336 tokens = 271 reused + 65 read in 304 ms (213.6 tok/s), 16 generated in 230 ms (69.5 tok/s), drafts accepted 7 of 10
+MEM_TRIM mirror=6295519232 both=71356416 cold=5508251648 marks=331041320 residual_before_free=0 kv_vmm=115343360 arena=2434793472 pool=0 prompt_work=0 stage_vmm=136314880
+MEM_CHAT count=3 bytes=1758186584
+strata-poly: 6573 of 43712 prompt tokens were not read again (15.0%); 3 conversations parked in 1676 MiB, 0 pushed out; 2116 MiB of VRAM free at the end
+INFO context=32768 expert_slots=4354 experts=10496 all_cached=0 expert_cache_mib=4109 pool_workers=13 conversation_cache_mib=8192 conversation_cache_slots=4 conversation_cache_min_free_mib=2560 reserve_mib=384 vram_free_mib=460 vram_used_mib=0 vram_elastic=1 batch_slots=0 slot_cache=0 co_read=0 sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=0 pinned_slots=0 disk_pins=1 shared_prefix_mib=0 prefix_at=0 shared_prefix_persist=0 radix_prefix=0 prefill_cache_bias=0 prefill_cache_bias_max=256 prefill_prefetch=0 grammar=1 grammar_tool=1 stage_fit=0 moe_agg=0 engine=0.1.66
+READY 32768 stop
+DONE 16 3072 2199.1 262.0 length 0 0 0 3793 5240 0 0 0.0 3072 0
+CSTAT expert_slots=4409 experts=10496 all_cached=0 expert_cache_mib=4111 vram_free_mib=426 vram_used_mib=0
+DONE 16 3216 323.2 143.1 length 11 11 3087 4372 10641 0 0 0.0 129 0
+DONE 16 1536 1098.6 229.9 length 5 8 0 5763 6520 0 0 0.0 1536 0
+CSTAT expert_slots=4396 experts=10496 all_cached=0 expert_cache_mib=4105 vram_free_mib=380 vram_used_mib=0
+DONE 16 3296 308.9 115.5 length 11 12 3215 5121 7596 0 0 0.0 81 0
+DONE 16 31744 15556.7 97.7 length 14 14 0 3830 5120 0 0 0.0 31744 0
+CSTAT expert_slots=3717 experts=10496 all_cached=0 expert_cache_mib=3427 vram_free_mib=402 vram_used_mib=0
+DONE 16 256 713.9 242.4 length 0 0 0 3490 12834 0 0 0.0 256 0
+CSTAT expert_slots=3699 experts=10496 all_cached=0 expert_cache_mib=3417 vram_free_mib=402 vram_used_mib=0
+CSTAT expert_slots=4346 experts=10496 all_cached=0 expert_cache_mib=4045 vram_free_mib=412 vram_used_mib=0
+DONE 16 256 531.0 213.1 length 3 3 0 4292 10180 0 0 0.0 256 0
+CSTAT expert_slots=4343 experts=10496 all_cached=0 expert_cache_mib=4045 vram_free_mib=402 vram_used_mib=0
+VRAM reserve_mib=2048 expert_slots=2466 expert_slots_full=4354 experts=10496 all_cached=0 expert_cache_mib=2319 expert_cache_full_mib=4110 vram_free_mib=2126 prompt_chunk=1024
+DONE 16 336 304.3 230.2 length 7 10 271 3356 7564 0 0 0.0 65 0

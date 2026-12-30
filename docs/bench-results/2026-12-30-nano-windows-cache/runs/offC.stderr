@@ -1,0 +1,30 @@
+Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=5532 pin_room=1 context=4096 batch=1024 cpu=16 fused=1 cache=1 mx=0 iq2s_tc=1 vnni=1 depth=3 draft=lookup/no-local-drafter
+Nano CPU experts: 16 threads, IQ2_S AVX-VNNI Q8_1, skip_zero=1
+Nano Q8_0 prefill: wide MMA
+Nano expert cache: 7 slots per mapped bank (381 MiB)
+NemoChonk CUDA: expert weights 0 MiB resident, 27888 MiB mapped
+Nano IQ prefill: streamed, exact reductions
+Nano IQ streamed: h2d_MiB=12475
+Nano TC: grouped=143360 eligible=143360
+Nano split: cpu=9896 cached=2984 mixed=562 uploaded=0 fused_layers=336
+Nano IQ2_S: vnni_rows=23722240 skipped8=836167 total8=1799680
+Nano Auto decode: tokens/ms_per_token plain=6/156.299 lookup=17/87.175 dflash2=0/0.000
+Nano speculation: mode=auto rounds=12 proposed=11 accepted=11
+Nano IQ streamed: h2d_MiB=11340
+Nano TC: grouped=143360 eligible=143360
+Nano split: cpu=9020 cached=3860 mixed=556 uploaded=0 fused_layers=308
+Nano IQ2_S: vnni_rows=21588736 skipped8=802491 total8=1627648
+Nano Auto decode: tokens/ms_per_token plain=6/132.711 lookup=17/76.950 dflash2=0/0.000
+Nano speculation: mode=auto rounds=11 proposed=12 accepted=12
+Nano IQ streamed: h2d_MiB=11911
+Nano TC: grouped=143360 eligible=143360
+Nano split: cpu=9654 cached=3226 mixed=576 uploaded=0 fused_layers=336
+Nano IQ2_S: vnni_rows=23126784 skipped8=745564 total8=1642496
+Nano Auto decode: tokens/ms_per_token plain=6/139.582 lookup=17/85.821 dflash2=0/0.000
+Nano speculation: mode=auto rounds=12 proposed=11 accepted=11
+Nano IQ streamed: h2d_MiB=11865
+Nano TC: grouped=143360 eligible=143360
+Nano split: cpu=9724 cached=3156 mixed=592 uploaded=0 fused_layers=336
+Nano IQ2_S: vnni_rows=23305472 skipped8=829097 total8=1786880
+Nano Auto decode: tokens/ms_per_token plain=6/142.956 lookup=17/84.382 dflash2=0/0.000
+Nano speculation: mode=auto rounds=12 proposed=11 accepted=11

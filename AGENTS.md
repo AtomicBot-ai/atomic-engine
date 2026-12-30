@@ -35,6 +35,18 @@ backend compatible.
 
 ## Working on the code
 
+### Auto and performance coverage
+
+Design Auto for every supported model and backend. Choose optimizations by the available operations,
+input layout, precision, memory headroom and workload. Do not gate a performance policy on OS macros,
+processor names or GPU marketing names. Isolate necessary platform APIs and instruction-set checks
+in the backend. Keep explicit overrides and a safe fallback when capabilities are missing.
+
+Every optimization report must state the model, quantization, OS, backend, hardware, context and
+baseline behind its numbers. Distinguish hardware runs, build-only checks and untested paths.
+List missing models and platforms, fallback conditions and remaining limitations in the final answer.
+Accepting `--auto` alone does not demonstrate acceleration. Record the path selected by the worker.
+
 - How the engine works, every measured number, the API and all settings: [docs/DETAILS.md](docs/DETAILS.md) and
   the [paper](docs/paper/Strata-Paper.pdf).
 - The Terminal: [docs/TERMINAL.md](docs/TERMINAL.md) and [docs/TERMINAL_LAUNCH.md](docs/TERMINAL_LAUNCH.md). The

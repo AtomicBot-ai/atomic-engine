@@ -22,14 +22,26 @@ static_assert(graph_last_position("NVIDIA GeForce RTX 5090", "auto") == 16384 - 
 static_assert(graph_last_position("NVIDIA GeForce RTX 5090", "0") == 0);
 static_assert(graph_last_position("NVIDIA GeForce RTX 3060", "auto") == 0);
 static_assert(graph_last_position("NVIDIA GeForce RTX 3070", "auto") == 0);
-static_assert(fast_prefill_profile("NVIDIA GeForce RTX 5090", 16384, 512));
-static_assert(fast_prefill_profile("NVIDIA GeForce RTX 3090", 16384, 512));
-static_assert(!fast_prefill_profile("NVIDIA GeForce RTX 3090", 4096, 512));
-static_assert(!fast_prefill_profile("NVIDIA GeForce RTX 3090", 16384, 128));
-static_assert(!fast_prefill_profile("NVIDIA GeForce RTX 3090 Ti", 16384, 512));
-static_assert(!fast_prefill_profile("NVIDIA GeForce RTX 5090", 4096, 512));
-static_assert(!fast_prefill_profile("NVIDIA GeForce RTX 5090", 16384, 128));
-static_assert(!fast_prefill_profile("NVIDIA GeForce RTX 4090", 16384, 512));
+static_assert(fast_projection_requested("auto", 512, false, true));
+static_assert(fast_projection_requested("1", 512, false, true));
+static_assert(!fast_projection_requested("0", 512, false, true));
+static_assert(!fast_projection_requested("", 512, false, true));
+static_assert(!fast_projection_requested("auto", 128, false, true));
+static_assert(!fast_projection_requested("auto", 512, true, true));
+static_assert(!fast_projection_requested("auto", 512, false, false));
+static_assert(xxs_projection(512, 16, 6656, 19968));
+static_assert(xxs_projection(512, 16, 19968, 6656));
+static_assert(!xxs_projection(511, 16, 6656, 19968));
+static_assert(!xxs_projection(512, 17, 6656, 19968));
+static_assert(!xxs_projection(512, 16, 6656, 4096));
+static_assert(!xxs_projection(512, 16, 4096, 6656));
+static_assert(checked_swa("NVIDIA GeForce RTX 5090", 16384, 512, 8));
+static_assert(!checked_swa("NVIDIA GeForce RTX 5090", 4096, 512, 8));
+static_assert(!checked_swa("NVIDIA GeForce RTX 5090", 16384, 512, 2));
+static_assert(!checked_swa("NVIDIA GeForce RTX 5060 Ti", 16384, 512, 8));
+static_assert(fits_with_draft(10, 8, 2));
+static_assert(!fits_with_draft(10, 8, 3));
+static_assert(!fits_with_draft(10, 11, 0));
 
 #define require(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
 
@@ -40,28 +52,7 @@ template<class F> void rejected(F fn) {
 
 int main(int argc, char** argv) try {
     require(argc == 2);
-    const strata::GgufFile model(argv[1]);
     constexpr uint64_t ram = 48 * 1024 * MiB;
-    require(context_size(model, 0, 256) == 4096);
-    require(context_size(model, 0, 131072) == 131072);
-    require(context_size(model, 131072, 130944) == 131072);
-    for (auto size : {4095, 1048577}) {
-        try {
-            context_size(model, size, 4096);
-            throw std::runtime_error("expected context guard");
-        } catch (const std::invalid_argument&) {}
-    }
-    const auto short_extra = context_extra(model, 4096);
-    require(short_extra == 0 && context_extra(model, 4097) == 52 * MiB);
-    require(context_extra(model, 32768) == 364 * MiB);
-    int gate_up = 0, down = 0;
-    require(supports_prefill(model, [&](int type, int cols) {
-        if (cols == 6656) ++gate_up;
-        if (cols == 19968) ++down;
-        return type == int(strata::quant::Type::IQ4_XS);
-    }));
-    require(gate_up == 104 && down == 52);
-    require(!supports_prefill(model, [](int, int cols) { return cols == 6656; }));
     require(prompt_capacity(true, 4096, 0) < wide_threshold);
     require(prompt_capacity(true, 8192, 0) < wide_threshold);
     require(prompt_capacity(true, 8193, 0) == wide_threshold);
@@ -82,7 +73,6 @@ int main(int argc, char** argv) try {
     require(resident_target(compact + 958 * MiB, compact, 0, 0).rows == 32);
     require(resident_target(compact + 958 * MiB - 1, compact, 0, 0).rows == 0);
     require(resident_target(768 * MiB, compact, 0, 0).rows == 0);
-    require(resident_target(7730 * MiB, target_bytes(model), -1, 0).rows == 0);
     const auto large = resident_target(compact + 2048 * MiB, compact, 768, 0, true);
     require(large.rows == 512 && large.budget == compact + 384 * MiB);
     require(resident_target(compact + 2048 * MiB, compact, 1153, 0, true).rows == 128);
@@ -101,6 +91,44 @@ int main(int argc, char** argv) try {
     require(wddm_target(0, 7068 * MiB, compact, 768, 0, 4096).rows == 0);
     require(wddm_target(7710 * MiB, 7000 * MiB, compact, 768, 0, 4096).rows == 0);
     require(wddm_target(7710 * MiB, 7068 * MiB, compact, 1024, 0, 4096).rows == 0);
+    // Test both memory readings independently and charge the full KV
+    // reserve before selecting a 512-row tile. A missing WDDM reading is zero.
+    constexpr auto roomy = compact + 2048 * MiB;
+    require(prefill_target(roomy, std::nullopt, compact, 768, 0, 4096, 0, true).rows == 512);
+    require(prefill_target(roomy, roomy, compact, 768, 0, 4096, 0, true).rows == 512);
+    require(prefill_target(roomy, roomy, compact, 768, 512, 4096, 0, true).rows == 512);
+    require(prefill_target(roomy, roomy, compact, 768, 128, 4096, 0, true).rows == 128);
+    require(prefill_target(roomy, roomy - 1, compact, 768, 0, 4096, 0, true).rows == 128);
+    require(prefill_target(roomy - 1, roomy, compact, 768, 0, 4096, 0, true).rows == 128);
+    require(prefill_target(roomy, roomy, compact, 768, 0, 4097, 52 * MiB, true).rows == 128);
+    require(prefill_target(roomy, 0, compact, 768, 0, 4096, 0, true).rows == 0);
+    require(prefill_target(7068 * MiB, 7710 * MiB, compact, 768, 0, 4096, 0, true).rows == 8);
+    if (std::string_view(argv[1]) == "--policy") {
+        std::puts("Muse Auto policy OK (without GGUF placement)");
+        return 0;
+    }
+    const strata::GgufFile model(argv[1]);
+    require(context_size(model, 0, 256) == 4096);
+    require(context_size(model, 0, 131072) == 131072);
+    require(context_size(model, 131072, 130944) == 131072);
+    for (auto size : {4095, 1048577}) {
+        try {
+            context_size(model, size, 4096);
+            throw std::runtime_error("expected context guard");
+        } catch (const std::invalid_argument&) {}
+    }
+    const auto short_extra = context_extra(model, 4096);
+    require(short_extra == 0 && context_extra(model, 4097) == 52 * MiB);
+    require(context_extra(model, 32768) == 364 * MiB);
+    int gate_up = 0, down = 0;
+    require(supports_prefill(model, [&](int type, int cols) {
+        if (cols == 6656) ++gate_up;
+        if (cols == 19968) ++down;
+        return type == int(strata::quant::Type::IQ4_XS);
+    }));
+    require(gate_up == 104 && down == 52);
+    require(!supports_prefill(model, [](int, int cols) { return cols == 6656; }));
+    require(resident_target(7730 * MiB, target_bytes(model), -1, 0).rows == 0);
     const auto long_extra = context_extra(model, 131072);
     require(weight_budget(7068 * MiB, 8188 * MiB, 1024, long_extra + prompt_extra(512, true)) == 2310 * MiB);
     require(long_extra == 1612 * MiB);

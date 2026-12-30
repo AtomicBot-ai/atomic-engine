@@ -8,6 +8,208 @@ a Xeon Platinum 8470Q, 120 GiB of RAM, Linux, CUDA 12.8. On that card the three 
 [One section](#with-8-gb-of-vram) holds the 5090 to 8 GB, and [one section](#on-a-laptop-with-8-gb-of-vram) is from
 a second machine, a Windows laptop whose card has 8 GB.
 
+## Inspecting memory
+
+All model families in `strata-poly`, including Muse Glimmer and the experimental
+NemoChonk worker, balance memory automatically by default. The worker reads
+`STRATA_POLY_MEMORY` once at startup. Restart it after changing the setting.
+
+| Value | Idle balancing | Memory reports on stderr |
+| --- | --- | --- |
+| Unset or empty | On | None |
+| `auto` | On | Snapshots, suggestions and cache changes |
+| `stats` | Off | Snapshots |
+| `shadow` | Off | Snapshots and suggestions |
+| `off`, `0` or an unknown value | Off | None |
+
+Use `STRATA_POLY_MEMORY=off` to disable the idle manager. Existing in-request
+memory checks stay active. Detailed reporting can affect timings.
+
+Each `POLY_MEMORY ` line on stderr contains one JSON object. For example, to collect
+a trace on Linux or macOS, run the following with your usual model options.
+
+```sh
+STRATA_POLY_MEMORY=shadow ./strata-poly --model model.gguf --serve 2>worker.log
+```
+
+Look for `before_load` (host only), `ready`, `prefill` and `done`. The main worker samples
+`prefill` before it returns temporary buffers to the experts for the last prompt token.
+It also records hybrid transitions (`prefill_cut`), interrupted reads (`prefill_cancel`),
+completed batch slots (`batch_done`) and explicit VRAM changes (`resize`). Compare
+`prefill` with `done` before acting on a shortfall. These samples can miss short peaks.
+A split model reports each stage separately.
+Process and conversation counters appear on the first card only.
+
+* Sizes are bytes. Missing or null fields are unknown or inapplicable. An incomplete
+  sample may lack allocation records or device readings.
+* Compare `process_rss` with `ram_available` and `gpu_free`. On Metal, `gpu_total` is
+  the recommended working set and `gpu_allocated` is the device allocation count in bytes.
+  On Windows, `gpu_budget` and `gpu_usage` describe the local DXGI budget when available.
+* Do not add the counters. `mapped_model` is the virtual file span. `host_charged` includes
+  managed targets when a host budget exists. `host_tracked` and `gpu_tracked` cover the
+  worker's tracked allocations. Virtual memory mappings and external libraries may fall
+  outside those totals. `gpu_kv`, `gpu_experts`, `host_ffn` and `host_mirror_duplicate`
+  describe parts of the allocation or mapping totals. `cpu_tiles` covers Muse CUDA's IQ cache.
+  Conversation sizes are logical payloads, including data that may have moved to disk.
+* Shadow reports the largest observed shortfall (`deficit`) per domain and one suggested
+  first step. `target` is an estimate capped by the candidate's size. Check actual free
+  memory again before making another change. Shared memory gets a single `shared` decision.
+  The host floor follows the conversation reserve, or the platform default on Nano.
+  A configured host budget can raise the floor. Active KV and pinned chats stay protected.
+  `observe` means no applicable limit was measured. `no_candidate` means pressure was
+  detected without a known candidate. `recheck_after_prefill` means a temporary
+  mapping (`gpu_prompt_loan`) could explain the shortfall. Its pages may return to
+  the expert cache, so check the next sample for actual free VRAM.
+
+### Automatic memory balancing
+
+The worker checks memory after load
+and, with `--serve`, between requests at most once per second. It uses the existing RAM
+and GPU reserves. On shared memory it considers the larger shortfall once. The normal
+checks during a request still apply. Each worker acts independently.
+
+* When RAM runs low, the worker can release prompt buffers, ask the OS to discard clean
+  model pages or evict one parked chat at a time. It keeps active state and pinned chats.
+  An evicted chat may take longer to resume.
+* On supported GPUs it can return unused pool pages and shrink the expert cache.
+  A smaller cache can mean more transfers. After at least five seconds without observed
+  pressure, it can try to refill the cache if both RAM and GPU memory have room.
+  The worker leaves space for context growth. On Windows the GPU budget may take
+  time to reflect another app releasing memory. A refill can be partial.
+  Fixed expert placement stays fixed. `--no-adaptive-vram` disables expert cache growth.
+* GPU resizing needs virtual memory support or balanced mode on Metal. The new idle
+  controller skips GPU resizing on SYCL and with a Linux HIP pool.
+* NemoChonk Nano on CUDA can return the second IQ upload buffer with automatic
+  prompt lookup, explicit lookup or no draft. An external drafter or adaptive
+  CPU split keeps both buffers. On Windows the worker checks the local GPU
+  budget again before restoring a buffer. It waits if the reading is unavailable.
+  This works with `--deterministic` and keeps the expert placement fixed. Transfers
+  may take longer with one buffer. Nano can also ask the OS to drop clean model
+  pages on Metal and pages copied to resident IQ banks on CUDA.
+* Muse Glimmer on CUDA first asks the OS to discard clean source pages already
+  copied into pinned host weights. With AVX-VNNI it can also release one matrix
+  of CPU tiles per idle check. It repacks missing rows on demand and rebuilds
+  the cache as memory becomes available. Automatic CPU/GPU overlap keeps the
+  current split while tiles are missing so that temporary packing costs do
+  not affect tuning. PI and multi-device splits keep their tiles. A fully
+  GPU-resident model has no CPU tiles to release.
+
+See the [Windows and Linux CUDA checks](bench-results/2026-12-30-cuda-memory-auto/)
+and the [earlier Nano and Muse pressure tests](bench-results/2026-12-30-nano-muse-memory/).
+The `--auto` model loader chooses initial placement. Idle balancing also works
+without that flag. The fields `cpu_tiles_reclaimable` and
+`gpu_stage_reclaimable` are upper bounds. `gpu_stage_retired` is the size of
+the missing Nano upload buffer.
+
+Set `STRATA_POLY_MEMORY=auto` to compare `balance_before` and `balance_after`
+for the same device and `operation`.
+The OS may keep file pages resident after a discard request. Check actual free memory
+and process usage before counting any savings.
+
+## Repeatable MoE requests
+
+Pass `--deterministic` to the native `strata-poly` worker for comparisons at
+temperature zero. For example, use the same worker for several requests.
+
+```sh
+strata-poly --serve --model model.gguf --max-context 4096 --deterministic
+```
+
+Send the full prompt with each `GEN` and use `temperature=0`. The worker
+rejects other temperatures. It uses one sequence. When the model has an
+embedded MTP block, the worker can verify several tokens at once. Draft
+confidence can affect the window, but measured speed and earlier requests
+do not set its cost. Omit `--spec-auto`, external drafters, partial windows,
+tree drafting and lookup. Use `--no-draft` to turn MTP off.
+
+The shared MoE path places experts once, reads any expert profile without
+updating it, and stops moving work between the CPU and GPU based on timings.
+It reserves the whole context at load. Reduce `--max-context` if this leaves
+too little GPU memory. A running worker cannot resize its expert cache in
+this mode.
+
+For text, the worker can reuse the active prompt's prefix. It saves the
+state before the final token and at full read boundaries. The interval is
+`--prompt-cache-every` (default 2048), limited by the reader's capacity.
+Zero uses the reader's full capacity. A short final batch is reusable only
+at the same final boundary. Extending a chat can therefore replay part of
+the prompt. The worker skips the generated tail and never treats its state
+as a prompt checkpoint. `RESUME` reports how many tokens were reused.
+
+These checkpoints take host memory. Set `--prompt-cache 0` to read every
+prompt from scratch. Pictures, BasinKV, prefill cache bias and compressed
+checkpoints also use full reads. This mode does not park other conversations.
+
+Nano accepts the flag with `--auto` or after `--nemochonk`. Nano does not
+use a native MTP block. It leaves external drafting, the adaptive CPU split
+and the CUDA hot expert cache off. On Metal, Nano Auto saves one complete
+prefill tile boundary and replays the remaining tokens. Use `--no-chat-cache`
+to disable reuse. Manual Nano Metal runs opt in with `--chat-cache`.
+
+Compare identical token IDs and generation settings on the same build, device
+and placement. After a restart, free memory can change the initial placement.
+On the shared single-card path, check `expert_slots` in `INFO` and keep the
+same expert profile. For controlled runs, `STRATA_GPU_EXPERTS=N` fixes the
+number of experts in profile order. Choose a count that fits. This override
+does not apply to Nano. Results can differ across hardware, quantizations,
+placements and builds.
+
+### Automatic prefill on CUDA
+
+On one NVIDIA card, atomic-engine can load experts from RAM while the GPU
+computes the previous group. This is automatic with a partial expert cache,
+virtual memory and compatible matrix kernels. No launch flag is needed.
+`--auto` also accepts these three model families in the CUDA and Metal workers.
+It leaves deterministic decoding and the memory manager's own settings alone.
+
+| Model | Ordinary CUDA reads | With `--deterministic` |
+| --- | --- | --- |
+| Qwen4-35B-A3B with embedded MTP and GPU routing tables | 1023–1024 rows, early copies | From 1023 rows, including next-layer copies for a single eligible call |
+| Qwen3.6-35B-A3B | From 1023 rows, double buffering with the usual upload threshold | From 1023 rows, early copies |
+| LFM2.5-24B-A2B | 2047–2048 rows with `--prompt-batch 2048` | From 1023 rows, early copies |
+
+The other entries use a 1024-row batch. The worker counts new rows in each
+read and handles the final token separately. Short reads, fully resident
+experts, pooled allocations, split or batched serving, co-reads and BasinKV
+keep the existing path. Metal retains its own staging policy.
+See the [RTX 3070 comparison](bench-results/2026-12-30-prefill-auto/).
+
+Use `--stage-ring 0` to turn off automatic staging. Explicit staging options
+or `STRATA_POLY_STAGE_RING`, `STRATA_POLY_STAGE_NEXT` and
+`STRATA_POLY_PREFILL_FAST` select manual settings, including a value of zero.
+The CLI takes priority for the matching switch. Early uploads can increase
+PCIe traffic. Ordinary decoding still adapts to timing and may change the
+answer at temperature zero. For repeatable comparisons use `--deterministic`.
+
+#### Manual Qwen4 comparison
+
+On an RTX 4070 Laptop with 8 GiB, Qwen4-35B-A3B AD-IQ2_XS read fresh
+1024-token prompts at 1735 instead of 1169 tokens/s with these options
+and 3846 expert slots.
+Keep the same model, profile and placement when comparing results.
+
+```sh
+strata-poly --serve --model model.gguf --deterministic --max-context 4096 --ple-io mmap \
+  --prompt-batch 1024 --stage-ahead 1023 --stage-ring 1 --stage-next 1 --stage-read-mib 256
+```
+
+The final token runs separately, so a 1024-token prompt has 1023 rows in
+its first call. For a single large call, the GPU can load the next layer's
+experts into the existing staging buffer while computing the current layer.
+The 256 MiB limit applies to wider reads with several calls. This setup
+transferred more weights over PCIe. Check it on your card before adopting it.
+
+On [three Linux CUDA hosts](bench-results/2026-12-30-prefill-vast/), these
+options improved deterministic Qwen4 prefill for 1024 fresh tokens by 24–50%
+when only part of the model's experts fit in VRAM. The 24% result used an
+artificial slot limit on a 16 GiB RTX 5060 Ti. With all experts on that
+card the first token arrived in 332 ms in both modes. Keep the full cache
+when it fits. Qwen3.6 gained 25–39% on the same hosts at that input length.
+
+See the [prefill measurements](bench-results/2026-12-30-qwen4-deterministic-prefill/),
+[MTP and prefix comparison](bench-results/2026-12-30-deterministic-mtp/)
+and [earlier full-read measurements](bench-results/2026-12-30-moe-determinism/).
+
 ## What runs
 
 | Model | Architecture | Engine | File it was checked with | Guesses ahead |

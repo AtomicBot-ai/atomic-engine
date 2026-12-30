@@ -1,6 +1,7 @@
 // Single-sequence NemoChonk for Apple Silicon. Keep the token protocol and
 // tensor layout in sync with src/poly/nemochonk.cu.
 #include "nemochonk.hpp"
+#include "memory_snapshot.hpp"
 #include "nemochonk_auto.hpp"
 #include "nemochonk_launch.hpp"
 #include "nemochonk_selector.hpp"
@@ -9,7 +10,9 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
+#include <Metal/Metal.hpp>
 #include <mach/mach.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <array>
 #include <charconv>
@@ -146,6 +149,7 @@ nano_auto::Inputs budget(const GgufModel& model, int depth, bool dflash,
 struct Memory {
     gpu::Stream stream = nullptr;
     std::vector<void*> allocations, mappings;
+    size_t allocated = 0;
     Memory() { check(gpu::stream_create(&stream)); }
     ~Memory() {
         gpu::stream_synchronize(stream);
@@ -157,6 +161,7 @@ struct Memory {
         void* p = nullptr;
         check(gpu::malloc_device_raw(&p,count*sizeof(T)));
         allocations.push_back(p);
+        allocated += count*sizeof(T);
         return static_cast<T*>(p);
     }
 
@@ -227,9 +232,13 @@ class NanoMetal final : public NemoChonk {
     GgufModel model;
     const GgufFile& file;
     int context_limit, capacity;
+    const bool deterministic;
+    bool step_pending = false;
     Memory mem;
     Staged staged;
     Byte* staging[2]{};
+    size_t stage_bytes = 0;
+    bool pages_advised = false;
     int* slots = nullptr;
     int depth;
     std::unique_ptr<draft::TensorFold> drafter;
@@ -377,7 +386,10 @@ class NanoMetal final : public NemoChonk {
             auto& stage = staging[in == Latent ? 0 : 1];
             constexpr size_t max_row = size_t(Wide)*Latent/256*110; // IQ3_S
             require(stride <= max_row,"unexpected Nano expert row size");
-            if (!stage) stage = mem.alloc<Byte>(rows*max_row);
+            if (!stage) {
+                stage = mem.alloc<Byte>(rows*max_row);
+                stage_bytes += rows*max_row;
+            }
             base = stage;
         }
         auto table = mem.alloc<const void*>(rows);
@@ -574,6 +586,9 @@ class NanoMetal final : public NemoChonk {
 
     void forward(const int* ids, int pos, int n, bool save = false, uint32_t paths = 0) {
         for (int j = 0; j < n; ++j) require(ids[j] >= 0 && ids[j] < Vocab,"token out of range");
+        // A forced reasoning close can skip logits() after step(), even at
+        // STOP. Retire that read before overwriting the shared input rows.
+        if (step_pending) finish();
         // The embedding table is accessed once per token. Keep it pageable
         // and stage just the selected Q8_0 rows in the shared input buffer.
         auto rows = static_cast<Byte*>(gpu::host_view(input_rows));
@@ -615,12 +630,14 @@ class NanoMetal final : public NemoChonk {
     }
     void finish() {
         check(gpu::stream_synchronize(mem.stream));
+        step_pending = false;
         require(!*static_cast<int*>(gpu::host_view(invalid)),"non-finite Nano router score");
     }
 
 public:
     NanoMetal(const std::string& path, int batch, int depth, const std::string& path_df, PrefillOptions opts)
-        : model(gguf_split_paths(path)), file(model.meta()), context_limit(opts.context_length), capacity(std::min(batch,Tile)), depth(depth) {
+        : model(gguf_split_paths(path)), file(model.meta()), context_limit(opts.context_length),
+          capacity(std::min(batch,Tile)), deterministic(opts.deterministic), depth(depth) {
         require(depth >= 0 && depth <= max_depth && batch > depth && batch <= max_batch,"invalid Nano batch");
         validate();
         const int ctx = context_limit;
@@ -691,6 +708,9 @@ public:
         return reused;
     }
     void remember(const int* ids, int delivered, int committed) override {
+        // Even a tile-aligned live position may include single-row decode
+        // steps. Only prefill() can produce a cold-equivalent checkpoint.
+        if (deterministic) return;
         if (committed > delivered) {
             // STOP interrupted a verified block. Its anchor was already
             // delivered. KV and draft rows are compacted in accepted order,
@@ -721,10 +741,12 @@ public:
         // extended. Replay it in the same batch as a cold prefill, especially
         // for sparse attention where small differences can change top-k.
         const int tile = std::min(batch,capacity);
+        if (deterministic && snapshot)
+            require(tile == capacity,"deterministic Nano cache requires a fixed prefill tile");
         const int boundary = count-count%tile;
-        // A continuation adds at most the pending anchor and a closing
-        // reasoning token. Keep the clean checkpoint for the next turn.
-        const bool save = snapshot && (prompt.empty() || count-reused > 2);
+        // When resuming live decode, preserve the prefill checkpoint across
+        // short continuations. Deterministic requests only resume prefill.
+        const bool save = snapshot && (deterministic || prompt.empty() || count-reused > 2);
         for (int pos = reused; pos < count;) {
             if (stops && stops->load() != epoch) return pos;
             int n = std::min(tile,count-pos);
@@ -744,6 +766,7 @@ public:
     void step(int id, int pos) override {
         require(pos >= 0 && pos < context_limit,"position out of range");
         forward(&id,pos,1);
+        step_pending = deterministic;
     }
     const float* logits() override {
         require(last != nullptr,"Nano requires a prompt");
@@ -756,6 +779,73 @@ public:
         const float* p = logits();
         return int(std::max_element(p,p+Vocab)-p);
     }
+    bool memory_balance(uint64_t host_need, uint64_t gpu_need, bool allow_growth) override {
+        if (!memory_auto()) return false;
+        // File pages can ease physical RAM pressure but cannot lower currentAllocatedSize.
+        if (!host_need) {
+            if (!gpu_need && allow_growth) pages_advised = false;
+            return false;
+        }
+        if (pages_advised) return false;
+        check(gpu::stream_synchronize(mem.stream));
+
+        // Only whole pages of read-only GGUF spans excluded from Memory::map.
+        // The OS may keep them cached. Never count the hint as freed Metal bytes.
+        const size_t page = vm_page_size;
+        auto advise = [&](const Byte* data, size_t bytes) {
+            if (!data || !host_need) return;
+            const uintptr_t p = reinterpret_cast<uintptr_t>(data);
+            const uintptr_t start = (p + page - 1) / page * page;
+            const uintptr_t end = (p + bytes) / page * page;
+            if (end <= start) return;
+            const size_t n = std::min<uint64_t>(host_need, end - start);
+            if (::madvise(reinterpret_cast<void*>(start), n, MADV_DONTNEED) == 0) {
+                host_need -= n;
+                pages_advised = true;
+            }
+        };
+        for (const auto& l : layers) {
+            for (const auto* bank : {&l.up_experts, &l.down_experts})
+                advise(bank->mapped, bank->stride * Experts);
+        }
+        advise(embedding, EmbeddingRow * Vocab);
+        return pages_advised;
+    }
+
+    void memory_snapshot(MemorySnapshot& s) const override {
+        if (!memory_enabled()) return;
+        if (gpu::get_device(&s.device) != gpu::kSuccess) s.incomplete = true;
+        if (auto* device = gpu::metal::device()) {
+            // Match mem_get_info's working set, retaining actual usage even above the budget.
+            const uint64_t budget = device->recommendedMaxWorkingSetSize();
+            const uint64_t used = device->currentAllocatedSize();
+            s.unified = device->hasUnifiedMemory();
+            s.gpu_total = budget;
+            s.gpu_free = used < budget ? budget - used : 0;
+            s.gpu_allocated = used;
+            // budget() sized the live buffers at load. No extra runtime GPU floor.
+            s.gpu_reserve = 0;
+        } else s.incomplete = true;
+        s.elastic = false;
+        // The GGUF and its no-copy Metal views share storage. Only count owned buffers here.
+        s.gpu_tracked = mem.allocated;
+        s.gpu_stage = stage_bytes;
+        uint64_t mapped = 0, kv = 0;
+        for (size_t i = 0; i < model.size(); ++i) mapped += model.shard(i).file_size();
+        s.mapped_model = mapped;
+        for (const auto& l : layers) {
+            if (l.keys) kv += uint64_t(context_limit) * (512 + (l.idx_keys ? IndexDim : 0)) * sizeof(float);
+        }
+        if (drafter) {
+            // All five TensorFold rings are bounded on Metal. The chat checkpoint is separate.
+            const int span = context_limit + draft::Block;
+            const uint64_t draft_slots = 4 * std::min(span, draft::window(true) + draft::Block) +
+                                         std::min(span, draft::window(false) + draft::Block);
+            kv += draft_slots * 2 * draft::KV * sizeof(float);
+        }
+        s.gpu_kv = kv;
+    }
+
     void report() override {}
     void propose(int anchor, int pos, int count, int* ids, DraftTree* tree) override {
         require(draft_active && anchor >= 0 && anchor < Vocab && pos >= 0 && pos < context_limit &&

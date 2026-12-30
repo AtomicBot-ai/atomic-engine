@@ -547,6 +547,26 @@ void resident_pin_skips_spill_and_respects_budget() {
           "LRU pin evicted cleanly while newest pin kept");
 }
 
+void idle_memory_eviction() {
+    Chat maker(options(0));
+    auto pin_ids = text(77, 1500);
+    maker.ask(pin_ids, 0);
+    Chat c(options(64, 4));
+    c.release_between_requests = false;
+    check(pinned(c, saved(maker)) == Restored::ok, "idle memory pin");
+    auto first = text(1, 2200), second = text(2, 2200), current = text(3, 2200);
+    c.ask(first);
+    c.ask(second);
+    c.ask(current);
+    check(c.kept.parked() == 2, "two parked before idle reclaim");
+    check(c.kept.memory_evict_one() == 1 && c.kept.parked() == 1, "one slot per idle pass");
+    check(c.kept.max_reach(first) == 0 && c.kept.max_reach(second) > 2000, "oldest evicted first");
+    check(c.kept.memory_evict_one() == 1 && c.kept.memory_evict_one() == 0, "stop at active chat");
+    check(c.kept.pinned_tokens() == 1500 && c.kept.seq() == current, "pin and current survive");
+    current = current + text(4, 20);
+    check(c.ask(current) > 2000, "current chat still resumes");
+}
+
 void evict_to_ram_budget_cases() {
     constexpr uint64_t MiB = uint64_t(1) << 20;
     uint64_t sim_avail = 4096 * MiB;
@@ -10401,6 +10421,10 @@ void protect_recent_turns() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--idle-memory") == 0) {
+        idle_memory_eviction();
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--ram-eviction") == 0) {
         evict_to_ram_budget_cases();
         return 0;
@@ -10437,6 +10461,7 @@ int main(int argc, char** argv) {
     pinned_prompt();
     multi_slot_host_ram_pins();
     resident_pin_skips_spill_and_respects_budget();
+    idle_memory_eviction();
     evict_to_ram_budget_cases();
     best_reach_cases();
     auto_shared_prefix();

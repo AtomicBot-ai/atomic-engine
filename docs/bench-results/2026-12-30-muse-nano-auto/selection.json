@@ -1,0 +1,100 @@
+{
+  "4090/draft/dflash-auto.stderr": [
+    "strata-poly: Muse Auto: 4096 context, 586 MiB above 4K for KV and scratch, 20121 MiB weight budget, prompt batch 512, MMQ 1",
+    "strata-poly: Muse Auto: 23768 MiB free, 20121 MiB weight budget, 52/52 GPU FFN, GPU only, window 8, context 4096",
+    "Muse neural tree 1634 params, 7 nodes",
+    "strata-poly: Muse DFlash2 Q4_0, 5 taps, window 2048, up to 7 guesses",
+    "Muse fast prefill used SWA=0 IQ2_XXS 128x128 gate/up=1 down=1"
+  ],
+  "4090/draft/dflash-off.stderr": [
+    "strata-poly: Muse Auto: 4096 context, 586 MiB above 4K for KV and scratch, 20121 MiB weight budget, prompt batch 512, MMQ 1",
+    "strata-poly: Muse Auto: 23768 MiB free, 20121 MiB weight budget, 52/52 GPU FFN, GPU only, window 8, context 4096",
+    "Muse neural tree 1634 params, 7 nodes",
+    "strata-poly: Muse DFlash2 Q4_0, 5 taps, window 2048, up to 7 guesses"
+  ],
+  "4090/muse-fixed-auto.stderr": [
+    "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve 768 MiB",
+    "strata-poly: Muse Auto: 4096 context, 586 MiB above 4K for KV and scratch, 22104 MiB weight budget, prompt batch 512, MMQ 1",
+    "strata-poly: Muse Auto: 23768 MiB free, 22104 MiB weight budget, 52/52 GPU FFN, GPU only, window 1, context 4096",
+    "Muse fast prefill used SWA=0 IQ2_XXS 128x128 gate/up=1 down=1"
+  ],
+  "4090/muse-fixed-off.stderr": [
+    "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve 768 MiB",
+    "strata-poly: Muse Auto: 4096 context, 586 MiB above 4K for KV and scratch, 22104 MiB weight budget, prompt batch 512, MMQ 1",
+    "strata-poly: Muse Auto: 23768 MiB free, 22104 MiB weight budget, 52/52 GPU FFN, GPU only, window 1, context 4096"
+  ],
+  "4090/muse-normal-auto.stderr": [
+    "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve 768 MiB",
+    "strata-poly: Muse Auto: repeat tree, longest match",
+    "strata-poly: Muse Auto: 4096 context, 586 MiB above 4K for KV and scratch, 22104 MiB weight budget, prompt batch 512, MMQ 1",
+    "strata-poly: Muse Auto: 23768 MiB free, 22104 MiB weight budget, 52/52 GPU FFN, GPU only, window 4, context 4096",
+    "Muse fast prefill used SWA=0 IQ2_XXS 128x128 gate/up=1 down=1"
+  ],
+  "4090/muse-normal-off.stderr": [
+    "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve 768 MiB",
+    "strata-poly: Muse Auto: repeat tree, longest match",
+    "strata-poly: Muse Auto: 4096 context, 586 MiB above 4K for KV and scratch, 22104 MiB weight budget, prompt batch 512, MMQ 1",
+    "strata-poly: Muse Auto: 23768 MiB free, 22104 MiB weight budget, 52/52 GPU FFN, GPU only, window 4, context 4096"
+  ],
+  "4090/nano-fixed-auto.stderr": [
+    "Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=22232 pin_room=1 context=4096 batch=2048 cpu=16 fused=1 cache=0 mx=0 iq2s_tc=1 vnni=0 depth=0 draft=off",
+    "NemoChonk CUDA: expert weights 16572 MiB resident, 11316 MiB mapped",
+    "Nano IQ prefill: streamed, exact reductions"
+  ],
+  "4090/nano-fixed-off.stderr": [
+    "Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=22232 pin_room=1 context=4096 batch=256 cpu=16 fused=1 cache=0 mx=0 iq2s_tc=1 vnni=0 depth=0 draft=off",
+    "NemoChonk CUDA: expert weights 17064 MiB resident, 10824 MiB mapped"
+  ],
+  "4090/nano-normal-auto.stderr": [
+    "Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=22232 pin_room=1 context=4096 batch=2048 cpu=16 fused=1 cache=1 mx=0 iq2s_tc=1 vnni=0 depth=3 draft=lookup/no-local-drafter",
+    "Nano expert cache: 306 slots per mapped bank (16667 MiB)",
+    "NemoChonk CUDA: expert weights 0 MiB resident, 27888 MiB mapped",
+    "Nano IQ prefill: streamed, exact reductions"
+  ],
+  "4090/nano-normal-off.stderr": [
+    "Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=22232 pin_room=1 context=4096 batch=256 cpu=16 fused=1 cache=1 mx=0 iq2s_tc=1 vnni=0 depth=3 draft=lookup/no-local-drafter",
+    "Nano expert cache: 93 slots per mapped bank (2323 MiB)",
+    "NemoChonk CUDA: expert weights 15096 MiB resident, 12792 MiB mapped"
+  ],
+  "4090/native/control.stderr": [
+    "Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=22232 pin_room=1 context=524288 batch=256 cpu=16 fused=1 cache=1 mx=0 iq2s_tc=1 vnni=0 depth=3 draft=lookup/no-local-drafter",
+    "Nano expert cache: 55 slots per mapped bank (2484 MiB)",
+    "NemoChonk CUDA: expert weights 4764 MiB resident, 23124 MiB mapped"
+  ],
+  "4090/native/native.stderr": [
+    "Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=22232 pin_room=1 context=524288 batch=2048 cpu=16 fused=1 cache=1 mx=0 iq2s_tc=1 vnni=0 depth=3 draft=lookup/no-local-drafter",
+    "Nano expert cache: 120 slots per mapped bank (6536 MiB)",
+    "NemoChonk CUDA: expert weights 0 MiB resident, 27888 MiB mapped",
+    "Nano IQ prefill: streamed, exact reductions"
+  ],
+  "3070/initial/muse-fixed-auto.stderr": [
+    "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve 768 MiB",
+    "strata-poly: Muse Auto: 4096 context, 10 MiB above 4K for KV and scratch, 6772 MiB weight budget, prompt batch 32, MMQ 1",
+    "strata-poly: Muse Auto: 7730 MiB free, 6772 MiB weight budget, 52/52 GPU FFN, GPU only, window 1, context 4096",
+    "Muse fast prefill used SWA=0 IQ2_XXS 128x32 gate/up=1 down=1"
+  ],
+  "3070/initial/muse-fixed-off.stderr": [
+    "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve 768 MiB",
+    "strata-poly: Muse Auto: 4096 context, 10 MiB above 4K for KV and scratch, 6772 MiB weight budget, prompt batch 32, MMQ 1",
+    "strata-poly: Muse Auto: 7730 MiB free, 6772 MiB weight budget, 52/52 GPU FFN, GPU only, window 1, context 4096"
+  ],
+  "3070/initial/muse-normal-auto.stderr": [
+    "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve 768 MiB",
+    "strata-poly: Muse Auto: repeat tree, longest match",
+    "strata-poly: Muse Auto: 4096 context, 10 MiB above 4K for KV and scratch, 6772 MiB weight budget, prompt batch 32, MMQ 1",
+    "strata-poly: Muse Auto: 7730 MiB free, 6772 MiB weight budget, 52/52 GPU FFN, GPU only, window 4, context 4096",
+    "Muse fast prefill used SWA=0 IQ2_XXS 128x32 gate/up=1 down=1"
+  ],
+  "3070/initial/muse-normal-off.stderr": [
+    "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve 768 MiB",
+    "strata-poly: Muse Auto: repeat tree, longest match",
+    "strata-poly: Muse Auto: 4096 context, 10 MiB above 4K for KV and scratch, 6772 MiB weight budget, prompt batch 32, MMQ 1",
+    "strata-poly: Muse Auto: 7730 MiB free, 6772 MiB weight budget, 52/52 GPU FFN, GPU only, window 4, context 4096"
+  ],
+  "3070/muse-fixed-auto.stderr": [
+    "strata-poly: Muse Auto: resident IQ2 target, no drafter, reserve 768 MiB",
+    "strata-poly: Muse Auto: 4096 context, 10 MiB above 4K for KV and scratch, 6772 MiB weight budget, prompt batch 32, MMQ 1",
+    "strata-poly: Muse Auto: 7730 MiB free, 6772 MiB weight budget, 52/52 GPU FFN, GPU only, window 1, context 4096",
+    "Muse fast prefill used SWA=0 IQ2_XXS 64x32 gate/up=1 down=1"
+  ]
+}

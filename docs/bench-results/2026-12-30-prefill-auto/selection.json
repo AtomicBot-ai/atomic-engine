@@ -1,0 +1,132 @@
+{
+  "candidate/lfm-auto-fixed.json": [
+    "SELECT rows=255 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=9 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=9 batch=1024",
+    "SELECT rows=511 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=9 batch=1024",
+    "SELECT rows=2047 eligible=1 active=1 half=9 batch=1024"
+  ],
+  "candidate/lfm-auto-normal.json": [
+    "SELECT rows=255 eligible=1 active=0 half=0 batch=2048",
+    "SELECT rows=1023 eligible=1 active=1 half=9 batch=2048",
+    "SELECT rows=1023 eligible=1 active=1 half=9 batch=2048",
+    "SELECT rows=511 eligible=1 active=0 half=0 batch=2048",
+    "SELECT rows=1023 eligible=1 active=1 half=9 batch=2048",
+    "SELECT rows=2047 eligible=1 active=1 half=9 batch=2048"
+  ],
+  "candidate/lfm-base-fixed.json": [
+    "SELECT rows=255 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=511 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=2047 eligible=0 active=0 half=0 batch=1024"
+  ],
+  "candidate/lfm-base-normal.json": [
+    "SELECT rows=255 eligible=0 active=0 half=0 batch=2048",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=2048",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=2048",
+    "SELECT rows=511 eligible=0 active=0 half=0 batch=2048",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=2048",
+    "SELECT rows=2047 eligible=0 active=0 half=0 batch=2048"
+  ],
+  "candidate/lfm-ring-normal.json": [
+    "SELECT rows=255 eligible=0 active=0 half=0 batch=2048",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=2048",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=2048",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=2048",
+    "SELECT rows=2047 eligible=0 active=0 half=0 batch=2048"
+  ],
+  "candidate/q36-auto-fixed.json": [
+    "SELECT rows=255 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=33 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=33 batch=1024",
+    "SELECT rows=511 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=33 batch=1024",
+    "SELECT rows=2047 eligible=1 active=1 half=33 batch=1024"
+  ],
+  "candidate/q36-auto-normal.json": [
+    "SELECT rows=255 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=33 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=33 batch=1024",
+    "SELECT rows=511 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=33 batch=1024",
+    "SELECT rows=2047 eligible=1 active=1 half=33 batch=1024"
+  ],
+  "candidate/q36-base-fixed.json": [
+    "SELECT rows=255 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=511 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=2047 eligible=0 active=0 half=0 batch=1024"
+  ],
+  "candidate/q36-base-normal.json": [
+    "SELECT rows=255 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=511 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=2047 eligible=0 active=0 half=0 batch=1024"
+  ],
+  "candidate/q36-ring-normal.json": [
+    "SELECT rows=255 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=2047 eligible=0 active=0 half=0 batch=1024"
+  ],
+  "candidate/q4-auto-fixed.json": [
+    "SELECT rows=255 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=62 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=62 batch=1024",
+    "SELECT rows=511 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=62 batch=1024",
+    "SELECT rows=2047 eligible=1 active=1 half=62 batch=1024"
+  ],
+  "candidate/q4-auto-normal.json": [
+    "SELECT rows=255 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=37 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=37 batch=1024",
+    "SELECT rows=511 eligible=1 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=1 active=1 half=37 batch=1024",
+    "SELECT rows=2047 eligible=1 active=1 half=37 batch=1024"
+  ],
+  "candidate/q4-base-fixed.json": [
+    "SELECT rows=255 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=511 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=2047 eligible=0 active=0 half=0 batch=1024"
+  ],
+  "candidate/q4-base-normal.json": [
+    "SELECT rows=255 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=511 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=1023 eligible=0 active=0 half=0 batch=1024",
+    "SELECT rows=2047 eligible=0 active=0 half=0 batch=1024"
+  ],
+  "lfm-auto-normal.json": [
+    "SELECT rows=255 plan=4 active=0 half=0 batch=2048 ahead=1024",
+    "SELECT rows=1023 plan=4 active=0 half=0 batch=2048 ahead=1024",
+    "SELECT rows=1023 plan=4 active=0 half=0 batch=2048 ahead=1024",
+    "SELECT rows=511 plan=4 active=0 half=0 batch=2048 ahead=1024",
+    "SELECT rows=1023 plan=4 active=0 half=0 batch=2048 ahead=1024",
+    "SELECT rows=2047 plan=4 active=1 half=9 batch=2048 ahead=1024"
+  ],
+  "q36-auto-normal.json": [
+    "SELECT rows=255 plan=3 active=0 half=0 batch=1024 ahead=1024",
+    "SELECT rows=1023 plan=3 active=1 half=33 batch=1024 ahead=1024",
+    "SELECT rows=1023 plan=3 active=1 half=33 batch=1024 ahead=1024",
+    "SELECT rows=511 plan=3 active=0 half=0 batch=1024 ahead=1024",
+    "SELECT rows=1023 plan=3 active=1 half=33 batch=1024 ahead=1024",
+    "SELECT rows=2047 plan=3 active=1 half=33 batch=1024 ahead=1024"
+  ],
+  "q4-auto-normal.json": [
+    "SELECT rows=255 plan=2 active=0 half=0 batch=1024 ahead=1024",
+    "SELECT rows=2047 plan=2 active=0 half=0 batch=1024 ahead=1024"
+  ]
+}

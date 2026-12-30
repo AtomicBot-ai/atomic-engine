@@ -109,6 +109,7 @@
 #endif
 
 #include "strata/core/vision_shm.hpp"
+#include "memory_report.hpp"
 
 #ifndef STRATA_VERSION
 #define STRATA_VERSION "dev"
@@ -595,11 +596,12 @@ public:
         return true;
     }
     /// The next line when one comes within `ms`.
-    bool pop_for(std::string& line, double ms) {
+    bool pop_for(std::string& line, double ms, uint64_t* stop_epoch = nullptr) {
         std::unique_lock<std::mutex> l(m_);
         if (!cv_.wait_for(l, std::chrono::duration<double, std::milli>(ms), [this] { return !q_.empty(); }))
             return false;
         Item it = std::move(q_.front());
+        if (stop_epoch) *stop_epoch = it.stop_epoch;
         q_.pop_front();
         last_ids_ = std::move(it.ids);
         last_grammar_ = std::move(it.grammar);
@@ -873,6 +875,7 @@ std::string index_disk_pin_named(Session& ss, const std::string& slot_name, cons
 // What the conversation cache is told on the command line.
 struct CacheFlags {
     CacheOptions o;
+    bool deterministic = false;     // only reuse exact states from the same prefill schedule
     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
     bool park_auto = true;           // --serve sizes the cache after loading unless given a numeric budget
     std::string conv_cache_dir;      // --conversation-cache-dir: optional disk spill tier for parked conversations
@@ -1206,6 +1209,70 @@ struct Session {
         return clamped > (UINT64_MAX >> 20) ? UINT64_MAX : (clamped << 20);
     }
 
+    std::vector<strata::poly::MemoryBalanceClock> memory_clocks;
+
+    void sample_card(const Engine& card, strata::poly::MemorySnapshot& s) const {
+        card.memory_snapshot(s);
+        if (&card == &engine) {
+            sample_process(s, min_free_mib_to_bytes(flags.min_free_mib), engine.host_budget().get());
+            kept.memory_snapshot(s);
+        }
+    }
+
+    void memory_report(const char* phase) const noexcept {
+        if (!strata::poly::memory_trace()) return;
+        for (const Engine* card = &engine; card; card = card->memory_next()) {
+            strata::poly::report_memory(phase, [&](strata::poly::MemorySnapshot& s) {
+                sample_card(*card, s);
+            });
+        }
+    }
+
+    // Called only by the owner at READY or between commands with no writing slot.
+    // One operation per card. Observe the result before touching another cache.
+    bool balance_idle_memory() {
+        if (!strata::poly::memory_auto()) return false;
+        const auto now = Clock::now();
+        if (!memory_clocks.front().due(now)) return false;
+        strata::poly::MemorySnapshot primary;
+        size_t stage = 0;
+        bool changed = false;
+        for (Engine* card = &engine; card; card = card->memory_next()) {
+            const auto sample = [&](strata::poly::MemorySnapshot& s) {
+                sample_card(*card, s);
+                if (card == &engine) primary = s;
+            };
+            const auto apply = [&](const strata::poly::MemorySnapshot& s,
+                                   const strata::poly::MemoryTargets& t) -> const char* {
+#if defined(STRATA_MUSE_CUDA)
+                auto* muse = dynamic_cast<strata::poly::MuseGlimmer*>(card);
+                if (t.grow && muse && muse->memory_balance_tiles(0, s)) return "recover_muse_tiles";
+#endif
+                if (t.grow)
+                    return card->memory_balance_gpu(0, true) ? "recover_gpu_cache" : nullptr;
+                if (t.gpu && card->memory_balance_gpu(t.gpu, false)) return "reduce_gpu_cache";
+                if (!t.host) return nullptr;
+                for (Engine* e = &engine; e; e = e->memory_next())
+                    if (e->release_prefill_buffers()) return "release_prefill_scratch";
+#if defined(STRATA_MUSE_CUDA)
+                if (muse && t.physical_ram && muse->memory_balance_host(t.host)) return "advise_muse_pages";
+                if (muse && muse->memory_balance_tiles(t.host, s)) return "reduce_muse_tiles";
+#endif
+                if (s.chat_parked.value_or(0) && kept.memory_evict_one()) return "evict_parked_chat";
+                if (t.physical_ram) {
+                    if (engine.shrink_host_ram(t.host)) return "trim_host_cache";
+                    if (s.unified.value_or(false) && card->memory_balance_gpu(t.host, false))
+                        return "reduce_gpu_cache";
+                }
+                return nullptr;
+            };
+            if (strata::poly::balance_memory(memory_clocks[stage++], now, sample, apply,
+                                             card == &engine ? nullptr : &primary)) changed = true;
+        }
+        if (changed) sync_policy_all_cached();
+        return changed;
+    }
+
     void sync_policy_all_cached() {
         const int tot = engine.total_experts();
         policy.set_all_cached(tot > 0 && engine.cached_experts() >= tot);
@@ -1257,6 +1324,9 @@ struct Session {
                                                            : (long long) strata::poly::kConvDefaultDiskMib)),
           shared_prefix_dir(f.shared_prefix_dir),
           conv_disk_stopper{conv_disk_writer} {
+        if (flags.deterministic) policy.set_fixed_costs(nullptr, 0);
+        if (strata::poly::memory_auto())
+            for (Engine* card = &engine; card; card = card->memory_next()) memory_clocks.emplace_back();
 #if defined(STRATA_MUSE_CUDA)
         if (auto* muse = dynamic_cast<strata::poly::MuseGlimmer*>(&e); muse && muse->repeat_tree()) {
             if (const char* path = std::getenv("STRATA_MUSE_REPEAT_NET"); path && *path) {
@@ -1546,7 +1616,24 @@ struct Session {
         const bool greedy = Sampler::greedy(s);
         bool learn = calibration && !follow && !grammar && !prefill_only;
         bool target_only = !calibration && auto_target && !select_dflash2(n, false);
-        r.resume = kept.resume(ids, prefill_only);
+        // Match the boundaries of a cold read, including its short final
+        // batch. Never resume from the live end of a generated answer.
+        const bool canonical = flags.deterministic && flags.o.checkpoints > 0 &&
+                               pictures.at.empty() && co_read.empty() && !between;
+        const int64_t stride = flags.o.every > 0
+            ? std::min<int64_t>(engine.max_read(), flags.o.every) : engine.max_read();
+        if (flags.deterministic) {
+            engine.clear_fused_draft();
+            if (canonical) {
+                r.resume = kept.resume_deterministic(ids, stride);
+            } else {
+                kept.drop();
+                engine.reset();
+                r.resume = 0;
+            }
+        } else {
+            r.resume = kept.resume(ids, prefill_only);
+        }
         const int band = learn && calibration->auto3 && greedy && pictures.at.empty() && !policy.fixed()
                          ? SpecAuto::text_band(ids) : -1;
         if (calibration) target_only = !select_spec(choice, n, max_new, greedy, r.resume, learn,
@@ -1576,8 +1663,10 @@ struct Session {
                                  "before do not reach; the expert cache %d -> %d experts\n",
                          double(freed) / double(1ull << 30), had, engine.cached_experts());
         }
-        kept.turn_at(turn_at);
-        if (prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
+        if (!flags.deterministic) {
+            kept.turn_at(turn_at);
+            if (prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
+        }
         if (flags.o.radix_prefix && extra_marks && !extra_marks->empty()) {
             std::vector<int64_t> filtered;
             filtered.reserve(extra_marks->size());
@@ -1601,13 +1690,14 @@ struct Session {
         int64_t prefill_total = std::max<int64_t>(min_prefill_scope, std::max<int64_t>(0, n - r.resume));
         for (const auto& c : co_read) prefill_total += c.n;
         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
-        Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
+        Engine::PrefillScope prefill_scope(engine, flags.deterministic ? int(n) : prefill_scope_n);
         engine.begin_swap_prompt(!pictures_any && co_read.empty() && !prefill_only && n - r.resume >= engine.max_rows());
         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
         for (int64_t i = r.resume; i < n;) {
             // Commit a completed tiled read even if cancellation arrived
             // after its last layer. Only the pool has all of those rows.
             if (calibration && calibration->cut > 0 && i == calibration->cut) {
+                memory_report("prefill_cut");
                 const auto t = Clock::now();
                 engine.end_read();
                 const auto scratch = engine.release_prefill_buffers();
@@ -1644,6 +1734,7 @@ struct Session {
             const bool text = !pictures_any || text_run >= engine.max_rows();
             int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
                                               text ? engine.max_read() : engine.max_rows(), most});
+            if (flags.deterministic && !pictures_any) room = std::min(room, stride);
             if (auto_target && text && room > engine.max_rows())
                 room = std::min<int64_t>(room, auto_target->dflash2_read_limit());
             if (calibration && calibration->cut > i) {
@@ -1656,9 +1747,10 @@ struct Session {
                 room = std::min(room, calibration->cut-i);
             }
             const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
-            kept.before(i, last);
+            if (!flags.deterministic) kept.before(i, last);
+            else if (canonical && i > r.resume && engine.prompt_draft_ready()) kept.before(i, last, true);
             if (text && !last) {
-                kept.inside(i, m, due);
+                if (!flags.deterministic) kept.inside(i, m, due);
                 marks.clear();
                 for (const auto& d : due) marks.push_back({(int) d.first, d.second});
                 // A long prompt is one read.  Between its layers the read says how far it is, and a request that
@@ -1689,7 +1781,11 @@ struct Session {
                     co_done = engine.read(ids.data() + i, 0, nullptr, 0, nullptr, co_read.data(), (int) co_read.size());
                     co_read.clear();
                 }
-                if (last) engine.end_read();   // the last token, as the answer's, with the whole expert cache
+                if (last) {
+                    // end_read returns transient buffers to experts before the final token.
+                    memory_report("prefill");
+                    engine.end_read();
+                }
                 engine.eval(ids.data() + i, (int) m, last && !prefill_only);
             }
             kept.read(ids.data() + i, m);
@@ -1706,6 +1802,7 @@ struct Session {
                 break;
             }
         }
+        if (std::strcmp(r.finish, "cancel") == 0) memory_report("prefill_cancel");
         engine.end_read();
         if (std::strcmp(r.finish, "cancel") != 0) engine.finish_swap_prompt();
         if (calibration) {
@@ -1773,7 +1870,7 @@ struct Session {
             const char* v = std::getenv("STRATA_POLY_OMNI_TREE");
             return !(v != nullptr && v[0] == '0');
         }();
-        const bool omni_tree_on = !calibration && omni_tree_enabled;
+        const bool omni_tree_on = !flags.deterministic && !calibration && omni_tree_enabled;
         if (look) {
             const size_t prev_n = repeats_synced.size();
             const bool prefix_ok =
@@ -2749,7 +2846,7 @@ struct Session {
                 // When Block 1 produced a full confident block (use.t == most == 8, greedy T=0, linear),
                 // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
                 // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
-                if (!fit_windows && chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
+                if (!flags.deterministic && !fit_windows && chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
                     s.temperature <= 0.0f && card_picks && use.t == most && most >= 8 && engine.can_burst_window() &&
                     engine.max_burst_window() >= 15) {
                     const int64_t ctx_room = engine.max_context() - draft_pos;
@@ -4337,12 +4434,14 @@ int serve(Session& ss) {
 #if defined(STRATA_GPU_METAL)
     engine.warmup_serve_graphs();
 #endif
+    ss.memory_report("ready");
+    ss.balance_idle_memory();
     const bool extra_conv_info =
         engine.checkpoint_packed() || ss.flags.o.park_checkpoints > 0 || !ss.conv_cache_dir.empty();
     const int total_experts = engine.total_experts();
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
-                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 "
+                "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=%d "
                 "batch_slots=%d slot_cache=%d co_read=%d sessions=1 cache_flush=1 vision_shm=1 bin_tok=1 logit_bias=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d engine=" STRATA_VERSION,
@@ -4350,7 +4449,8 @@ int serve(Session& ss) {
                 (total_experts > 0 && cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
-                engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(), (int) slots.size(),
+                engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(),
+                int(!ss.flags.deterministic), (int) slots.size(),
                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(),
                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
@@ -4359,6 +4459,7 @@ int serve(Session& ss) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (strata::kernels::cvec().loaded()) std::printf(" cvec=1");
 #endif
+    if (ss.flags.deterministic) std::printf(" deterministic=1");
     if (engine.host_budget()) std::printf(" %s", engine.host_status("ready", "loaded").c_str());
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
@@ -4473,6 +4574,7 @@ int serve(Session& ss) {
         }
         std::printf("BDONE %zu %lld %s %.1f%s\n", b, sl.produced, fin ? fin : "length", dec_ms,
                     strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
+        ss.memory_report("batch_done");
     };
     // A token for every slot that writes: BT <slot> <token> each, and BDONE <slot> <produced> <finish> <ms> for a
     // slot that ends with it.  False when the engine failed, which leaves it in no known state.
@@ -5725,8 +5827,9 @@ int serve(Session& ss) {
     for (;;) {
         std::string line;
         if (!writing()) {
+            if (ss.balance_idle_memory()) maybe_emit_cache();
             if (!lines.pop_for(line, 250.0)) {
-                ss.maybe_shrink_host_ram(false);
+                if (!strata::poly::memory_auto()) ss.maybe_shrink_host_ram(false);
                 continue;
             }
         } else if (!lines.try_pop(line) && !(co_due > 0 && lines.pop_for(line, kCoWaitMs))) {
@@ -5861,6 +5964,7 @@ int serve(Session& ss) {
                 engine.resize_cache((int) reserve);
                 engine.refreeze_experts();
                 ss.sync_policy_all_cached();
+                ss.memory_report("resize");
                 const long long free_mib = (long long) engine.vram_free_mib();
                 std::fprintf(stderr, "strata-poly: VRAM %d MiB kept free: the expert cache %d -> %d of %d experts "
                                      "(%.2f of %.2f GiB), %lld MiB free now, in %.0f ms\n",
@@ -6336,6 +6440,11 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        if (ss.flags.deterministic && s.temperature != 0.f) {
+            std::printf("ERR --deterministic requires temperature=0\n");
+            std::fflush(stdout);
+            continue;
+        }
         if (req_prefill_only && writing()) {
             std::printf("ERR prefill=1 requires all --batch slots to be idle\n");
             std::fflush(stdout);
@@ -6645,6 +6754,7 @@ int serve(Session& ss) {
         engine.trim();
         maybe_emit_cache();
         ss.kept.release();
+        if (admit < 0) ss.memory_report("done");
         if (admit >= 0) {
             Slot& sl = slots[(size_t) admit];
             bool goes_on = std::strcmp(r.finish, "length") == 0 && first >= 0 && admit_max > 1 &&
@@ -6752,7 +6862,7 @@ int serve(Session& ss) {
             std::fflush(stdout);
             co_due = co_used.size();
         }
-        if (ms_since(saved) >= kProfileSaveMs) {
+        if (!ss.flags.deterministic && ms_since(saved) >= kProfileSaveMs) {
             try {
                 engine.save_profile();
             } catch (const std::exception& e) {   // the next start's cache is the worse for it, this run is not
@@ -6808,6 +6918,7 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
                 std::fprintf(stderr, "Muse prefill %lld/%lld %.0f ms\n", (long long) done, (long long) total, ms);
         }, nullptr, false, -1, 0, nullptr, nullptr, nullptr, nullptr, grammar);
     std::printf("%s\n", out.c_str());
+    ss.memory_report("done");
     for (size_t i = 0; i < emitted.size(); ++i)
         std::fprintf(stderr, "QTIME %zu %.6f\n", i,
                      std::chrono::duration<double, std::milli>(emitted[i] - emitted[0]).count());
@@ -7173,6 +7284,13 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
 
 void usage() {
     std::fprintf(stderr, "Atomic options:\n"
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+        "  --auto                 use automatic placement, keeping explicit settings\n"
+#endif
+        "  STRATA_POLY_MEMORY     idle balancing is on by default, auto logs changes, off disables it\n"
+        "  --deterministic        repeat temperature-zero requests with the same build and placement\n"
+        "                         single sequence, fixed expert placement, native MTP and exact text prefixes\n"
+        "                         --no-draft disables MTP, --prompt-cache 0 disables reuse\n"
 #if defined(STRATA_POLY_NEMOCHONK) && defined(STRATA_GPU_METAL)
         "  --serve --model PATH --auto    Nano IQ2_M on Metal, chat cache and local DFlash2 tree if available\n"
         "                         --no-draft for ordinary decode, --no-chat-cache for independent requests\n"
@@ -7400,7 +7518,8 @@ void usage() {
                  "  --stage-ring 0|1       a batch's staged experts go through the staging buffer's two halves in turn,\n"
                  "                         each round copied while the one before it is multiplied. On Metal the CLI\n"
                  "                         overrides STRATA_METAL_STAGE_RING, then STRATA_POLY_STAGE_RING, then\n"
-                 "                         --metal-optimize. Other backends require --stage-ahead.\n"
+                 "                         --metal-optimize. CUDA auto-stages eligible Qwen4, Qwen3.6 and LFM2.5\n"
+                 "                         reads from 1023 rows. Any explicit --stage-* setting overrides auto.\n"
                  "  --stage-next 0|1       with --stage-ring 1, a read of one or two batches widens the staging buffer\n"
                  "                         to two layers' experts, and the next layer's are copied while a layer is\n"
                  "                         multiplied; without it, a read's layer copies the next layer's experts\n"
@@ -7813,6 +7932,7 @@ static int nemochonk_main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             std::string flag = argv[i];
             if (flag == "--nemochonk") continue;
+            if (flag == "--deterministic") { prefill_opts.deterministic = true; continue; }
             if (flag == "--auto") { auto_mode = true; continue; }
             if (flag == "--no-echo-guard") { echo_guard = false; continue; }
             if (flag == "--no-draft") { no_draft = true; continue; }
@@ -7887,7 +8007,20 @@ static int nemochonk_main(int argc, char** argv) {
                 if (argv[i][used] || limit < 1) throw std::invalid_argument("invalid --max-new");
             } else throw std::invalid_argument("unsupported Nano option: " + flag);
         }
-        if (no_draft && (depth || lookup || !draft_path.empty() || draft_tree || draft_adaptive))
+        // Apply after parsing so flag order cannot re-enable speculative or
+        // history-dependent paths. Auto may still plan the initial placement.
+        const bool explicit_draft = depth || lookup || !draft_path.empty() || draft_tree || draft_adaptive;
+        if (prefill_opts.deterministic) {
+            if (explicit_draft)
+                throw std::invalid_argument("--deterministic conflicts with explicit draft options");
+            if (cpu.adaptive || cache)
+                throw std::invalid_argument("--deterministic conflicts with --cpu-adaptive or --expert-cache");
+            no_draft = true;
+#ifndef STRATA_GPU_METAL
+            std::fprintf(stderr, "Nano deterministic: fixed expert placement, no draft, adaptation or cache reuse\n");
+#endif
+        }
+        if (no_draft && explicit_draft)
             throw std::invalid_argument("--no-draft conflicts with explicit draft options");
         if (context_cap && (!auto_mode || context_set))
             throw std::invalid_argument("--context-cap requires --auto and excludes --max-context");
@@ -7896,7 +8029,16 @@ static int nemochonk_main(int argc, char** argv) {
             throw std::invalid_argument("--no-chat-cache conflicts with --chat-cache");
         if (serve && auto_mode && !no_chat_cache) prefill_opts.chat_cache = true;
         if (prefill_opts.chat_cache && !serve) throw std::invalid_argument("--chat-cache requires --serve");
+        if (prefill_opts.deterministic)
+            std::fprintf(stderr, "Nano deterministic: fixed expert placement, no draft, prefix cache=%s\n",
+                         prefill_opts.chat_cache ? "complete prompt tiles only" : "off");
 #endif
+        const auto nano_host = [](strata::poly::MemorySnapshot& s) {
+            sample_process(s, std::nullopt, nullptr);
+            s.ram_reserve = uint64_t(strata::poly::poly_default_conversation_min_free_mib(
+                s.ram_total.value_or(0), s.unified.value_or(false))) << 20;
+        };
+        strata::poly::report_memory("before_load", nano_host);
         if (auto_mode && !path.empty()) {
 #ifdef STRATA_GPU_METAL
             const bool discover = !no_draft && !lookup && draft_path.empty();
@@ -7947,10 +8089,12 @@ static int nemochonk_main(int argc, char** argv) {
             request.context = context_set ? prefill_opts.context_length : 0;
             request.batch = batch_set ? batch : 0;
             request.force_mx = prefill_opts.mx_prefill;
+            request.manual_offload = cache || staged || cpu.threads || cpu.limit || cpu.adaptive;
+            request.balance_cache = strata::poly::memory_auto() && !prefill_opts.deterministic;
             request.depth = depth;
             request.no_draft = no_draft;
             request.dflash = !draft_path.empty();
-            request.explicit_draft = lookup || request.dflash || depth || draft_tree || draft_adaptive;
+            request.explicit_draft = explicit_draft;
             std::string local;
             if (!lookup && !no_draft && !request.dflash) local = nano_local_draft(path);
             request.local_dflash = !local.empty();
@@ -7958,9 +8102,11 @@ static int nemochonk_main(int argc, char** argv) {
             batch = plan.batch;
             prefill_opts.context_length = plan.context;
             prefill_opts.mx_prefill = plan.mx;
+            prefill_opts.auto_iq = plan.auto_iq;
+            if (hw.iq_streamable && hw.iq2s) prefill_opts.working_set_limit = hw.available;
             prefill_opts.iq2s_tc |= hw.iq2s && hw.tc;
             prefill_opts.gpu_pick = true;
-            cache |= plan.cache;
+            cache |= plan.cache && !prefill_opts.deterministic;
             if (!cpu.threads) cpu.threads = plan.threads;
             if (cpu.threads) {
                 cpu.fused = true;
@@ -8005,6 +8151,31 @@ static int nemochonk_main(int argc, char** argv) {
         if (cpu.fused && !cpu.threads) throw std::invalid_argument("--cpu-fused requires --cpu-experts");
         if (cpu.limit && !cpu.threads) throw std::invalid_argument("--cpu-limit requires --cpu-experts");
         auto model = Model::open(path, std::max(batch, depth+1), depth, draft_path, staged, cache, cpu, prefill_opts);
+        const auto nano_sample = [&](strata::poly::MemorySnapshot& s) {
+            model->memory_snapshot(s);
+            nano_host(s);
+        };
+        const auto nano_report = [&](const char* phase) {
+            strata::poly::report_memory(phase, nano_sample);
+        };
+        strata::poly::MemoryBalanceClock nano_clock;
+        // The model protects buffers that affect routing. Idle copies and clean
+        // source pages can still be returned with fixed expert placement.
+        const bool balance_nano = strata::poly::memory_auto();
+        const auto nano_balance = [&] {
+            if (!balance_nano) return;
+            const auto now = Clock::now();
+            if (!nano_clock.due(now)) return;
+            strata::poly::balance_memory(nano_clock, now, nano_sample,
+                [&](const strata::poly::MemorySnapshot&, const strata::poly::MemoryTargets& t) -> const char* {
+                    const uint64_t pages = t.physical_ram ? t.host : 0;
+                    if (!model->memory_balance(pages, t.gpu, t.grow)) return nullptr;
+                    if (!t.gpu && pages) return "advise_nano_pages";
+                    return t.grow ? "recover_nano_cache" : "reduce_nano_cache";
+                });
+        };
+        nano_report("ready");
+        nano_balance();
         Lines* input = nullptr;
         if (serve) {
 #ifdef _WIN32
@@ -8023,9 +8194,12 @@ static int nemochonk_main(int argc, char** argv) {
             Sampling sampling;
             uint64_t epoch = 0;
             if (serve) {
-                std::string line = input->pop(epoch), pictures;
+                std::string line, pictures;
+                if (balance_nano) {
+                    do { nano_balance(); } while (!input->pop_for(line, 1000.0, &epoch));
+                } else line = input->pop(epoch);
 #ifdef STRATA_GPU_METAL
-                if (line == "CLEAR" && prefill_opts.chat_cache) {
+                if (line == "CLEAR" && (prefill_opts.chat_cache || prefill_opts.deterministic)) {
                     model->reset();
                     std::puts("CLEARED");
                     std::fflush(stdout);
@@ -8064,6 +8238,11 @@ static int nemochonk_main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
+                if (prefill_opts.deterministic && sampling.temperature != 0.f) {
+                    std::puts("ERR --deterministic requires temperature=0");
+                    std::fflush(stdout);
+                    continue;
+                }
                 if (!prepare_grammar(compiler.get(), Model::vocab, grammar, ids, constraint)) continue;
             }
             std::mt19937_64 rng(sampling.seed);
@@ -8096,6 +8275,7 @@ static int nemochonk_main(int argc, char** argv) {
             bool cancelled = stopped();
             int id = cancelled ? -1 : pick();
             auto first = Clock::now();
+            nano_report("prefill");
             int count = 0, proposed = 0, accepted = 0, rounds = 0;
             int budget = depth, misses = 0, cooldown = 0;
             int branches = 0, side_hits = 0, skipped = 0, verified = 0;
@@ -8261,6 +8441,7 @@ static int nemochonk_main(int argc, char** argv) {
                 std::fprintf(stderr, "NemoChonk: prompt=%zu first_ms=%.1f generated=%d decode_ms=%.1f finish=%s\n",
                              prompt, ttft, count, decode, finish);
             }
+            nano_report("done");
         } while (serve);
         return 0;
     } catch (const std::exception& e) {
@@ -8376,18 +8557,23 @@ static void configure_qwen4_auto(Options& o, const strata::poly::Qwen4Overrides&
                  std::getenv("STRATA_POLY_Q4_DRAFT_SPARE") ? std::getenv("STRATA_POLY_Q4_DRAFT_SPARE") : "0");
 }
 
-#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
-static std::unique_ptr<strata::GgufFile> muse_target(const std::string& path) {
+#if defined(STRATA_POLY_NEMOCHONK) || defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+// Only Nano has a separate argument parser. Never send an unknown architecture
+// or an unreadable shard to Nano. Engine::open owns the general model registry.
+static std::unique_ptr<strata::GgufFile> auto_target(const std::string& path, bool& nano) {
     try {
         auto file = std::make_unique<strata::GgufFile>(path);
         const auto* arch = file->get("general.architecture");
+        nano = arch && arch->s == "nemochonk";
         if (arch && arch->s == "muse-glimmer") return file;
     } catch (const std::exception&) {
         // Leave errors for the original loader (including non-Muse shard sets).
     }
     return nullptr;
 }
+#endif
 
+#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
 #if defined(STRATA_GPU_METAL)
 static void configure_muse_metal(Options& o, const strata::GgufFile& file, bool batch_set,
                                  const std::filesystem::path& assets) {
@@ -8519,6 +8705,8 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
         return v ? *v == '1' : fallback;
     };
     bool cpu = false;
+    if (o.deterministic && enabled("STRATA_MUSE_REPEAT_TREE", false))
+        throw std::invalid_argument("--deterministic conflicts with STRATA_MUSE_REPEAT_TREE=1");
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
     cpu = strata::quant::isa_ok(strata::quant::Isa::AvxVnni);
 #endif
@@ -8544,55 +8732,62 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
     cudaDeviceProp prop{};
     const bool known_gpu = cudaGetDevice(&device) == cudaSuccess &&
                            cudaGetDeviceProperties(&prop, device) == cudaSuccess;
-    const bool supported = cpu && known_gpu && std::strstr(prop.name, "RTX 4070 Laptop") &&
-        muse::supports_prefill(file, [](uint32_t type, int cols) {
+    std::optional<uint64_t> physical;
+#ifdef _WIN32
+    if (!known_gpu || !prop.tccDriver) physical = known_gpu ? muse_physical_free(device) : 0;
+#endif
+    const uint64_t available = std::min<uint64_t>(free, physical.value_or(free));
+    bool has_xxs = false;
+    const bool mmq_backend = strata::poly::Mmq::int8(int(strata::quant::Type::IQ2_XXS), 6656);
+    const bool supported = known_gpu && mmq_backend &&
+        muse::supports_prefill(file, [&](uint32_t type, int cols) {
+            has_xxs |= type == int(strata::quant::Type::IQ2_XXS);
             return strata::poly::Mmq::int8(int(type), cols);
         });
+    // The filename gates only the known packed decode / verifier layout.
     const bool measured = file.file_size() == 7459970848ull &&
         session_path(o.model).filename() == "Muse-Glimmer-1.5-30B-GSQ-RCO-7460M-IQ2_XXS_XS.gguf";
     const auto ram = strata::core::available_host_bytes().value_or(0);
     muse::ResidentTarget resident;
     bool staged = false;
-    bool try_resident = false;
     const auto context = muse::context_extra(file, o.max_context);
-    int packed_limit = 4096;
-    auto packed_options = [&] {
-        return o.max_context <= packed_limit && !o.all_logits && !enabled("STRATA_MUSE_HOST_FFN", false) &&
-            !enabled("STRATA_MUSE_CPU_FFN", false) && enabled("STRATA_MUSE_PREFILL_MMQ", true) &&
-            enabled("STRATA_MUSE_GPU_MMVQ", true);
+    const auto weights = muse::target_bytes(file);
+    const uint64_t draft_bytes = o.draft_model.empty() ? 0 : std::filesystem::file_size(session_path(o.draft_model));
+    auto fits_resident = [&](int rows) {
+        return muse::fits_with_draft(muse::weight_budget(available, total, o.vram_reserve_mib,
+                                     context + muse::prompt_extra(rows, true)), weights, draft_bytes);
     };
+    const bool packed_options = supported && !o.all_logits && !enabled("STRATA_MUSE_HOST_FFN", false) &&
+        !enabled("STRATA_MUSE_CPU_FFN", false) && enabled("STRATA_MUSE_PREFILL_MMQ", true) &&
+        enabled("STRATA_MUSE_GPU_MMVQ", true);
+    bool use_repeat = false;
 #if defined(__linux__)
+    // These profiles only select the previously checked DFlash2 verifier.
+    // Prompt projection selection below is independent of decode warps.
     const std::string gpu = known_gpu ? prop.name : "";
-    const bool rtx3070 = gpu == "NVIDIA GeForce RTX 3070";
     const bool rtx3060 = gpu == "NVIDIA GeForce RTX 3060";
     const int paired_warps = muse::paired_attention_warps(gpu);
     const bool tested = rtx3060 || paired_warps != 0;
-    // The 8 GiB streaming plan and the WDDM plan are calibrated only at 4K.
-    if (tested && measured && allow_repeat && !batch_set && requested < 0)
-        packed_limit = gpu == "NVIDIA GeForce RTX 5090" ? 32768 : 16384;
     // allow_target_only excludes an explicit drafter or a custom tree.
     const bool sibling = tested && measured && allow_target_only && allow_repeat &&
         o.draft && o.window == 8 && !o.draft_model.empty() && !batch_set && requested < 0 &&
         !std::getenv("STRATA_MUSE_IQ2_DECODE") && !std::getenv("STRATA_MUSE_REPEAT_TREE");
     const auto selector = assets / "selector.bin";
-    const int df_batch = rtx3060 ? 128 : 512;
-    const bool df_ready = sibling && packed_options() &&
+    const bool df_ready = sibling && packed_options &&
+        o.max_context <= (gpu == "NVIDIA GeForce RTX 5090" ? 32768 : 16384) &&
         free > (rtx3060 ? 11ull : 14ull) * 1024 * muse::MiB &&
-        std::filesystem::file_size(session_path(o.draft_model)) == 1573620736ull &&
-        muse::weight_budget(free, total, o.vram_reserve_mib, context + muse::prompt_extra(df_batch, true)) >=
-            muse::target_bytes(file) + 1573620736ull &&
+        draft_bytes == 1573620736ull && fits_resident(128) &&
         muse::asset(selector, 6544, 0xb72bd887eab5f575ull);
-    // Across the short and long requests only the 3060 finished sooner
-    // with the repeat net. Keep it as a fallback if DFlash2 cannot fit.
-    const bool use_repeat = sibling && (rtx3060 || !df_ready) &&
+    // Only this verifier profile was faster with the repeat net.
+    use_repeat = sibling && (rtx3060 || !df_ready) &&
         muse::asset(assets / "muse-rep.bin", 6412, 0x96aebfa30f9dfcd8ull);
-    // Retain the original 3070 policy for manual runs and other layouts.
-    try_resident = rtx3070 || (automatic && measured && tested && (o.draft_model.empty() || use_repeat) &&
-        !std::getenv("STRATA_MUSE_PI256") && !std::getenv("STRATA_MUSE_VERIFY"));
-#elif defined(_WIN32)
-    try_resident = automatic && known_gpu && !std::strcmp(prop.name, "NVIDIA GeForce RTX 4070 Laptop GPU");
 #endif
-    if (allow_target_only && try_resident && (requested < 0 || requested == 52) && packed_options()) {
+    // Never displace an explicit drafter. A discovered sibling may not
+    // fit on a tight device even when the target alone can be resident.
+    const bool target_only = o.draft_model.empty() ||
+        (!std::getenv("STRATA_MUSE_DF_IQ2_WARPS") && (use_repeat || !fits_resident(128)));
+    if (automatic && allow_target_only && target_only && (requested < 0 || requested == 52) && packed_options &&
+        !std::getenv("STRATA_MUSE_PI256") && !std::getenv("STRATA_MUSE_VERIFY")) {
         using Type = strata::quant::Type;
         const auto* head = file.find("output.weight");
         if (head && head->elements() == 6656ull * 202048 &&
@@ -8601,25 +8796,18 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
                 return (type == int(Type::IQ2_XXS) || type == int(Type::IQ2_XS) || type == int(Type::IQ2_S)) &&
                        strata::poly::Mmq::int8(int(type), cols);
             })) {
-            const auto weights = muse::target_bytes(file);
             const int fixed = batch_set ? o.prompt_batch : 0;
-#ifdef _WIN32
-            const auto physical = muse_physical_free(device);
-            std::fprintf(stderr, "strata-poly: Muse Auto: WDDM %zu MiB physical free, %zu MiB CUDA free, "
-                                 "%zu MiB target\n", size_t(physical >> 20), free >> 20, size_t(weights >> 20));
-            resident = muse::wddm_target(physical, free, weights, o.vram_reserve_mib, fixed, o.max_context);
-#elif defined(__linux__)
-            // A wider batch made less than 0.01% difference end to end on the 3060.
-            const bool wide = automatic && measured && !rtx3070 && !rtx3060;
-            resident = muse::resident_target(free > context ? free - context : 0, weights,
-                                              o.vram_reserve_mib, fixed, wide);
-            if (!resident.rows && rtx3070 && measured && allow_repeat && !cpu && requested < 0 &&
-                !fixed && o.draft_model.empty() && !std::getenv("STRATA_MUSE_IQ2_DECODE") &&
-                !std::getenv("STRATA_MUSE_REPEAT_TREE")) {
+            if (physical)
+                std::fprintf(stderr, "strata-poly: Muse Auto: WDDM %zu MiB physical free, %zu MiB CUDA free, "
+                                     "%zu MiB target\n", size_t(*physical >> 20), free >> 20, size_t(weights >> 20));
+            resident = muse::prefill_target(free, physical, weights, o.vram_reserve_mib, fixed,
+                                             o.max_context, context, true);
+            if (!resident.rows && !physical && o.max_context <= 4096 && measured && allow_repeat &&
+                !cpu && requested < 0 && !fixed && o.draft_model.empty() &&
+                !std::getenv("STRATA_MUSE_IQ2_DECODE") && !std::getenv("STRATA_MUSE_REPEAT_TREE")) {
                 resident = muse::staged_target(free, weights, o.vram_reserve_mib, ram);
                 staged = resident.rows != 0;
             }
-#endif
         }
     }
     if (resident.rows) {
@@ -8651,10 +8839,7 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
         df_tree = true;
         // Only the eight-row IQ2_XXS verification kernel uses this setting.
         muse::preset("STRATA_MUSE_DF_IQ2_WARPS", paired_warps == 1 ? "1" : paired_warps == 8 ? "8" : "2");
-        o.prompt_batch = df_batch;
         if (paired_warps) muse::preset("STRATA_MUSE_FULL_GRAPH", "auto");
-        if (muse::fast_prefill_profile(gpu, o.max_context, df_batch))
-            muse::preset("STRATA_MUSE_FAST_PREFILL", "auto");
         muse::preset("STRATA_MUSE_TREE_WEIGHTS", path_utf8(selector).c_str());
         muse::preset("STRATA_MUSE_FUSE_TREE", "1");
         muse::preset("STRATA_MUSE_TREE_REPEAT", "1");
@@ -8663,11 +8848,13 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
         muse::preset("STRATA_DCUT", "1");
     }
 #endif
-    bool mmq = enabled("STRATA_MUSE_PREFILL_MMQ", supported || resident.rows || df_tree) && o.prompt_batch >= 32 &&
-                     strata::poly::Mmq::int8(16, 6656);
+    const bool auto_mmq = supported && (resident.rows || df_tree || !draft_bytes ||
+                                        fits_resident(o.prompt_batch));
+    bool mmq = enabled("STRATA_MUSE_PREFILL_MMQ", auto_mmq) && o.prompt_batch >= 32 && mmq_backend;
     auto budget_for = [&](int rows) {
         if (resident.rows) return resident.budget;
-        return muse::weight_budget(free, total, o.vram_reserve_mib, context + muse::prompt_extra(rows, mmq));
+        return muse::weight_budget(available ? available : free, total, o.vram_reserve_mib,
+                                   context + muse::prompt_extra(rows, mmq));
     };
     muse::AutoPlan plan;
     try {
@@ -8678,9 +8865,15 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
         mmq = false;
         plan = muse::place(file, budget_for(o.prompt_batch), ram, cpu, requested);
     }
+    // A drafter, including an explicit one, can share the same prompt FFN
+    // kernels. Keep the narrower plan when widening would change placement.
+    if (automatic && supported && mmq && !resident.rows && !batch_set && requested < 0 &&
+        !plan.pinned && o.max_context >= 512 && fits_resident(512))
+        o.prompt_batch = 512;
     // Try smaller tiles when the larger one displaces too many weights or
     // would evict the CPU cache. Never shorten the request to fit a tile.
-    if (mmq && !resident.rows && !batch_set && requested < 0 && prompt_tokens >= muse::wide_threshold && plan.pinned) {
+    if (mmq && available && !resident.rows && !batch_set && requested < 0 && !draft_bytes &&
+        prompt_tokens >= muse::wide_threshold && plan.pinned) {
         for (int rows : {512, 256}) {
             try {
                 const auto wide = muse::place(file, budget_for(rows), ram, cpu);
@@ -8705,10 +8898,12 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
     // Worker process only. Keep explicit overrides, including zero.
     using muse::preset;
     if (mmq) preset("STRATA_MUSE_PREFILL_MMQ", "1");
+    if (automatic && supported && has_xxs && mmq && !plan.pinned && o.prompt_batch == 512)
+        preset("STRATA_MUSE_FAST_PREFILL", "auto");
     preset("STRATA_MUSE_GPU_MMVQ", "1");
     preset("STRATA_MUSE_GPU_FFN_LAYERS", std::to_string(plan.resident).c_str());
 #if defined(__linux__)
-    muse::next_spread_bytes = staged && rtx3070 && measured && !cpu && mmq && o.window == 4 &&
+    muse::next_spread_bytes = staged && measured && !cpu && mmq && o.window == 4 &&
         std::getenv("STRATA_MUSE_REPEAT_NET") && muse::asset(assets / "muse-rep.bin", 6412, 0x96aebfa30f9dfcd8ull)
         ? muse::spread_bytes(file, plan, budget) : 0;
 #endif
@@ -8738,24 +8933,22 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
 
 int main(int argc, char** argv) {
 #ifdef STRATA_POLY_NEMOCHONK
-    bool nano_auto = false;
-    if (std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; })) {
-        for (int i = 1; i + 1 < argc; ++i) {
-            if (std::strcmp(argv[i], "--model")) continue;
-            try {
-                strata::GgufFile f(argv[i+1]);
-                const auto* arch = f.get("general.architecture");
-                nano_auto = arch && arch->s == "nemochonk";
-            } catch (const std::exception&) {
-                // The normal loader reports unreadable files and resolves shards.
-            }
-            break;
-        }
-    }
-    if (nano_auto ||
-        (argc > 1 && std::strcmp(argv[1], "--nemochonk") == 0) ||
+    if ((argc > 1 && std::strcmp(argv[1], "--nemochonk") == 0) ||
         (argc > 2 && std::strcmp(argv[1], "--serve") == 0 && std::strcmp(argv[2], "--nemochonk") == 0))
         return nemochonk_main(argc, argv);
+#endif
+#if defined(STRATA_POLY_NEMOCHONK) || defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+    std::unique_ptr<strata::GgufFile> muse_file;
+    bool nano = false;
+    if (std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; })) {
+        const char* model = nullptr;
+        for (int i = 1; i + 1 < argc; ++i)
+            if (std::strcmp(argv[i], "--model") == 0) model = argv[++i];
+        if (model) muse_file = auto_target(model, nano);
+#ifdef STRATA_POLY_NEMOCHONK
+        if (nano) return nemochonk_main(argc, argv);
+#endif
+    }
 #endif
     std::set_terminate(on_terminate);
     no_power_throttling();
@@ -9156,6 +9349,7 @@ int main(int argc, char** argv) {
 #endif
         else if (a == "--partial-window") o.partial_window = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
+        else if (a == "--deterministic") o.deterministic = true;
         else if (a == "--draft-model" || a == "--dflash2" || a == "--qwen4-dflash2") o.draft_model = val();
         else if (a == "--dmtp") o.dmtp_dir = val();
         else if (a == "--dmtp-weights") {
@@ -9417,18 +9611,18 @@ int main(int argc, char** argv) {
         }
         else if (a == "--batch-mtp-cap") { if (!set_mtp_cap(val())) return 2; }
         else if (a == "--prompt-batch") { o.prompt_batch = std::atoi(val()); batch_set = true; }
-        else if (a == "--stage-mib") o.stage_mib = std::atoi(val());
+        else if (a == "--stage-mib") { o.stage_mib = std::atoi(val()); o.stage_size_explicit = true; }
         else if (a == "--stage-fit") { o.stage_fit = true; o.stage_fit_explicit = true; }
         else if (a == "--no-stage-fit") { o.stage_fit = false; o.stage_fit_explicit = true; }
         else if (a == "--moe-agg") { o.moe_agg = true; o.moe_agg_explicit = true; }
         else if (a == "--no-moe-agg") { o.moe_agg = false; o.moe_agg_explicit = true; }
-        else if (a == "--stage-ahead") o.stage_ahead = std::atoi(val());
+        else if (a == "--stage-ahead") { o.stage_ahead = std::atoi(val()); o.stage_size_explicit = true; }
         else if (a == "--stage-ring") {
             o.stage_ring = std::atoi(val()) != 0;
             o.stage_ring_explicit = true;
         }
-        else if (a == "--stage-next") { o.stage_next = std::atoi(val()) != 0; q4_cli.stage_next = true; }
-        else if (a == "--stage-read-mib") { o.stage_read_mib = std::atoi(val()); q4_cli.stage_read = true; }
+        else if (a == "--stage-next") { o.stage_next = std::atoi(val()) != 0; q4_cli.stage_next = o.stage_next_explicit = true; }
+        else if (a == "--stage-read-mib") { o.stage_read_mib = std::atoi(val()); q4_cli.stage_read = o.stage_size_explicit = true; }
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
         else if (a == "--prompt-cache-every") cache.o.every = std::atoll(val());
@@ -9509,6 +9703,43 @@ int main(int argc, char** argv) {
         }
         return 2;
     }
+    if (o.deterministic) {
+        if (s.temperature != 0.f || o.batch || check || o.batch_mtp || probe || !follow.empty()) {
+            std::fprintf(stderr, "--deterministic requires temperature 0 and one sequence without probes or replay\n");
+            return 2;
+        }
+        const char* dmtp = std::getenv("STRATA_POLY_DMTP_DIR");
+        if (o.spec_auto || df2_auto || !o.draft_model.empty() || !o.dmtp_dir.empty() || (dmtp && *dmtp) ||
+            o.tree_window || (lookup_set && lookup) || o.partial_window || want_draft_screen) {
+            std::fprintf(stderr, "--deterministic supports only native MTP without lookup or adaptive windows\n");
+            return 2;
+        }
+        if (o.kv_resident || o.kv_block_cache || kv_block_stage_arg >= 0 || o.auto_kv ||
+            !pinned.empty() || !pin_dir.empty() || !cache.conv_cache_dir.empty() ||
+            !cache.shared_prefix_dir.empty() || !cache.o.disk_dir.empty()) {
+            std::fprintf(stderr, "--deterministic requires whole KV without persistent caches\n");
+            return 2;
+        }
+        // Reserve the whole context before the cache is sized. Placement and
+        // the split must not depend on past requests or host/device timings.
+        o.kv_grow = o.adaptive_vram = false;
+        o.freeze_experts = true;
+        o.cpu_share = 0;
+        o.expert_swaps = 0;
+        if (!o.draft || o.window == 1) {
+            o.draft = false;
+            o.window = 1;
+        }
+        lookup = 0;
+        cache.deterministic = true;
+        cache.park_auto = cache.o.radix_prefix = false;
+        cache.o.park_mib = cache.o.auto_prefix_mib = 0;
+        cache.o.park_slots = 0;
+        if (!want_serve || o.basinkv || o.prefill_cache_bias > 0 ||
+            o.checkpoint_dtype != CheckpointDtype::kF32) cache.o.checkpoints = 0;
+        std::fprintf(stderr, "strata-poly: deterministic: fixed expert placement and draft costs, text checkpoints=%d\n",
+                     cache.o.checkpoints);
+    }
 #if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
     if (!muse_assets.empty() && !worker_auto) {
         std::fprintf(stderr, "--muse-assets requires --auto\n");
@@ -9516,7 +9747,12 @@ int main(int argc, char** argv) {
     }
     if (worker_auto || o.spec_auto) {
         try {
-            if (auto target = muse_target(o.model)) {
+            if (!worker_auto) muse_file = auto_target(o.model, nano);
+            if (auto target = std::move(muse_file)) {
+                if (o.deterministic) {
+                    o.draft = false;   // no automatic external drafter discovery
+                    o.window = 1;
+                }
                 if (df2_auto || df2_limits || !spec_dir.empty() || probe || check || (lookup_set && lookup != 0))
                     throw std::invalid_argument("Muse Auto needs lookup 0 and no Qwen calibration or probe options");
                 if (context_set && o.max_context < 2)
@@ -9742,6 +9978,9 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    strata::poly::report_memory("before_load", [&](strata::poly::MemorySnapshot& s) {
+        sample_process(s, Session::min_free_mib_to_bytes(cache.min_free_mib), nullptr);
+    });
     const bool auto3 = o.spec_auto && o.auto_kv && o.window == 0;
     o.auto_window = auto3;
     bool enlarged_prompt = false;
@@ -9799,6 +10038,8 @@ int main(int argc, char** argv) {
         const Clock::time_point t0 = Clock::now();
         loaded = Engine::open(o);
         Engine& engine = *loaded;
+        if (o.deterministic && engine.guesses_at_once())
+            throw std::invalid_argument("--deterministic supports native MTP only, disable block guessing");
         cache.o.host_budget = engine.host_budget();
         if (cache.o.host_budget)
             std::fprintf(stderr, "strata-poly: %s\n", engine.host_status("ready", "loaded").c_str());
@@ -10060,6 +10301,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-poly: AIMD burst lookup window enabled (max_burst=%d)\n",
                          std::min(64, engine.max_burst_window()));
         int rc = 0;
+        if (!want_serve) {
+            ss.memory_report("ready");
+            ss.balance_idle_memory();
+        }
         if (want_serve) {
             rc = serve(ss);
         } else if ((long long) ids.size() + max_new > engine.max_context()) {
@@ -10116,7 +10361,7 @@ int main(int argc, char** argv) {
             }
             rc = once(ss, ids, pictures, image_pad, max_new, s, top_probs, cli_grammar.get());
         }
-        engine.save_profile();
+        if (!o.deterministic) engine.save_profile();
         // with the catch below and on_terminate(), every way out the engine takes itself leaves a last line: a log
         // that stops without one is of a process that crashed or that something else ended (#195)
         if (want_serve) std::fprintf(stderr, "strata-poly: the engine ends (exit code %d)\n", rc);

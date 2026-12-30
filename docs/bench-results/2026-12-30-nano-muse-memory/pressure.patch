@@ -1,0 +1,12 @@
+--- a/engine/src/poly/memory_report.hpp
++++ b/engine/src/poly/memory_report.hpp
+@@ -138,6 +138,9 @@
+     MemorySnapshot before;
+     try {
+         sample(before);
++        // Benchmark only. Raise the RAM floor for one idle decision.
++        if (before.ram_available && std::remove("ram.pressure") == 0)
++            before.ram_reserve = *before.ram_available + (uint64_t(8) << 30);
+     } catch (...) {
+         return false;
+     }

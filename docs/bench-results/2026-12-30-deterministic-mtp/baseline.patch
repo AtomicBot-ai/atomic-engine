@@ -1,0 +1,280 @@
+--- a/engine/src/poly/conversations.hpp
++++ b/engine/src/poly/conversations.hpp
+@@ -232,32 +232,4 @@
+     }
+
+-    // Only the active slot owns the live KV rows. Never resume a generated
+-    // tail, a session imported from disk or a differently sized final batch.
+-    // A short batch can be reused only if it ends just before the last ID
+-    // in both prompts. Full reads have the same shape on either branch.
+-    int64_t resume_deterministic(const std::vector<int32_t>& ids, int64_t stride) {
+-        std::lock_guard<std::recursive_mutex> lk(m_);
+-        Slot& s = cur();
+-        const int64_t end = (int64_t) ids.size() - 1;
+-        const int64_t limit = std::min(end, common(s.seq, ids));
+-        int64_t at = 0;
+-        for (const Checkpoint& m : s.marks) {
+-            if (m.pos > limit) break;
+-            if (m.canonical && m.state && (m.pos == end || m.pos % stride == 0)) at = m.pos;
+-        }
+-        if (!at) {
+-            drop();
+-            e_.reset();
+-            return 0;
+-        }
+-        cut(s, at);
+-        turn_ = prefix_ = -1;
+-        reset_radix_request();
+-        due_.clear();
+-        after_.clear();
+-        e_.load_state(state_at(s, at), at);
+-        return at;
+-    }
+-
+     /// Leaves the engine at the furthest point of `ids` that can be come back to, and returns that position.
+     /// When `allow_exact` is true (used only by prefill-only warm-ups that need no next-token logits), an exact
+@@ -609,15 +581,12 @@
+     /// due.  One sits before the last token of every prompt, so coming back to it leaves a token to read and the
+     /// logits that come with it.
+-    void before(int64_t at, bool last, bool canonical = false) {
++    void before(int64_t at, bool last) {
+         std::lock_guard<std::recursive_mutex> lk(m_);
+         if (o_.checkpoints < 1 || at < 1) return;
+         const bool is_extra = is_extra_mark(at);
+-        if (!canonical && !last && at != turn_ && at != prefix_ && at != fork_ && !is_extra &&
++        if (!last && at != turn_ && at != prefix_ && at != fork_ && !is_extra &&
+             (o_.every < 1 || at % o_.every != 0))
+             return;
+-        if (const BlobPtr b = mark(at, is_extra)) {
+-            e_.save_state(b->data());
+-            if (canonical) cur().marks.back().canonical = true;
+-        }
++        if (const BlobPtr b = mark(at, is_extra)) e_.save_state(b->data());
+         if (at == turn_ && has_mark(cur(), at)) cur().last_turn = at;
+         if (at == prefix_ && has_mark(cur(), at)) cur().last_prefix = at;
+@@ -2164,5 +2133,4 @@
+         BlobPtr state;
+         bool explicit_mark = false;   // carried into a later branch even if the client omits cache_control
+-        bool canonical = false;      // local, exact snapshot at a deterministic text read boundary
+     };
+     // The blob holds `count` rows from row `first`; the first `keep` of them are this conversation's.
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -739,9 +739,4 @@
+     /// saved (Clover on an 8 GB laptop wrote 57.7 tokens/s after a 32K prompt with its guesses, 61.6 without).
+     bool drafts() const { return next_ ? next_->drafts() : draft_ || (block_guess_ && (own_blocks() || all_cached())); }
+-    // save_state() heals a missing draft tail with zeros. Such a checkpoint
+-    // must not stand in for the state produced by an uninterrupted read.
+-    bool prompt_draft_ready() const {
+-        return (!draft_ || draft_pos_ == pos_) && (!next_ || next_->prompt_draft_ready());
+-    }
+     /// The guesses of a window come out of draft(token, 0, &p) together: asking for one more costs nothing.
+     bool guesses_at_once() const { return next_ ? next_->guesses_at_once() : block_guess_; }
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -873,5 +873,5 @@
+ struct CacheFlags {
+     CacheOptions o;
+-    bool deterministic = false;     // only reuse exact states from the same prefill schedule
++    bool independent = false;       // deterministic requests always start at token zero
+     long long min_free_mib = 2560;   // parking leaves this much physical RAM free
+     bool park_auto = true;           // --serve sizes the cache after loading unless given a numeric budget
+@@ -1314,5 +1314,4 @@
+           shared_prefix_dir(f.shared_prefix_dir),
+           conv_disk_stopper{conv_disk_writer} {
+-        if (flags.deterministic) policy.set_fixed_costs(nullptr, 0);
+         if (strata::poly::memory_auto())
+             for (Engine* card = &engine; card; card = card->memory_next()) memory_clocks.emplace_back();
+@@ -1606,19 +1605,10 @@
+         bool learn = calibration && !follow && !grammar && !prefill_only;
+         bool target_only = !calibration && auto_target && !select_dflash2(n, false);
+-        // Match the boundaries of a cold read, including its short final
+-        // batch. Never resume from the live end of a generated answer.
+-        const bool canonical = flags.deterministic && flags.o.checkpoints > 0 &&
+-                               pictures.at.empty() && co_read.empty() && !between;
+-        const int64_t stride = flags.o.every > 0
+-            ? std::min<int64_t>(engine.max_read(), flags.o.every) : engine.max_read();
+-        if (flags.deterministic) {
+-            engine.clear_fused_draft();
+-            if (canonical) {
+-                r.resume = kept.resume_deterministic(ids, stride);
+-            } else {
+-                kept.drop();
+-                engine.reset();
+-                r.resume = 0;
+-            }
++        // Reusing a prefix changes the sizes of the matrix products and can
++        // change expert choices even with identical weights and placement.
++        if (flags.independent) {
++            kept.drop();
++            engine.reset();
++            r.resume = 0;
+         } else {
+             r.resume = kept.resume(ids, prefill_only);
+@@ -1653,8 +1643,6 @@
+                          double(freed) / double(1ull << 30), had, engine.cached_experts());
+         }
+-        if (!flags.deterministic) {
+-            kept.turn_at(turn_at);
+-            if (prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
+-        }
++        kept.turn_at(turn_at);
++        if (prefix_at > 0 && prefix_at < n) kept.prefix_at(prefix_at);
+         if (flags.o.radix_prefix && extra_marks && !extra_marks->empty()) {
+             std::vector<int64_t> filtered;
+@@ -1680,5 +1668,5 @@
+         for (const auto& c : co_read) prefill_total += c.n;
+         const int prefill_scope_n = (int) std::min<int64_t>(prefill_total, INT_MAX);
+-        Engine::PrefillScope prefill_scope(engine, flags.deterministic ? int(n) : prefill_scope_n);
++        Engine::PrefillScope prefill_scope(engine, prefill_scope_n);
+         engine.begin_swap_prompt(!pictures_any && co_read.empty() && !prefill_only && n - r.resume >= engine.max_rows());
+         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
+@@ -1724,5 +1712,4 @@
+             int64_t room = std::min<int64_t>({text ? text_run : n - 1 - i,
+                                               text ? engine.max_read() : engine.max_rows(), most});
+-            if (flags.deterministic && !pictures_any) room = std::min(room, stride);
+             if (auto_target && text && room > engine.max_rows())
+                 room = std::min<int64_t>(room, auto_target->dflash2_read_limit());
+@@ -1737,8 +1724,7 @@
+             }
+             const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+-            if (!flags.deterministic) kept.before(i, last);
+-            else if (canonical && i > r.resume && engine.prompt_draft_ready()) kept.before(i, last, true);
++            kept.before(i, last);
+             if (text && !last) {
+-                if (!flags.deterministic) kept.inside(i, m, due);
++                kept.inside(i, m, due);
+                 marks.clear();
+                 for (const auto& d : due) marks.push_back({(int) d.first, d.second});
+@@ -1860,5 +1846,5 @@
+             return !(v != nullptr && v[0] == '0');
+         }();
+-        const bool omni_tree_on = !flags.deterministic && !calibration && omni_tree_enabled;
++        const bool omni_tree_on = !calibration && omni_tree_enabled;
+         if (look) {
+             const size_t prev_n = repeats_synced.size();
+@@ -2781,5 +2767,5 @@
+                 // extend up to M=15 and verify in ONE zero-replay RO burst_window() (captured CUDA Graph on full-VRAM,
+                 // 1-pass bit-plane LM head + cold-expert amortization on 8 GB offload). 100% lossless T=0!
+-                if (!flags.deterministic && !fit_windows && chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
++                if (!fit_windows && chain_cascade_on && ask && !use.lookup && active_tree == nullptr && !use_leviathan &&
+                     s.temperature <= 0.0f && card_picks && use.t == most && most >= 8 && engine.can_burst_window() &&
+                     engine.max_burst_window() >= 15) {
+@@ -4379,5 +4365,5 @@
+                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
+                 engine.reserve_mib(), (long long) engine.vram_free_mib(), (long long) engine.vram_used_mib(),
+-                int(!ss.flags.deterministic), (int) slots.size(),
++                int(!ss.flags.independent), (int) slots.size(),
+                 !slots.empty() ? 1 : 0, !slots.empty() && engine.co_reads() ? 1 : 0, (long long) ss.kept.pinned_tokens(),
+                 ss.kept.pinned_count(), (long long) ss.flags.o.auto_prefix_mib, ss.flags.o.auto_prefix_mib > 0 ? 1 : 0,
+@@ -4388,5 +4374,5 @@
+     if (strata::kernels::cvec().loaded()) std::printf(" cvec=1");
+ #endif
+-    if (ss.flags.deterministic) std::printf(" deterministic=1");
++    if (ss.flags.independent) std::printf(" deterministic=1");
+     if (engine.host_budget()) std::printf(" %s", engine.host_status("ready", "loaded").c_str());
+     if (extra_conv_info) {
+@@ -6369,5 +6355,5 @@
+             continue;
+         }
+-        if (ss.flags.deterministic && s.temperature != 0.f) {
++        if (ss.flags.independent && s.temperature != 0.f) {
+             std::printf("ERR --deterministic requires temperature=0\n");
+             std::fflush(stdout);
+@@ -6791,5 +6777,5 @@
+             co_due = co_used.size();
+         }
+-        if (!ss.flags.deterministic && ms_since(saved) >= kProfileSaveMs) {
++        if (!ss.flags.independent && ms_since(saved) >= kProfileSaveMs) {
+             try {
+                 engine.save_profile();
+@@ -7214,6 +7200,5 @@
+     std::fprintf(stderr, "Atomic options:\n"
+         "  --deterministic        repeat temperature-zero requests with the same build and placement\n"
+-        "                         single sequence, fixed expert placement, native MTP and exact text prefixes\n"
+-        "                         --no-draft disables MTP, --prompt-cache 0 disables reuse\n"
++        "                         one sequence, full prompt each time, no drafts or expert swaps\n"
+ #if defined(STRATA_POLY_NEMOCHONK) && defined(STRATA_GPU_METAL)
+         "  --serve --model PATH --auto    Nano IQ2_M on Metal, chat cache and local DFlash2 tree if available\n"
+@@ -7939,7 +7924,10 @@
+                 throw std::invalid_argument("--deterministic conflicts with --cpu-adaptive or --expert-cache");
+             no_draft = true;
+-#ifndef STRATA_GPU_METAL
++#ifdef STRATA_GPU_METAL
++            if (prefill_opts.chat_cache)
++                throw std::invalid_argument("--deterministic conflicts with --chat-cache");
++            no_chat_cache = true;
++#endif
+             std::fprintf(stderr, "Nano deterministic: fixed expert placement, no draft, adaptation or cache reuse\n");
+-#endif
+         }
+         if (no_draft && explicit_draft)
+@@ -7952,7 +7940,4 @@
+         if (serve && auto_mode && !no_chat_cache) prefill_opts.chat_cache = true;
+         if (prefill_opts.chat_cache && !serve) throw std::invalid_argument("--chat-cache requires --serve");
+-        if (prefill_opts.deterministic)
+-            std::fprintf(stderr, "Nano deterministic: fixed expert placement, no draft, prefix cache=%s\n",
+-                         prefill_opts.chat_cache ? "complete prompt tiles only" : "off");
+ #endif
+         const auto nano_host = [](strata::poly::MemorySnapshot& s) {
+@@ -9496,8 +9481,7 @@
+             return 2;
+         }
+-        const char* dmtp = std::getenv("STRATA_POLY_DMTP_DIR");
+-        if (o.spec_auto || df2_auto || !o.draft_model.empty() || !o.dmtp_dir.empty() || (dmtp && *dmtp) ||
+-            o.tree_window || (lookup_set && lookup) || o.partial_window || want_draft_screen) {
+-            std::fprintf(stderr, "--deterministic supports only native MTP without lookup or adaptive windows\n");
++        if (o.spec_auto || df2_auto || !o.draft_model.empty() || !o.dmtp_dir.empty() ||
++            o.window > 1 || (lookup_set && lookup) || o.partial_window || want_draft_screen) {
++            std::fprintf(stderr, "--deterministic conflicts with speculative decoding, window > 1 or lookup > 0\n");
+             return 2;
+         }
+@@ -9505,26 +9489,20 @@
+             !pinned.empty() || !pin_dir.empty() || !cache.conv_cache_dir.empty() ||
+             !cache.shared_prefix_dir.empty() || !cache.o.disk_dir.empty()) {
+-            std::fprintf(stderr, "--deterministic requires whole KV without persistent caches\n");
++            std::fprintf(stderr, "--deterministic requires whole KV and independent prompts without persistent caches\n");
+             return 2;
+         }
+         // Reserve the whole context before the cache is sized. Placement and
+         // the split must not depend on past requests or host/device timings.
+-        o.kv_grow = o.adaptive_vram = false;
++        o.kv_grow = o.adaptive_vram = o.draft = false;
+         o.freeze_experts = true;
+         o.cpu_share = 0;
+         o.expert_swaps = 0;
+-        if (!o.draft || o.window == 1) {
+-            o.draft = false;
+-            o.window = 1;
+-        }
++        o.window = 1;
+         lookup = 0;
+-        cache.deterministic = true;
++        cache.independent = true;
+         cache.park_auto = cache.o.radix_prefix = false;
+         cache.o.park_mib = cache.o.auto_prefix_mib = 0;
+-        cache.o.park_slots = 0;
+-        if (!want_serve || o.basinkv || o.prefill_cache_bias > 0 ||
+-            o.checkpoint_dtype != CheckpointDtype::kF32) cache.o.checkpoints = 0;
+-        std::fprintf(stderr, "strata-poly: deterministic: fixed expert placement and draft costs, text checkpoints=%d\n",
+-                     cache.o.checkpoints);
++        cache.o.park_slots = cache.o.checkpoints = 0;
++        std::fprintf(stderr, "strata-poly: deterministic: fixed expert placement, full prompts, no drafts\n");
+     }
+ #if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
+@@ -9536,8 +9514,4 @@
+         try {
+             if (auto target = muse_target(o.model)) {
+-                if (o.deterministic) {
+-                    o.draft = false;   // no automatic external drafter discovery
+-                    o.window = 1;
+-                }
+                 if (df2_auto || df2_limits || !spec_dir.empty() || probe || check || (lookup_set && lookup != 0))
+                     throw std::invalid_argument("Muse Auto needs lookup 0 and no Qwen calibration or probe options");
+@@ -9820,6 +9794,4 @@
+         loaded = Engine::open(o);
+         Engine& engine = *loaded;
+-        if (o.deterministic && engine.guesses_at_once())
+-            throw std::invalid_argument("--deterministic supports native MTP only, disable block guessing");
+         cache.o.host_budget = engine.host_budget();
+         if (cache.o.host_budget)

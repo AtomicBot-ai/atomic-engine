@@ -3,9 +3,7 @@
 #include "strata/poly/kernels.hpp"
 #include "muse_cpu.hpp"
 #include "muse_tree.hpp"
-#if defined(__linux__)
 #include "muse_prefill.hpp"
-#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -409,9 +407,7 @@ void launch_iq(const void* gate, const void* up, const int4* codes, float* y, fl
 } // namespace
 
 #include "muse_iq2_decode.cuh"
-#if defined(__linux__)
 #include "muse_prefill.cuh"
-#endif
 
 void ffn_mmvq(int type, const void* gate, const void* up, const void* q81, void* scratch, float* y, float* y2,
               int width, int channels, int n, void* stream) {

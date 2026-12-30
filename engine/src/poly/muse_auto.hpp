@@ -6,6 +6,7 @@
 #include <algorithm>
 #include "strata/quant/types.hpp"
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -80,9 +81,21 @@ constexpr int graph_last_position(std::string_view gpu, std::string_view mode) {
     return gpu == "NVIDIA GeForce RTX 3090" ? 1024 : 16384 - 8;
 }
 
-constexpr bool fast_prefill_profile(std::string_view gpu, int context, int batch) {
-    return (gpu == "NVIDIA GeForce RTX 5090" || gpu == "NVIDIA GeForce RTX 3090") &&
-           context == 16384 && batch == 512;
+constexpr bool fast_projection_requested(std::string_view mode, int batch, bool host, bool mmq) {
+    return (mode == "auto" || mode == "1") && batch == 512 && !host && mmq;
+}
+
+// The dense projection uses the ordinary MMQ input and GGUF weights.
+// Partial batches and other tensor shapes stay on the regular MMQ kernel.
+constexpr bool xxs_projection(int rows, int type, int in, int out) {
+    return rows == 512 && type == int(quant::Type::IQ2_XXS) &&
+           ((in == 6656 && out == 19968) || (in == 19968 && out == 6656));
+}
+
+// SWA changes the summation order. Keep the previously checked verifier
+// and context, independent of which device can run the dense projections.
+constexpr bool checked_swa(std::string_view gpu, int context, int batch, int warps) {
+    return gpu == "NVIDIA GeForce RTX 5090" && context == 16384 && batch == 512 && warps == 8;
 }
 
 // Server weights and upload slots are fixed for the worker lifetime.
@@ -124,7 +137,7 @@ inline uint64_t target_bytes(const GgufFile& file) {
     return used;
 }
 
-// Linux RTX 3070, 4K FP16 KV, native IQ2 weights and MMQ, no drafter.
+// Resident native IQ2 weights and MMQ, no drafter. Subtract context_extra first.
 // Account for all KV pages, prompt scratch and allocator overhead in addition
 // to the caller's free-memory reserve. A forced prompt batch is never reduced.
 struct ResidentTarget {
@@ -135,7 +148,7 @@ struct ResidentTarget {
 inline ResidentTarget resident_target(uint64_t free, uint64_t weights, int reserve_mib, int fixed_rows,
                                       bool wide = false) {
     const auto reserve = uint64_t(std::max(768, reserve_mib)) * MiB;
-    if (wide && !fixed_rows && free >= weights + 2048 * MiB) {
+    if (wide && (!fixed_rows || fixed_rows == 512) && free >= 2048 * MiB && weights <= free - 2048 * MiB) {
         const auto overhead = reserve + 320 * MiB + prompt_extra(512, true) - prompt_extra(128, true);
         if (free >= overhead && weights <= free - overhead) return {512, free - overhead};
     }
@@ -147,7 +160,7 @@ inline ResidentTarget resident_target(uint64_t free, uint64_t weights, int reser
     return {};
 }
 
-// A small shortfall on the 8 GiB 3070 can be covered by streaming the last
+// A small shortfall on a tight memory budget can be covered by streaming the last
 // two FFNs. place() also charges both upload slots and checks pinned RAM.
 inline ResidentTarget staged_target(uint64_t free, uint64_t weights, int reserve_mib, uint64_t ram) {
     const auto small = resident_target(free, 0, reserve_mib, 32);
@@ -156,7 +169,7 @@ inline ResidentTarget staged_target(uint64_t free, uint64_t weights, int reserve
     return small;
 }
 
-// Legion, WDDM, 8 GiB. The OS keeps part of the physical reserve
+// WDDM. The OS keeps part of the physical reserve
 // outside the CUDA allocation budget. Require space in both budgets.
 // Smaller batches remove the MMQ workspace and shrink the score buffer.
 inline ResidentTarget wddm_target(uint64_t physical, uint64_t allocatable, uint64_t weights,
@@ -171,6 +184,23 @@ inline ResidentTarget wddm_target(uint64_t physical, uint64_t allocatable, uint6
             return {rows, usable - workspace};
     }
     return {};
+}
+
+// Optional physical reading on WDDM. Zero means unavailable, so the
+// compact WDDM plan and any speculative widening are both disabled.
+inline ResidentTarget prefill_target(uint64_t allocatable, std::optional<uint64_t> physical, uint64_t weights,
+                                     int reserve_mib, int fixed, int context, uint64_t extra, bool wide) {
+    const auto free = std::min(allocatable, physical.value_or(allocatable));
+    const auto plan = resident_target(free > extra ? free - extra : 0, weights, reserve_mib, fixed,
+                                      wide && context >= 512);
+    if (!physical || plan.rows > 32) return plan;
+    return wddm_target(*physical, allocatable, weights, reserve_mib, fixed, context);
+}
+
+// DFlash weights are separate from the target. Only widen a resident
+// placement if both still fit after charging the wider prompt workspace.
+constexpr bool fits_with_draft(uint64_t budget, uint64_t target, uint64_t draft) {
+    return budget >= target && draft <= budget - target;
 }
 
 // A suffix on the host needs two device upload slots. The IQ4_XS

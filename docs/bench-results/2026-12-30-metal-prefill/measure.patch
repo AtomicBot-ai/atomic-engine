@@ -1,0 +1,95 @@
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1682,6 +1682,10 @@
+         Engine::PrefillScope prefill_scope(engine, flags.deterministic ? int(n) : prefill_scope_n);
+         engine.begin_swap_prompt(!pictures_any && co_read.empty() && !prefill_only && n - r.resume >= engine.max_rows());
+         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
++        double checkpoint_ms = 0;
++        const auto start_ab = engine.stats();
++        const auto start_h2d = start_ab.htod_bytes;
++        const auto draft_calls = engine.read_draft_calls_for_test();
+         for (int64_t i = r.resume; i < n;) {
+             // Commit a completed tiled read even if cancellation arrived
+             // after its last layer. Only the pool has all of those rows.
+@@ -1737,7 +1741,11 @@
+             }
+             const int64_t m = last ? 1 : text ? room : engine.whole(i, kept.until_checkpoint(i, room));
+             if (!flags.deterministic) kept.before(i, last);
+-            else if (canonical && i > r.resume && engine.prompt_draft_ready()) kept.before(i, last, true);
++            else if (canonical && i > r.resume && engine.prompt_draft_ready()) {
++                const auto t = Clock::now();
++                kept.before(i, last, true);
++                checkpoint_ms += ms_since(t);
++            }
+             if (text && !last) {
+                 if (!flags.deterministic) kept.inside(i, m, due);
+                 marks.clear();
+@@ -1804,6 +1812,15 @@
+         const auto ple_read = calibration && calibration->auto_kv ? auto_target->auto_ple_us() : 0;
+         kept.prompt_was(n);
+         r.prompt_ms = ms_since(t0);
++        const auto end_ab = engine.stats();
++        std::fprintf(stderr, "METAL_AB %lld %lld %.3f %.3f\n",
++                     (long long)(end_ab.halves[0] - start_ab.halves[0]),
++                     (long long)(end_ab.halves[1] - start_ab.halves[1]),
++                     end_ab.ring_wait_ms - start_ab.ring_wait_ms,
++                     end_ab.route_wait_ms - start_ab.route_wait_ms);
++        std::fprintf(stderr, "AB %.3f %lld %lld\n", checkpoint_ms,
++                     (long long) (engine.stats().htod_bytes - start_h2d),
++                     (long long) (engine.read_draft_calls_for_test() - draft_calls));
+         if (std::strcmp(r.finish, "cancel") == 0) return r;
+         // the prefix snapshot reads the attention rows: take it while the cache is still whole in VRAM (--kv-block-stage-above)
+         if (on_prefill_done && *on_prefill_done) (*on_prefill_done)();
+@@ -1911,6 +1928,15 @@
+         const auto show = [&](int32_t t, bool flush = true) {
+             on_token(t);
+             if (flush) flush_tokens();
++            if (r.produced == 0) {
++                if (!picked_from) throw std::runtime_error("first logits unavailable");
++                FILE* f = std::fopen("first.f32", "ab");
++                if (!f) throw std::runtime_error("cannot open first.f32");
++                const size_t count = (size_t) engine.n_vocab();
++                const size_t written = std::fwrite(picked_from, sizeof(float), count, f);
++                if (std::fclose(f) != 0 || written != count)
++                    throw std::runtime_error("short first.f32");
++            }
+             ++r.produced;
+             if (learn) {
+                 sample_end = Clock::now();
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -8443,6 +8443,7 @@
+     }
+     staged_il_ = -1;
+     ring_il_ = -1;
++    ++stats_.halves[slot];
+     MetalStageJob job;
+     job.L = &L;
+     job.il = il;
+@@ -8465,6 +8466,7 @@
+ }
+ 
+ void Engine::metal_stage_wait(unsigned slot) {
++    const auto ts = Clock::now();
+     std::exception_ptr err;
+     {
+         std::unique_lock<std::mutex> lk(mstage_mu_);
+@@ -8472,6 +8474,7 @@
+         err = std::exchange(mstage_err_, nullptr);
+     }
+     std::atomic_thread_fence(std::memory_order_acquire);
++    stats_.ring_wait_ms += ms_since(ts);
+     if (err) std::rethrow_exception(err);
+ }
+ 
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -407,6 +407,8 @@
+ /// A routed expert is run from the VRAM cache or on the CPU when tokens come a few at a time, as an answer's do
+ /// (gpu_experts, cpu_experts), and in a prompt batch from the cache or the staging buffer (batch_*).
+ struct Stats {
++    int64_t halves[2] = {};
++    double ring_wait_ms = 0;
+     int64_t tokens = 0, gpu_experts = 0, cpu_experts = 0, batch_cached = 0, batch_staged = 0;
+     int64_t swapped_experts = 0;   ///< experts that took a cached one's slot (follow())
+     int64_t tail_experts = 0;      ///< a token's experts left out by Options::tail_skip

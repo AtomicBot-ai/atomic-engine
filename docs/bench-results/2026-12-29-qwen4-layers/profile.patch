@@ -1,0 +1,322 @@
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -128,6 +128,58 @@
+ #include <sys/sysctl.h>
+ #include <unistd.h>
+ #endif
++
++#include <map>
++
++// Benchmark only. Each label names the interval starting at its event.
++// Use a single request thread, one CUDA device and one main compute stream.
++namespace strata::poly {
++void q4_qsa_union_override(int mode) noexcept;
++struct LayerTimer {
++    struct Point { cudaEvent_t ev{}; const char* name{}; int bucket = 0; };
++    std::vector<Point> pts;
++    size_t used = 0;
++    int bucket = 0;
++    bool draft = false;
++    cudaStream_t stream;
++    static void check(cudaError_t code) {
++        if (code != cudaSuccess) throw std::runtime_error(cudaGetErrorString(code));
++    }
++    LayerTimer(cudaStream_t s, int packs, int turns) : pts((size_t)packs * turns * 28 + 2), stream(s) {
++        for (auto& p : pts) check(cudaEventCreate(&p.ev));
++    }
++    ~LayerTimer() { for (auto& p : pts) cudaEventDestroy(p.ev); }
++    void mark(const char* name) {
++        auto& p = pts.at(used++);
++        p.name = draft ? "draft" : name;
++        p.bucket = bucket;
++        check(cudaEventRecord(p.ev, stream));
++    }
++    void report(int tokens) {
++        using Key = std::pair<int, std::string>;
++        std::map<Key, std::pair<int, double>> totals;
++        for (size_t i = 1; i < used; ++i) {
++            const auto& prev = pts[i-1];
++            float ms = 0;
++            check(cudaEventElapsedTime(&ms, prev.ev, pts[i].ev));
++            auto& t = totals[{prev.bucket, prev.name}];
++            t.first++;
++            t.second += ms;
++        }
++        float span = 0;
++        check(cudaEventElapsedTime(&span, pts[0].ev, pts[used-1].ev));
++        std::fprintf(stderr, "LAYER_SPAN tokens=%d events=%zu ms=%.6f\n", tokens, used, span);
++        for (const auto& t : totals)
++            std::fprintf(stderr, "LAYER_TIME tokens=%d bucket=%d stage=%s count=%d ms=%.6f\n",
++                         tokens, t.first.first, t.first.second.c_str(), t.second.first, t.second.second);
++    }
++};
++static thread_local LayerTimer* current_timer = nullptr;
++void layer_tick(const char* name) {
++    if (current_timer) current_timer->mark(name);
++}
++} // namespace strata::poly
++
+ 
+ namespace strata::poly {
+ namespace {
+@@ -17094,6 +17146,7 @@
+     std::optional<SameX> moe_same;
+     if (quantize_once()) moe_same.emplace(*this);
+ #endif
++    layer_tick("moe_route");
+     router_scores(L, n);
+     // Routed on the card, a batch hands the host its picks: the host took longer to route a batch of 1,024 tokens
+     // than the card took for its experts.
+@@ -17169,6 +17222,7 @@
+     }
+     ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
+ 
++    layer_tick("moe_shared");
+ #if defined(STRATA_GPU_METAL)
+     if (!shared_done) moe_shared(L, il, n);
+     moe_same.reset();
+@@ -17176,6 +17230,7 @@
+     moe_shared(L, il, n);
+ #endif
+ 
++    layer_tick("moe_host_gap");
+     // read() takes a layer's calls one after the other, so the buffer may hold this layer's experts from the
+     // call before (staged_).  The ones copied ahead do not depend on the routing and are this call's too.  A
+     // later round is this call's only if it routes to the same experts, and waiting to see means nothing is
+@@ -17608,6 +17663,7 @@
+         }
+         b[n_chan] = at;
+     }
++    layer_tick("moe_tables");
+     const size_t n_tab =
+         3 * cap + 3 * (size_t) n_expert_ + 3 + kClasses * cb_row + 2 * n_tile * tile_row * (n_tile > 1);
+     const int n_ex = (es.gate || es.up) && rg > 0 ? rg : 0;
+@@ -17813,6 +17869,7 @@
+         } else
+ #endif
+         {
++        layer_tick("moe_quant");
+         if (rg > 0) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mq_, gt, n_embd_, n_embd_, q_rows, st_);
+         if (rg > 0 && L.mixed()) Mmq::quantize(xn_, tok_of ? nullptr : d_tok, mqu_, ut, n_embd_, n_embd_, q_rows, st_);
+ 
+@@ -17859,6 +17916,7 @@
+ #else
+         constexpr bool swi = false;
+ #endif
++        layer_tick("moe_cached_gate_up");
+         if (by_at) {
+             each_class_at([&](int g0, int m, int most) {
+                 mul_at(slot0, g0, gt, gu_rows, n_embd_, m, mq_, iota_, q_rows, most, gu_, ff2, tok_of);
+@@ -17877,6 +17935,7 @@
+                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
+             }
+         }
++        layer_tick("moe_cached_act");
+         if (rc > 0 && !swi) {
+             if (fused) {
+                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
+@@ -17896,6 +17955,7 @@
+                 }
+             }
+         }
++        layer_tick("moe_cached_down");
+         if (by_at) {
+             each_class_at([&](int g0, int m, int most) {
+                 mul_at(slot0 + gu2, g0, dt, n_embd_, ff, m, mq2_, d_place, rc, most, dx_, n_embd_, nullptr);
+@@ -18166,6 +18226,7 @@
+             const int r0 = round_row_[(size_t) r], rows = round_row_[(size_t) r + 1] - r0;
+             const unsigned slot = (ring_base + (unsigned) r) & 1u;
+             const uint8_t* const sb = stage_ + (ring ? (size_t) slot * ring_stride_ : 0);   // this round's staged experts
++            layer_tick("moe_staging");
+ #if defined(STRATA_GPU_METAL)
+             if (metal_ring) {
+                 if (rows == 0) continue;
+@@ -18191,6 +18252,7 @@
+                 if (ring) ring_after(r);
+                 continue;
+             }
++            layer_tick("moe_staged_gate_up");
+             int most = 0;
+             for (int g = g0; g < g0 + m; ++g) most = std::max(most, rows_of(g));
+             // with size classes, a launch for each class that has rows in the round, as wide a tile as its experts need
+@@ -18208,6 +18270,7 @@
+                 mmq_->mul(sb, gt, gu_rows, n_embd_, step, m, mq_, b, iota_, q_rows, top, gu_, ff2, st_, tok_of);
+                 up_mul(sb, step, m, b, top);
+             });
++            layer_tick("moe_staged_act");
+             ExpertScales er = es;
+             if (er.ids) er.ids += r0;
+             if (fused) {
+@@ -18232,6 +18295,7 @@
+                     Mmq::quantize(hx_ + (size_t) r0 * ff, nullptr, mq2_, dt, ff, ff, rows, st_);
+                 }
+             }
++            layer_tick("moe_staged_down");
+             each_class([&](int k, int top) {
+                 const int32_t* b = (n_tile == 1 ? d_rel + (g0 - n_cached + r)
+                                                 : d_tb + (size_t) (n_tile + k) * tile_row + (size_t) (g0 - n_cached + r));
+@@ -18374,6 +18438,7 @@
+             share_[size] = std::clamp(0.5 * share_[size] + 0.5 * g / (c + g), 0.05, 0.95);
+         }
+     }
++    layer_tick("moe_sum");
+ #if defined(STRATA_GPU_SYCL)
+     if (dxh) moe_sum_half(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+     else
+@@ -23419,6 +23484,7 @@
+         moe_shared(L, il, n);
+         if (moe(L, il, n)) moe_add(n);
+     }
++    layer_tick("other_tail");
+     layer_tail(L, il, n);
+ }
+ 
+@@ -23752,6 +23818,23 @@
+ #endif
+     // Count requested residual copy sizes and the expert uploads tracked by stats_.
+     // This excludes swap counters and uninstrumented paths such as next_copy() from next_pin_.
++    // One letter per benchmark read. Lower case enables the event timeline.
++    static size_t read_index = 0;
++    const char* plan = std::getenv("BENCH_PLAN");
++    if (!plan || read_index >= std::strlen(plan)) throw std::runtime_error("BENCH_PLAN exhausted");
++    const char mode = plan[read_index++];
++    if (!std::strchr("aAtTwW", mode)) throw std::runtime_error("unknown BENCH_PLAN mode");
++    staged_tiles_.clear();
++    if (mode == 'T' || mode == 't') staged_tiles_ = {32, 64};
++    q4_qsa_union_override(mode == 'W' || mode == 'w' ? 0 : -1);
++    std::fprintf(stderr, "LAYER_CASE index=%zu mode=%c tokens=%d classes=%zu\n",
++                 read_index, mode, n, staged_tiles_.size()+1);
++    std::unique_ptr<LayerTimer> timer;
++    struct TimerReset { ~TimerReset() { current_timer = nullptr; } } timer_reset;
++    if (trace_pcie && mode >= 'a' && mode <= 'z') {
++        timer.reset(new LayerTimer(cs(st_), n_packs, hi_ - lo_ + 1));
++        current_timer = timer.get();
++    }
+     const auto pcie_start = trace_pcie ? Clock::now() : Clock::time_point{};
+     const int64_t expert_start = trace_pcie ? stats_.htod_bytes : 0;
+     unsigned long long residual_h2d = 0, residual_d2h = 0;
+@@ -24069,7 +24152,14 @@
+ #endif
+             for (int p = 0; p < n_packs; ++p) {
+                 const Pack& pk = packs_[(size_t) p];
++                if (timer) {
++                    timer->bucket = pk.at / 8192;
++                    timer->draft = false;
++                    timer->mark("other_residual_wait");
++                    timer->draft = il >= n_layer_;
++                }
+                 if (host && !uma_res) ck(cudaStreamWaitEvent(cs(st_), (cudaEvent_t) ev_in_[p % 2], 0), "read");
++                layer_tick("other_head");
+                 if (il < n_layer_ && pk.n > 1) {
+                     ring_last_call_ = p == n_packs - 1;   // (STRATA_POLY_STAGE_NEXT: the layer's last call)
+                     prefill_more_packs_ = (n_co == 0 && !ring_last_call_);
+@@ -24113,6 +24203,8 @@
+                         }
+                     }
+                 }
++                if (timer) timer->draft = false;
++                layer_tick("other_pack");
+                 if (p == 0 && il < n_layer_ && cross_layer_prefetch) {
+                     int next_il = il + 1;
+                     const int lim = std::min(hi_, n_layer_);
+@@ -24145,6 +24237,7 @@
+             }
+             if (tiled_read_end_) seal_read_tile();
+         }
++        layer_tick("end");
+         if (host && !uma_res) ck(cudaStreamSynchronize(cs(rs_)), "read");
+         if (up_) ck(cudaStreamSynchronize(cs(up_)), "read");
+         sync_st("read");
+@@ -24198,6 +24291,7 @@
+                      "residual_h2d_bytes=%llu residual_d2h_bytes=%llu expert_h2d_bytes=%lld dur_ms=%.3f\n",
+                      n, n_packs, rows_, turns, r_bytes, (int) host, residual_h2d, residual_d2h,
+                      (long long) (stats_.htod_bytes - expert_start), ms_since(pcie_start));
++    if (timer) timer->report(n);
+     return true;
+ }
+ 
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -58,6 +58,7 @@
+ #endif
+ 
+ namespace strata::poly {
++void layer_tick(const char* name);
+ 
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+ namespace {
+@@ -4453,6 +4454,7 @@
+             lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+         }
+     }
++    layer_tick("gdn_recurrence");
+ 
+ #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+     // Opt-in NInfer-style fused chunk-16 GDN prompt recurrence (STRATA_POLY_GDN_PROMPT=1): reads qkv_gate_ and
+@@ -4470,6 +4472,7 @@
+                                 fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_,
+                                 alpha_, beta_, qkv_, (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float),
+                                 s_dim_, v_heads_, k_heads_, n, rms_eps_, true, st_)) {
++            layer_tick("gdn_out");
+             lin(B.wo, gated_, ao_, n);
+             return;
+         }
+@@ -6138,6 +6141,7 @@
+     attn_store(B, S, pos, n, qkv_proj_done);
+ #endif
+ 
++    layer_tick(use_qsa ? "attn_pre_select" : "attn_dense");
+     const Kvq8 kq8 = q8 ? Kvq8{S.k_codes, S.k_scales, kv_rs_} : Kvq8{};
+     const Kvq8 vq8 = q8 ? Kvq8{S.v_codes, S.v_scales, kv_rs_} : Kvq8{};
+     const uint16_t* kc = q8 ? nullptr : S.keys;
+@@ -6230,10 +6234,13 @@
+ #endif
+                 at_c = hk_at_off_ + piece;
+             }
++            layer_tick("attn_score");
+             q4_qsa_score(idx_q_ + (size_t) off * iq, S.idx_pool, score_, max_blocks, max_blocks,
+                          idx_heads_, idx_dim_, B.idx_block, pos + off, m, st_, at_c);
++            layer_tick("attn_topk");
+             q4_qsa_topk(score_, max_blocks, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                         top_blocks, B.idx_block, pos + off, m, st_, at_c);
++            layer_tick("attn_sparse");
+             if (hk_rec) {
+                 hk_attend(S, q_ + (size_t) off * hq, att_ + (size_t) off * hq, m, pos, n, at);
+                 continue;
+@@ -6330,6 +6337,7 @@
+                0, 0, false, at, at ? room(n) : 0, 0, kq8, vq8, nullptr, score_floats_);
+     }
+ 
++    layer_tick("attn_out");
+     if (attn_gated_done) {
+         lin(B.wo, att_, ao_, n, q_wo ? q8_ : nullptr);
+     } else if (q_wo) {
+@@ -6994,8 +7002,10 @@
+             }
+         }
+     }
++    layer_tick(B.gdn ? "gdn_in" : "attn_in");
+     if (B.gdn) gdn(B, S, n);
+     else attn(B, S, il, pos_, n);
++    layer_tick("other_ffn_norm");
+     dbg("attn", il, ao_, n_embd_);
+     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, gr_xq, gr_inj_ffn_, n);
+     dbg("ffn_in", il, xn_, n_embd_);
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1816,6 +1816,15 @@
+         const auto show = [&](int32_t t, bool flush = true) {
+             on_token(t);
+             if (flush) flush_tokens();
++            // Capture the first distribution only, after the first token was sent.
++            if (r.produced == 0 && n >= 8192) {
++                if (!picked_from) throw std::runtime_error("first logits unavailable");
++                FILE* f = std::fopen("first.f32", "ab");
++                if (!f) throw std::runtime_error("cannot open first.f32");
++                const size_t count = (size_t) engine.n_vocab();
++                const size_t written = std::fwrite(picked_from, sizeof(float), count, f);
++                if (std::fclose(f) != 0 || written != count) throw std::runtime_error("short first.f32");
++            }
+             ++r.produced;
+             if (learn) {
+                 sample_end = Clock::now();

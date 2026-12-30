@@ -571,6 +571,11 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_link_libraries(poly_cold_lut_cache_test PRIVATE strata_quant)
   add_test(NAME poly_cold_lut_cache_test COMMAND poly_cold_lut_cache_test)
   set_tests_properties(poly_cold_lut_cache_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_auto_prefill_test ${S}/poly/auto_prefill_test.cpp)
+  add_test(NAME poly_auto_prefill_test COMMAND poly_auto_prefill_test)
+  add_executable(poly_memory_policy_test ${S}/poly/memory_policy_test.cpp)
+  target_include_directories(poly_memory_policy_test PRIVATE ${STRATA_ROOT}/include)
+  add_test(NAME poly_memory_policy_test COMMAND poly_memory_policy_test)
   add_executable(poly_memory_test poly_tests/memory_test.cpp ${S}/core/conversation_memory.cpp)
   target_include_directories(poly_memory_test PRIVATE ${STRATA_ROOT}/include ${S}/poly ${_strata_ggml_root}/ggml/include ${_strata_ggml_root}/ggml/src)
   target_link_libraries(poly_memory_test PRIVATE strata_quant ggml-base)
@@ -606,6 +611,14 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
     $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-lfm.gguf)
   set_tests_properties(poly_protocol_test PROPERTIES LABELS "metal;gpu;poly;synthetic"
     RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_lfm)
+  add_test(NAME poly_deterministic_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/deterministic_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-lfm.gguf)
+  set_tests_properties(poly_deterministic_test PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_lfm)
+  add_test(NAME poly_deterministic_mtp_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/poly_tests/deterministic_test.py
+    $<TARGET_FILE:strata-poly> ${CMAKE_CURRENT_BINARY_DIR}/tiny-qwen35moe.gguf --mtp)
+  set_tests_properties(poly_deterministic_mtp_test PROPERTIES LABELS "metal;gpu;poly;synthetic"
+    RESOURCE_LOCK metal_gpu TIMEOUT 120 FIXTURES_REQUIRED tiny_qwen35moe)
 endif()
 
 if(STRATA_METAL_POLY AND BUILD_TESTING)

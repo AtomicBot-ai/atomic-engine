@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 209 folders and 3 loose files, 3556 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 227 folders and 3 loose files, 3842 files in all.
 
 
 ## 2026-09
@@ -235,6 +235,24 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-17-qwen4-auto3-ple](2026-12-17-qwen4-auto3-ple/) | Qwen4 Auto 3 on CUDA with 16 and 32 GiB host memory budgets | 5 |
 | [2026-12-28-muse-glimmer](2026-12-28-muse-glimmer/) | Muse Glimmer 1.5 30B on eight devices, 28 December 2026 | 23 |
 | [2026-12-28-nemochonk-vast](2026-12-28-nemochonk-vast/) | NemoChonk Nano 95B A7B Preview on Vast.ai (28 December 2026) | 155 |
+| [2026-12-29-desktop-memory](2026-12-29-desktop-memory/) | Desktop RAM and VRAM across two architectures on RTX 4070 Laptop | 7 |
+| [2026-12-29-memory-speed](2026-12-29-memory-speed/) | Automatic memory balancing and inference speed on RTX 4070 Laptop | 4 |
+| [2026-12-29-qwen4-gr](2026-12-29-qwen4-gr/) | Qwen4-35B-A3B gated residual mixing and RMSNorm on RTX 4070 Laptop | 7 |
+| [2026-12-29-qwen4-layers](2026-12-29-qwen4-layers/) | Qwen4-35B-A3B CUDA prefill stages on RTX 4070 Laptop | 8 |
+| [2026-12-29-qwen4-pcie](2026-12-29-qwen4-pcie/) | Qwen4-35B-A3B prefill over PCIe on RTX 4070 Laptop | 7 |
+| [2026-12-30-cuda-memory-auto](2026-12-30-cuda-memory-auto/) | Automatic CUDA memory balancing on Windows and Linux | 4 |
+| [2026-12-30-deterministic-mtp](2026-12-30-deterministic-mtp/) | Deterministic MTP and prefix reuse on RTX 4070 Laptop | 8 |
+| [2026-12-30-metal-agg](2026-12-30-metal-agg/) | Deterministic MoE grouping on Metal | 18 |
+| [2026-12-30-metal-prefill](2026-12-30-metal-prefill/) | Metal expert staging on M4 Max | 20 |
+| [2026-12-30-moe-determinism](2026-12-30-moe-determinism/) | Deterministic MoE mode on RTX 4070 Laptop | 9 |
+| [2026-12-30-muse-nano-auto](2026-12-30-muse-nano-auto/) | Muse Glimmer and NemoChonk Nano Auto prefill on RTX 4090 and 3070 | 22 |
+| [2026-12-30-muse-nano-release](2026-12-30-muse-nano-release/) | Muse Glimmer and NemoChonk Nano in the Linux CUDA 13 release candidate | 31 |
+| [2026-12-30-nano-muse-memory](2026-12-30-nano-muse-memory/) | Idle memory balancing for NemoChonk Nano and Muse Glimmer on CUDA | 18 |
+| [2026-12-30-nano-windows-cache](2026-12-30-nano-windows-cache/) | NemoChonk Nano IQ2_M cache on Windows CUDA | 36 |
+| [2026-12-30-prefill-auto](2026-12-30-prefill-auto/) | Automatic CUDA prefill in atomic-engine | 22 |
+| [2026-12-30-prefill-vast](2026-12-30-prefill-vast/) | Deterministic CUDA prefill on three RTX cards | 40 |
+| [2026-12-30-qwen4-deterministic-prefill](2026-12-30-qwen4-deterministic-prefill/) | Deterministic Qwen4 prefill on RTX 4070 Laptop | 12 |
+| [2026-12-30-qwen4-repeat](2026-12-30-qwen4-repeat/) | Qwen4 at temperature zero on RTX 4070 Laptop | 13 |
 
 ## Loose files
 

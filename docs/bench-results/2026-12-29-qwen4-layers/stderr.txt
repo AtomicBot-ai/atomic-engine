@@ -1,0 +1,714 @@
+[normal]
+strata-poly: loaded in 24.9 s; 4354 of 10496 routed experts in VRAM (4.0 GiB), 13 CPU threads
+strata serve: prompt 256 tokens = 0 reused + 256 read in 673 ms (380.2 tok/s), 2 generated in 22 ms (90.2 tok/s)
+LAYER_CASE index=1 mode=a tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=6252494848 dur_ms=4040.173
+LAYER_SPAN tokens=8191 events=6925 ms=4001.986572
+LAYER_TIME tokens=8191 bucket=0 stage=attn_dense count=20 ms=13.446144
+LAYER_TIME tokens=8191 bucket=0 stage=attn_in count=80 ms=121.621504
+LAYER_TIME tokens=8191 bucket=0 stage=attn_out count=80 ms=48.648544
+LAYER_TIME tokens=8191 bucket=0 stage=attn_pre_select count=60 ms=2.076672
+LAYER_TIME tokens=8191 bucket=0 stage=attn_score count=60 ms=7.233536
+LAYER_TIME tokens=8191 bucket=0 stage=attn_sparse count=60 ms=168.823967
+LAYER_TIME tokens=8191 bucket=0 stage=attn_topk count=60 ms=7.451648
+LAYER_TIME tokens=8191 bucket=0 stage=draft count=8 ms=58.956800
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_in count=240 ms=404.965376
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_out count=240 ms=137.510912
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_recurrence count=240 ms=120.587264
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_act count=320 ms=11.354848
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_down count=320 ms=158.692480
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_gate_up count=320 ms=259.298848
+LAYER_TIME tokens=8191 bucket=0 stage=moe_host_gap count=320 ms=4.986944
+LAYER_TIME tokens=8191 bucket=0 stage=moe_quant count=320 ms=5.107680
+LAYER_TIME tokens=8191 bucket=0 stage=moe_route count=320 ms=26.982335
+LAYER_TIME tokens=8191 bucket=0 stage=moe_shared count=320 ms=120.736576
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_act count=320 ms=35.165664
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_down count=320 ms=245.698368
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_gate_up count=320 ms=396.304768
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staging count=320 ms=377.529632
+LAYER_TIME tokens=8191 bucket=0 stage=moe_sum count=320 ms=116.987808
+LAYER_TIME tokens=8191 bucket=0 stage=moe_tables count=320 ms=5.757504
+LAYER_TIME tokens=8191 bucket=0 stage=other_ffn_norm count=320 ms=519.428801
+LAYER_TIME tokens=8191 bucket=0 stage=other_head count=320 ms=541.929473
+LAYER_TIME tokens=8191 bucket=0 stage=other_pack count=328 ms=0.464544
+LAYER_TIME tokens=8191 bucket=0 stage=other_residual_wait count=328 ms=6.471680
+LAYER_TIME tokens=8191 bucket=0 stage=other_tail count=320 ms=77.766240
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4141 ms (1978.4 tok/s), 8 generated in 125 ms (64.0 tok/s), drafts accepted 4 of 11
+LAYER_CASE index=2 mode=a tokens=32767 classes=1
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=6848741376 dur_ms=15705.664
+LAYER_SPAN tokens=32767 events=27877 ms=15559.267578
+LAYER_TIME tokens=32767 bucket=0 stage=attn_dense count=20 ms=11.722752
+LAYER_TIME tokens=32767 bucket=0 stage=attn_in count=80 ms=121.182208
+LAYER_TIME tokens=32767 bucket=0 stage=attn_out count=80 ms=48.317536
+LAYER_TIME tokens=32767 bucket=0 stage=attn_pre_select count=60 ms=2.428928
+LAYER_TIME tokens=32767 bucket=0 stage=attn_score count=60 ms=5.388288
+LAYER_TIME tokens=32767 bucket=0 stage=attn_sparse count=60 ms=166.282687
+LAYER_TIME tokens=32767 bucket=0 stage=attn_topk count=60 ms=7.346176
+LAYER_TIME tokens=32767 bucket=0 stage=draft count=8 ms=62.025824
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_in count=240 ms=404.848672
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_out count=240 ms=136.958976
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_recurrence count=240 ms=120.924128
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_act count=320 ms=21.685056
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_down count=320 ms=249.340799
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_gate_up count=320 ms=430.049824
+LAYER_TIME tokens=32767 bucket=0 stage=moe_host_gap count=320 ms=0.898464
+LAYER_TIME tokens=32767 bucket=0 stage=moe_quant count=320 ms=5.752768
+LAYER_TIME tokens=32767 bucket=0 stage=moe_route count=320 ms=27.195167
+LAYER_TIME tokens=32767 bucket=0 stage=moe_shared count=320 ms=122.409536
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_act count=320 ms=19.460448
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_down count=320 ms=194.050848
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_gate_up count=320 ms=322.556992
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staging count=320 ms=357.411517
+LAYER_TIME tokens=32767 bucket=0 stage=moe_sum count=320 ms=117.369856
+LAYER_TIME tokens=32767 bucket=0 stage=moe_tables count=320 ms=5.762368
+LAYER_TIME tokens=32767 bucket=0 stage=other_ffn_norm count=320 ms=519.840479
+LAYER_TIME tokens=32767 bucket=0 stage=other_head count=320 ms=541.599743
+LAYER_TIME tokens=32767 bucket=0 stage=other_pack count=328 ms=0.455456
+LAYER_TIME tokens=32767 bucket=0 stage=other_residual_wait count=328 ms=3.270656
+LAYER_TIME tokens=32767 bucket=0 stage=other_tail count=320 ms=78.074656
+LAYER_TIME tokens=32767 bucket=1 stage=attn_in count=80 ms=122.859520
+LAYER_TIME tokens=32767 bucket=1 stage=attn_out count=80 ms=46.784960
+LAYER_TIME tokens=32767 bucket=1 stage=attn_pre_select count=80 ms=3.169280
+LAYER_TIME tokens=32767 bucket=1 stage=attn_score count=80 ms=12.259328
+LAYER_TIME tokens=32767 bucket=1 stage=attn_sparse count=80 ms=300.732640
+LAYER_TIME tokens=32767 bucket=1 stage=attn_topk count=80 ms=9.194496
+LAYER_TIME tokens=32767 bucket=1 stage=draft count=8 ms=57.953280
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_in count=240 ms=413.305728
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_out count=240 ms=140.002368
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_recurrence count=240 ms=121.908225
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_act count=320 ms=18.644192
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_down count=320 ms=193.719296
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_gate_up count=320 ms=374.067744
+LAYER_TIME tokens=32767 bucket=1 stage=moe_host_gap count=320 ms=0.462688
+LAYER_TIME tokens=32767 bucket=1 stage=moe_quant count=320 ms=4.012384
+LAYER_TIME tokens=32767 bucket=1 stage=moe_route count=320 ms=26.532511
+LAYER_TIME tokens=32767 bucket=1 stage=moe_shared count=320 ms=115.600480
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_act count=320 ms=20.617216
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_down count=320 ms=196.542272
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_gate_up count=320 ms=322.738176
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staging count=320 ms=0.803872
+LAYER_TIME tokens=32767 bucket=1 stage=moe_sum count=320 ms=117.359968
+LAYER_TIME tokens=32767 bucket=1 stage=moe_tables count=320 ms=4.407840
+LAYER_TIME tokens=32767 bucket=1 stage=other_ffn_norm count=320 ms=516.100799
+LAYER_TIME tokens=32767 bucket=1 stage=other_head count=320 ms=542.011519
+LAYER_TIME tokens=32767 bucket=1 stage=other_pack count=328 ms=0.460384
+LAYER_TIME tokens=32767 bucket=1 stage=other_residual_wait count=328 ms=0.478208
+LAYER_TIME tokens=32767 bucket=1 stage=other_tail count=320 ms=78.140000
+LAYER_TIME tokens=32767 bucket=2 stage=attn_in count=80 ms=124.540928
+LAYER_TIME tokens=32767 bucket=2 stage=attn_out count=80 ms=49.036288
+LAYER_TIME tokens=32767 bucket=2 stage=attn_pre_select count=80 ms=2.788352
+LAYER_TIME tokens=32767 bucket=2 stage=attn_score count=80 ms=19.187712
+LAYER_TIME tokens=32767 bucket=2 stage=attn_sparse count=80 ms=365.196479
+LAYER_TIME tokens=32767 bucket=2 stage=attn_topk count=80 ms=19.154944
+LAYER_TIME tokens=32767 bucket=2 stage=draft count=8 ms=57.328865
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_in count=240 ms=414.117760
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_out count=240 ms=140.261440
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_recurrence count=240 ms=121.940064
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_act count=320 ms=18.070400
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_down count=320 ms=190.624896
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_gate_up count=320 ms=371.008031
+LAYER_TIME tokens=32767 bucket=2 stage=moe_host_gap count=320 ms=0.471648
+LAYER_TIME tokens=32767 bucket=2 stage=moe_quant count=320 ms=3.989984
+LAYER_TIME tokens=32767 bucket=2 stage=moe_route count=320 ms=26.594271
+LAYER_TIME tokens=32767 bucket=2 stage=moe_shared count=320 ms=116.088160
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_act count=320 ms=21.105952
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_down count=320 ms=198.833024
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_gate_up count=320 ms=326.437248
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staging count=320 ms=0.643616
+LAYER_TIME tokens=32767 bucket=2 stage=moe_sum count=320 ms=117.367680
+LAYER_TIME tokens=32767 bucket=2 stage=moe_tables count=320 ms=4.414144
+LAYER_TIME tokens=32767 bucket=2 stage=other_ffn_norm count=320 ms=516.054783
+LAYER_TIME tokens=32767 bucket=2 stage=other_head count=320 ms=542.884991
+LAYER_TIME tokens=32767 bucket=2 stage=other_pack count=328 ms=0.458144
+LAYER_TIME tokens=32767 bucket=2 stage=other_residual_wait count=328 ms=0.478208
+LAYER_TIME tokens=32767 bucket=2 stage=other_tail count=320 ms=78.139136
+LAYER_TIME tokens=32767 bucket=3 stage=attn_in count=80 ms=125.062145
+LAYER_TIME tokens=32767 bucket=3 stage=attn_out count=80 ms=48.956256
+LAYER_TIME tokens=32767 bucket=3 stage=attn_pre_select count=80 ms=2.778112
+LAYER_TIME tokens=32767 bucket=3 stage=attn_score count=80 ms=25.920512
+LAYER_TIME tokens=32767 bucket=3 stage=attn_sparse count=80 ms=368.411968
+LAYER_TIME tokens=32767 bucket=3 stage=attn_topk count=80 ms=22.177792
+LAYER_TIME tokens=32767 bucket=3 stage=draft count=8 ms=54.814720
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_in count=240 ms=413.956798
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_out count=240 ms=140.152832
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_recurrence count=240 ms=122.092544
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_act count=320 ms=17.589568
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_down count=320 ms=185.938337
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_gate_up count=320 ms=362.572416
+LAYER_TIME tokens=32767 bucket=3 stage=moe_host_gap count=320 ms=0.464480
+LAYER_TIME tokens=32767 bucket=3 stage=moe_quant count=320 ms=4.059744
+LAYER_TIME tokens=32767 bucket=3 stage=moe_route count=320 ms=26.583807
+LAYER_TIME tokens=32767 bucket=3 stage=moe_shared count=320 ms=117.207328
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_act count=320 ms=21.452896
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_down count=320 ms=199.923648
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_gate_up count=320 ms=326.055712
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staging count=320 ms=0.811552
+LAYER_TIME tokens=32767 bucket=3 stage=moe_sum count=320 ms=117.473024
+LAYER_TIME tokens=32767 bucket=3 stage=moe_tables count=320 ms=4.424384
+LAYER_TIME tokens=32767 bucket=3 stage=other_ffn_norm count=320 ms=516.495582
+LAYER_TIME tokens=32767 bucket=3 stage=other_head count=320 ms=542.125373
+LAYER_TIME tokens=32767 bucket=3 stage=other_pack count=328 ms=0.465888
+LAYER_TIME tokens=32767 bucket=3 stage=other_residual_wait count=328 ms=0.466944
+LAYER_TIME tokens=32767 bucket=3 stage=other_tail count=320 ms=78.135616
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15902 ms (2060.7 tok/s), 8 generated in 118 ms (67.7 tok/s), drafts accepted 4 of 9
+
+[fixed]
+strata-poly: cache set 3000 experts fnv 418f972350821d14
+strata-poly: loaded in 28.1 s; 3000 of 10496 routed experts in VRAM (2.7 GiB), 13 CPU threads
+strata serve: prompt 256 tokens = 0 reused + 256 read in 782 ms (327.4 tok/s), 2 generated in 25 ms (79.5 tok/s)
+LAYER_CASE index=1 mode=a tokens=32767 classes=1
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15540.840
+LAYER_SPAN tokens=32767 events=27877 ms=15366.375977
+LAYER_TIME tokens=32767 bucket=0 stage=attn_dense count=20 ms=12.944384
+LAYER_TIME tokens=32767 bucket=0 stage=attn_in count=80 ms=125.896704
+LAYER_TIME tokens=32767 bucket=0 stage=attn_out count=80 ms=50.171008
+LAYER_TIME tokens=32767 bucket=0 stage=attn_pre_select count=60 ms=2.085888
+LAYER_TIME tokens=32767 bucket=0 stage=attn_score count=60 ms=6.994944
+LAYER_TIME tokens=32767 bucket=0 stage=attn_sparse count=60 ms=173.379585
+LAYER_TIME tokens=32767 bucket=0 stage=attn_topk count=60 ms=7.713792
+LAYER_TIME tokens=32767 bucket=0 stage=draft count=8 ms=62.656704
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_in count=240 ms=419.253343
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_out count=240 ms=142.090240
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_recurrence count=240 ms=122.745760
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_act count=320 ms=6.590848
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_down count=320 ms=87.831296
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_gate_up count=320 ms=139.718560
+LAYER_TIME tokens=32767 bucket=0 stage=moe_host_gap count=320 ms=14.605632
+LAYER_TIME tokens=32767 bucket=0 stage=moe_quant count=320 ms=5.949696
+LAYER_TIME tokens=32767 bucket=0 stage=moe_route count=320 ms=27.870656
+LAYER_TIME tokens=32767 bucket=0 stage=moe_shared count=320 ms=126.122272
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_act count=320 ms=42.262560
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_down count=320 ms=292.044576
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_gate_up count=320 ms=464.260543
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staging count=320 ms=463.443519
+LAYER_TIME tokens=32767 bucket=0 stage=moe_sum count=320 ms=117.428256
+LAYER_TIME tokens=32767 bucket=0 stage=moe_tables count=320 ms=12.469760
+LAYER_TIME tokens=32767 bucket=0 stage=other_ffn_norm count=320 ms=519.537504
+LAYER_TIME tokens=32767 bucket=0 stage=other_head count=320 ms=547.274754
+LAYER_TIME tokens=32767 bucket=0 stage=other_pack count=328 ms=0.457888
+LAYER_TIME tokens=32767 bucket=0 stage=other_residual_wait count=328 ms=3.284992
+LAYER_TIME tokens=32767 bucket=0 stage=other_tail count=320 ms=77.846560
+LAYER_TIME tokens=32767 bucket=1 stage=attn_in count=80 ms=126.541824
+LAYER_TIME tokens=32767 bucket=1 stage=attn_out count=80 ms=48.427040
+LAYER_TIME tokens=32767 bucket=1 stage=attn_pre_select count=80 ms=2.896896
+LAYER_TIME tokens=32767 bucket=1 stage=attn_score count=80 ms=12.655616
+LAYER_TIME tokens=32767 bucket=1 stage=attn_sparse count=80 ms=310.552704
+LAYER_TIME tokens=32767 bucket=1 stage=attn_topk count=80 ms=9.231360
+LAYER_TIME tokens=32767 bucket=1 stage=draft count=8 ms=58.408129
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_in count=240 ms=431.269888
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_out count=240 ms=146.265088
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_recurrence count=240 ms=124.808192
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_act count=320 ms=5.357568
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_down count=320 ms=74.647072
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_gate_up count=320 ms=118.186816
+LAYER_TIME tokens=32767 bucket=1 stage=moe_host_gap count=320 ms=0.491168
+LAYER_TIME tokens=32767 bucket=1 stage=moe_quant count=320 ms=4.134944
+LAYER_TIME tokens=32767 bucket=1 stage=moe_route count=320 ms=27.097696
+LAYER_TIME tokens=32767 bucket=1 stage=moe_shared count=320 ms=122.097728
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_act count=320 ms=45.027744
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_down count=320 ms=300.359041
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_gate_up count=320 ms=474.057472
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staging count=320 ms=0.486944
+LAYER_TIME tokens=32767 bucket=1 stage=moe_sum count=320 ms=117.104416
+LAYER_TIME tokens=32767 bucket=1 stage=moe_tables count=320 ms=4.549728
+LAYER_TIME tokens=32767 bucket=1 stage=other_ffn_norm count=320 ms=515.788320
+LAYER_TIME tokens=32767 bucket=1 stage=other_head count=320 ms=548.121602
+LAYER_TIME tokens=32767 bucket=1 stage=other_pack count=328 ms=0.461088
+LAYER_TIME tokens=32767 bucket=1 stage=other_residual_wait count=328 ms=0.478208
+LAYER_TIME tokens=32767 bucket=1 stage=other_tail count=320 ms=77.910240
+LAYER_TIME tokens=32767 bucket=2 stage=attn_in count=80 ms=127.206400
+LAYER_TIME tokens=32767 bucket=2 stage=attn_out count=80 ms=50.327744
+LAYER_TIME tokens=32767 bucket=2 stage=attn_pre_select count=80 ms=2.865152
+LAYER_TIME tokens=32767 bucket=2 stage=attn_score count=80 ms=19.706880
+LAYER_TIME tokens=32767 bucket=2 stage=attn_sparse count=80 ms=375.790752
+LAYER_TIME tokens=32767 bucket=2 stage=attn_topk count=80 ms=19.129344
+LAYER_TIME tokens=32767 bucket=2 stage=draft count=8 ms=58.124384
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_in count=240 ms=431.270911
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_out count=240 ms=146.203648
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_recurrence count=240 ms=124.048384
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_act count=320 ms=5.304192
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_down count=320 ms=72.714336
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_gate_up count=320 ms=114.832640
+LAYER_TIME tokens=32767 bucket=2 stage=moe_host_gap count=320 ms=0.497600
+LAYER_TIME tokens=32767 bucket=2 stage=moe_quant count=320 ms=5.015520
+LAYER_TIME tokens=32767 bucket=2 stage=moe_route count=320 ms=27.137408
+LAYER_TIME tokens=32767 bucket=2 stage=moe_shared count=320 ms=121.324256
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_act count=320 ms=45.374368
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_down count=320 ms=302.077791
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_gate_up count=320 ms=476.270688
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staging count=320 ms=0.472448
+LAYER_TIME tokens=32767 bucket=2 stage=moe_sum count=320 ms=117.055584
+LAYER_TIME tokens=32767 bucket=2 stage=moe_tables count=320 ms=4.476352
+LAYER_TIME tokens=32767 bucket=2 stage=other_ffn_norm count=320 ms=515.810945
+LAYER_TIME tokens=32767 bucket=2 stage=other_head count=320 ms=548.326401
+LAYER_TIME tokens=32767 bucket=2 stage=other_pack count=328 ms=0.481504
+LAYER_TIME tokens=32767 bucket=2 stage=other_residual_wait count=328 ms=0.480256
+LAYER_TIME tokens=32767 bucket=2 stage=other_tail count=320 ms=77.870848
+LAYER_TIME tokens=32767 bucket=3 stage=attn_in count=80 ms=127.940608
+LAYER_TIME tokens=32767 bucket=3 stage=attn_out count=80 ms=50.234336
+LAYER_TIME tokens=32767 bucket=3 stage=attn_pre_select count=80 ms=2.861056
+LAYER_TIME tokens=32767 bucket=3 stage=attn_score count=80 ms=26.726400
+LAYER_TIME tokens=32767 bucket=3 stage=attn_sparse count=80 ms=378.757250
+LAYER_TIME tokens=32767 bucket=3 stage=attn_topk count=80 ms=22.645760
+LAYER_TIME tokens=32767 bucket=3 stage=draft count=8 ms=55.701856
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_in count=240 ms=431.003648
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_out count=240 ms=146.206720
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_recurrence count=240 ms=124.018687
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_act count=320 ms=5.223648
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_down count=320 ms=70.885504
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_gate_up count=320 ms=111.177312
+LAYER_TIME tokens=32767 bucket=3 stage=moe_host_gap count=320 ms=0.480448
+LAYER_TIME tokens=32767 bucket=3 stage=moe_quant count=320 ms=4.541152
+LAYER_TIME tokens=32767 bucket=3 stage=moe_route count=320 ms=27.155168
+LAYER_TIME tokens=32767 bucket=3 stage=moe_shared count=320 ms=121.848736
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_act count=320 ms=45.467744
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_down count=320 ms=301.618432
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_gate_up count=320 ms=474.623617
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staging count=320 ms=0.487616
+LAYER_TIME tokens=32767 bucket=3 stage=moe_sum count=320 ms=117.070752
+LAYER_TIME tokens=32767 bucket=3 stage=moe_tables count=320 ms=4.456608
+LAYER_TIME tokens=32767 bucket=3 stage=other_ffn_norm count=320 ms=515.856479
+LAYER_TIME tokens=32767 bucket=3 stage=other_head count=320 ms=548.003842
+LAYER_TIME tokens=32767 bucket=3 stage=other_pack count=328 ms=0.482176
+LAYER_TIME tokens=32767 bucket=3 stage=other_residual_wait count=328 ms=0.473088
+LAYER_TIME tokens=32767 bucket=3 stage=other_tail count=320 ms=77.884320
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15594 ms (2101.3 tok/s), 8 generated in 183 ms (43.6 tok/s), drafts accepted 4 of 11
+strata serve: prompt 256 tokens = 0 reused + 256 read in 371 ms (690.5 tok/s), 2 generated in 18 ms (112.4 tok/s)
+LAYER_CASE index=2 mode=t tokens=32767 classes=3
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15099.550
+LAYER_SPAN tokens=32767 events=27877 ms=14955.567383
+LAYER_TIME tokens=32767 bucket=0 stage=attn_dense count=20 ms=12.027904
+LAYER_TIME tokens=32767 bucket=0 stage=attn_in count=80 ms=124.450816
+LAYER_TIME tokens=32767 bucket=0 stage=attn_out count=80 ms=49.739168
+LAYER_TIME tokens=32767 bucket=0 stage=attn_pre_select count=60 ms=2.539520
+LAYER_TIME tokens=32767 bucket=0 stage=attn_score count=60 ms=4.953088
+LAYER_TIME tokens=32767 bucket=0 stage=attn_sparse count=60 ms=171.612352
+LAYER_TIME tokens=32767 bucket=0 stage=attn_topk count=60 ms=7.545856
+LAYER_TIME tokens=32767 bucket=0 stage=draft count=8 ms=63.812641
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_in count=240 ms=413.079552
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_out count=240 ms=140.237984
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_recurrence count=240 ms=122.034176
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_act count=320 ms=6.563968
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_down count=320 ms=86.777088
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_gate_up count=320 ms=137.773504
+LAYER_TIME tokens=32767 bucket=0 stage=moe_host_gap count=320 ms=8.176768
+LAYER_TIME tokens=32767 bucket=0 stage=moe_quant count=320 ms=4.979296
+LAYER_TIME tokens=32767 bucket=0 stage=moe_route count=320 ms=27.607936
+LAYER_TIME tokens=32767 bucket=0 stage=moe_shared count=320 ms=122.338145
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_act count=320 ms=38.164320
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_down count=320 ms=266.558048
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_gate_up count=320 ms=404.551041
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staging count=320 ms=479.173313
+LAYER_TIME tokens=32767 bucket=0 stage=moe_sum count=320 ms=115.987200
+LAYER_TIME tokens=32767 bucket=0 stage=moe_tables count=320 ms=6.450464
+LAYER_TIME tokens=32767 bucket=0 stage=other_ffn_norm count=320 ms=518.366624
+LAYER_TIME tokens=32767 bucket=0 stage=other_head count=320 ms=544.239619
+LAYER_TIME tokens=32767 bucket=0 stage=other_pack count=328 ms=0.474464
+LAYER_TIME tokens=32767 bucket=0 stage=other_residual_wait count=328 ms=3.336192
+LAYER_TIME tokens=32767 bucket=0 stage=other_tail count=320 ms=77.920960
+LAYER_TIME tokens=32767 bucket=1 stage=attn_in count=80 ms=125.196288
+LAYER_TIME tokens=32767 bucket=1 stage=attn_out count=80 ms=47.794048
+LAYER_TIME tokens=32767 bucket=1 stage=attn_pre_select count=80 ms=3.364864
+LAYER_TIME tokens=32767 bucket=1 stage=attn_score count=80 ms=12.507136
+LAYER_TIME tokens=32767 bucket=1 stage=attn_sparse count=80 ms=307.344608
+LAYER_TIME tokens=32767 bucket=1 stage=attn_topk count=80 ms=9.145344
+LAYER_TIME tokens=32767 bucket=1 stage=draft count=8 ms=57.739327
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_in count=240 ms=427.460640
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_out count=240 ms=144.819232
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_recurrence count=240 ms=124.404703
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_act count=320 ms=5.297152
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_down count=320 ms=74.031392
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_gate_up count=320 ms=116.500096
+LAYER_TIME tokens=32767 bucket=1 stage=moe_host_gap count=320 ms=0.469152
+LAYER_TIME tokens=32767 bucket=1 stage=moe_quant count=320 ms=4.313984
+LAYER_TIME tokens=32767 bucket=1 stage=moe_route count=320 ms=26.894016
+LAYER_TIME tokens=32767 bucket=1 stage=moe_shared count=320 ms=119.800960
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_act count=320 ms=41.178400
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_down count=320 ms=277.799648
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_gate_up count=320 ms=420.884256
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staging count=320 ms=0.472224
+LAYER_TIME tokens=32767 bucket=1 stage=moe_sum count=320 ms=115.457536
+LAYER_TIME tokens=32767 bucket=1 stage=moe_tables count=320 ms=4.821056
+LAYER_TIME tokens=32767 bucket=1 stage=other_ffn_norm count=320 ms=514.917280
+LAYER_TIME tokens=32767 bucket=1 stage=other_head count=320 ms=545.112066
+LAYER_TIME tokens=32767 bucket=1 stage=other_pack count=328 ms=0.492640
+LAYER_TIME tokens=32767 bucket=1 stage=other_residual_wait count=328 ms=0.461824
+LAYER_TIME tokens=32767 bucket=1 stage=other_tail count=320 ms=77.853248
+LAYER_TIME tokens=32767 bucket=2 stage=attn_in count=80 ms=126.415872
+LAYER_TIME tokens=32767 bucket=2 stage=attn_out count=80 ms=49.953696
+LAYER_TIME tokens=32767 bucket=2 stage=attn_pre_select count=80 ms=2.861056
+LAYER_TIME tokens=32767 bucket=2 stage=attn_score count=80 ms=19.434496
+LAYER_TIME tokens=32767 bucket=2 stage=attn_sparse count=80 ms=372.531425
+LAYER_TIME tokens=32767 bucket=2 stage=attn_topk count=80 ms=17.399808
+LAYER_TIME tokens=32767 bucket=2 stage=draft count=8 ms=57.472032
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_in count=240 ms=427.999327
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_out count=240 ms=144.964608
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_recurrence count=240 ms=123.719584
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_act count=320 ms=5.204128
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_down count=320 ms=72.281376
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_gate_up count=320 ms=113.387392
+LAYER_TIME tokens=32767 bucket=2 stage=moe_host_gap count=320 ms=1.346656
+LAYER_TIME tokens=32767 bucket=2 stage=moe_quant count=320 ms=4.600384
+LAYER_TIME tokens=32767 bucket=2 stage=moe_route count=320 ms=26.964064
+LAYER_TIME tokens=32767 bucket=2 stage=moe_shared count=320 ms=119.941088
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_act count=320 ms=41.630272
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_down count=320 ms=280.039392
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_gate_up count=320 ms=425.081824
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staging count=320 ms=0.480224
+LAYER_TIME tokens=32767 bucket=2 stage=moe_sum count=320 ms=115.344800
+LAYER_TIME tokens=32767 bucket=2 stage=moe_tables count=320 ms=4.811936
+LAYER_TIME tokens=32767 bucket=2 stage=other_ffn_norm count=320 ms=515.007200
+LAYER_TIME tokens=32767 bucket=2 stage=other_head count=320 ms=545.396735
+LAYER_TIME tokens=32767 bucket=2 stage=other_pack count=328 ms=0.476480
+LAYER_TIME tokens=32767 bucket=2 stage=other_residual_wait count=328 ms=0.479232
+LAYER_TIME tokens=32767 bucket=2 stage=other_tail count=320 ms=77.885184
+LAYER_TIME tokens=32767 bucket=3 stage=attn_in count=80 ms=126.755840
+LAYER_TIME tokens=32767 bucket=3 stage=attn_out count=80 ms=49.721088
+LAYER_TIME tokens=32767 bucket=3 stage=attn_pre_select count=80 ms=2.849792
+LAYER_TIME tokens=32767 bucket=3 stage=attn_score count=80 ms=26.345472
+LAYER_TIME tokens=32767 bucket=3 stage=attn_sparse count=80 ms=374.728003
+LAYER_TIME tokens=32767 bucket=3 stage=attn_topk count=80 ms=22.500352
+LAYER_TIME tokens=32767 bucket=3 stage=draft count=8 ms=55.914495
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_in count=240 ms=426.609633
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_out count=240 ms=144.552032
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_recurrence count=240 ms=123.566079
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_act count=320 ms=5.143648
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_down count=320 ms=70.243296
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_gate_up count=320 ms=109.414368
+LAYER_TIME tokens=32767 bucket=3 stage=moe_host_gap count=320 ms=0.462240
+LAYER_TIME tokens=32767 bucket=3 stage=moe_quant count=320 ms=4.101664
+LAYER_TIME tokens=32767 bucket=3 stage=moe_route count=320 ms=26.977248
+LAYER_TIME tokens=32767 bucket=3 stage=moe_shared count=320 ms=119.417696
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_act count=320 ms=41.832096
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_down count=320 ms=280.003584
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_gate_up count=320 ms=422.202496
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staging count=320 ms=0.477376
+LAYER_TIME tokens=32767 bucket=3 stage=moe_sum count=320 ms=115.429632
+LAYER_TIME tokens=32767 bucket=3 stage=moe_tables count=320 ms=4.806912
+LAYER_TIME tokens=32767 bucket=3 stage=other_ffn_norm count=320 ms=515.034752
+LAYER_TIME tokens=32767 bucket=3 stage=other_head count=320 ms=546.503713
+LAYER_TIME tokens=32767 bucket=3 stage=other_pack count=328 ms=0.481504
+LAYER_TIME tokens=32767 bucket=3 stage=other_residual_wait count=328 ms=0.459776
+LAYER_TIME tokens=32767 bucket=3 stage=other_tail count=320 ms=77.916928
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15146 ms (2163.5 tok/s), 8 generated in 82 ms (97.2 tok/s), drafts accepted 5 of 5
+strata serve: prompt 256 tokens = 0 reused + 256 read in 366 ms (699.6 tok/s), 2 generated in 18 ms (109.6 tok/s)
+LAYER_CASE index=3 mode=w tokens=32767 classes=1
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15567.067
+LAYER_SPAN tokens=32767 events=27877 ms=15418.200195
+LAYER_TIME tokens=32767 bucket=0 stage=attn_dense count=20 ms=11.978752
+LAYER_TIME tokens=32767 bucket=0 stage=attn_in count=80 ms=124.620800
+LAYER_TIME tokens=32767 bucket=0 stage=attn_out count=80 ms=50.365568
+LAYER_TIME tokens=32767 bucket=0 stage=attn_pre_select count=60 ms=2.183168
+LAYER_TIME tokens=32767 bucket=0 stage=attn_score count=60 ms=5.055488
+LAYER_TIME tokens=32767 bucket=0 stage=attn_sparse count=60 ms=270.293087
+LAYER_TIME tokens=32767 bucket=0 stage=attn_topk count=60 ms=7.517184
+LAYER_TIME tokens=32767 bucket=0 stage=draft count=8 ms=66.209792
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_in count=240 ms=414.417920
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_out count=240 ms=140.518336
+LAYER_TIME tokens=32767 bucket=0 stage=gdn_recurrence count=240 ms=122.049600
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_act count=320 ms=6.763872
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_down count=320 ms=86.659776
+LAYER_TIME tokens=32767 bucket=0 stage=moe_cached_gate_up count=320 ms=138.408224
+LAYER_TIME tokens=32767 bucket=0 stage=moe_host_gap count=320 ms=12.161920
+LAYER_TIME tokens=32767 bucket=0 stage=moe_quant count=320 ms=6.556064
+LAYER_TIME tokens=32767 bucket=0 stage=moe_route count=320 ms=27.701280
+LAYER_TIME tokens=32767 bucket=0 stage=moe_shared count=320 ms=124.862912
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_act count=320 ms=42.270912
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_down count=320 ms=289.384512
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staged_gate_up count=320 ms=458.084225
+LAYER_TIME tokens=32767 bucket=0 stage=moe_staging count=320 ms=471.042621
+LAYER_TIME tokens=32767 bucket=0 stage=moe_sum count=320 ms=117.314976
+LAYER_TIME tokens=32767 bucket=0 stage=moe_tables count=320 ms=5.604704
+LAYER_TIME tokens=32767 bucket=0 stage=other_ffn_norm count=320 ms=518.420128
+LAYER_TIME tokens=32767 bucket=0 stage=other_head count=320 ms=543.004675
+LAYER_TIME tokens=32767 bucket=0 stage=other_pack count=328 ms=0.457920
+LAYER_TIME tokens=32767 bucket=0 stage=other_residual_wait count=328 ms=3.160064
+LAYER_TIME tokens=32767 bucket=0 stage=other_tail count=320 ms=77.809088
+LAYER_TIME tokens=32767 bucket=1 stage=attn_in count=80 ms=126.396416
+LAYER_TIME tokens=32767 bucket=1 stage=attn_out count=80 ms=49.883040
+LAYER_TIME tokens=32767 bucket=1 stage=attn_pre_select count=80 ms=2.918400
+LAYER_TIME tokens=32767 bucket=1 stage=attn_score count=80 ms=12.924928
+LAYER_TIME tokens=32767 bucket=1 stage=attn_sparse count=80 ms=371.629279
+LAYER_TIME tokens=32767 bucket=1 stage=attn_topk count=80 ms=9.345024
+LAYER_TIME tokens=32767 bucket=1 stage=draft count=8 ms=57.499648
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_in count=240 ms=427.003904
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_out count=240 ms=144.664576
+LAYER_TIME tokens=32767 bucket=1 stage=gdn_recurrence count=240 ms=123.598847
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_act count=320 ms=5.336832
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_down count=320 ms=73.777088
+LAYER_TIME tokens=32767 bucket=1 stage=moe_cached_gate_up count=320 ms=116.440768
+LAYER_TIME tokens=32767 bucket=1 stage=moe_host_gap count=320 ms=0.483296
+LAYER_TIME tokens=32767 bucket=1 stage=moe_quant count=320 ms=4.269664
+LAYER_TIME tokens=32767 bucket=1 stage=moe_route count=320 ms=26.928384
+LAYER_TIME tokens=32767 bucket=1 stage=moe_shared count=320 ms=120.676416
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_act count=320 ms=44.960096
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_down count=320 ms=298.304736
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staged_gate_up count=320 ms=469.042944
+LAYER_TIME tokens=32767 bucket=1 stage=moe_staging count=320 ms=0.480928
+LAYER_TIME tokens=32767 bucket=1 stage=moe_sum count=320 ms=117.003872
+LAYER_TIME tokens=32767 bucket=1 stage=moe_tables count=320 ms=4.479360
+LAYER_TIME tokens=32767 bucket=1 stage=other_ffn_norm count=320 ms=515.035745
+LAYER_TIME tokens=32767 bucket=1 stage=other_head count=320 ms=545.187841
+LAYER_TIME tokens=32767 bucket=1 stage=other_pack count=328 ms=0.480480
+LAYER_TIME tokens=32767 bucket=1 stage=other_residual_wait count=328 ms=0.461824
+LAYER_TIME tokens=32767 bucket=1 stage=other_tail count=320 ms=77.894528
+LAYER_TIME tokens=32767 bucket=2 stage=attn_in count=80 ms=126.703616
+LAYER_TIME tokens=32767 bucket=2 stage=attn_out count=80 ms=50.051072
+LAYER_TIME tokens=32767 bucket=2 stage=attn_pre_select count=80 ms=2.864128
+LAYER_TIME tokens=32767 bucket=2 stage=attn_score count=80 ms=19.533824
+LAYER_TIME tokens=32767 bucket=2 stage=attn_sparse count=80 ms=373.455968
+LAYER_TIME tokens=32767 bucket=2 stage=attn_topk count=80 ms=17.423360
+LAYER_TIME tokens=32767 bucket=2 stage=draft count=8 ms=57.358335
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_in count=240 ms=425.400320
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_out count=240 ms=144.191680
+LAYER_TIME tokens=32767 bucket=2 stage=gdn_recurrence count=240 ms=123.709439
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_act count=320 ms=5.827616
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_down count=320 ms=72.554304
+LAYER_TIME tokens=32767 bucket=2 stage=moe_cached_gate_up count=320 ms=113.968832
+LAYER_TIME tokens=32767 bucket=2 stage=moe_host_gap count=320 ms=0.466336
+LAYER_TIME tokens=32767 bucket=2 stage=moe_quant count=320 ms=4.131456
+LAYER_TIME tokens=32767 bucket=2 stage=moe_route count=320 ms=26.916032
+LAYER_TIME tokens=32767 bucket=2 stage=moe_shared count=320 ms=119.048097
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_act count=320 ms=45.298976
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_down count=320 ms=299.946496
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staged_gate_up count=320 ms=471.055072
+LAYER_TIME tokens=32767 bucket=2 stage=moe_staging count=320 ms=0.465248
+LAYER_TIME tokens=32767 bucket=2 stage=moe_sum count=320 ms=116.990272
+LAYER_TIME tokens=32767 bucket=2 stage=moe_tables count=320 ms=4.523520
+LAYER_TIME tokens=32767 bucket=2 stage=other_ffn_norm count=320 ms=514.898144
+LAYER_TIME tokens=32767 bucket=2 stage=other_head count=320 ms=545.576961
+LAYER_TIME tokens=32767 bucket=2 stage=other_pack count=328 ms=0.465088
+LAYER_TIME tokens=32767 bucket=2 stage=other_residual_wait count=328 ms=0.484352
+LAYER_TIME tokens=32767 bucket=2 stage=other_tail count=320 ms=77.861888
+LAYER_TIME tokens=32767 bucket=3 stage=attn_in count=80 ms=126.909440
+LAYER_TIME tokens=32767 bucket=3 stage=attn_out count=80 ms=49.828672
+LAYER_TIME tokens=32767 bucket=3 stage=attn_pre_select count=80 ms=2.863104
+LAYER_TIME tokens=32767 bucket=3 stage=attn_score count=80 ms=26.330112
+LAYER_TIME tokens=32767 bucket=3 stage=attn_sparse count=80 ms=375.451873
+LAYER_TIME tokens=32767 bucket=3 stage=attn_topk count=80 ms=22.545408
+LAYER_TIME tokens=32767 bucket=3 stage=draft count=8 ms=55.196671
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_in count=240 ms=426.801151
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_out count=240 ms=144.187392
+LAYER_TIME tokens=32767 bucket=3 stage=gdn_recurrence count=240 ms=123.324415
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_act count=320 ms=5.175520
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_down count=320 ms=70.397216
+LAYER_TIME tokens=32767 bucket=3 stage=moe_cached_gate_up count=320 ms=109.754496
+LAYER_TIME tokens=32767 bucket=3 stage=moe_host_gap count=320 ms=0.483072
+LAYER_TIME tokens=32767 bucket=3 stage=moe_quant count=320 ms=4.243264
+LAYER_TIME tokens=32767 bucket=3 stage=moe_route count=320 ms=26.946784
+LAYER_TIME tokens=32767 bucket=3 stage=moe_shared count=320 ms=119.275040
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_act count=320 ms=45.490400
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_down count=320 ms=299.827393
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staged_gate_up count=320 ms=469.300960
+LAYER_TIME tokens=32767 bucket=3 stage=moe_staging count=320 ms=0.456960
+LAYER_TIME tokens=32767 bucket=3 stage=moe_sum count=320 ms=117.044992
+LAYER_TIME tokens=32767 bucket=3 stage=moe_tables count=320 ms=4.458816
+LAYER_TIME tokens=32767 bucket=3 stage=other_ffn_norm count=320 ms=514.806239
+LAYER_TIME tokens=32767 bucket=3 stage=other_head count=320 ms=545.155073
+LAYER_TIME tokens=32767 bucket=3 stage=other_pack count=328 ms=0.467424
+LAYER_TIME tokens=32767 bucket=3 stage=other_residual_wait count=328 ms=0.481280
+LAYER_TIME tokens=32767 bucket=3 stage=other_tail count=320 ms=77.840032
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15613 ms (2098.8 tok/s), 8 generated in 74 ms (107.6 tok/s), drafts accepted 5 of 5
+LAYER_CASE index=4 mode=A tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4080.583
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4106 ms (1995.1 tok/s), 8 generated in 198 ms (40.4 tok/s), drafts accepted 2 of 10
+strata serve: prompt 256 tokens = 0 reused + 256 read in 387 ms (660.9 tok/s), 2 generated in 18 ms (108.9 tok/s)
+LAYER_CASE index=5 mode=T tokens=8191 classes=3
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4018.757
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4040 ms (2027.8 tok/s), 8 generated in 127 ms (62.9 tok/s), drafts accepted 3 of 4
+strata serve: prompt 256 tokens = 0 reused + 256 read in 362 ms (706.5 tok/s), 2 generated in 19 ms (106.5 tok/s)
+LAYER_CASE index=6 mode=W tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4168.842
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4208 ms (1946.6 tok/s), 8 generated in 122 ms (65.5 tok/s), drafts accepted 3 of 4
+strata serve: prompt 256 tokens = 0 reused + 256 read in 367 ms (697.4 tok/s), 2 generated in 18 ms (108.1 tok/s)
+LAYER_CASE index=7 mode=T tokens=8191 classes=3
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4009.861
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4032 ms (2032.0 tok/s), 8 generated in 124 ms (64.6 tok/s), drafts accepted 3 of 4
+strata serve: prompt 256 tokens = 0 reused + 256 read in 360 ms (711.0 tok/s), 2 generated in 18 ms (109.9 tok/s)
+LAYER_CASE index=8 mode=W tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4169.476
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4190 ms (1954.9 tok/s), 8 generated in 128 ms (62.7 tok/s), drafts accepted 2 of 2
+strata serve: prompt 256 tokens = 0 reused + 256 read in 369 ms (694.3 tok/s), 2 generated in 20 ms (98.8 tok/s)
+LAYER_CASE index=9 mode=A tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4092.988
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4114 ms (1991.1 tok/s), 8 generated in 227 ms (35.2 tok/s), drafts accepted 3 of 14
+strata serve: prompt 256 tokens = 0 reused + 256 read in 369 ms (694.4 tok/s), 2 generated in 20 ms (99.8 tok/s)
+LAYER_CASE index=10 mode=W tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4192.382
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4213 ms (1944.6 tok/s), 8 generated in 173 ms (46.1 tok/s), drafts accepted 4 of 10
+strata serve: prompt 256 tokens = 0 reused + 256 read in 366 ms (699.8 tok/s), 2 generated in 19 ms (104.1 tok/s)
+LAYER_CASE index=11 mode=A tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4079.765
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4101 ms (1997.7 tok/s), 8 generated in 173 ms (46.2 tok/s), drafts accepted 4 of 10
+strata serve: prompt 256 tokens = 0 reused + 256 read in 371 ms (689.5 tok/s), 2 generated in 18 ms (111.2 tok/s)
+LAYER_CASE index=12 mode=T tokens=8191 classes=3
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4176.356
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4197 ms (1951.7 tok/s), 8 generated in 190 ms (42.0 tok/s), drafts accepted 2 of 8
+LAYER_CASE index=13 mode=A tokens=32767 classes=1
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15362.860
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15392 ms (2128.9 tok/s), 8 generated in 96 ms (83.5 tok/s), drafts accepted 4 of 4
+strata serve: prompt 256 tokens = 0 reused + 256 read in 372 ms (689.1 tok/s), 2 generated in 18 ms (108.8 tok/s)
+LAYER_CASE index=14 mode=T tokens=32767 classes=3
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15130.455
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15152 ms (2162.6 tok/s), 8 generated in 82 ms (98.1 tok/s), drafts accepted 5 of 5
+strata serve: prompt 256 tokens = 0 reused + 256 read in 365 ms (702.1 tok/s), 2 generated in 17 ms (116.7 tok/s)
+LAYER_CASE index=15 mode=W tokens=32767 classes=1
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15579.354
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15601 ms (2100.4 tok/s), 8 generated in 92 ms (87.0 tok/s), drafts accepted 4 of 4
+strata serve: prompt 256 tokens = 0 reused + 256 read in 373 ms (686.6 tok/s), 2 generated in 19 ms (105.7 tok/s)
+LAYER_CASE index=16 mode=W tokens=32767 classes=1
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15592.835
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15614 ms (2098.6 tok/s), 8 generated in 99 ms (81.1 tok/s), drafts accepted 4 of 5
+strata serve: prompt 256 tokens = 0 reused + 256 read in 365 ms (700.7 tok/s), 2 generated in 17 ms (120.7 tok/s)
+LAYER_CASE index=17 mode=T tokens=32767 classes=3
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15144.738
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15196 ms (2156.4 tok/s), 8 generated in 80 ms (100.4 tok/s), drafts accepted 5 of 5
+strata serve: prompt 256 tokens = 0 reused + 256 read in 369 ms (694.6 tok/s), 2 generated in 17 ms (115.1 tok/s)
+LAYER_CASE index=18 mode=A tokens=32767 classes=1
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15442.128
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15462 ms (2119.3 tok/s), 8 generated in 92 ms (87.2 tok/s), drafts accepted 4 of 4
+
+[hc]
+strata-poly: cache set 3000 experts fnv 418f972350821d14
+strata-poly: loaded in 28.5 s; 3000 of 10496 routed experts in VRAM (2.7 GiB), 13 CPU threads
+strata serve: prompt 256 tokens = 0 reused + 256 read in 891 ms (287.4 tok/s), 2 generated in 24 ms (83.0 tok/s)
+LAYER_CASE index=1 mode=a tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4091.126
+LAYER_SPAN tokens=8191 events=8941 ms=4048.593750
+LAYER_TIME tokens=8191 bucket=0 stage=attn_dense count=20 ms=13.540384
+LAYER_TIME tokens=8191 bucket=0 stage=attn_in count=80 ms=122.375168
+LAYER_TIME tokens=8191 bucket=0 stage=attn_out count=80 ms=48.884736
+LAYER_TIME tokens=8191 bucket=0 stage=attn_pre_select count=60 ms=2.019328
+LAYER_TIME tokens=8191 bucket=0 stage=attn_score count=60 ms=7.417856
+LAYER_TIME tokens=8191 bucket=0 stage=attn_sparse count=60 ms=169.657441
+LAYER_TIME tokens=8191 bucket=0 stage=attn_topk count=60 ms=7.400448
+LAYER_TIME tokens=8191 bucket=0 stage=draft count=104 ms=67.701760
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_in count=240 ms=410.950624
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_out count=240 ms=139.235360
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_recurrence count=240 ms=122.008577
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_act count=320 ms=6.554240
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_down count=320 ms=88.562400
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_gate_up count=320 ms=143.714848
+LAYER_TIME tokens=8191 bucket=0 stage=moe_host_gap count=320 ms=14.014080
+LAYER_TIME tokens=8191 bucket=0 stage=moe_quant count=320 ms=10.963744
+LAYER_TIME tokens=8191 bucket=0 stage=moe_route count=320 ms=27.828831
+LAYER_TIME tokens=8191 bucket=0 stage=moe_shared count=320 ms=122.801888
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_act count=320 ms=41.928480
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_down count=320 ms=287.670560
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_gate_up count=320 ms=456.048575
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staging count=320 ms=461.593443
+LAYER_TIME tokens=8191 bucket=0 stage=moe_sum count=320 ms=117.360800
+LAYER_TIME tokens=8191 bucket=0 stage=moe_tables count=320 ms=10.579104
+LAYER_TIME tokens=8191 bucket=0 stage=other_ffn_norm count=320 ms=2.863968
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_mean count=640 ms=241.194688
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_norm count=320 ms=301.265119
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_up count=640 ms=97.907328
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_write_norm count=320 ms=353.235520
+LAYER_TIME tokens=8191 bucket=0 stage=other_head count=320 ms=68.978688
+LAYER_TIME tokens=8191 bucket=0 stage=other_pack count=328 ms=0.467200
+LAYER_TIME tokens=8191 bucket=0 stage=other_residual_wait count=328 ms=3.319584
+LAYER_TIME tokens=8191 bucket=0 stage=other_tail count=320 ms=78.548927
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4125 ms (1985.9 tok/s), 8 generated in 150 ms (53.4 tok/s), drafts accepted 4 of 11
+strata serve: prompt 256 tokens = 0 reused + 256 read in 365 ms (700.7 tok/s), 2 generated in 19 ms (107.8 tok/s)
+LAYER_CASE index=2 mode=f tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=3982.184
+LAYER_SPAN tokens=8191 events=8269 ms=3942.839355
+LAYER_TIME tokens=8191 bucket=0 stage=attn_dense count=20 ms=11.915264
+LAYER_TIME tokens=8191 bucket=0 stage=attn_in count=80 ms=123.118592
+LAYER_TIME tokens=8191 bucket=0 stage=attn_out count=80 ms=49.747040
+LAYER_TIME tokens=8191 bucket=0 stage=attn_pre_select count=60 ms=2.127872
+LAYER_TIME tokens=8191 bucket=0 stage=attn_score count=60 ms=4.842496
+LAYER_TIME tokens=8191 bucket=0 stage=attn_sparse count=60 ms=172.749953
+LAYER_TIME tokens=8191 bucket=0 stage=attn_topk count=60 ms=7.550976
+LAYER_TIME tokens=8191 bucket=0 stage=draft count=72 ms=65.826848
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_in count=240 ms=407.537728
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_out count=240 ms=138.812288
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_recurrence count=240 ms=122.013760
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_act count=320 ms=6.626368
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_down count=320 ms=89.105824
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_gate_up count=320 ms=141.852992
+LAYER_TIME tokens=8191 bucket=0 stage=moe_host_gap count=320 ms=17.857824
+LAYER_TIME tokens=8191 bucket=0 stage=moe_quant count=320 ms=4.737792
+LAYER_TIME tokens=8191 bucket=0 stage=moe_route count=320 ms=24.142881
+LAYER_TIME tokens=8191 bucket=0 stage=moe_shared count=320 ms=122.011776
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_act count=320 ms=42.124064
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_down count=320 ms=287.597600
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_gate_up count=320 ms=455.454911
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staging count=320 ms=482.263740
+LAYER_TIME tokens=8191 bucket=0 stage=moe_sum count=320 ms=117.927392
+LAYER_TIME tokens=8191 bucket=0 stage=moe_tables count=320 ms=6.295008
+LAYER_TIME tokens=8191 bucket=0 stage=other_ffn_norm count=320 ms=2.847520
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_fused count=640 ms=221.401504
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_norm count=320 ms=302.351360
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_write_norm count=320 ms=359.212190
+LAYER_TIME tokens=8191 bucket=0 stage=other_head count=320 ms=70.036480
+LAYER_TIME tokens=8191 bucket=0 stage=other_pack count=328 ms=0.457824
+LAYER_TIME tokens=8191 bucket=0 stage=other_residual_wait count=328 ms=3.349504
+LAYER_TIME tokens=8191 bucket=0 stage=other_tail count=320 ms=78.941919
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4010 ms (2042.9 tok/s), 8 generated in 212 ms (37.7 tok/s), drafts accepted 3 of 15
+strata serve: prompt 256 tokens = 0 reused + 256 read in 371 ms (689.2 tok/s), 2 generated in 19 ms (107.7 tok/s)
+LAYER_CASE index=3 mode=A tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4078.501
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4100 ms (1998.3 tok/s), 8 generated in 104 ms (76.9 tok/s), drafts accepted 4 of 4
+strata serve: prompt 256 tokens = 0 reused + 256 read in 367 ms (697.7 tok/s), 2 generated in 19 ms (106.6 tok/s)
+LAYER_CASE index=4 mode=F tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=3971.743
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 3994 ms (2051.3 tok/s), 8 generated in 100 ms (79.7 tok/s), drafts accepted 4 of 4
+strata serve: prompt 256 tokens = 0 reused + 256 read in 373 ms (686.2 tok/s), 2 generated in 20 ms (101.6 tok/s)
+LAYER_CASE index=5 mode=F tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=3974.152
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 3996 ms (2050.2 tok/s), 8 generated in 102 ms (78.4 tok/s), drafts accepted 4 of 4
+strata serve: prompt 256 tokens = 0 reused + 256 read in 377 ms (679.0 tok/s), 2 generated in 18 ms (109.7 tok/s)
+LAYER_CASE index=6 mode=A tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4084.057
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4105 ms (1995.4 tok/s), 8 generated in 102 ms (78.7 tok/s), drafts accepted 4 of 4
+
+[ada]
+strata-poly: cache set 3000 experts fnv 418f972350821d14
+strata-poly: loaded in 28.7 s; 3000 of 10496 routed experts in VRAM (2.7 GiB), 13 CPU threads
+strata serve: prompt 256 tokens = 0 reused + 256 read in 712 ms (359.6 tok/s), 2 generated in 26 ms (77.1 tok/s)
+LAYER_CASE index=1 mode=a tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4092.759
+LAYER_SPAN tokens=8191 events=8941 ms=4053.326904
+LAYER_TIME tokens=8191 bucket=0 stage=attn_dense count=20 ms=13.407232
+LAYER_TIME tokens=8191 bucket=0 stage=attn_in count=80 ms=126.333952
+LAYER_TIME tokens=8191 bucket=0 stage=attn_out count=80 ms=49.044288
+LAYER_TIME tokens=8191 bucket=0 stage=attn_pre_select count=60 ms=2.129920
+LAYER_TIME tokens=8191 bucket=0 stage=attn_score count=60 ms=7.369728
+LAYER_TIME tokens=8191 bucket=0 stage=attn_sparse count=60 ms=170.623072
+LAYER_TIME tokens=8191 bucket=0 stage=attn_topk count=60 ms=7.461024
+LAYER_TIME tokens=8191 bucket=0 stage=draft count=104 ms=63.363072
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_in count=240 ms=403.158176
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_out count=240 ms=138.887168
+LAYER_TIME tokens=8191 bucket=0 stage=gdn_recurrence count=240 ms=121.876320
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_act count=320 ms=7.168480
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_down count=320 ms=88.607392
+LAYER_TIME tokens=8191 bucket=0 stage=moe_cached_gate_up count=320 ms=142.860032
+LAYER_TIME tokens=8191 bucket=0 stage=moe_host_gap count=320 ms=5.065600
+LAYER_TIME tokens=8191 bucket=0 stage=moe_quant count=320 ms=8.050176
+LAYER_TIME tokens=8191 bucket=0 stage=moe_route count=320 ms=27.269343
+LAYER_TIME tokens=8191 bucket=0 stage=moe_shared count=320 ms=142.286944
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_act count=320 ms=41.933216
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_down count=320 ms=287.170240
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staged_gate_up count=320 ms=455.333312
+LAYER_TIME tokens=8191 bucket=0 stage=moe_staging count=320 ms=472.731008
+LAYER_TIME tokens=8191 bucket=0 stage=moe_sum count=320 ms=117.389441
+LAYER_TIME tokens=8191 bucket=0 stage=moe_tables count=320 ms=6.639680
+LAYER_TIME tokens=8191 bucket=0 stage=other_ffn_norm count=320 ms=2.787264
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_mean count=640 ms=241.000769
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_norm count=320 ms=297.771136
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_up count=640 ms=98.949472
+LAYER_TIME tokens=8191 bucket=0 stage=other_gr_write_norm count=320 ms=350.529568
+LAYER_TIME tokens=8191 bucket=0 stage=other_head count=320 ms=69.481472
+LAYER_TIME tokens=8191 bucket=0 stage=other_pack count=328 ms=0.460576
+LAYER_TIME tokens=8191 bucket=0 stage=other_residual_wait count=328 ms=7.590912
+LAYER_TIME tokens=8191 bucket=0 stage=other_tail count=320 ms=78.596863
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4128 ms (1984.3 tok/s), 8 generated in 155 ms (51.5 tok/s), drafts accepted 4 of 11
+strata serve: prompt 256 tokens = 0 reused + 256 read in 366 ms (699.9 tok/s), 2 generated in 19 ms (107.9 tok/s)
+LAYER_CASE index=2 mode=A tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4079.832
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4101 ms (1997.6 tok/s), 8 generated in 215 ms (37.3 tok/s), drafts accepted 3 of 15
+strata serve: prompt 256 tokens = 0 reused + 256 read in 364 ms (702.4 tok/s), 2 generated in 18 ms (108.2 tok/s)
+LAYER_CASE index=3 mode=A tokens=8191 classes=1
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4072.395
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4093 ms (2001.2 tok/s), 8 generated in 104 ms (77.0 tok/s), drafts accepted 4 of 4

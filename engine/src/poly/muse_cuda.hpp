@@ -13,6 +13,8 @@
 
 namespace strata::poly {
 
+struct MemorySnapshot;
+
 // The GGUF uses adjacent rotary pairs on local layers and no turns on global layers.
 void muse_head_norm(const float* x, const float* w, float* y, int dim, int heads, int rot, float theta,
                     int64_t pos, int rows, float eps, void* stream);
@@ -24,6 +26,10 @@ class MuseGlimmer final : public Gemma4 {
 public:
 #if defined(STRATA_MUSE_CUDA)
     ~MuseGlimmer() override;
+    void muse_memory_snapshot(MemorySnapshot& s) const;
+    bool memory_balance_host(uint64_t target);
+    // Owner only. Drop one matrix under pressure, or restore one on a recovery tick (target == 0).
+    bool memory_balance_tiles(uint64_t target, const MemorySnapshot& s);
     bool launch_verify_graph();
     void stage_tree_prefix(const int32_t* history, int total, int n, int32_t token);
     void select_tree(const int32_t* history,int total,int n,int32_t token,PolyTreeSpec& tree,int32_t* d);
@@ -68,11 +74,9 @@ private:
     bool iq2_decode_ = false;
     unsigned char df_iq2_warps_ = 0;
     bool pair_ffn_ = false, pair_attention_ = false;
-#if defined(__linux__)
     bool fast_swa_ = false, fast_xxs_ = false;
-    int fast_prefill_min_ = 0;
+    int fast_swa_min_ = 0;
     bool used_swa_ = false, used_gate_up_ = false, used_down_ = false;
-#endif
     bool share_short_prefix_ = false, share_long_prefix_ = false;
     bool iq2_packed_[52]{}, iq2_attn_packed_[52]{};
     void* gpu_codes_ = nullptr;
@@ -99,6 +103,9 @@ private:
     void* native_input_ = nullptr;
     void* group_sums_ = nullptr;
     size_t pinned_bytes_ = 0;
+    size_t host_ffn_bytes_ = 0, cpu_tile_bytes_ = 0;
+    struct FfnSource { const uint8_t* data; size_t bytes; };
+    std::vector<FfnSource> ffn_sources_;
     bool cache_iq_ = false, cache_iq3s_ = false;
     int overlap_pct_ = 0; // Fixed split, or first cached row percentage in auto mode.
     bool auto_overlap_ = false;
@@ -115,10 +122,25 @@ private:
     muse::Overlap* pending_split_ = nullptr;
     double pending_cpu_ms_ = 0;
     int device_rows(int rows) const { return muse::Overlap::rows(rows, n_ff_, overlap_pct_); }
-    std::vector<std::unique_ptr<muse::IqTile[]>> iq_cache_;
-    std::vector<std::unique_ptr<muse::CompactIq2Tile[]>> compact_cache_;
     std::unique_ptr<muse::IqInput[]> iq_input_;
 #if defined(STRATA_POLY_HAVE_CPU_IQ8_VNNI)
+    // Source starts at the first CPU row in the immutable pinned FFN.
+    // Layout survives eviction so that input preparation and dot kernels stay fixed.
+    struct IqCache {
+        const uint8_t* source = nullptr;
+        size_t blocks = 0, stride = 0;
+        int type = 0;
+        bool compact = false;
+        std::unique_ptr<muse::IqTile[]> full;
+        std::unique_ptr<muse::CompactIq2Tile[]> packed;
+        size_t bytes() const {
+            return blocks * (compact ? sizeof(muse::CompactIq2Tile) : sizeof(muse::IqTile));
+        }
+    };
+    std::vector<IqCache> iq_cache_;
+    size_t retired_matrices_ = 0;
+    bool can_trim_tiles() const;
+    void fill_tiles(IqCache& cache);
     void on_loaded() override;
 #endif
     void host_project(const Block& B, int il, int n, bool masked);

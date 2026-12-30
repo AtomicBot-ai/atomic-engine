@@ -1,0 +1,36 @@
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -1683,3 +1683,6 @@
+         engine.begin_swap_prompt(!pictures_any && co_read.empty() && !prefill_only && n - r.resume >= engine.max_rows());
+         if (!pictures_any && co_read.empty()) engine.set_prompt_end_hint(n);
++        double checkpoint_ms = 0;
++        const auto start_h2d = engine.stats().htod_bytes;
++        const auto draft_calls = engine.read_draft_calls_for_test();
+         for (int64_t i = r.resume; i < n;) {
+@@ -1740,3 +1743,7 @@
+             if (!flags.deterministic) kept.before(i, last);
+-            else if (canonical && i > r.resume && engine.prompt_draft_ready()) kept.before(i, last, true);
++            else if (canonical && i > r.resume && engine.prompt_draft_ready()) {
++                const auto t = Clock::now();
++                kept.before(i, last, true);
++                checkpoint_ms += ms_since(t);
++            }
+             if (text && !last) {
+@@ -1806,2 +1813,5 @@
+         r.prompt_ms = ms_since(t0);
++        std::fprintf(stderr, "AB %.3f %lld %lld\n", checkpoint_ms,
++                     (long long) (engine.stats().htod_bytes - start_h2d),
++                     (long long) (engine.read_draft_calls_for_test() - draft_calls));
+         if (std::strcmp(r.finish, "cancel") == 0) return r;
+@@ -1913,2 +1923,11 @@
+             if (flush) flush_tokens();
++            if (r.produced == 0) {
++                if (!picked_from) throw std::runtime_error("first logits unavailable");
++                FILE* f = std::fopen("first.f32", "ab");
++                if (!f) throw std::runtime_error("cannot open first.f32");
++                const size_t count = (size_t) engine.n_vocab();
++                const size_t written = std::fwrite(picked_from, sizeof(float), count, f);
++                if (std::fclose(f) != 0 || written != count)
++                    throw std::runtime_error("short first.f32");
++            }
+             ++r.produced;

@@ -2,7 +2,7 @@
 // layout as i8_mma.cuh, restricted to 512 prompt rows and dense IQ2_XXS.
 // K and N are multiples of 256 and 128 respectively. No tail reads.
 namespace {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ >= 1200
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void prefill_copy(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
                  "r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src) : "memory");
@@ -32,7 +32,7 @@ template<int K, int N>
 __global__ void __launch_bounds__(512) xxs128(const unsigned short* __restrict__ W,
                                               const uint8_t* __restrict__ X,
                                               float* __restrict__ Y) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ >= 1200
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     extern __shared__ uint4 buf[];
     XxsTile* tiles = reinterpret_cast<XxsTile*>(buf);
     __shared__ uint2 grid[256], signs[128];
@@ -144,7 +144,10 @@ __global__ void __launch_bounds__(512) xxs128(const unsigned short* __restrict__
 constexpr int xxs_bytes = 2 * sizeof(XxsTile);
 } // namespace
 
-bool prepare_xxs(size_t limit, int min_ptx) {
+bool prepare_xxs(size_t limit) {
+    // cp.async and m16n8k32 require SM80. Reject fatbin entries built
+    // below this guard, even when the current device itself is newer.
+    constexpr int min_ptx = 80;
     return prefill_ready(xxs128<6656,19968>, 512, xxs_bytes, limit, min_ptx) &&
            prefill_ready(xxs128<19968,6656>, 512, xxs_bytes, limit, min_ptx);
 }

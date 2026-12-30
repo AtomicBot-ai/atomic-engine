@@ -1,0 +1,35 @@
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -23767,7 +23767,20 @@
+     float* const d_h_res = host && (metal_zero_copy_res_ || opt_.moe_agg) && h_res_buf_.pinned
+         ? static_cast<float*>(gpu::metal_host_ptr(h_res_buf_.ptr, size_t(all) * r_bytes)) : nullptr;
+ #else
+-    float* const d_h_res = nullptr;
++    // Benchmark-only, single CUDA device, fixed placement and plain text.
++    struct PcieScratch {
++        void* ptr = nullptr;
++        ~PcieScratch() { if (ptr) cudaFree(ptr); }
++    } pcie_scratch;
++    if (trace_pcie && host && !next_ && !pass_ && expert_cap_ >= 0 && std::getenv("PCIE_BENCH_VRAM")) {
++        size_t free_b = 0, total_b = 0;
++        ck(cudaMemGetInfo(&free_b, &total_b), "pcie budget");
++        const size_t want = (size_t)n_packs * part * sizeof(float);
++        std::fprintf(stderr, "PCIE_BENCH free=%zu want=%zu\n", free_b, want);
++        if (free_b < want + (size_t(512) << 20)) throw std::runtime_error("PCIE_BENCH insufficient VRAM");
++        ck(cudaMalloc(&pcie_scratch.ptr, want), "pcie residual scratch");
++    }
++    float* const d_h_res = static_cast<float*>(pcie_scratch.ptr);
+ #endif
+     const bool uma_res = d_h_res != nullptr;
+ #if defined(STRATA_GPU_METAL)
+@@ -23808,6 +23821,10 @@
+     if (bound_ != lead) hold(lead);
+     if (uma_res) {
+         std::atomic_thread_fence(std::memory_order_release);
++#if !defined(STRATA_GPU_METAL)
++        ck(cudaMemcpyAsync(d_h_res, h_res_buf_.ptr, size_t(all) * r_bytes, cudaMemcpyHostToDevice, cs(st_)), "pcie embed");
++        residual_h2d += size_t(all) * r_bytes;
++#endif
+     } else if (host) {
+         fetch(0);
+         fetch(1);

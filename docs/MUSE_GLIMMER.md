@@ -66,9 +66,9 @@ The default server context is 4096 including prompt and reply.
   Muse verifies against the full vocabulary. Without the vocabulary file
   the draft head uses the full vocabulary. Without the selector it uses
   linear draft verification. Without the assistant it uses the target alone.
-* On Linux, the source build checks whether the 7.46 GB GSQ-RCO model fits
-  on the RTX 3060, 3070, 3090, 4090, 5060 Ti, 5090 and NVIDIA GB10. Use
-  the original filename. To use the repetition network alone, leave
+* On Windows and Linux, CUDA Auto checks whether the 7.46 GB GSQ-RCO model
+  fits the available memory. Use the original filename for the packed
+  decoder and repetition network. To use the repetition network alone, leave
   the assistant out of the model folder. Auto checks the tensor layout, free memory and
   placement settings before putting all 52 feed-forward layers on the GPU.
   The 8 GiB RTX 3070 profile covers contexts up to 4,096 tokens.
@@ -86,7 +86,7 @@ The default server context is 4096 including prompt and reply.
   `Muse FFN prefetch layers 25,51`. This requires the repetition network,
   matching weight layouts and room for three temporary matrices. Otherwise
   the worker streams the last two layers as before.
-  On Windows this profile remains limited to the RTX 4070 Laptop GPU. The CPU
+  On Windows the worker checks the physical and CUDA allocation budgets. The CPU
   scores repeated continuations with the 1,601-parameter selector. Muse
   verifies up to three proposals. If the selector is unavailable the worker
   uses the longest match. Greedy requests without grammar or full-logit
@@ -94,10 +94,10 @@ The default server context is 4096 including prompt and reply.
   in the worker log to confirm the learned selector loaded. Use
   `--no-draft` to keep packed decoding without the tree. Other decoding
   settings have no speed claim.
-* With enough headroom, Linux Auto uses a 512-token prompt batch on the
-  RTX 3090, 4090, 5060 Ti, 5090 and GB10. The RTX 3060 keeps 128.
-  A fixed batch takes precedence. The default Linux profiles on these
-  six devices cover up to 16,384 tokens, or 32,768 on the 5090. Auto
+* On Windows and Linux, CUDA Auto can choose a 512-token prompt batch
+  when the resident model, workspace and any drafter fit. It can choose
+  smaller batches when memory is tight. A fixed batch takes precedence.
+  The separate Linux verifier profiles below have narrower coverage. Auto
   budgets the global KV cache for the requested context before choosing
   a profile. See [longer prompt results](bench-results/2026-12-28-muse-glimmer/CONTEXT.md).
   Auto can use the optional DFlash2 Q4_0 file with `selector.bin` on those
@@ -131,6 +131,14 @@ The default server context is 4096 including prompt and reply.
   Set `STRATA_MUSE_FULL_GRAPH=0` to disable replay. Setting it to `1`
   also allows the long path outside the Auto ranges on these five GPUs
   where the shared prefix kernel is available.
+  CUDA Auto on Windows and Linux can use 128 × 128 tiles for resident
+  IQ2_XXS feed-forward projections in full 512-row batches. It checks
+  the layout, SM80+ kernel images and shared memory. Short tails keep
+  their usual kernels. Set `STRATA_MUSE_FAST_PREFILL=0` to disable this path.
+  On [one RTX 4090](bench-results/2026-12-30-muse-nano-auto/) the median
+  prefill rate for three 1,025-token inputs without an external draft model
+  increased from 2,448 to 2,680 tokens/s. With DFlash2 it rose from
+  2,416 to 2,708 tokens/s.
   On Linux with an RTX 3090 (SM 86) and a 16,384-token context, Auto uses
   128 × 128 tiles for dense IQ2_XXS feed-forward layers when processing
   at least 8,192 input tokens in batches of 512. Sliding-window attention

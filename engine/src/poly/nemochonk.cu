@@ -3,6 +3,7 @@
 // Up to 2048 tokens each query sees the entire prefix. Longer sequences
 // keep all keys and select up to 2048 positions per query and MQA layer.
 #include "nemochonk.hpp"
+#include "memory_snapshot.hpp"
 #include "nemochonk_auto.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "wide_mmvq.hpp"
@@ -28,8 +29,12 @@
 #include "strata/quant/strata-quant-common.h"
 
 #ifdef _WIN32
+#include "strata/platform/memory.hpp"
 #include <atomic>
 #include <thread>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -43,6 +48,7 @@
 #include <future>
 #include <numeric>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 #include <type_traits>
 
@@ -611,17 +617,55 @@ __global__ void combine_resident(const float* rows, const ResidentRoute* task,
 }
 #endif
 
+// The mapped IQ banks stay pageable. Only the upload slots need pinned
+// memory. A failed WDDM query disables automatic streaming, while an
+// observed local limit also constrains ordinary placement and regrowth.
+bool iq_memory_room(size_t& free, size_t uploads = 0, strata::poly::MemorySnapshot* sample = nullptr) {
+#ifdef _WIN32
+    int device = 0;
+    cudaDeviceProp prop{};
+    check(cudaGetDevice(&device));
+    check(cudaGetDeviceProperties(&prop, device));
+    if (!prop.tccDriver) {
+        uint64_t budget = 0, used = 0;
+        std::string why;
+        if (!strata::platform::gpu_local_memory_budget(prop.luid, budget, used, why)) return false;
+        if (sample) {
+            sample->gpu_budget = budget;
+            sample->gpu_usage = used;
+        }
+        free = std::min(free, strata::poly::nano_auto::segment_room(budget, used));
+        if (uploads && (!strata::platform::gpu_shared_memory_budget(prop.luid, budget, used, why) ||
+                        strata::poly::nano_auto::segment_room(budget, used) < uploads)) return false;
+    }
+    if (uploads) {
+        MEMORYSTATUSEX mem{};
+        mem.dwLength = sizeof(mem);
+        if (!GlobalMemoryStatusEx(&mem) || mem.ullAvailPageFile < uploads) return false;
+    }
+#else
+    (void)free;
+    (void)uploads;
+    (void)sample;
+#endif
+    return true;
+}
+
 struct Device {
     cudaStream_t stream = nullptr;
     std::vector<void*> allocations;
-    size_t available = 0;
+    size_t available = 0, initial_available = 0;
     static constexpr size_t Reserve = size_t(1536) << 20;
 
-    Device() {
+    const bool iq_budget;
+    explicit Device(size_t limit) : iq_budget(limit != 0) {
         size_t free, total;
         check(cudaMemGetInfo(&free, &total));
+        if (iq_budget) iq_memory_room(free);
         require(free > Reserve, "insufficient free VRAM");
         available = free - Reserve;
+        if (iq_budget) available = std::min(available, limit);
+        initial_available = available;
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     }
     Device(const Device&) = delete;
@@ -631,15 +675,71 @@ struct Device {
         cudaStreamDestroy(stream);
     }
 
-    template<class T> T* alloc(size_t count, const void* src = nullptr) {
-        size_t bytes = count * sizeof(T);
+    Byte* allocate_bytes(size_t bytes, bool optional) {
         require(bytes <= available, "allocation would exceed the VRAM budget");
-        T* p = nullptr;
-        check(cudaMalloc(&p, bytes));
+        Byte* p = nullptr;
+        const auto status = cudaMalloc(&p, bytes);
+        if (optional && status == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        check(status);
         allocations.push_back(p);
         available -= bytes;
+        return p;
+    }
+
+    // Only used during construction. Scratch, uploads and expert caches
+    // have independent lifetimes and must stay outside the layer allocation.
+    strata::poly::nano_auto::FixedLayout layout;
+    Byte* layer_base = nullptr;
+    size_t layer_bytes = 0;
+    bool sizing = false;
+
+    template<class T> T* alloc(size_t count, const void* src = nullptr, bool optional = false) {
+        require(count <= SIZE_MAX / sizeof(T), "Nano allocation size overflow");
+        const size_t bytes = count * sizeof(T);
+        if (sizing) {
+            layout.take(bytes, SIZE_MAX);
+            return nullptr;
+        }
+        Byte* storage = layer_base ? layer_base + layout.take(bytes, layer_bytes)
+                                   : allocate_bytes(bytes, optional);
+        if (!storage) return nullptr;
+        T* p = reinterpret_cast<T*>(storage);
         if (src) check(cudaMemcpyAsync(p, src, bytes, cudaMemcpyHostToDevice, stream));
         else check(cudaMemsetAsync(p, 0, bytes, stream));
+        return p;
+    }
+
+    // Only for idle, disposable buffers owned by this Device.
+    bool release(Byte* p, size_t bytes) {
+        auto it = std::find(allocations.begin(), allocations.end(), p);
+        if (it == allocations.end()) return false;
+        check(cudaFree(p));
+        allocations.erase(it);
+        available += bytes;
+        return true;
+    }
+
+    Byte* restore(size_t bytes, bool upload = false) {
+        // Keep another bank's worth of room for growing caches. An upload
+        // buffer is a single fixed allocation. Recheck space just before malloc.
+        size_t free = 0, total = 0;
+        check(cudaMemGetInfo(&free, &total));
+        if (!iq_memory_room(free)) return nullptr;
+        const size_t slack = upload ? strata::poly::kUploadRestoreSlack : bytes;
+        if (bytes > available || free < Reserve || free - Reserve < bytes ||
+            free - Reserve - bytes < slack) return nullptr;
+        Byte* p = nullptr;
+        const auto status = cudaMalloc(&p, bytes);
+        if (status == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        check(status);
+        allocations.push_back(p); // release() retained vector capacity
+        available -= bytes;
         return p;
     }
 };
@@ -890,6 +990,13 @@ struct GpuPicks {
 #include "nemochonk_iq2s.cuh"
 #include "nemochonk_mx.cuh"
 
+// Both dense_16 and iq_batch use the same SM80 integer MMA guard as
+// nano_iq2s_tc in this translation unit. Wide MMVQ is built separately.
+bool iq_wide_supported() {
+    return native_mmvq_multi_exact() && strata::poly::wide_mmvq::enabled() &&
+           strata::poly::wide_mmvq::device_supported();
+}
+
 struct Selection { int id, row; };
 
 // One weight pointer per tile works for resident, cached and staged
@@ -1040,8 +1147,16 @@ struct ExpertCache {
     std::array<Byte*, Experts> ready{}, fill{};
     std::vector<Byte*> free;
 
-    ExpertCache(Device& gpu, size_t stride, int count) : capacity(count), base(gpu.alloc<Byte>(stride*count)) {
-        for (int i = 0; i < count; ++i) free.push_back(base + i*stride);
+    ExpertCache(Byte* storage, size_t stride, int count) : capacity(count) {
+        bind(storage, stride);
+    }
+
+    void bind(Byte* storage, size_t stride) {
+        base = storage;
+        ready.fill(nullptr);
+        fill.fill(nullptr);
+        free.clear();
+        if (base) for (int i = 0; i < capacity; ++i) free.push_back(base + i*stride);
     }
 
     void plan(const Selection* selected, int n, bool keep_active = false) {
@@ -1081,12 +1196,14 @@ struct ExpertCache {
 // Keep a pinned copy of each nonresident matrix bank for both streams.
 struct MxPin {
     std::vector<Byte*> ranges;
+    size_t allocated = 0;
     ~MxPin() {
         for (auto* p : ranges) cudaFreeHost(p);
     }
     // On Linux the file cache can be charged to the same container as
     // page-locked allocations. Keep a reserve before each additional bank.
-    static bool room(size_t size) {
+    static bool room(size_t size, bool* known = nullptr) {
+        if (known) *known = false;
 #ifdef __linux__
         constexpr size_t reserve = size_t(8) << 30;
         std::string key;
@@ -1095,6 +1212,7 @@ struct MxPin {
         while (mem >> key >> value) {
             if (key == "MemAvailable:") {
                 if (value*1024 < size + reserve) return false;
+                if (known) *known = true;
                 break;
             }
             std::getline(mem, key);
@@ -1117,6 +1235,7 @@ struct MxPin {
         MEMORYSTATUSEX status{};
         status.dwLength = sizeof(status);
         if (!GlobalMemoryStatusEx(&status) || status.ullAvailPhys < size + (size_t(8)<<30)) return false;
+        if (known) *known = true;
 #endif
         return true;
     }
@@ -1125,6 +1244,7 @@ struct MxPin {
         Byte* ptr = nullptr;
         check(cudaMallocHost(&ptr, size+alignment));
         ranges.push_back(ptr);
+        allocated += size+alignment;
         return ptr + (offset - reinterpret_cast<uintptr_t>(ptr)) % alignment;
     }
 };
@@ -1135,7 +1255,7 @@ struct ExpertBank {
     const Byte* host = nullptr;
     size_t shard = 0;
     const Byte* resident = nullptr;
-    std::unique_ptr<ExpertCache> cache;
+    std::unique_ptr<ExpertCache> cache, retired;
 };
 
 #include "nemochonk_cpu.cuh"
@@ -1179,6 +1299,9 @@ class Nano final : public strata::poly::NemoChonk {
     bool pinned_decode = false;
     bool mx_prefill = false, wide_prefill = false, stream_mx = false;
     bool stream_iq = false;
+    bool idle_iq = false, retired_upload = false;
+    struct ModelRange { const Byte* data; size_t bytes; };
+    std::vector<ModelRange> uploaded_sources;
     size_t iq_bytes = 0;
     Pick* mx_route = nullptr;
     std::vector<Pick> mx_picks;
@@ -1240,6 +1363,8 @@ class Nano final : public strata::poly::NemoChonk {
     Upload uploads[2];
     Upload early;
     int early_slots = 0;
+    int retired_early_slots = 0;
+    size_t max_stride = 0;
     const ExpertBank* early_bank = nullptr;
     std::array<Byte*, Experts> early_weights{};
     CopyStream copies;
@@ -1322,6 +1447,7 @@ class Nano final : public strata::poly::NemoChonk {
     Matrix matrix(const std::string& name, int in, int out) {
         auto t = tensor(name, in, out, 1, -1);
         require(t.type == 8 || t.type == 12 || t.type == 14, "expected Q8_0, Q4_K or Q6_K in " + name);
+        if (!gpu.sizing && strata::poly::memory_auto()) uploaded_sources.push_back({t.data, t.bytes});
         return {in, out, gpu.alloc<Byte>(t.bytes, t.data), t.type};
     }
     ExpertBank bank(const std::string& name, int in, int out) {
@@ -1400,8 +1526,32 @@ class Nano final : public strata::poly::NemoChonk {
         l.down = matrix(prefix + "ffn_down_shexp.weight", Wide, D);
     }
 
+    void load_packed(int i) {
+        // Count using the same GGUF shapes and optional KV/lookup branches.
+        // No device work or page registration occurs during this pass.
+        gpu.sizing = true;
+        gpu.layout = {};
+        load(i);
+        gpu.sizing = false;
+        gpu.layer_bytes = gpu.layout.used;
+        gpu.layout = {};
+        if (gpu.layer_bytes <= gpu.available)
+            gpu.layer_base = gpu.allocate_bytes(gpu.layer_bytes, true);
+        load(i); // Fall back to individual tensors if the block did not fit.
+        require(!gpu.layer_base || gpu.layout.used == gpu.layer_bytes, "Nano fixed layout changed");
+        gpu.layer_base = nullptr;
+    }
+
+    bool can_drop_cache() const {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        // A CPU miss changes the arithmetic backend. GPU-only misses just
+        // stage the very same quantized rows from bank.host.
+        if (cpu) return false;
+#endif
+        return true;
+    }
+
     void place_experts(bool cache, bool async_load) {
-        size_t max_stride = 0;
         for (const auto& l : layers)
             max_stride = std::max({max_stride, l.up_experts.stride, l.down_experts.stride});
         require(max_stride > 0, "no routed layers");
@@ -1503,6 +1653,7 @@ class Nano final : public strata::poly::NemoChonk {
                     }
                     if (!reader.is_open()) {
                         bank->resident = gpu.alloc<Byte>(bytes, bank->host);
+                        if (idle_iq && strata::poly::memory_auto()) uploaded_sources.push_back({bank->host, bytes});
                     } else if (async_load) {
                         Byte* dst = gpu.alloc<Byte>(bytes);
                         const auto base = bank->host - src.mapped_base();
@@ -1569,14 +1720,41 @@ class Nano final : public strata::poly::NemoChonk {
             if (early_slots) early.device = gpu.alloc<Byte>(early_slots * max_stride);
         }
         if (pool && mapped) {
-            size_t reserve = size_t(32) << 20;
-            int slots = gpu.available > reserve ?
-                int(std::min<size_t>(Experts-1, (gpu.available-reserve)*Experts/mapped)) : 0;
+            size_t room = gpu.available;
+            const bool manage_iq = gpu.iq_budget && strata::poly::memory_auto();
+            if (manage_iq) {
+                // CUDA modules, allocation rounding and other applications can
+                // consume VRAM while the fixed tensors are loading. Price the
+                // optional cache last, before any CPU/GPU route can depend on it.
+                size_t free = 0, total = 0;
+                check(cudaMemGetInfo(&free, &total));
+                iq_memory_room(free);
+                room = strata::poly::nano_auto::cache_room(room, free, Device::Reserve);
+            }
+            constexpr size_t reserve = size_t(32) << 20;
+            int slots = room > reserve ?
+                int(std::min<size_t>(Experts-1, (room-reserve)*Experts/mapped)) : 0;
+            // A CPU miss changes the arithmetic backend, so these caches stay
+            // fixed for the life of the worker. Share one allocation to avoid
+            // paying driver rounding on every bank. Reclaimable banks must
+            // keep their own allocation for release() and restore().
+            Byte* slice = nullptr;
+            if (manage_iq && !can_drop_cache()) {
+                while (slots) {
+                    slice = gpu.alloc<Byte>((mapped/Experts)*slots, nullptr, true);
+                    if (slice) break;
+                    slots /= 2;
+                }
+            }
             if (slots) {
                 for (auto& l : layers)
-                    for (auto bank : {&l.up_experts, &l.down_experts})
-                        if (bank->stride && !bank->resident)
-                            bank->cache = std::make_unique<ExpertCache>(gpu, bank->stride, slots);
+                    for (auto bank : {&l.up_experts, &l.down_experts}) {
+                        if (!bank->stride || bank->resident) continue;
+                        const size_t bytes = bank->stride * slots;
+                        Byte* base = slice ? slice : gpu.alloc<Byte>(bytes);
+                        bank->cache = std::make_unique<ExpertCache>(base, bank->stride, slots);
+                        if (slice) slice += bytes;
+                    }
                 std::fprintf(stderr, "Nano expert cache: %d slots per mapped bank (%zu MiB)\n",
                              slots, (mapped/Experts*slots) >> 20);
             }
@@ -2239,7 +2417,7 @@ class Nano final : public strata::poly::NemoChonk {
             iq_products(bank, selected+first, stop-first, matrix, down, n);
             if (cold) {
                 check(cudaEventRecord(u.consumed, stream));
-                next_upload ^= 1;
+                if (!retired_upload) next_upload ^= 1;
             }
             first = stop;
         }
@@ -2292,7 +2470,7 @@ class Nano final : public strata::poly::NemoChonk {
             if (!bank.resident && (n > 1 || staged)) {
                 if (!copies.handle) check(cudaStreamCreateWithFlags(&copies.handle, cudaStreamNonBlocking));
                 upload = &uploads[next_upload];
-                next_upload ^= 1;
+                if (!retired_upload) next_upload ^= 1;
                 if (!upload->ptr) {
                     if (!upload->done) {
                         check(cudaEventCreateWithFlags(&upload->done, cudaEventDisableTiming));
@@ -2573,7 +2751,7 @@ class Nano final : public strata::poly::NemoChonk {
 
 public:
     Nano(const std::string& path, int batch, int lookahead, const std::string& draft_path, bool stage_decode, bool cache, CpuOptions opts, PrefillOptions options)
-        : model(strata::gguf_split_paths(path)), file(model.meta()), context_limit(options.context_length), capacity(batch), depth(lookahead), staged(stage_decode), host_logits(Vocab) {
+        : model(strata::gguf_split_paths(path)), file(model.meta()), context_limit(options.context_length), capacity(batch), depth(lookahead), staged(stage_decode), gpu(options.working_set_limit), host_logits(Vocab) {
         require(depth >= 0 && depth <= max_depth && depth < batch, "bad Nano lookahead");
         require(batch >= 1 && batch <= StreamBatch, "bad Nano batch capacity");
         require(context_limit >= 2 && context_limit <= max_context, "bad Nano context length");
@@ -2585,19 +2763,34 @@ public:
         head = matrix("output.weight", D, Vocab);
         norm_head = vector_f32("output_norm.weight", D);
         read_head = vector_f32("hc_head_read.weight", 3);
-        for (int i = 0; i < Layers; ++i) load(i);
+        const bool pack = options.auto_iq && gpu.iq_budget && opts.threads &&
+                          !options.deterministic && strata::poly::memory_auto();
+        for (int i = 0; i < Layers; ++i) {
+            if (pack) load_packed(i);
+            else load(i);
+        }
         stream_mx = !mx_prefill && !depth && draft_path.empty() && strata::poly::nano_auto::stream_mx() &&
             std::all_of(layers.begin(), layers.end(), [](const Layer& l) {
                 return !l.shortcut || (l.up_experts.type == 39 && l.down_experts.type == 39);
             });
-        stream_iq = (cache || opts.threads) && batch > 256 && !mx_prefill && !depth && draft_path.empty() && options.iq2s_tc &&
-            strata::poly::nano_auto::stream_iq() &&
-            std::all_of(layers.begin(), layers.end(), [](const Layer& l) {
-                return !l.shortcut || (l.up_experts.type == 22 &&
-                    (l.down_experts.type == 22 || l.down_experts.type == 21));
-            });
+        const bool iq_banks = std::all_of(layers.begin(), layers.end(), [](const Layer& l) {
+            return !l.shortcut || (l.up_experts.type == 22 &&
+                (l.down_experts.type == 22 || l.down_experts.type == 21));
+        });
+        // A deterministic offload can stream every miss without a hot cache or CPU workers.
+        // Auto can keep the implicit lookup verifier: its rows run after
+        // decoding becomes true. No external draft state is staged here.
+        const bool automatic_iq = options.auto_iq && batch > 256 && draft_path.empty();
+        stream_iq = (cache || opts.threads || options.deterministic) && batch > 256 &&
+            !mx_prefill && draft_path.empty() && options.iq2s_tc && iq_banks &&
+            (automatic_iq || (!depth && strata::poly::nano_auto::stream_iq()));
+        // Lookup verification uses the ordinary IQ upload events, including
+        // multi-row checks. It does not own or retain a pointer to slot one.
+        idle_iq = iq_banks && !mx_prefill && !stream_mx &&
+                  draft_path.empty() && !opts.adaptive;
         require(batch <= Batch || stream_mx, "bad Nano batch capacity");
-        const bool iq_requested = options.iq2s_tc && strata::poly::nano_auto::iq_prefill_enabled();
+        const bool iq_requested = options.iq2s_tc &&
+            (automatic_iq || strata::poly::nano_auto::iq_prefill_enabled());
         require(batch <= 256 || mx_prefill || stream_mx || stream_iq || (iq_requested && !depth && draft_path.empty()),
                 "batches over 256 require MX prefill or IQ/MX streaming");
         streams = gpu.alloc<float>(capacity*3*D);
@@ -2670,16 +2863,14 @@ public:
             check(cudaFuncGetAttributes(&attr, nano_iq2s_tc<Latent>));
             require(attr.binaryVersion >= 80 && attr.ptxVersion >= 80, "IQ2_S Tensor Cores require an SM80+ CUDA build");
             tensor_cores = true;
-            // Measured on Ada with IQ2_M. MX has its own dense GEMM path.
-            wide_prefill = !mx_prefill && !stream_mx && capacity >= 32 &&
-                           (attr.binaryVersion == 89 || (stream_iq && iq_requested)) &&
-                           native_mmvq_multi_exact() && strata::poly::wide_mmvq::enabled() &&
-                           strata::poly::wide_mmvq::device_supported();
+            wide_prefill = !mx_prefill && !stream_mx && capacity >= 32 && iq_wide_supported();
             if (wide_prefill) std::fprintf(stderr, "Nano Q8_0 prefill: wide MMA\n");
         }
-        place_experts(cache || threads, options.async_load && !mx_prefill);
+        // CPU workers normally imply a hot cache. A hit changes which device
+        // computes a projection, and the MX cache pool can enable timed splits.
+        place_experts(!options.deterministic && (cache || threads), options.async_load && !mx_prefill);
         if (stream_iq) check(cudaEventCreateWithFlags(&early.done, cudaEventDisableTiming));
-        if (iq_requested && wide_prefill && !depth && draft_path.empty() &&
+        if (iq_requested && wide_prefill && (!depth || automatic_iq) && draft_path.empty() &&
             (stream_iq || std::all_of(layers.begin(), layers.end(), [](const Layer& l) {
                 return !l.shortcut || (l.up_experts.resident && l.down_experts.resident &&
                     l.up_experts.type == 22 && (l.down_experts.type == 22 || l.down_experts.type == 21));
@@ -2701,7 +2892,7 @@ public:
             std::fprintf(stderr, "Nano IQ prefill: %s, exact reductions\n", stream_iq ? "streamed" : "resident");
         }
         require(batch <= 256 || mx_prefill || stream_mx || stream_iq || iq_prefill,
-                "large resident IQ batches require IQ2_S banks and Ada wide MMA");
+                "large resident IQ batches require IQ2_S banks and exact SM80+ wide MMA");
         if (stream_mx) {
             wide_prefill = capacity >= 32 && native_mmvq_multi_exact() &&
                            strata::poly::wide_mmvq::enabled() && strata::poly::wide_mmvq::device_supported();
@@ -2725,6 +2916,174 @@ public:
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
         if (cpu) require(stage_bytes >= MaxJobs*Wide*sizeof(float), "insufficient CPU staging space");
 #endif
+    }
+
+private:
+    // Only immutable GGUF ranges already copied by place_experts/load. The
+    // load stream was synchronized before READY. Never trim a cold bank,
+    // pinned upload, token embedding or other live CPU source.
+    bool trim_uploaded_sources(uint64_t target) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const long page_size = info.dwPageSize;
+#else
+        const long page_size = sysconf(_SC_PAGESIZE);
+#endif
+        if (page_size <= 0) return false;
+        const size_t page = size_t(page_size);
+        bool advised = false;
+        while (target && !uploaded_sources.empty()) {
+            auto& src = uploaded_sources.back();
+            const size_t skip = (page - uintptr_t(src.data) % page) % page;
+            const size_t pages = src.bytes > skip ? (src.bytes - skip) / page : 0;
+            if (!pages) {
+                uploaded_sources.pop_back();
+                continue;
+            }
+            const size_t bytes = size_t(std::min<uint64_t>(pages, 1 + (target - 1) / page)) * page;
+            auto* start = const_cast<Byte*>(src.data + skip);
+#ifdef _WIN32
+            // Unlocked file pages leave the working set with ERROR_NOT_LOCKED.
+            const bool ok = VirtualUnlock(start, bytes) || GetLastError() == ERROR_NOT_LOCKED;
+#else
+            const bool ok = madvise(start, bytes, MADV_DONTNEED) == 0;
+#endif
+            if (!ok) {
+                uploaded_sources.pop_back();
+                continue;
+            }
+            advised = true;
+            target -= std::min<uint64_t>(target, bytes);
+            src.data += skip + bytes;
+            src.bytes -= skip + bytes;
+            if (src.bytes < page) uploaded_sources.pop_back();
+        }
+        return advised;
+    }
+
+public:
+    bool memory_balance(uint64_t host_need, uint64_t gpu_need, bool allow_growth) override {
+        if (!strata::poly::memory_auto()) return false;
+        if (!gpu_need) {
+            if (idle_iq && host_need) return trim_uploaded_sources(host_need);
+            if (host_need || !allow_growth) return false;
+            if (retired_upload) {
+                uploads[1].device = gpu.restore(stage_bytes, true);
+                if (!uploads[1].device) return false;
+                retired_upload = false;
+                return true;
+            }
+            // Restore one original allocation per quiet boundary. Cache entries
+            // refill on demand, without uploading weights here.
+            for (auto& l : layers) for (auto* bank : {&l.up_experts, &l.down_experts}) {
+                if (!bank->retired) continue;
+                auto* p = gpu.restore(bank->stride * bank->retired->capacity);
+                if (!p) return false;
+                bank->retired->bind(p, bank->stride);
+                bank->cache = std::move(bank->retired);
+                return true;
+            }
+            if (!retired_early_slots) return false;
+            early.device = gpu.restore(retired_early_slots * max_stride);
+            if (!early.device) return false;
+            early_slots = std::exchange(retired_early_slots, 0);
+            return true;
+        }
+
+        // In mixed stream_mx decode, upload slot availability also decides
+        // whether to promote a CPU expert. Keep that transfer schedule intact.
+        if (stream_mx && !can_drop_cache()) return false;
+        const bool drop_upload = idle_iq && uploads[1].device;
+        if (!drop_upload && !early.device && (!can_drop_cache() || std::none_of(layers.begin(), layers.end(),
+                [](const Layer& l) { return l.up_experts.cache || l.down_experts.cache; }))) return false;
+        // Both DMA and cache fills must be finished, including after STOP.
+        check(cudaStreamSynchronize(stream));
+        if (copies.handle) check(cudaStreamSynchronize(copies.handle));
+        uint64_t freed = 0;
+        // Keep placement, CPU/GPU routes and launch boundaries fixed. IQ
+        // transfers can serialize on slot zero: both upload paths already
+        // wait for consumed before DMA and done before using the weights.
+        if (drop_upload && gpu.release(uploads[1].device, stage_bytes)) {
+            uploads[1].device = nullptr;
+            retired_upload = true;
+            next_upload = 0;
+            freed += stage_bytes;
+        }
+        if (early.device) {
+            const size_t bytes = early_slots * max_stride;
+            if (!gpu.release(early.device, bytes)) return false;
+            early.device = nullptr;
+            early_bank = nullptr;
+            early_weights.fill(nullptr);
+            retired_early_slots = std::exchange(early_slots, 0);
+            freed += bytes;
+        }
+        if (can_drop_cache()) {
+            for (auto& l : layers) for (auto* bank : {&l.up_experts, &l.down_experts}) {
+                if (freed >= gpu_need) return true;
+                if (!bank->cache || !bank->host || bank->resident) continue;
+                const size_t bytes = bank->stride * bank->cache->capacity;
+                if (!gpu.release(bank->cache->base, bytes)) return freed != 0;
+                bank->cache->bind(nullptr, bank->stride);
+                bank->retired = std::move(bank->cache);
+                freed += bytes;
+            }
+        }
+        return freed != 0;
+    }
+
+    void memory_snapshot(strata::poly::MemorySnapshot& s) const override {
+        if (!strata::poly::memory_enabled()) return;
+        int device = -1, integrated = 0;
+        if (cudaGetDevice(&device) == cudaSuccess) {
+            s.device = device;
+            if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) == cudaSuccess)
+                s.unified = integrated != 0;
+            else s.incomplete = true;
+        } else s.incomplete = true;
+        size_t free = 0, total = 0;
+        if (cudaMemGetInfo(&free, &total) == cudaSuccess) {
+            // Use the same local headroom for idle decisions as for placement.
+            // When the OS query fails, physical pressure can still trigger a
+            // release, but restore() requires a successful recheck.
+            iq_memory_room(free, 0, &s);
+            s.gpu_free = free;
+            s.gpu_total = total;
+        } else s.incomplete = true;
+        s.gpu_reserve = Device::Reserve;
+        // Device credits its budget again when a buffer is released.
+        s.gpu_tracked = gpu.initial_available - gpu.available;
+        s.host_expert_pool = pinned.allocated;
+        uint64_t mapped = 0, kv = 0, experts = 0;
+        for (size_t i = 0; i < model.size(); ++i) mapped += model.shard(i).file_size();
+        s.mapped_model = mapped;
+        uint64_t reclaimable = 0;
+        for (const auto& l : layers) {
+            if (l.keys) kv += uint64_t(context_limit) * (512 + (l.idx_keys ? IndexDim : 0)) * sizeof(float);
+            for (const auto* bank : {&l.up_experts, &l.down_experts}) {
+                // Even empty cache slots own device memory.
+                if (bank->resident) experts += bank->stride * Experts;
+                else if (bank->cache) {
+                    const size_t bytes = bank->stride * bank->cache->capacity;
+                    experts += bytes;
+                    if (can_drop_cache() && bank->host) reclaimable += bytes;
+                }
+            }
+        }
+        if (drafter) {
+            // TensorFold has four local rings and one full-context layer.
+            const int span = context_limit + draft::Block;
+            const uint64_t slots = 4 * std::min(span, draft::Ring) + uint64_t(span);
+            kv += slots * 2 * draft::KV * sizeof(float);
+        }
+        s.gpu_kv = kv;
+        s.gpu_experts = experts;
+        s.elastic = reclaimable != 0;
+        s.gpu_expert_reclaimable = reclaimable;
+        s.gpu_stage = stage_bytes * (uploads[1].device ? 2 : 1) + early_slots * max_stride;
+        s.gpu_stage_reclaimable = idle_iq && uploads[1].device ? stage_bytes : 0;
+        if (retired_upload) s.gpu_stage_retired = stage_bytes;
     }
 
     void report() override {
@@ -2946,16 +3305,25 @@ strata::poly::nano_auto::Inputs strata::poly::NemoChonk::inspect(const std::stri
     }
     size_t free, total;
     check(cudaMemGetInfo(&free,&total));
+    static_assert(kMmvqSlotsMax == 32 && Experts == 512 && Top == 10);
+    const bool iq = hw.iq_streamable && hw.iq2s;
+    const bool upload_room = iq && iq_memory_room(free, nano_auto::upload_bytes(hw.largest));
     require(free > Device::Reserve, "Nano Auto: insufficient free VRAM");
     hw.available = free - Device::Reserve;
     cudaFuncAttributes attr{};
     if (hw.mx) check(cudaFuncGetAttributes(&attr,nano_mx_tc<Latent>));
-    else if (hw.iq2s) check(cudaFuncGetAttributes(&attr,nano_iq2s_tc<Latent>));
+    else if (hw.iq2s && cudaFuncGetAttributes(&attr,nano_iq2s_tc<Latent>) != cudaSuccess) {
+        // Optional kernel unavailable: keep the ordinary MMVQ planner.
+        (void)cudaGetLastError();
+        attr = {};
+    }
     hw.tc = attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
-    hw.iq_large = hw.iq_streamable && hw.iq2s && hw.tc && attr.binaryVersion == 89 && nano_auto::iq_prefill_enabled() &&
-                  native_mmvq_multi_exact() && strata::poly::wide_mmvq::enabled() &&
-                  strata::poly::wide_mmvq::device_supported();
-    hw.pin_room = MxPin::room(hw.iq_streamable ? hw.experts : std::min(hw.experts,24*nano_auto::GiB));
+    const bool wide = iq && hw.tc && iq_wide_supported();
+    hw.iq_large = wide && nano_auto::iq_prefill_enabled();
+    bool ram_known = false;
+    hw.pin_room = MxPin::room(hw.iq_streamable ? hw.experts : std::min(hw.experts,24*nano_auto::GiB),
+                              &ram_known);
+    hw.auto_iq = wide && upload_room && ram_known;
 #ifdef STRATA_POLY_HAVE_CPU_IQ8
     hw.avx2 = strata::quant::isa_ok(strata::quant::Isa::Avx2);
 #ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI

@@ -1,0 +1,8 @@
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"before_load","device":null,"unified":null,"elastic":null,"incomplete":false,"ram_available":51549884416,"ram_total":68429930496,"host_commit_free":62498562048,"process_rss":156266496,"process_private":244895744,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"unknown","action":"observe","deficit":null,"target":0}}
+Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=5532 pin_room=1 context=4096 batch=512 cpu=16 fused=1 cache=1 mx=0 iq2s_tc=1 vnni=1 depth=3 draft=lookup/no-local-drafter
+Nano CPU experts: 16 threads, IQ2_S AVX-VNNI Q8_1, skip_zero=1
+Nano Q8_0 prefill: wide MMA
+Nano expert cache: 3 slots per mapped bank (163 MiB)
+NemoChonk CUDA: expert weights 0 MiB resident, 27888 MiB mapped
+Nano IQ prefill: streamed, exact reductions
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"ready","device":0,"unified":false,"elastic":false,"incomplete":false,"gpu_free":1658847232,"gpu_total":8585216000,"gpu_budget":7528775680,"gpu_usage":5869928448,"gpu_reserve":1610612736,"gpu_experts":171343872,"gpu_kv":83886080,"gpu_stage":86507520,"gpu_stage_reclaimable":43253760,"gpu_tracked":5283021100,"gpu_expert_reclaimable":0,"host_expert_pool":0,"mapped_model":34709497440,"ram_available":46770229248,"ram_total":68429930496,"host_commit_free":56298663936,"process_rss":4916379648,"process_private":6379425792,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"within_budget","action":"hold","deficit":0,"target":0}}

@@ -6,15 +6,30 @@
 
 using namespace strata::poly::nano_auto;
 
-static void set_streaming(const char* name, bool enabled) {
+static void set_streaming(const char* name, std::optional<bool> enabled) {
+    const char* value = enabled.value_or(false) ? "1" : "0";
 #ifdef _WIN32
-    assert(_putenv_s(name, enabled ? "1" : "") == 0);
+    assert(_putenv_s(name, enabled ? value : "") == 0);
 #else
-    assert(setenv(name, enabled ? "1" : "0", 1) == 0);
+    assert((enabled ? setenv(name, value, 1) : unsetenv(name)) == 0);
 #endif
 }
 
 int main() {
+    FixedLayout fixed;
+    assert(fixed.take(18, 512) == 0);
+    assert(fixed.take(256, 512) == 256);
+    assert(fixed.used == 512);
+    try { fixed.take(1, 512); assert(false); } catch (const std::runtime_error&) {}
+    assert(fixed.used == 512);
+    FixedLayout large;
+    assert(large.take(4*GiB+1, 5*GiB) == 0);
+    assert(large.take(1, 5*GiB) == 4*GiB+256);
+    try { large.take(size_t(-1), 5*GiB); assert(false); } catch (const std::runtime_error&) {}
+    assert(cache_room(100, 140, 40) == 100);
+    assert(cache_room(100, 170, 40) == 100);
+    assert(cache_room(100, 104, 40) == 64);
+    assert(cache_room(100, 39, 40) == 0);
     constexpr auto mx_stream = "POLY_NANO_MX_STREAM";
     constexpr auto iq_stream = "POLY_NANO_IQ_STREAM";
     set_streaming(mx_stream, false);
@@ -134,6 +149,81 @@ int main() {
         assert(choose(small,req).batch == 256);
     }
 #endif
+    {
+        Inputs iq;
+        iq.available = 22*GiB;
+        iq.fixed = 3900*MiB;
+        iq.experts = 27888*MiB;
+        iq.largest = 512*MiB;
+        iq.max_context = 4096;
+        iq.mx = false;
+        iq.auto_iq = iq.iq_streamable = iq.iq2s = iq.tc = iq.pin_room = true;
+        Request normal;
+        normal.context = 4096;
+        set_streaming("POLY_NANO_IQ_PREFILL", std::nullopt);
+        set_streaming(iq_stream, false);
+        assert(!choose(iq,normal).auto_iq);
+        set_streaming(iq_stream, std::nullopt);
+        const auto plain = choose(iq,normal);
+        assert(plain.auto_iq && plain.batch == 2048 && plain.depth == 3 && !plain.dflash);
+        {
+            auto balanced = normal;
+            balanced.balance_cache = true;
+            auto limited = iq;
+            limited.fixed = 4380*MiB;
+            limited.largest = 660*MiB;
+            limited.available = 5532*MiB;
+            assert(choose(limited,normal).batch == 1024);
+            assert(choose(limited,balanced).batch == 512);
+            limited.available = overhead(limited,4096,512,3,false);
+            assert(choose(limited,balanced).batch == 256);
+            assert(choose(iq,balanced).batch == 2048);
+        }
+        assert(upload_bytes(iq.largest) == 64*MiB);
+        assert(segment_room(6*GiB,7*GiB) == 0 && segment_room(6*GiB,6*GiB) == 0);
+        for (size_t room : {segment_room(10*GiB,4*GiB), 28*GiB}) {
+            auto other = iq;
+            other.available = room;
+            assert(choose(other,normal).auto_iq && choose(other,normal).batch == 2048);
+        }
+        for (auto flag : {&Inputs::auto_iq, &Inputs::iq_streamable, &Inputs::tc, &Inputs::iq2s}) {
+            auto other = iq;
+            other.*flag = false;
+            assert(!choose(other,normal).auto_iq && choose(other,normal).batch == 256);
+        }
+        auto tight = iq;
+        tight.available = overhead(tight,4096,512,3,false);
+        assert(choose(tight,normal).auto_iq && choose(tight,normal).batch == 512);
+        normal.context = 499;
+        tight.available = overhead(tight,499,256,3,false);
+        assert(!choose(tight,normal).auto_iq && choose(tight,normal).batch == 256);
+        normal.context = 4096;
+        normal.no_draft = true;
+        const auto fixed = choose(iq,normal);
+        assert(fixed.auto_iq && fixed.batch == 2048 && fixed.depth == 0);
+        normal.batch = 128;
+        assert(!choose(iq,normal).auto_iq && choose(iq,normal).batch == 128);
+        normal.batch = 0;
+        normal.manual_offload = true;
+        assert(!choose(iq,normal).auto_iq);
+        normal = {};
+        normal.local_dflash = true;
+        assert(choose(iq,normal).auto_iq && !choose(iq,normal).dflash);
+        normal.dflash = true;
+        assert(!choose(iq,normal).auto_iq);
+        normal = {};
+        normal.explicit_draft = true;
+        assert(!choose(iq,normal).auto_iq);
+        normal = {};
+        iq.pin_room = false;
+        assert(!choose(iq,normal).auto_iq);
+        iq.pin_room = true;
+        iq.available = 47*GiB;
+        assert(!choose(iq,normal).auto_iq);
+        iq.available = 22*GiB;
+        set_streaming("POLY_NANO_IQ_PREFILL", false);
+        assert(!choose(iq,normal).auto_iq);
+    }
     hw.tc = false;
     r.force_mx = true;
     try {

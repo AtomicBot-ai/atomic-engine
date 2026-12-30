@@ -1,0 +1,50 @@
+[normal]
+strata-poly: loaded in 25.1 s; 4354 of 10496 routed experts in VRAM (4.0 GiB), 13 CPU threads
+strata-poly: MTP window 8 (cumulative confidence threshold 0.47)
+strata serve: prompt 256 tokens = 0 reused + 256 read in 765 ms (334.5 tok/s), 2 generated in 24 ms (84.1 tok/s)
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=6252494848 dur_ms=4076.497
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4180 ms (1959.7 tok/s), 8 generated in 127 ms (62.9 tok/s), drafts accepted 4 of 11
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=6848741376 dur_ms=15825.330
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15988 ms (2049.5 tok/s), 8 generated in 112 ms (71.5 tok/s), drafts accepted 4 of 9
+strata-poly: 0 of 41216 prompt tokens were not read again (0.0%); 0 conversations parked in 0 MiB, 0 pushed out; 410 MiB of VRAM free at the end
+
+[host]
+strata-poly: cache set 3000 experts fnv 418f972350821d14
+strata-poly: loaded in 27.4 s; 3000 of 10496 routed experts in VRAM (2.7 GiB), 13 CPU threads
+strata-poly: MTP window 8 (cumulative confidence threshold 0.50)
+strata serve: prompt 256 tokens = 0 reused + 256 read in 783 ms (326.8 tok/s), 2 generated in 25 ms (79.3 tok/s)
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=11004510208 residual_d2h_bytes=10736107520 expert_h2d_bytes=7072514048 dur_ms=4119.579
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 4148 ms (1974.8 tok/s), 8 generated in 166 ms (48.2 tok/s), drafts accepted 4 of 11
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=7072514048 dur_ms=15427.686
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15468 ms (2118.4 tok/s), 8 generated in 194 ms (41.2 tok/s), drafts accepted 4 of 11
+strata-poly: 0 of 41216 prompt tokens were not read again (0.0%); 0 conversations parked in 0 MiB, 0 pushed out; 436 MiB of VRAM free at the end
+
+[vram]
+strata-poly: cache set 3000 experts fnv 418f972350821d14
+strata-poly: loaded in 28.1 s; 3000 of 10496 routed experts in VRAM (2.7 GiB), 13 CPU threads
+strata-poly: MTP window 8 (cumulative confidence threshold 0.50)
+strata serve: prompt 256 tokens = 0 reused + 256 read in 748 ms (342.1 tok/s), 2 generated in 24 ms (82.7 tok/s)
+PCIE_BENCH free=954204160 want=268435456
+PREFILL_PCIE tokens=8191 packs=8 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=268402688 residual_d2h_bytes=0 expert_h2d_bytes=7072514048 dur_ms=3794.615
+strata serve: prompt 8192 tokens = 0 reused + 8192 read in 3825 ms (2141.5 tok/s), 8 generated in 154 ms (51.9 tok/s), drafts accepted 4 of 11
+PCIE_BENCH free=369098752 want=1073741824
+strata-poly: 0 of 41216 prompt tokens were not read again (0.0%); 0 conversations parked in 0 MiB, 0 pushed out; 486 MiB of VRAM free at the end
+
+[host32]
+strata-poly: cache set 1280 experts fnv 0bdcd64d89ebf3d8
+strata-poly: loaded in 30.7 s; 1280 of 10496 routed experts in VRAM (1.2 GiB), 13 CPU threads
+strata-poly: MTP window 8 (cumulative confidence threshold 0.52)
+strata serve: prompt 256 tokens = 0 reused + 256 read in 833 ms (307.4 tok/s), 2 generated in 26 ms (76.4 tok/s)
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=44022071296 residual_d2h_bytes=42948362240 expert_h2d_bytes=8746696704 dur_ms=15691.509
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15732 ms (2082.9 tok/s), 8 generated in 206 ms (38.8 tok/s), drafts accepted 4 of 11
+strata-poly: 0 of 33024 prompt tokens were not read again (0.0%); 0 conversations parked in 0 MiB, 0 pushed out; 2092 MiB of VRAM free at the end
+
+[vram32]
+strata-poly: cache set 1280 experts fnv 0bdcd64d89ebf3d8
+strata-poly: loaded in 30.8 s; 1280 of 10496 routed experts in VRAM (1.2 GiB), 13 CPU threads
+strata-poly: MTP window 8 (cumulative confidence threshold 0.52)
+strata serve: prompt 256 tokens = 0 reused + 256 read in 811 ms (315.8 tok/s), 2 generated in 28 ms (71.6 tok/s)
+PCIE_BENCH free=2103443456 want=1073741824
+PREFILL_PCIE tokens=32767 packs=32 rows=1024 turns=41 row_bytes=32768 host=1 residual_h2d_bytes=1073709056 residual_d2h_bytes=0 expert_h2d_bytes=8746696704 dur_ms=14959.379
+strata serve: prompt 32768 tokens = 0 reused + 32768 read in 15008 ms (2183.3 tok/s), 8 generated in 206 ms (38.8 tok/s), drafts accepted 4 of 11
+strata-poly: 0 of 33024 prompt tokens were not read again (0.0%); 0 conversations parked in 0 MiB, 0 pushed out; 2092 MiB of VRAM free at the end

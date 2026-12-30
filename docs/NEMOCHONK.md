@@ -226,8 +226,9 @@ cannot fit the chosen settings fails. The estimates cannot predict concurrent
 allocations by other processes.
 
 On SM80+ with enough host and device memory, Auto uses the MXFP4 prefill
-path for MXFP4 experts, with up to 2,048 tokens per batch. Otherwise it uses
-up to 256. It enables the IQ2_S kernels when the corresponding expert type
+path for MXFP4 experts, with up to 2,048 tokens per batch. The CUDA
+[IQ2_M profile](#iq2_m-prefill-and-streaming) can also use 2,048.
+Other automatic plans normally use up to 256. Auto enables the IQ2_S kernels when the corresponding expert type
 and instructions are present. For supported partial offload, Auto selects
 the expert cache and fused AVX2 workers from the available cores, capped at
 16. Use `--cpu-experts N` to override the count. Linux considers process
@@ -319,7 +320,37 @@ be evicted under memory pressure. A cold first request can be slower, and
 larger batches increase the wait between cancellation checks. The split
 between CPU and GPU changes, so check output quality on your workload.
 
-### Experimental IQ2_M prefill and streaming
+### IQ2_M prefill and streaming
+
+On Windows and Linux, CUDA Auto can stream partially resident IQ2_M experts
+in batches of up to 2,048 tokens. It checks IQ bank formats, SM80+ kernels,
+wide MMA, RAM and VRAM. Windows also checks local and shared GPU budgets on
+WDDM and available commit for the upload slots. Missing WDDM readings keep
+the smaller plan. Auto keeps automatic prompt lookup or respects
+`--deterministic`. A fixed batch, explicit draft, manual expert placement
+or an explicit IQ stream or prefill switch preserves manual planning.
+With automatic memory balancing and an optional expert cache, Auto tries a
+smaller batch if a wide batch would leave less than one token's routed
+expert weights in the estimated budget. When automatic IQ streaming uses
+CPU experts and memory balancing, the loader packs each layer's permanent
+tensors into one allocation. If that block does not fit, it tries separate
+allocations for the layer. This reduces the space lost to driver rounding
+on the [tested Windows laptop](bench-results/2026-12-30-nano-windows-cache/).
+The IQ loader checks live VRAM again before sizing the cache. With CPU experts the banks share one
+allocation and stay fixed during inference. During lookup, the idle worker
+can return the second upload buffer and restore it when enough memory
+is available. See the
+[CUDA memory checks](bench-results/2026-12-30-cuda-memory-auto/).
+The kernel requires wide MMA and exact reductions. A larger batch can
+delay cancellation. To return to the previous Auto plan, set
+`POLY_NANO_IQ_STREAM=0` and leave `POLY_NANO_IQ_PREFILL` unset.
+
+On [one RTX 4090](bench-results/2026-12-30-muse-nano-auto/) the median time
+to first token on three fresh 1,024-token prompts fell from 1,241 to 502 ms
+in ordinary Auto at 4,096 context. This includes changes to the placement of
+experts. Look for `Nano IQ prefill: streamed, exact reductions` in the log.
+
+#### Manual experiments
 
 For the [second round of CUDA measurements](bench-results/2026-12-28-nemochonk-vast/iteration-2/README.md),
 we set both `POLY_NANO_IQ_PREFILL=1` and `POLY_NANO_IQ_STREAM=1` in the worker
@@ -340,7 +371,7 @@ lets the GPU choose experts for complete layers during generation.
 Look for `Nano IQ streamed` on standard error.
 For the tested Nano file, allow 27,888 MiB for the expert weights and
 8 GiB of free RAM beyond that. Larger batches can delay cancellation.
-Unset both variables to use the original batch planner.
+Set both variables to zero to use the original batch planner.
 
 ### Optional IQ2_S Tensor Cores
 

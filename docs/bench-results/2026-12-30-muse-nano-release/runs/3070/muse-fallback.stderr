@@ -1,0 +1,34 @@
+strata-poly: Muse Auto: staged IQ2 target, no drafter, reserve 768 MiB
+strata-poly: Muse Auto: repeat tree, longest match
+strata-poly: Muse Auto: 4096 context, 10 MiB above 4K for KV and scratch, 6715 MiB weight budget, prompt batch 32, MMQ 1
+strata-poly: Muse Auto: 7673 MiB free, 6715 MiB weight budget, 50/52 GPU FFN, CUDA streaming, window 4, context 4096
+strata-poly: STRATA_POLY_WIDE_MMA=1: wide masked-MMA MMVQ active (8-blk cp.async Q8_0 + ncols>8 Q8_0/Q6_K/Q5_K/Q4_K)
+strata-poly: Muse CUDA host FFN, 203 MiB pinned, 50 resident layers, VNNI 0, 36 MiB per device slot
+Muse IQ2 decode enabled, in-place attention and FFN layout
+strata-poly: loaded in 1.1 s; 0 of 0 routed experts in VRAM (0.0 GiB), 7 CPU threads
+strata-poly: conversation cache sized from the free RAM: 8192 MiB for up to 4 parked conversations (--conversation-cache-mib N sets it, 0 turns it off)
+strata-poly: XGrammar constrained decoding ready (vocab=202048, stop_ids=2)
+strata-poly: ready for requests (context 4096); an engine that waits for one uses no CPU
+Muse repeat calls=6,1,0,0 hits=0,0,0 forks=0 moved=0 ms=239.50,42.40,0.00,0.00
+strata serve: prompt 1025 tokens = 0 reused + 1025 read in 3413 ms (300.3 tok/s), 8 generated in 282 ms (28.3 tok/s), drafts accepted 0 of 1
+strata-poly: conversation cache: parked 1024 tokens in 6.3 ms; parked=1 bytes=95420416 evictions=0
+strata serve: prompt 3600 tokens = 0 reused + 0 read in 179 ms (0.0 tok/s), 0 generated in 0 ms (0.0 tok/s)
+strata-poly: conversation cache: restored 1024 tokens in 59.8 ms; parked=0 bytes=0 evictions=0
+Muse repeat calls=6,1,0,0 hits=0,0,0 forks=0 moved=0 ms=239.78,42.38,0.00,0.00
+strata serve: prompt 1025 tokens = 1024 reused + 1 read in 137 ms (7.3 tok/s), 8 generated in 282 ms (28.3 tok/s), drafts accepted 0 of 1
+strata-poly: conversation cache: parked 1024 tokens in 0.0 ms; parked=1 bytes=95420416 evictions=0
+Muse repeat calls=3,1,0,0 hits=0,0,0 forks=0 moved=0 ms=119.43,42.04,0.00,0.00
+strata serve: prompt 1027 tokens = 0 reused + 1027 read in 3404 ms (301.7 tok/s), 5 generated in 162 ms (30.9 tok/s), drafts accepted 0 of 1
+strata-poly: conversation cache: parked 1026 tokens in 6.1 ms; parked=2 bytes=190867456 evictions=0
+strata-poly: conversation cache: restored 1024 tokens in 8.3 ms; parked=1 bytes=95447040 evictions=0
+Muse repeat calls=6,1,0,0 hits=0,0,0 forks=0 moved=0 ms=238.78,42.17,0.00,0.00
+strata serve: prompt 1025 tokens = 1024 reused + 1 read in 55 ms (18.3 tok/s), 8 generated in 281 ms (28.4 tok/s), drafts accepted 0 of 1
+strata-poly: conversation cache: parked 1024 tokens in 0.0 ms; parked=2 bytes=190867456 evictions=0
+Muse repeat calls=9,11,0,5 hits=5,0,5 forks=0 moved=0 ms=365.42,473.94,0.00,266.97
+strata serve: prompt 2163 tokens = 0 reused + 2163 read in 7255 ms (298.1 tok/s), 36 generated in 1107 ms (32.5 tok/s), drafts accepted 10 of 26
+Muse repeat calls=30,22,0,8 hits=5,0,12 forks=1 moved=0 ms=1218.77,948.05,0.00,429.44
+strata serve: prompt 2188 tokens = 2162 reused + 26 read in 450 ms (57.8 tok/s), 78 generated in 2598 ms (30.0 tok/s), drafts accepted 17 of 46
+Muse repeat calls=18,18,0,8 hits=6,0,8 forks=1 moved=1 ms=732.17,775.37,0.00,429.09
+strata serve: prompt 2213 tokens = 2187 reused + 26 read in 450 ms (57.8 tok/s), 59 generated in 1938 ms (30.4 tok/s), drafts accepted 14 of 42
+strata-poly: 6397 of 14266 prompt tokens were not read again (44.8%); 2 conversations parked in 182 MiB, 0 pushed out; 845 MiB of VRAM free at the end
+strata-poly: the engine ends (exit code 0)

@@ -1,0 +1,330 @@
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -134,7 +134,8 @@
+ // Benchmark only. Each label names the interval starting at its event.
+ // Use a single request thread, one CUDA device and one main compute stream.
+ namespace strata::poly {
+-void q4_qsa_union_override(int mode) noexcept;
++void bench_gr_begin(char);
++void bench_gr_end();
+ struct LayerTimer {
+     struct Point { cudaEvent_t ev{}; const char* name{}; int bucket = 0; };
+     std::vector<Point> pts;
+@@ -145,7 +146,7 @@
+     static void check(cudaError_t code) {
+         if (code != cudaSuccess) throw std::runtime_error(cudaGetErrorString(code));
+     }
+-    LayerTimer(cudaStream_t s, int packs, int turns) : pts((size_t)packs * turns * 28 + 2), stream(s) {
++    LayerTimer(cudaStream_t s, int packs, int turns) : pts((size_t)packs * turns * 48 + 2), stream(s) {
+         for (auto& p : pts) check(cudaEventCreate(&p.ev));
+     }
+     ~LayerTimer() { for (auto& p : pts) cudaEventDestroy(p.ev); }
+@@ -11983,6 +11984,7 @@
+             drop_held_x();
+             float* xs = const_cast<float*>(x);
+             if (guard) guard_half_sums(xs, w.n_in, w.n_in, n, hf_, st_);
++            if (w.n_in == 8192 && w.type == 13) layer_tick("other_gr_quant");
+             Mmq::quantize(x, nullptr, mqx_, (int) w.type, w.n_in, w.n_in, n, st_);
+             if (guard) scale_rows(xs, w.n_in, w.n_in, n, nullptr, hf_, false, st_);
+         }
+@@ -11991,6 +11993,7 @@
+ #if defined(STRATA_GPU_METAL)
+         poly::DenseI8EpochScope i8_ep(keep ? held_x_epoch() : 0);
+ #endif
++        if (w.n_in == 8192 && w.type == 13) layer_tick(w.n_out == 4 ? "other_gr_inject" : "other_gr_down");
+         mmq_->mul(w.p, (int) w.type, w.n_out, w.n_in, 0, 1, mqx_, nullptr, nullptr, n, n, y, w.n_out, st_);
+         if (guard) scale_rows(y, w.n_out, w.n_out, n, nullptr, hf_, false, st_);
+         return;
+@@ -23823,10 +23826,8 @@
+     const char* plan = std::getenv("BENCH_PLAN");
+     if (!plan || read_index >= std::strlen(plan)) throw std::runtime_error("BENCH_PLAN exhausted");
+     const char mode = plan[read_index++];
+-    if (!std::strchr("aAtTwW", mode)) throw std::runtime_error("unknown BENCH_PLAN mode");
+-    staged_tiles_.clear();
+-    if (mode == 'T' || mode == 't') staged_tiles_ = {32, 64};
+-    q4_qsa_union_override(mode == 'W' || mode == 'w' ? 0 : -1);
++    if (!std::strchr("aArRpPUV", mode)) throw std::runtime_error("unknown BENCH_PLAN mode");
++    bench_gr_begin(mode);
+     std::fprintf(stderr, "LAYER_CASE index=%zu mode=%c tokens=%d classes=%zu\n",
+                  read_index, mode, n, staged_tiles_.size()+1);
+     std::unique_ptr<LayerTimer> timer;
+@@ -24292,6 +24293,7 @@
+                      n, n_packs, rows_, turns, r_bytes, (int) host, residual_h2d, residual_d2h,
+                      (long long) (stats_.htod_bytes - expert_start), ms_since(pcie_start));
+     if (timer) timer->report(n);
++    bench_gr_end();
+     return true;
+ }
+ 
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -2930,6 +2930,7 @@
+             lin(w.down, gr_xn_, gr_lo_, n, q_first ? q8_ : nullptr);
+             if (w.inject.p && out_inj)
+                 lin(w.inject, gr_xn_, out_inj, n, (q_first && needs_q8(w.inject)) ? q8_ : nullptr);
++            layer_tick("other_gr_silu");
+             q4_gr_silu_quant(gr_lo_, lo_xq_buf, hc_lr_, hc_, n, st_, r_fused ? gr_lob_ : nullptr);
+         }
+     }
+@@ -2948,6 +2949,7 @@
+     }
+ #endif
+     if (r_fused && gr_up_fused(w, r_fused, out_mixed, out_xq, n)) return;
++    layer_tick("other_gr_up");
+     lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
+ #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
+     if (r_xn) {
+@@ -2957,6 +2959,7 @@
+ #else
+     (void) r_xn;
+ #endif
++    layer_tick("other_gr_mean");
+     q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+ }
+ 
+@@ -3088,6 +3091,108 @@
+ #endif
+ }
+ 
++void bench_pack(float*, const float*, const float*, const float*, float*, void*, int, float, void*);
++void bench_mix(const float*, const float*, const float*, const float*, float*, void*, int, void*);
++void bench_compare(const void*, const void*, int, unsigned*, void*);
++
++// Single-request benchmark. Shadow comparisons run separately from timings.
++static thread_local char gr_mode = 0;
++static thread_local int gr_count = 0;
++static thread_local unsigned* gr_diff = nullptr;
++
++void bench_gr_begin(char mode) {
++    gr_mode = mode;
++    gr_count = 0;
++    if (mode == 'V' || mode == 'U') {
++        ck(cudaMalloc((void**)&gr_diff, 96u<<20), "GR parity scratch");
++        ck(cudaMemset(gr_diff, 0, 256), "GR parity init");
++        ck(cudaDeviceSynchronize(), "GR parity init sync");
++    }
++}
++void bench_gr_end() {
++    unsigned failures[7] = {};
++    if (gr_diff) {
++        ck(cudaMemcpy(failures, gr_diff, sizeof failures, cudaMemcpyDeviceToHost), "GR parity result");
++        ck(cudaFree(gr_diff), "GR parity scratch");
++        gr_diff = nullptr;
++    }
++    std::fprintf(stderr, "GR_CHECK mode=%c calls=%d r=%u packed=%u lo=%u inject=%u gate=%u mixed=%u q8=%u\n",
++                 gr_mode, gr_count, failures[0], failures[1], failures[2], failures[3], failures[4], failures[5], failures[6]);
++    gr_mode = 0;
++    for (auto v : failures) if (v) throw std::runtime_error("GR parity failure");
++}
++
++void Qwen4::gr_bench(const GrWeights& w, float* r, const float* bo, const float* prev,
++                      float* mixed, void* xq, float* inj, int n) {
++    const auto original = [&](float* state) {
++        if (bo) gr_read_after_write(w, state, bo, prev, mixed, xq, inj, n);
++        else gr_read(w, state, mixed, xq, inj, n);
++    };
++    if (!gr_mode || n < kStageRows) return original(r);
++    ++gr_count;
++    if (gr_mode == 'a' || gr_mode == 'A') return original(r);
++    const int rb = 8192*n*4, qb = 8192*n*5/4;
++    if (n > 1024 || n_embd_ != 2048 || hc_ != 4 || hc_lr_ != 256 || !mmq_ ||
++        w.down_inject.p || !w.down.p || !w.inject.p || !inj || !xq || !w.norm.p ||
++        w.down.n_in != 8192 || w.inject.n_in != 8192 || w.down.n_out != 256 || w.inject.n_out != 4 ||
++        w.down.type != 13 || w.inject.type != 13 || w.up.type != 13 ||
++        w.down.scale != 1.f || w.inject.scale != 1.f || !Mmq::int8(13, 8192) ||
++        !mqx_ || mqx_bytes_ < (size_t)qb || prompt_lent_ || work_lent_ || hc_up_fused_switch())
++        throw std::runtime_error("unexpected GR shape or path");
++    unsigned char* tmp = gr_diff ? reinterpret_cast<unsigned char*>(gr_diff + 64) : nullptr;
++    const auto save = [&](int mb, const void* src, int size) {
++        ck(cudaMemcpyAsync(tmp + (mb<<20),src,size,cudaMemcpyDeviceToDevice,cs(st_)),"GR parity snapshot");
++    };
++    const auto cmp = [&](int mb, const void* src, int size, int idx) {
++        bench_compare(tmp + (mb<<20),src,size,gr_diff+idx,st_);
++    };
++    if (tmp) {
++        save(0,r,rb);
++        original(reinterpret_cast<float*>(tmp));
++        save(32,gr_lo_,n*256*4);
++        save(33,inj,n*4*4);
++        save(34,gr_gate_,rb);
++        save(66,mixed,n*2048*4);
++        save(74,xq,n*64*36);
++        Mmq::quantize(gr_xn_,nullptr,mqx_,13,8192,8192,n,st_);
++        save(77,mqx_,qb);
++    }
++    const bool pack = gr_mode != 'R' && gr_mode != 'r' && gr_mode != 'U';
++    if (pack) {
++        layer_tick("other_gr_pack");
++        // Only the reciprocal RMS survives until mixing. Reuse the old xn scratch.
++        bench_pack(r,bo,prev,fp(w.norm),gr_xn_,mqx_,n,rms_eps_,st_);
++    } else {
++        layer_tick("other_gr_norm");
++        if (bo) q4_gr_write_norm_quant(r,bo,prev,fp(w.norm),gr_xn_,nullptr,2048,4,n,rms_eps_,st_);
++        else q4_gr_norm_quant(r,fp(w.norm),gr_xn_,nullptr,2048,4,n,rms_eps_,st_);
++        layer_tick("other_gr_quant");
++        Mmq::quantize(gr_xn_,nullptr,mqx_,13,8192,8192,n,st_);
++    }
++    if (tmp) {
++        cmp(0,r,rb,0);
++        cmp(77,mqx_,qb,1);
++    }
++    layer_tick("other_gr_down");
++    mmq_->mul(w.down.p,13,256,8192,0,1,mqx_,nullptr,nullptr,n,n,gr_lo_,256,st_);
++    layer_tick("other_gr_inject");
++    mmq_->mul(w.inject.p,13,4,8192,0,1,mqx_,nullptr,nullptr,n,n,inj,4,st_);
++    layer_tick("other_gr_silu");
++    q4_gr_silu_quant(gr_lo_,nullptr,256,4,n,st_,nullptr);
++    layer_tick("other_gr_up");
++    lin(w.up,gr_lo_,gr_gate_,n,nullptr);
++    layer_tick("other_gr_mean");
++    if (pack) bench_mix(r,gr_xn_,fp(w.norm),gr_gate_,mixed,xq,n,st_);
++    else q4_gr_gate_mean_quant(gr_xn_,gr_gate_,mixed,xq,2048,4,n,st_);
++    if (tmp) {
++        cmp(32,gr_lo_,n*256*4,2);
++        cmp(33,inj,n*4*4,3);
++        cmp(34,gr_gate_,rb,4);
++        cmp(66,mixed,n*2048*4,5);
++        cmp(74,xq,n*64*36,6);
++    }
++}
++
+ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n) {
+ #if !defined(STRATA_GPU_SYCL)
+ #if defined(STRATA_GPU_METAL)
+@@ -3132,6 +3237,7 @@
+         return;
+     }
+ #endif
++    layer_tick("other_gr_norm");
+     q4_gr_norm_quant(r_in, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr, n_embd_, hc_, n, rms_eps_, st_);
+     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
+ }
+@@ -3194,6 +3300,7 @@
+         return;
+     }
+ #endif
++    layer_tick("other_gr_write_norm");
+     q4_gr_write_norm_quant(r_io, block_out, prev_inj, fp(w.norm), gr_xn_, q_first ? q8_ : nullptr,
+                            n_embd_, hc_, n, rms_eps_, st_);
+     gr_finish(w, q_first, out_mixed, out_xq, out_inj, n);
+@@ -6923,7 +7030,7 @@
+         gr_read_after_write(B.hc_attn, r_, fo_, gr_inj_ffn_, xn_, gr_xq, gr_inj_attn_, n);
+ #endif
+     } else {
+-        gr_read(B.hc_attn, r_, xn_, gr_xq, gr_inj_attn_, n);
++        gr_bench(B.hc_attn, r_, nullptr, nullptr, xn_, gr_xq, gr_inj_attn_, n);
+     }
+     if (diagnostic_taps_ && !in_keep_replay_) {
+         diagnostic_taps_->capture(il, pos_, n, [&](float* dst, size_t count) {
+@@ -7007,7 +7114,7 @@
+     else attn(B, S, il, pos_, n);
+     layer_tick("other_ffn_norm");
+     dbg("attn", il, ao_, n_embd_);
+-    gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, gr_xq, gr_inj_ffn_, n);
++    gr_bench(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, gr_xq, gr_inj_ffn_, n);
+     dbg("ffn_in", il, xn_, n_embd_);
+     if (!batched(L, n)) {
+ #if defined(STRATA_GPU_METAL)
+--- a/engine/src/poly/qwen4.cu
++++ b/engine/src/poly/qwen4.cu
+@@ -4051,6 +4051,90 @@
+     launched("indexed draft head");
+ }
+ #endif
++
++// Qwen4 2048 x 4, prompt only. One CTA per stream and token, preserving
++// the exact thread assignment and RMS reduction of q4_gr_norm_kernel.
++template<bool Write>
++__global__ void __launch_bounds__(256) bench_gr_norm_pack(
++        float* r, const float* bo, const float* inject, const float* norm,
++        float* inverse, int8_t* codes, float* scale, float* scaled_sum, float eps) {
++    __shared__ float part[8];
++    const int b = blockIdx.x, t = b >> 2, c = b & 3, lane = threadIdx.x;
++    const int base = b * 2048 + lane;
++    const float gw = Write ? 2.0f * q4_sigmoid(inject[b] / 4.f) : 0.f;
++    float ss = 0.f, cached[8];
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        float v = r[base + 256*k];
++        if constexpr (Write) {
++            v = fmaf(bo[t * 2048 + lane + 256*k], gw, v);
++            r[base + 256*k] = v;
++        }
++        cached[k] = v;
++        ss = fmaf(v, v, ss);
++    }
++    const float inv = rsqrtf(block_sum_256(ss, part) / 2048.f + eps);
++    if (!lane) inverse[b] = inv;
++    // The int8 MMQ input layout of i8m_quantize_kernel. No Q8_1 or BF16 conversion.
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++        const int i = base + 256*k;
++        const float xi = cached[k] * inv * __ldg(norm + c * 2048 + lane + 256*k);
++        const float amax = warp_max(fabsf(xi));
++        const float di = 127.f / amax;
++        const int code = amax == 0.f ? 0 : (int) roundf(xi * di);
++        codes[i] = (int8_t) code;
++        int sum = code;
++#pragma unroll
++        for (int o = 16; o; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
++        if ((lane & 31) == 0) {
++            const float s = amax == 0.f ? 0.f : 1.f / di;
++            scale[i >> 5] = s;
++            scaled_sum[i >> 5] = s * (float) sum;
++        }
++    }
++}
++
++void bench_pack(float* r, const float* bo, const float* inject, const float* norm,
++                float* inverse, void* packed, int n, float eps, void* stream) {
++    auto* q = static_cast<int8_t*>(packed);
++    auto* d = reinterpret_cast<float*>(q + n*8192);
++    auto* ds = d + n*256;
++    if (bo) bench_gr_norm_pack<true><<<4*n,256,0,cs(stream)>>>(r,bo,inject,norm,inverse,q,d,ds,eps);
++    else bench_gr_norm_pack<false><<<4*n,256,0,cs(stream)>>>(r,bo,inject,norm,inverse,q,d,ds,eps);
++    launched("bench_gr_norm_pack");
++}
++
++__global__ void bench_gr_mix(const float* r, const float* inverse, const float* norm,
++                             const float* gate, float* out, QB* xq) {
++    const int t = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
++    float acc = 0.f;
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++        const int b = 4*t + c, i = b*2048 + d;
++        const float x = r[i] * inverse[b] * norm[c*2048+d];
++        acc = fmaf(x, q4_sigmoid(gate[i]), acc);
++    }
++    const float y = acc * .25f;
++    out[t*2048 + d] = y;
++    if (xq) q8_put(xq + t*64, d, y);
++}
++
++void bench_mix(const float* r, const float* inverse, const float* norm, const float* gate,
++               float* out, void* xq, int n, void* stream) {
++    bench_gr_mix<<<dim3(8,n),256,0,cs(stream)>>>(r,inverse,norm,gate,out,(QB*)xq);
++    launched("bench_gr_mix");
++}
++
++__global__ void bench_check_bits(const unsigned* a, const unsigned* b, int n, unsigned* diff) {
++    const int i = blockIdx.x*256 + threadIdx.x;
++    if (i < n && a[i] != b[i]) atomicExch(diff,1u);
++}
++
++void bench_compare(const void* a, const void* b, int bytes, unsigned* diff, void* stream) {
++    bench_check_bits<<<(bytes+1023)/1024,256,0,cs(stream)>>>((const unsigned*)a,(const unsigned*)b,bytes/4,diff);
++    launched("bench_compare");
++}
+ 
+ // ---- Host Launch Wrappers ----
+ 
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -497,6 +497,7 @@
+ 
+     GrWeights load_gr(int il, const char* prefix, bool need_inject);
+     Dev load_hc_norm(const TensorInfo* t, const std::string& name);
++    void gr_bench(const GrWeights&, float*, const float*, const float*, float*, void*, float*, int);
+     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
+     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                              float* out_mixed, void* out_xq, float* out_inj, int n,

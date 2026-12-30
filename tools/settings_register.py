@@ -656,7 +656,10 @@ def build(with_git=True):
         elif nm == "STRATA_MUSE_PREFILL_MMQ":
             kind = "flag"
         backends = sorted({s["backend"] for s in sites})
-        if nm == "STRATA_COLD_LUT_CACHE":
+        if nm == "STRATA_POLY_MEMORY":
+            kind, dstate, dflt = "string", None, "auto"
+            backends = sorted(set(backends) | {"metal", "sycl"})
+        elif nm == "STRATA_COLD_LUT_CACHE":
             # The empty-string check looks like a flag. Metal and SYCL also build this shared engine.
             kind, dstate, dflt = "string", None, "auto"
             backends = sorted(set(backends) | {"metal", "sycl"})

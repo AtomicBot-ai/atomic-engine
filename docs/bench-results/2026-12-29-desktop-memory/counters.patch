@@ -1,0 +1,37 @@
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -11162,6 +11162,24 @@
+         trim_dropped_slot_[idx] = track_dropped ? s : nullptr;
+     }
+     if ((pool_ || soft_mmap_) && !kept_.empty()) trim_mapped_experts(false, 0);
++    // Single-GPU benchmark only. Count mapped bytes and backing allocations separately.
++    size_t mirror = 0, both = 0, cold = 0;
++    for (const auto& block : mirror_blocks_) mirror += block.bytes;
++    for (size_t il = 0; il < layers_.size() && !mirror_of_.empty(); ++il) {
++        const Layer& layer = layers_[il];
++        if (!layer.moe || layer.trade < 0) continue;
++        for (int e = 0; e < n_expert_; ++e) {
++            const size_t i = il * n_expert_ + e;
++            if (i >= mirror_of_.size() || !mirror_of_[i]) continue;
++            if (layer.slot[e]) both += mirror_stride_[layer.trade];
++            else cold += mirror_stride_[layer.trade];
++        }
++    }
++    std::fprintf(stderr, "MEM_TRIM mirror=%zu both=%zu cold=%zu marks=%zu residual_before_free=%zu "
++                 "kv_vmm=%zu arena=%zu pool=%zu prompt_work=%zu stage_vmm=%zu\n",
++                 mirror, both, cold, h_marks_.size() * h_mark_bytes_, h_res_buf_.bytes,
++                 total_kv_mapped_bytes(), arena_.mapped, vpool_bytes(), prompt_map_.mapped + work_map_.mapped,
++                 stage_map_.mapped);
+     free_h_res();
+ #if defined(STRATA_GPU_METAL)
+     free_agg_buffers();
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -6573,6 +6573,7 @@
+                     (long long) r.resume, hits, hits + misses, (long long) r.read);
+         std::fflush(stdout);
+         engine.trim();
++        std::fprintf(stderr, "MEM_CHAT count=%zu bytes=%zu\n", ss.kept.parked(), ss.kept.parked_bytes());
+         maybe_emit_cache();
+         ss.kept.release();
+         if (admit >= 0) {

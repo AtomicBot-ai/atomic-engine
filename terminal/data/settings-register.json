@@ -31008,7 +31008,7 @@
    "last_date": "2026-12-28",
    "status": "default",
    "owner": "",
-   "note": "Auto selects prompt kernels for the RTX 3090 and RTX 5090. Set to 0 to disable. See docs/MUSE_GLIMMER.md.",
+   "note": "CUDA Auto checks resident IQ2_XXS layout, batch size, kernel support and memory. Sliding-window attention has a narrower profile. Set to 0 to disable. See docs/MUSE_GLIMMER.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45240,6 +45240,44 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_MEMORY",
+   "backends": [
+    "cuda-hip",
+    "metal",
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/memory_snapshot.hpp",
+     "line": 33,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": "auto",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/BACKENDS.md:15",
+    "docs/BACKENDS.md:25",
+    "docs/BACKENDS.md:32",
+    "docs/BACKENDS.md:100",
+    "docs/bench-results/2026-12-29-memory-speed/README.md:48",
+    "docs/bench-results/2026-12-29-memory-speed/README.md:49",
+    "docs/bench-results/2026-12-30-nano-muse-memory/README.md:89"
+   ],
+   "status": "default",
+   "owner": "poly",
+   "note": "Balance eligible caches silently by default. Set auto to also log memory reports, stats or shadow for reporting alone, or off to disable idle balancing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_MIRROR",
    "backends": [
     "cuda"
@@ -45949,7 +45987,7 @@
    "last_date": "2026-12-09",
    "status": "opt-in",
    "owner": "poly",
-   "note": "Opt-in (default off) prefill speedup: raises default prompt_batch to 2048 on >=20 GiB GPUs and allows Windows pinned expert mirror without subtracting OS file cache (engine/src/poly/engine.cpp)",
+   "note": "Opt-in (default off) prefill speedup: raises default prompt_batch to 2048 on >=20 GiB GPUs and allows Windows pinned expert mirror without subtracting OS file cache (engine/src/poly/engine.cpp). Setting this switch to 0 or 1 overrides automatic CUDA prefill staging.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46020,6 +46058,36 @@
    "status": "opt-in",
    "owner": "",
    "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_PREFILL_PCIE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/engine.cpp",
+     "line": 23748,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/bench-results/2026-12-29-qwen4-pcie/README.md:45"
+   ],
+   "status": "research",
+   "owner": "poly",
+   "note": "Set to 1 to log requested residual copies in both directions and tracked expert uploads for a completed single-GPU CUDA layer-major read. Excludes co-reads, tiled reads and expert swaps. Hardware counters include other traffic.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47594,7 +47662,7 @@
    "last_date": "2026-12-10",
    "status": "opt-in",
    "owner": "poly",
-   "note": "1 (--stage-next 1): with the staging ring (--stage-ring 1) and an architecture whose prompt row tables go to the card by a kernel (kernel_tables_: Inkling 2, Qwen4 with STRATA_QWEN4_KERNEL_TABLES), a prompt read of one or two calls widens the staging buffer to two layers' experts and copies the next MoE layer's experts into the unused half while the current layer multiplies (moe_rows()). Without --stage-ring 1, each MoE layer's last call in a read copies the next MoE layer's ahead experts into the staging buffer on the upload stream (next_copy()), using two background-gathered pinned buffers where no pinned expert mirror exists (HIP, Windows without STRATA_POLY_MIRROR=1). Off by default",
+   "note": "1 (--stage-next 1): with the staging ring (--stage-ring 1) and an architecture whose prompt row tables go to the card by a kernel (kernel_tables_: Inkling 2, Qwen4 with STRATA_QWEN4_KERNEL_TABLES), a prompt read of one or two calls widens the staging buffer to two layers' experts and copies the next MoE layer's experts into the unused half while the current layer multiplies (moe_rows()). Without --stage-ring 1, each MoE layer's last call in a read copies the next MoE layer's ahead experts into the staging buffer on the upload stream (next_copy()), using two background-gathered pinned buffers where no pinned expert mirror exists (HIP, Windows without STRATA_POLY_MIRROR=1). On CUDA, setting 0 or 1 overrides automatic staging. The explicit --stage-next option takes priority.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47669,7 +47737,7 @@
    "last_date": "2026-11-27",
    "status": "opt-in",
    "owner": "poly",
-   "note": "Split the prompt staging buffer into two halves to overlap expert copies with computation. Metal uses this setting only when --stage-ring and STRATA_METAL_STAGE_RING are unset. By default it follows Metal optimization.",
+   "note": "Split the prompt staging buffer into two halves to overlap expert copies with computation. On CUDA, 0 or 1 overrides automatic staging for Qwen4, Qwen3.6 and LFM2.5. Explicit --stage-ring takes priority. Metal uses this setting only when --stage-ring and STRATA_METAL_STAGE_RING are unset. By default it follows Metal optimization.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -1,0 +1,32 @@
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"before_load","device":null,"unified":null,"elastic":null,"incomplete":false,"ram_available":111025319936,"ram_total":116029644800,"process_rss":168636416,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"unknown","action":"observe","deficit":null,"target":0}}
+Nano Auto: experts=IQ2_S/mixed sm80_tc=1 budget_mib=22178 pin_room=1 context=4096 batch=2048 cpu=16 fused=1 cache=1 mx=0 iq2s_tc=1 vnni=0 depth=3 draft=lookup/no-local-drafter
+Nano CPU experts: 16 threads, IQ2_S AVX2 Q8_1, skip_zero=1
+Nano Q8_0 prefill: wide MMA
+Nano expert cache: 305 slots per mapped bank (16612 MiB)
+NemoChonk CUDA: expert weights 0 MiB resident, 27888 MiB mapped
+Nano IQ prefill: streamed, exact reductions
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"ready","device":0,"unified":false,"elastic":false,"incomplete":false,"gpu_free":1162412032,"gpu_total":25280839680,"gpu_reserve":1610612736,"gpu_experts":17419960320,"gpu_kv":83886080,"gpu_stage":86507520,"gpu_stage_reclaimable":0,"gpu_tracked":23186686252,"gpu_expert_reclaimable":0,"host_expert_pool":0,"mapped_model":34709497440,"ram_available":106279469056,"ram_total":116029644800,"process_rss":4901715968,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"gpu_reserve","action":"no_candidate","deficit":448200704,"target":0}}
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"prefill","device":0,"unified":false,"elastic":false,"incomplete":false,"gpu_free":1162412032,"gpu_total":25280839680,"gpu_reserve":1610612736,"gpu_experts":17419960320,"gpu_kv":83886080,"gpu_stage":86507520,"gpu_stage_reclaimable":0,"gpu_tracked":23186686252,"gpu_expert_reclaimable":0,"host_expert_pool":0,"mapped_model":34709497440,"ram_available":89705689088,"ram_total":116029644800,"process_rss":21426237440,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"gpu_reserve","action":"no_candidate","deficit":448200704,"target":0}}
+Nano IQ streamed: h2d_MiB=15180
+Nano TC: grouped=573440 eligible=573440
+Nano split: cpu=4522 cached=30758 mixed=1000 uploaded=0 fused_layers=728
+Nano IQ2_S: vnni_rows=0 skipped8=186119 total8=581632
+Nano Auto decode: tokens/ms_per_token plain=7/9.437 lookup=56/4.361 dflash2=0/0.000
+Nano speculation: mode=auto rounds=26 proposed=37 accepted=37
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"done","device":0,"unified":false,"elastic":false,"incomplete":false,"gpu_free":1162412032,"gpu_total":25280839680,"gpu_reserve":1610612736,"gpu_experts":17419960320,"gpu_kv":83886080,"gpu_stage":86507520,"gpu_stage_reclaimable":0,"gpu_tracked":23186686252,"gpu_expert_reclaimable":0,"host_expert_pool":0,"mapped_model":34709497440,"ram_available":89354035200,"ram_total":116029644800,"process_rss":21776728064,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"gpu_reserve","action":"no_candidate","deficit":448200704,"target":0}}
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"prefill","device":0,"unified":false,"elastic":false,"incomplete":false,"gpu_free":752091136,"gpu_total":25280839680,"gpu_reserve":1610612736,"gpu_experts":17419960320,"gpu_kv":83886080,"gpu_stage":86507520,"gpu_stage_reclaimable":0,"gpu_tracked":23186686252,"gpu_expert_reclaimable":0,"host_expert_pool":0,"mapped_model":34709497440,"ram_available":89330827264,"ram_total":116029644800,"process_rss":21776728064,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"gpu_reserve","action":"no_candidate","deficit":858521600,"target":0}}
+Nano IQ streamed: h2d_MiB=2559
+Nano TC: grouped=573440 eligible=573440
+Nano split: cpu=4522 cached=30758 mixed=1000 uploaded=0 fused_layers=728
+Nano IQ2_S: vnni_rows=0 skipped8=186119 total8=581632
+Nano Auto decode: tokens/ms_per_token plain=7/9.030 lookup=56/4.243 dflash2=0/0.000
+Nano speculation: mode=auto rounds=26 proposed=37 accepted=37
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"done","device":0,"unified":false,"elastic":false,"incomplete":false,"gpu_free":752091136,"gpu_total":25280839680,"gpu_reserve":1610612736,"gpu_experts":17419960320,"gpu_kv":83886080,"gpu_stage":86507520,"gpu_stage_reclaimable":0,"gpu_tracked":23186686252,"gpu_expert_reclaimable":0,"host_expert_pool":0,"mapped_model":34709497440,"ram_available":89331441664,"ram_total":116029644800,"process_rss":21776728064,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"gpu_reserve","action":"no_candidate","deficit":858521600,"target":0}}
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"prefill","device":0,"unified":false,"elastic":false,"incomplete":false,"gpu_free":1162412032,"gpu_total":25280839680,"gpu_reserve":1610612736,"gpu_experts":17419960320,"gpu_kv":83886080,"gpu_stage":86507520,"gpu_stage_reclaimable":0,"gpu_tracked":23186686252,"gpu_expert_reclaimable":0,"host_expert_pool":0,"mapped_model":34709497440,"ram_available":89351348224,"ram_total":116029644800,"process_rss":21776728064,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"gpu_reserve","action":"no_candidate","deficit":448200704,"target":0}}
+Nano IQ streamed: h2d_MiB=2559
+Nano TC: grouped=573440 eligible=573440
+Nano split: cpu=4522 cached=30758 mixed=1000 uploaded=0 fused_layers=728
+Nano IQ2_S: vnni_rows=0 skipped8=186119 total8=581632
+Nano Auto decode: tokens/ms_per_token plain=7/9.100 lookup=56/4.243 dflash2=0/0.000
+Nano speculation: mode=auto rounds=26 proposed=37 accepted=37
+POLY_MEMORY {"v":1,"mode":"auto","backend":"cuda","phase":"done","device":0,"unified":false,"elastic":false,"incomplete":false,"gpu_free":1162412032,"gpu_total":25280839680,"gpu_reserve":1610612736,"gpu_experts":17419960320,"gpu_kv":83886080,"gpu_stage":86507520,"gpu_stage_reclaimable":0,"gpu_tracked":23186686252,"gpu_expert_reclaimable":0,"host_expert_pool":0,"mapped_model":34709497440,"ram_available":89351213056,"ram_total":116029644800,"process_rss":21776896000,"ram_reserve":2684354560,"host":{"reason":"within_budget","action":"hold","deficit":0,"target":0},"gpu":{"reason":"gpu_reserve","action":"no_candidate","deficit":448200704,"target":0}}

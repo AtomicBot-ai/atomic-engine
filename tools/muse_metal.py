@@ -33,6 +33,9 @@ def worker(worker_path, models, assets, full_vocab=False):
         "STRATA_MUSE_MMA": "0",
         "STRATA_MUSE_TREE_WEIGHTS": selector,
     }
+    # Preserve the operator's memory policy when isolating the Metal preset.
+    if "STRATA_POLY_MEMORY" in os.environ:
+        options["STRATA_POLY_MEMORY"] = os.environ["STRATA_POLY_MEMORY"]
     for flag in ("FUSE_TREE", "PREFILL", "PACK8", "KV_SPLIT", "IQ4_FRAGMENTS",
                  "QKV8", "PAIR8", "POST8", "DIRECT_SLOTS", "DRAFT_SPLIT", "TREE_REPEAT",
                  "IQ4_SPLIT", "SHARED_INPUT", "ATTN_VEC4", "DRAFT_FRAGMENTS"):

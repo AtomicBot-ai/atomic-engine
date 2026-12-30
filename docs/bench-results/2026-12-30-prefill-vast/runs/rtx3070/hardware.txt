@@ -1,0 +1,5 @@
+name, memory.total [MiB], pcie.link.gen.max, pcie.link.width.max, driver_version
+NVIDIA GeForce RTX 3070, 8192 MiB, 3, 16, 620.85.02
+model name	: Intel(R) Xeon(R) CPU E5-2673 v4 @ 2.30GHz
+Cuda compilation tools, release 12.8, V12.8.93
+Build cuda_12.8.r12.8/compiler.35583870_0
