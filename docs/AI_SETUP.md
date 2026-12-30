@@ -92,6 +92,7 @@ takes that size, or a smaller one on a PC with too little RAM for it.
 | --- | --- | --- |
 | `glm` | GLM 5.3 Flash: Linux, one NVIDIA card with 32 GB, 96 GB of RAM beside it, a 79 to 114 GB download, text only | [glm.md](models/glm.md) |
 | `deepseek` | DeepSeek V4 Flash: Linux, one NVIDIA card with 32 GB, 72 GB of RAM beside it, a 91 GB download, text only | [deepseek.md](models/deepseek.md) |
+| `ds41-r2` | DeepSeek V4.1 Flash 1214, Linux x86-64, CUDA 13, sm_120. Text only. Check space for a 257.5 GB download before choosing this profile. | [ds41-r2.md](models/ds41-r2.md) |
 | `lfm25` | LFM2.5-24B-A2B: Windows or Linux, an NVIDIA card of 8 GB or more, about 20 GB of RAM beside an 8 GB card, an 11 to 25 GB download, text only. Its license allows commercial use only to companies with less than 10 million US dollars of yearly revenue | [lfm25.md](models/lfm25.md) |
 | `flint` | Flint 40B-A2.5B: Windows or Linux, an NVIDIA card of 8 GB or more, about 22 GB of RAM beside an 8 GB card, an 18 to 42 GB download, text only | [flint.md](models/flint.md) |
 | `qwen36` | Qwen3.6-35B-A3B: Windows or Linux, an NVIDIA card of 8 GB or more (AMD as a beta), about 21 GB of RAM beside an 8 GB card, a 13 to 23 GB download, reads pictures | [qwen36.md](models/qwen36.md) |

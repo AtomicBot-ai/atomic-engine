@@ -1813,6 +1813,7 @@ KQ_LIB = "strata_kq.dll" if WIN else "libstrata_kq.so"
 #: #4941: --output jsonl. The JSON lines go to the real stdout (kept here); stdout itself is pointed at stderr, so every human line and every program setup
 #: runs (pip, the downloads' helpers, the packer) writes there and the JSON stream stays clean. Events: step, ok, warning, progress, error, done.
 _JSONL: list = []
+_JSON_ONLY = False
 _RUN_CONFIGS: list = []                                # the run configs this setup wrote (write_config), the last one is the "done" event's
 
 
@@ -1827,7 +1828,7 @@ def jsonl_start() -> None:
 
 def event(_name: str, **fields) -> None:
     """One JSON line of --output jsonl (nothing without it). The name is positional: an error event has a field called "kind"."""
-    if _JSONL:
+    if _JSONL and (not _JSON_ONLY or _name in ("error", "done")):
         _JSONL[0].write(json.dumps({"schema_version": 1, "event": _name, **fields}, ensure_ascii=False) + "\n")
         _JSONL[0].flush()
 
@@ -9039,7 +9040,9 @@ def previous_config(elsewhere_first: list, settings: dict):
         cands += model_config_files(folder)
     from strata_control import retired
     cands = [c for c in dict.fromkeys(cands) if c.is_file() and not retired.config_file_reason(c)]   # never set up like a DeepSeek model
-    return next((c for c in sorted(cands, key=lambda p: p.stat().st_mtime, reverse=True) if readable_config(c)), None)
+    # A local R2 package can only be installed explicitly, never adopted as a catalog model.
+    return next((c for c in sorted(cands, key=lambda p: p.stat().st_mtime, reverse=True)
+                 if readable_config(c) and not retired.is_ds41_r2(retired.read_config(c))), None)
 
 
 def own_path_config(cfg: dict) -> bool:
@@ -9050,6 +9053,11 @@ def own_path_config(cfg: dict) -> bool:
 def choices_from_config(cfg_path: Path) -> dict:
     """The setup answers a config was written with (family, size, context, KV, images, projection, network)."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    from strata_control import retired
+    if retired.is_ds41_r2(cfg):
+        return {"family": retired.DS41_R2, "model": retired.DS41_MODEL, "context": 8192, "kv": None,
+                "vision": "none", "esp": "off", "host": cfg.get("host"), "api_key": cfg.get("api_key"),
+                "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None, "cuda": 13, "vram_reserve_mib": None}
     tag = cfg_path.stem[len("strata-"):]
     special_fams = {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}
     # Tags overlap (qwen4-, qwen4-poly-, qwen4-gsq-swift-). The original
@@ -9113,7 +9121,7 @@ def _calibration_match(ch: dict, model: str | None, family: str | None) -> bool:
 
 def calibration_targets(have: list, model: str | None, family: str | None) -> list:
     """#2036: the installed configs `--calibrate --model X` (and/or --family) means; every config with neither."""
-    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES)
+    skip = set(OWN_PATH_FAMILIES) | set(HY4_FAMILIES) | set(QWEN4_FAMILIES) | {"ds41-r2"}
     return [c for c in have
             if (ch := choices_from_config(c))["family"] not in skip and _calibration_match(ch, model, family)]
 
@@ -9332,8 +9340,7 @@ def model_config(path: Path) -> bool:
 
 
 def installed_configs():
-    """The model configs of this install, newest first; a DeepSeek one is not among them (atomic-engine does not run, check, tune or rewrite it:
-    retired_configs, strata_control/retired.py)."""
+    """Installed configs, newest first, excluding retired engines such as strata-dsv41."""
     from strata_control import retired
     return [p for p in sorted(model_config_files(home()), key=lambda p: p.stat().st_mtime, reverse=True)
             if model_config(p) and not retired.config_file_reason(p)]
@@ -9792,7 +9799,13 @@ def update_install(have: list, a) -> int:
     setup needs a newer one (MIN_ENGINE; a compiled engine when its source changed), each installed model's config
     upgrades and its draft subset.  No question is asked and the model files are not touched; a model still running
     keeps its engine (update_installed_engine says to close it and run this again)."""
-    have = [p for p in have if model_config(p)]        # #549: a strata-*.json that is no model config is skipped
+    from strata_control import retired
+    packages = [p for p in have if retired.is_ds41_r2(retired.read_config(p))]
+    for p in packages:
+        say(f"  {p.name}: keeping the local ds41-r2 package. Use --family ds41-r2 to reinstall it.")
+    have = [p for p in have if p not in packages and model_config(p)]
+    if packages and not have:
+        return 0
     if not have:
         say("  No model is installed in this atomic-engine folder yet: run START-HERE.bat (Linux: ./setup.sh) to set it up -")
         say("  it finds an earlier install's model files next to it and reuses them.")
@@ -9868,7 +9881,13 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
            layer_split=None, keep=None) -> int:
     """keep: settings given on this start that the model keeps from now on (--host, --api-key, --draft-vocab,
     --vram-reserve-mib)."""
-    cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
+    from strata_control import retired
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    if retired.config_reason(cfg):
+        fail(retired.refusal(cfg))
+    if retired.is_ds41_r2(cfg):
+        return start_ds41(cfg_path, cfg, port, gpu, open_browser, keep)
+    cfg = upgrade_config(cfg_path, cfg)
     component = engine_component.is_reference(cfg["exe"])
     # The server resolves and verifies component engines; the reference itself is not a file.
     files = ([] if component else [cfg["exe"]]) + [a for a in cfg["args"] if a.endswith(".gguf")]
@@ -10011,6 +10030,10 @@ def _start(cfg_path: Path, port: int | None, gpu: int | list | None = None, open
     for n, line in enumerate(textwrap.wrap(f"Settings ({cfg_path.name}): {settings_summary(cfg, port)}", 100,
                                            break_on_hyphens=False)):   # #564: what this start uses
         say(("  " if n == 0 else "    ") + line)
+    return run_server(cmd)
+
+
+def run_server(cmd: list[str]) -> int:
     if not WIN and os.environ.get("STRATA_EXECV"):
         # Replace this process instead of spawning a child. The Docker image sets STRATA_EXECV=1,
         # so there the server is PID 1 and docker stop's SIGTERM reaches the process that can
@@ -14127,6 +14150,123 @@ def mac_hy4_setup(a) -> int:
     return install_hy4_flash(a, a.family or hy4_family.FAMILY, gpu, False, False, None, False, a.port or 8080, ram, None)
 
 
+def ds41_dependencies(install: bool) -> None:
+    """A prepared environment may have no setup pip stamp. Never acquire on a saved start."""
+    from importlib import metadata, util
+    extra = requirement_lines(ROOT / "requirements-ds41-r2.txt")
+
+    def ready():
+        try:
+            return (all(f"{req_name(r)}=={metadata.version(req_name(r))}" == r for r in extra)
+                    and all(util.find_spec(m) is not None for m in ("tokenizers", "jinja2", "regex")))
+        except metadata.PackageNotFoundError:
+            return False
+
+    if not ready():
+        from strata_control import ds41_fetch
+        if not install or ds41_fetch.offline():
+            raise ValueError("Install the Python runtime and requirements-ds41-r2.txt before starting ds41-r2")
+        pip_install(runtime_packages() + extra, "Python runtime and the DS41 R2 tokenizer")
+        if not ready():
+            raise ValueError("This Python still needs " + ", ".join(extra))
+    from tokenizers import Tokenizer  # noqa: F401  Check that the native extension loads in this Python.
+
+
+def install_ds41(a, ap) -> int:
+    from strata_control import ds41_fetch, ds41_package, ds41_setup, retired
+    from serve.ds41_tokenizer import validate_assets
+    try:
+        allowed = {"family", "yes", "no_start", "setup", "output", "json", "host", "api_key", "port", "browser",
+                   "gpu", "backend", "cuda", "parallel", "context", "models_dir", "data_dir"}
+        for key, value in vars(a).items():
+            if key not in allowed and not key.startswith("ds41_") and value != ap.get_default(key):
+                raise ValueError(f"--{key.replace('_', '-')} is not supported by ds41-r2")
+        if a.backend not in (None, "cuda") or a.cuda == "12" or a.parallel not in (None, 1) or a.context not in (None, 8192):
+            raise ValueError("ds41-r2 requires CUDA 13, one request at a time and context 8192")
+        if CONTROL:
+            raise ValueError("Use setup.py from a Linux checkout or the HTTP bundle to install ds41-r2")
+        ds41_setup.check_platform()
+        cfg_path = home() / "strata-ds41-r2.json"
+        old = retired.read_config(cfg_path)
+        if cfg_path.exists() and not retired.is_ds41_r2(old):
+            raise ValueError(f"Refusing to overwrite an unrelated or invalid config: {cfg_path}")
+        gpu = ds41_setup.choose_gpu(gpus(), int(a.gpu) if a.gpu is not None else None, MIN_DRIVER)
+        cfg = {"arch": retired.FAMILY, "engine_profile": retired.DS41_R2, "model_name": retired.DS41_MODEL,
+               "backend": "cuda", "cuda": 13, "gpu": gpu,
+               "port": a.port or (old or {}).get("port", 8080), "log": str(cfg_path.with_suffix(".log"))}
+        for key, value in (("host", a.host), ("api_key", a.api_key), ("open_browser", a.browser)):
+            if value is not None:
+                cfg[key] = value
+            elif old and key in old:
+                cfg[key] = old[key]
+        ds41_setup.check_endpoint(cfg)
+        destination = home() / "engine-ds41-r2"
+        if a.models_dir:
+            models = Path(a.models_dir)
+        else:
+            models = (Path(a.data_dir) if a.data_dir else data_folder_in_place()[0]) / "models"
+        root = models.expanduser().resolve() / "ds41-r2"
+        files = ds41_fetch.plan(a, root, hf_endpoint(), ROOT.parent)
+        missing = ds41_fetch.preflight(files, destination, _hash_file)
+        weights = [f for f in missing if f.weight]
+        if missing:
+            size = sum(f.size for f in missing) / 1e9
+            say(f"  ds41-r2: download {len(missing)} files ({size:.3f} GB) to {root}")
+            if weights and not a.yes:
+                if not sys.stdin.isatty():
+                    raise ValueError("Downloading the model weights requires confirmation. Pass --yes or supply local files.")
+                if ask("Download the missing weights? (y/n)", ["y", "n"], "n", False) != "y":
+                    say("  Cancelled before downloading.")
+                    return 1
+        # Fail early on broken runtime inputs, before transferring up to 257.5 GB of weights.
+        ds41_fetch.fetch([f for f in missing if not f.weight], download, _hash_file)
+        tokenizer = a.ds41_tokenizer.expanduser().resolve()
+        validate_assets(tokenizer)
+        exe = ds41_package.install(a.ds41_package.expanduser().absolute(), destination)
+        cfg.update(exe=str(exe), cwd=str(exe.parent), lib_dirs=cuda_lib_dirs(13))
+        ds41_setup.check_libraries(exe, cfg["lib_dirs"])
+        ds41_dependencies(install=True)
+        ds41_fetch.fetch(weights, download, _hash_file)
+        cfg.update(args=ds41_setup.launcher_args(a), tokenizer=str(tokenizer))
+        # Generic user_args merging can put unsupported engine flags back into the launcher.
+        if old and old != cfg:
+            shutil.copyfile(cfg_path, cfg_path.with_suffix(".json.bak"))
+        write_config(cfg_path, cfg)
+        script = write_run_script(retired.DS41_R2, cfg_path, cfg["port"], cfg.get("open_browser") is True)
+        ok(f"{retired.DS41_MODEL} ready. Start with ./setup.sh or {script.name}")
+    except (OSError, ValueError, ImportError) as e:
+        fail(f"ds41-r2: {e}")
+    return 0 if a.no_start else start(cfg_path, a.port, yes=a.yes)
+
+
+def start_ds41(cfg_path, cfg, port, gpu, open_browser, keep) -> int:
+    """The package owns all engine arguments. Keep ordinary server overrides and the no-acquisition guard."""
+    from strata_control import ds41_setup
+    try:
+        ds41_setup.check_platform()
+        keep = {k: v for k, v in (keep or {}).items() if v is not None}
+        if keep.keys() - {"host", "api_key", "open_browser"}:
+            raise ValueError("ds41-r2 uses its own draft and memory settings")
+        ds41_setup.check_endpoint({**cfg, **keep})
+        ds41_setup.choose_gpu(gpus(), gpu if gpu is not None else cfg.get("gpu"), MIN_DRIVER)
+        ds41_dependencies(install=False)
+        ds41_setup.check_saved(cfg)
+        if any(cfg.get(k) != v for k, v in keep.items()):
+            cfg.update(keep)
+            write_config(cfg_path, cfg)
+        cfg_path.touch()
+    except (OSError, ValueError, ImportError) as e:
+        fail(f"ds41-r2: {e}")
+    cmd = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
+           "--port", str(port or cfg.get("port", 8080))]
+    if gpu is not None:
+        cmd += ["--gpu", str(gpu)]
+    if open_browser and cfg.get("open_browser") is True:
+        cmd.append("--open")
+    say(f"  Starting {cfg['model_name']} with atomic-engine R2 (CUDA 13, context 8192, one request at a time)")
+    return run_server(cmd)
+
+
 def main() -> int:
     try:                                               # the engine programs setup runs start no debugger on a user's machine (strata_control/childenv.py)
         from strata_control.childenv import quiet_crash_env
@@ -14147,16 +14287,17 @@ def main() -> int:
         say("  " + retired.NOT_OFFERED)                # DeepSeek: no longer offered (strata_control/retired.py)
         return 2
     _hy4_ask = _peek("--family") in HY4_FAMILIES or bool(_peek("--model") and model_alias(_peek("--model")) in HY4_FAMILIES["hy4-flash"]["models"])
-    if sys.platform == "darwin" and not CONTROL and not _hy4_ask:       # a Mac: metal/setup_mac.py (the Metal engine); the app (Control mode) and Hy4-Flash go on below.
+    _ds41 = _peek("--family") == retired.DS41_R2 or any(s.startswith("--ds41-") for s in sys.argv[1:])
+    if sys.platform == "darwin" and not CONTROL and not _hy4_ask and not _ds41:
         return mac_setup(sys.argv[1:])                 # (after the retired names above, so a Mac gets the same sentence and exit 2, M1 11-16)
-    if (_peek("--family") and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}) \
+    if (_peek("--family") and not _ds41 and _peek("--family") not in {**FAMILIES, **OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}) \
             or (_peek("--model") and not _peek("--family") and model_alias(_peek("--model")) not in MODELS
                 and not any(model_alias(_peek("--model")) in f["models"] for f in {**OWN_PATH_FAMILIES, **HY4_FAMILIES, **QWEN4_FAMILIES}.values())):
         feed_models_setup(_peek("--feed"))             # a name the built-in tables do not know may be a model of the signed feed
         if _peek("--family") in FEED_UNAVAILABLE:
             fail(f"{FEED_UNAVAILABLE[_peek('--family')]['title']} is {FEED_UNAVAILABLE[_peek('--family')]['reason']}")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(QWEN4_FAMILIES),
+    ap.add_argument("--family", choices=list(FAMILIES) + list(PREVIEW_FAMILIES) + list(HY4_FAMILIES) + list(QWEN4_FAMILIES) + [retired.DS41_R2],
                     help="qwen = Qwen3.8-Flash-Next, swift = Swift 1.5, glm = GLM 5.3 Flash (docs/GLM.md), deepseek = "
                          "DeepSeek V4 Flash, lfm25 = LFM2.5-24B-A2B, flint = Flint 40B-A2.5B, qwen36 = "
                          "Qwen3.6-35B-A3B on strata-poly, groot = Groot 19B-A3B (experimental; docs/models/groot.md), "
@@ -14243,6 +14384,17 @@ def main() -> int:
                     help="with --data-dir: remember the new folder as the data folder without moving anything")
     ap.add_argument("--models-dir", help="where the GGUF files go (default: <data folder>/models)")
     ap.add_argument("--dsv41-package", metavar="FILE", help=argparse.SUPPRESS)      # DeepSeek's: answered with retired.NOT_OFFERED
+    ds41 = ap.add_argument_group("--family ds41-r2 (DeepSeek V4.1 Flash 1214, Linux x86-64 CUDA 13 sm_120)",
+                                  "Setup fetches missing inputs (up to 257.5 GB of weights). Supply local files to skip their downloads.")
+    ds41.add_argument("--ds41-package", type=Path, metavar="FILE", help="atomic-engine-r2-auto-linux-sm120.tar.gz")
+    ds41.add_argument("--ds41-model", type=Path, metavar="FILE", help="first of seven GSQ-RCO IQ2_XXS GGUF shards")
+    ds41.add_argument("--ds41-draft", type=Path, metavar="FILE", help="1214 DSpark MXFP4 GGUF")
+    ds41.add_argument("--ds41-tokenizer", type=Path, metavar="DIR", help="folder with tokenizer.json and chat_template.jinja")
+    ds41.add_argument("--ds41-micro", type=Path, metavar="FILE", help="original calibrated Predictor1214 MICRO head")
+    ds41.add_argument("--ds41-mode", choices=retired.DS41_MODES,
+                      help="auto uses B40 with MICRO, or full when every other path is local and MICRO is omitted")
+    ds41.add_argument("--ds41-no-dynamic-cache", action="store_true", help="disable expert swaps during a request")
+    ds41.add_argument("--json", action="store_true", help="print the ds41-r2 installation result as one JSON object")
     ap.add_argument("--feed", metavar="URL|DIR",
                     help="where the signed update feed is: default STRATA_UPDATE_FEED, a remembered https feed, "
                          "or the release's (as `strata update --feed`; a folder is a local test feed)")
@@ -14366,6 +14518,14 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.family == retired.DS41_R2:
+        global _JSON_ONLY
+        _JSON_ONLY = a.json
+        if a.json or a.output == "jsonl":
+            jsonl_start()
+        return install_ds41(a, ap)
+    if a.json or any(v for k, v in vars(a).items() if k.startswith("ds41_")):
+        ap.error("--ds41-* and --json require --family ds41-r2")
     if a.kv == "fp4":
         a.kv = "nvfp4"
     qwen4_fast_setup(ap, a, "cuda")
@@ -15404,7 +15564,7 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         code = main()
-        if code:
+        if code and not _JSON_ONLY:
             event("error", message=f"setup ended with exit code {code}", exit_code=int(code))
         event("done", exit_code=int(code or 0), run_config=str(_RUN_CONFIGS[-1]) if _RUN_CONFIGS else None)
         sys.exit(code)

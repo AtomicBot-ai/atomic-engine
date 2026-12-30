@@ -1,0 +1,237 @@
+"""Only the explicit DS41 R2 setup and saved-start path. No GPU, pip or network."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import setup
+from serve import ds41_tokenizer
+from strata_control import ds41_fetch as fetch, ds41_package, ds41_setup as r2, retired
+
+
+def gguf(index=0):
+    def string(s):
+        return struct.pack("<Q", len(s)) + s.encode()
+
+    if index:
+        name = "per_layer_token_embd.weight" if index == 2 else f"blk.{index}.ffn_exps.weight"
+        data = (struct.pack("<4sIQQ", b"GGUF", 3, 1, 0)
+                + string(name) + struct.pack("<IQIQ", 1, 256, 20 if index == 2 else 16, 0))
+        return data + bytes(-len(data) % 32 + 144)
+    data = (struct.pack("<4sIQQ", b"GGUF", 3, 1, 3)
+            + string("general.architecture") + struct.pack("<I", 8) + string("dflash")
+            + string("dflash.block_size") + struct.pack("<II", 4, 5)
+            + string("dflash.target_layers") + struct.pack("<IIQIII", 9, 4, 3, 37, 38, 39)
+            + string("ffn_exps.weight") + struct.pack("<IQIQ", 1, 32, 39, 0))
+    return data + bytes(-len(data) % 32 + 17)
+
+
+class DS41Setup(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.root = root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.model = root / r2.SHARD.format(1)
+        self.draft = root / "DSpark.gguf"
+        for i in range(1, 8):
+            (root / r2.SHARD.format(i)).write_bytes(gguf(i))
+        self.draft.write_bytes(gguf())
+        stack.enter_context(mock.patch.multiple(r2, SIZES=tuple(len(gguf(i)) for i in range(1, 8)),
+                            FIRST_SHA=hashlib.sha256(gguf(1)).hexdigest(), DRAFT_SIZE=len(gguf())))
+
+    def test_download_and_cached_install(self):
+        root = self.root
+        models = root / "weights"
+        target = models / "ds41-r2"
+        card = dict(index=0, arch="120", driver="580.1", vram_gb=32)
+        argv = ["setup.py", "--family", "ds41-r2", "--yes", "--no-start", "--models-dir", str(models),
+                "--data-dir", str(root / "other")]
+        data = {r2.SHARD.format(i): gguf(i) for i in range(1, 8)}
+        data.update({fetch.DRAFT: gguf(), fetch.PACKAGE: b"package", fetch.MICRO: b"micro",
+                     "tokenizer.json": b"tokens", "chat_template.jinja": b"template"})
+
+        def sha(name):
+            return hashlib.sha256(data[name]).hexdigest()
+
+        def download(url, path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data[path.name])
+
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(r2, "check_platform"), \
+                mock.patch.multiple(setup, ROOT=root / "terminal", _JSON_ONLY=False, _RUN_CONFIGS=[], CONTROL=False,
+                                    home=lambda: root, gpus=lambda: [card], cuda_lib_dirs=lambda _: [],
+                                    ds41_dependencies=mock.DEFAULT, feed_models_setup=mock.DEFAULT), \
+                mock.patch.object(setup, "download", side_effect=download) as dl, \
+                mock.patch.object(ds41_package, "install", return_value=root / "engine-ds41-r2/atomic-engine"), \
+                mock.patch.object(ds41_package, "_ARCHIVE", (7, sha(fetch.PACKAGE))), \
+                mock.patch.object(ds41_tokenizer, "_PINS", {k: sha(k) for k in fetch.TOKENIZER}), \
+                mock.patch.multiple(fetch, TOKENIZER={k: len(data[k]) for k in fetch.TOKENIZER},
+                                    DRAFT_SHA=sha(fetch.DRAFT), SHARD_SHA=[sha(r2.SHARD.format(i)) for i in range(1, 8)]), \
+                mock.patch.multiple(r2, MICRO_SIZE=5, MICRO_SHA=sha(fetch.MICRO), check_libraries=mock.DEFAULT), \
+                mock.patch.object(fetch, "offline", side_effect=[False, True]), \
+                mock.patch.dict(setup.os.environ, STRATA_ALLOW_UNPINNED="0"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(setup.main(), 0)
+            cfg = json.loads((root / "strata-ds41-r2.json").read_text())
+            self.assertEqual(cfg["args"], ["--model", str(target / "IQ2_XXS" / self.model.name),
+                                           "--draft", str(target / fetch.DRAFT), "--micro", str(target / fetch.MICRO)])
+            self.assertEqual(dl.call_count, 12)
+            self.assertEqual(set(data), {c.args[1].name for c in dl.call_args_list})
+            dl.reset_mock()
+            self.assertEqual(setup.main(), 0)
+            dl.assert_not_called()
+            setup.feed_models_setup.assert_not_called()
+
+    def test_local_bundle_and_partial_paths(self):
+        root = self.root
+        local = dict(ds41_model=self.model, ds41_draft=self.draft, ds41_tokenizer=root, ds41_package=root / "local.tar")
+
+        def plan(**options):
+            a = SimpleNamespace(**{"ds41_micro": None, "ds41_mode": None, **local, **options})
+            items = fetch.plan(a, root / "downloads", "https://huggingface.co", root)
+            return a, [i.path.name for i in items]
+
+        a, files = plan()
+        self.assertEqual(files, [])
+        self.assertIsNone(a.ds41_micro)
+        for mode in ("b35", "b40"):
+            self.assertEqual(plan(ds41_mode=mode)[1], [fetch.MICRO])
+        self.assertEqual(plan(ds41_draft=None, ds41_mode="full")[1], [fetch.DRAFT])
+        self.assertEqual(plan(ds41_model=None)[1], [fetch.MICRO, *(r2.SHARD.format(i) for i in range(1, 8))])
+        (root / "ds41-r2-bundle-v1").touch()
+        (root / fetch.MICRO).write_bytes(b"micro")
+        with mock.patch.multiple(r2, MICRO_SIZE=5, MICRO_SHA=hashlib.sha256(b"micro").hexdigest()):
+            a, files = plan(ds41_package=None, ds41_tokenizer=None)
+            self.assertEqual(files, [])
+            self.assertEqual((a.ds41_package, a.ds41_tokenizer, a.ds41_micro),
+                             (root / fetch.PACKAGE, root / "tokenizer", root / fetch.MICRO))
+            self.assertIsNone(plan()[0].ds41_micro)
+
+    def test_download_guards(self):
+        item = fetch.File("https://example.invalid/shard", self.root / "x.gguf", 3, hashlib.sha256(b"abc").hexdigest())
+        with mock.patch.dict(setup.os.environ, STRATA_OFFLINE="1"):
+            with self.assertRaisesRegex(ValueError, "Offline"):
+                fetch.preflight([item], self.root, setup._hash_file)
+        with mock.patch.object(fetch, "offline", return_value=False), \
+                mock.patch.dict(setup.os.environ, STRATA_ALLOW_UNPINNED="0"), \
+                mock.patch.object(fetch.shutil, "disk_usage", return_value=SimpleNamespace(free=2)):
+            with self.assertRaisesRegex(ValueError, "disk space"):
+                fetch.preflight([item], self.root, setup._hash_file)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            fetch.fetch([item], lambda url, dest: dest.write_bytes(b"bad"), setup._hash_file)
+        (self.root / "x.gguf.done").write_text("sha256 " + item.sha)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            fetch.preflight([item], self.root, setup._hash_file)
+        self.assertEqual(item.path.read_bytes(), b"bad")
+
+    def test_noninteractive_requires_consent_before_transfer(self):
+        argv = ["setup.py", "--family", "ds41-r2", "--data-dir", str(self.root)]
+        card = dict(index=0, arch="120", driver="580.1", vram_gb=32)
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdin", io.StringIO()), \
+                mock.patch.multiple(setup, ROOT=self.root / "terminal", CONTROL=False, gpus=lambda: [card],
+                                    _JSON_ONLY=False, download=mock.DEFAULT) as mocks, mock.patch.object(r2, "check_platform"), \
+                mock.patch.object(fetch, "offline", return_value=False), \
+                mock.patch.dict(setup.os.environ, STRATA_ALLOW_UNPINNED="0"), \
+                mock.patch.object(fetch.shutil, "disk_usage", return_value=SimpleNamespace(free=10**12)), \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            setup.main()
+        mocks["download"].assert_not_called()
+        self.assertIn("--yes", out.getvalue())
+        self.assertIn(str(self.root / "models/ds41-r2"), out.getvalue())
+
+    def test_install_discover_and_start(self):
+        root = self.root
+        exe = root / "engine-ds41-r2/atomic-engine"
+        config = root / "strata-ds41-r2.json"
+        argv = ["setup.py", "--family", "ds41-r2", "--yes", "--no-start", "--json",
+                "--ds41-package", str(root / "r2.tar.gz"), "--ds41-model", str(self.model),
+                "--ds41-draft", str(self.draft), "--ds41-tokenizer", str(root),
+                "--ds41-mode", "auto", "--ds41-no-dynamic-cache"]
+        card = dict(index=1, arch="120", driver="580.1", vram_gb=32)
+        stream = io.StringIO()
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(sys, "argv", argv), \
+                mock.patch.multiple(setup, _JSONL=[stream], _JSON_ONLY=False, _RUN_CONFIGS=[], CONTROL=False,
+                                    home=lambda: root, gpus=lambda: [card], cuda_lib_dirs=lambda _: [],
+                                    move_over_old_layout=lambda: None, data_folder_in_place=lambda: (root, []),
+                                    engine_update_note=lambda: None, ds41_dependencies=mock.DEFAULT,
+                                    feed_models_setup=mock.DEFAULT, pip_install=mock.DEFAULT), \
+                mock.patch.object(ds41_package, "install", return_value=exe) as install, \
+                mock.patch.object(ds41_package, "validate") as validate, \
+                mock.patch.object(ds41_tokenizer, "validate_assets") as assets, \
+                mock.patch.object(r2, "check_platform"), mock.patch.object(r2, "check_libraries"), \
+                mock.patch.object(setup.subprocess, "call", return_value=0) as launch, \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(setup.main(), 0)
+            setup.event("done", exit_code=0, run_config=str(setup._RUN_CONFIGS[-1]))
+            self.assertEqual(json.loads(stream.getvalue())["run_config"], str(config))
+            launch.assert_not_called()
+            install.assert_called_once_with(root / "r2.tar.gz", exe.parent)
+            assets.assert_called_once_with(root)
+            cfg = json.loads(config.read_text())
+            self.assertTrue(retired.is_ds41_r2(cfg))
+            self.assertEqual(cfg["args"], ["--model", str(self.model), "--draft", str(self.draft),
+                                           "--mode", "auto", "--no-dynamic-cache"])
+            self.assertEqual(setup.choices_from_config(config)["family"], "ds41-r2")
+            legacy = root / "strata-old.json"
+            legacy.write_text(json.dumps(dict(cfg, exe=str(root / "strata-dsv41"))))
+            self.assertEqual(setup.installed_configs(), [config])
+            self.assertEqual(setup.retired_configs(), [legacy])
+            self.assertFalse(setup.calibration_targets([config], None, None))
+            sys.argv = ["setup.py", "--yes", "--port", "8888"]
+            self.assertEqual(setup.main(), 0)
+            validate.assert_called_once_with(exe)
+            self.assertEqual(launch.call_args.args[0][-4:], ["--config", str(config), "--port", "8888"])
+            self.assertEqual(launch.call_args.kwargs["env"][setup.acquisition.ENV], "1")
+            setup.pip_install.assert_not_called()
+            setup.feed_models_setup.assert_not_called()
+
+    def test_wrong_shard_draft_and_micro(self):
+        shard = self.root / r2.SHARD.format(6)
+        shard.unlink()
+        with self.assertRaisesRegex(ValueError, "6/7"):
+            r2.check_weights(self.model, self.draft, None)
+        shard.write_bytes(gguf(6))
+        self.draft.write_bytes(gguf().replace(b"dflash", b"xxxxxx"))
+        with self.assertRaisesRegex(ValueError, "DSpark"):
+            r2.check_weights(self.model, self.draft, None)
+        self.draft.write_bytes(gguf())
+        micro = self.root / "micro.bin"
+        micro.write_bytes(bytes(583356))
+        with self.assertRaisesRegex(ValueError, "B40"):
+            r2.check_weights(self.model, self.draft, micro)
+
+    def test_only_install_acquires_missing_tokenizers(self):
+        with mock.patch("importlib.metadata.version", side_effect=["0.21.0", "0.22.2", "0.22.2"]), \
+                mock.patch("importlib.util.find_spec", return_value=True), \
+                mock.patch.dict(sys.modules, tokenizers=mock.Mock()), \
+                mock.patch.object(setup.acquisition, "is_forbidden", return_value=False), \
+                mock.patch.dict(setup.os.environ, STRATA_OFFLINE="0"), mock.patch.object(setup, "pip_install") as pip:
+            setup.ds41_dependencies(install=True)
+            self.assertEqual(pip.call_args.args[0], setup.runtime_packages() + ["tokenizers==0.22.2"])
+            setup.ds41_dependencies(install=False)
+            pip.assert_called_once()
+
+    def test_profile_marker_alone_never_revives_retired_configs(self):
+        cfg = dict(arch="deepseek41", engine_profile="ds41-r2", exe=str(self.root / "atomic-engine"),
+                   cwd=str(self.root), tokenizer=str(self.root), model_name="DeepSeek-V4.1-Flash-1214",
+                   args=["--model", str(self.model), "--draft", str(self.draft)])
+        for change in (dict(engine_profile=None), dict(arch="other"), dict(model_name="DeepSeek"),
+                       dict(exe=str(self.root / "strata-poly")), dict(args=cfg["args"] + ["--serve"]),
+                       dict(args=cfg["args"] + ["--mode", "b40"]), dict(tokenizer="relative")):
+            self.assertFalse(retired.is_ds41_r2({**cfg, **change}))
+            self.assertIsNotNone(retired.config_reason({**cfg, **change}))
+
+
+if __name__ == "__main__":
+    unittest.main()

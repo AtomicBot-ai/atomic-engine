@@ -100,6 +100,7 @@ class ChatTemplate:
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
+        self._is_ds41 = "<｜DSML｜ calls>" in self.source and "drop_thinking" in self.source
         self._has_last_query = "last_query_index" in self.source
         self._has_emit_effort = "emit_thinking_effort" in self.source
         self._has_add_vision_id = "add_vision_id" in self.source
@@ -150,9 +151,12 @@ class ChatTemplate:
                **kwargs) -> str:
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
-        messages = _filter_empty_turns(messages)
-        if getattr(self, "compact_think", False):
+        if not self._is_ds41:
+            messages = _filter_empty_turns(messages)
+        if getattr(self, "compact_think", False) or self._is_ds41:
             messages = _split_inline_think(messages)
+        if self._is_ds41 and "preserve_thinking" in kwargs:
+            kwargs.setdefault("drop_thinking", not kwargs["preserve_thinking"])
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -187,10 +191,16 @@ class ChatTemplate:
             prompt = render(messages, tools)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
-            bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
-                                prompt, re.S)
+            if self._is_ds41:
+                bodies = re.findall(re.escape(_DSML_V41.invoke) + r'(strata_caps_call_\d+".*?)'
+                                    + re.escape(_DSML_V41.invoke_end), prompt, re.S)
+                parse = _DSML_V41.parse
+            else:
+                bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
+                                    prompt, re.S)
+                parse = parse_tool_call
             try:
-                parsed = [parse_tool_call(body) for body in bodies]
+                parsed = [parse(body) for body in bodies]
             except ValueError:
                 return False
             return [{"name": call.name, "arguments": call.arguments} for call in parsed] == calls \
@@ -211,13 +221,14 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": hy4_calls(2),
                     "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
+        markers = (_DSML_V41.block[0], _DSML_V41.invoke) if self._is_ds41 else ("<tool_call>", "<function=")
         return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+                                      ("strata_caps_call_0", "strata_caps_description", *markers)),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
                 "supports_parallel_tool_calls": calls_supported(2),
-                "supports_preserve_reasoning": "strata_caps_reasoning" in render(history)}
+                "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools if self._is_ds41 else None)}
 
 
 # ------------------------------------------------------------------------------------------------ requests
@@ -252,6 +263,9 @@ _EFFORT_QWEN4 = {"none": None, "off": None, "minimal": None, "disabled": None, "
 _EFFORT_INKLING = {"none": None, "off": None, "disabled": None, "false": None,
                    "minimal": "minimal", "low": "low", "medium": 0.4, "high": "high",
                    "xhigh": "xhigh", "max": "max", "maximum": "max"}
+_EFFORT_DS41 = {"none": None, "off": None, "disabled": None, "false": None,
+                "minimal": "minimal", "low": "low", "medium": "medium", "high": "high",
+                "xhigh": "xhigh", "max": "max", "maximum": "max"}
 _FAMILY: str | None = None
 
 
@@ -269,6 +283,9 @@ def use_family(family: str | None) -> None:
     if family == "inkling":
         EFFORT.update(_EFFORT_INKLING)
         return
+    if family == "deepseek41":
+        EFFORT.update(_EFFORT_DS41)
+        return
     if family == "qwen4":
         EFFORT.update(_EFFORT_QWEN4)
         return
@@ -281,6 +298,11 @@ def effort_kwargs(value) -> dict:
         return {}
     if value is False:
         return {"enable_thinking": False}
+    if _FAMILY == "deepseek41":
+        if type(value) is int and 1 <= value <= 100:
+            return {"reasoning_effort": value}
+        if str(value).strip().lower() not in EFFORT:
+            raise ValueError(f"unknown reasoning effort {value!r}: use none, minimal, low, medium, high, xhigh, max or 1..100")
     if _FAMILY == "hy4":
         from serve import hy4_dialect
         mode = hy4_dialect.normalize_effort(value)
@@ -513,6 +535,10 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS, tag_re: re.Pattern | None
     if isinstance(v, str):
         return _mark(v, tags, tag_re, esc_re)
     if isinstance(v, dict):
+        if _FAMILY == "deepseek41":
+            # The template also emits the names of parameters and schema keys.
+            return {(_mark(k, tags, tag_re, esc_re) if isinstance(k, str) else k):
+                    _mark_deep(x, tags, tag_re, esc_re) for k, x in v.items()}
         return {k: _mark_deep(x, tags, tag_re, esc_re) for k, x in v.items()}
     if isinstance(v, list):
         return [_mark_deep(x, tags, tag_re, esc_re) for x in v]
@@ -530,6 +556,8 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS, tag_re: re.Pattern | None =
     if isinstance(v, str):
         return tag_re.search(v) is not None or esc_re.search(v) is not None
     if isinstance(v, dict):
+        if _FAMILY == "deepseek41" and any(_has_tag(k, tags, tag_re, esc_re) for k in v):
+            return True
         return any(_has_tag(x, tags, tag_re, esc_re) for x in v.values())
     if isinstance(v, list):
         return any(_has_tag(x, tags, tag_re, esc_re) for x in v)
@@ -681,6 +709,8 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
     merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
+    if _FAMILY == "deepseek41":  # 1214 explicitly renders a new system turn mid-conversation
+        return messages
     return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
 
 
@@ -872,11 +902,17 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         images = role in ("user", "tool", "assistant")
         content = _check_parts(m.get("content"), f"messages[{i}].content",
                                TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+        if _FAMILY == "deepseek41" and isinstance(content, list) and not _has_image(content):
+            # The 1214 template separates text blocks with a blank line.
+            content = "\n\n".join(p.get("text", "") for p in content
+                                  if isinstance(p, dict) and p.get("type") in TEXT_PARTS)
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
+        elif _FAMILY == "deepseek41" and isinstance(m.get("thinking"), str):
+            out["reasoning_content"] = m["thinking"]
         if role == "tool" and m.get("tool_call_id"):    # which call it answers: a template may name the tool by it
             out["tool_call_id"] = m["tool_call_id"]
         if m.get("tool_calls"):
@@ -905,11 +941,30 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     ctk = req.get("chat_template_kwargs") or {}
     if not isinstance(ctk, dict):
         raise ValueError("chat_template_kwargs must be an object")
-    for k, v in ctk.items():
-        if k == "enable_thinking" and not v:
-            kwargs = {"enable_thinking": False}
-        elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
+    if _FAMILY == "deepseek41":
+        # Service.prepare also reads enable_thinking to decide how to parse the
+        # reply. Resolve the template's aliases here so both see the same mode.
+        if "reasoning_effort" in ctk:
+            kwargs = effort_kwargs(ctk["reasoning_effort"])
+        enabled = ctk.get("thinking")
+        if enabled is None:
+            enabled = ctk.get("enable_thinking")
+        if "thinking_mode" in ctk:
+            if ctk["thinking_mode"] not in ("chat", "thinking"):
+                raise ValueError("thinking_mode must be chat or thinking")
+            enabled = ctk["thinking_mode"] == "thinking"
+        if enabled is not None:
+            if not isinstance(enabled, bool):
+                raise ValueError("thinking and enable_thinking must be booleans")
+            kwargs["enable_thinking"] = enabled
+        if isinstance(ctk.get("drop_thinking"), bool):
+            kwargs["preserve_thinking"] = not ctk["drop_thinking"]
+    else:
+        for k, v in ctk.items():
+            if k == "enable_thinking" and not v:
+                kwargs = {"enable_thinking": False}
+            elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
+                kwargs.update(effort_kwargs(v))
     # #25: earlier turns keep their thinking (Qwen3.6's template), as llama.cpp's --chat-template-kwargs passes it
     if isinstance(ctk.get("preserve_thinking"), bool):
         kwargs["preserve_thinking"] = ctk["preserve_thinking"]
@@ -2439,47 +2494,61 @@ def parse_gemma_tool_call(body: str, schema: dict | None = None) -> ToolCall:
 # <｜DSML｜parameter name="KEY" string="true|false">VALUE</｜DSML｜parameter> lines; string="false" is a JSON value
 # (its chat template).  A call here is one invoke; the block around the calls is not content.
 DSML = "｜DSML｜"
-DSML_INVOKE, DSML_INVOKE_END = "<" + DSML + 'invoke name="', "</" + DSML + "invoke>"
-DSML_PARAM, DSML_PARAM_END = "<" + DSML + "parameter", "</" + DSML + "parameter>"
-DSML_BLOCK = ("<" + DSML + "tool_calls>", "</" + DSML + "tool_calls>")
-_DSML_PARAM = re.compile(re.escape(DSML_PARAM) + r'\s+name="([^"]*)"(?:\s+string="(true|false)")?\s*>(.*?)'
-                         + re.escape(DSML_PARAM_END), re.S)
+
+
+class _Dsml:
+    """V4.1 adds a space after the DSML token and names the outer block 'calls'."""
+
+    def __init__(self, prefix, block):
+        self.invoke = "<" + prefix + 'invoke name="'
+        self.invoke_end = "</" + prefix + "invoke>"
+        self.block = ("<" + prefix + block + ">", "</" + prefix + block + ">")
+        self.param = "<" + prefix + "parameter"
+        self.param_end = "</" + prefix + "parameter>"
+        self.params = re.compile(re.escape(self.param) + r'\s+name="([^"]*)"(?:\s+string="(true|false)")?\s*>(.*?)'
+                                 + re.escape(self.param_end), re.S)
+
+    def call_end(self, text: str) -> int:
+        """A closing tag in a parameter value does not end the call."""
+        at = text.find(self.invoke_end)
+        while at >= 0:
+            before = text[:at].rstrip()
+            if before.endswith(self.param_end) or self.param not in before:
+                return at
+            at = text.find(self.invoke_end, at + 1)
+        return -1
+
+    def parse(self, body: str, schema: dict | None = None) -> ToolCall:
+        """`NAME">` and its parameter lines -> ToolCall.  A string="false" value is JSON; one that is not, or a value
+        without the attribute, is typed as parse_tool_call types it."""
+        name = dsml_call_name(body + '"') or ""
+        props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+        args = {}
+        for key, kind, value in self.params.findall(body):
+            declared = (props.get(key) or {}).get("type")
+            if kind == "true":
+                args[key] = value
+                continue
+            try:
+                args[key] = json.loads(value) if kind == "false" else param_value(value, declared)
+            except ValueError:
+                args[key] = param_value(value, declared)
+        return ToolCall(name=name, arguments=args)
+
+
+_DSML_V4 = _Dsml(DSML, "tool_calls")
+_DSML_V41 = _Dsml(DSML + " ", "calls")
+DSML_INVOKE, DSML_INVOKE_END = _DSML_V4.invoke, _DSML_V4.invoke_end
+DSML_PARAM, DSML_PARAM_END = _DSML_V4.param, _DSML_V4.param_end
+DSML_BLOCK = _DSML_V4.block
+dsml_call_end = _DSML_V4.call_end
+parse_dsml_tool_call = _DSML_V4.parse
 
 
 def dsml_call_name(text: str) -> str | None:
     """A DSML call's name, or None while it is still arriving."""
     at = text.find('"')
     return text[:at].strip() if at >= 0 else None
-
-
-def dsml_call_end(text: str) -> int:
-    """Where a DSML call's body ends: the first `</｜DSML｜invoke>` right after the name or a parameter's end, so a
-    value may contain the tag.  -1: not complete yet."""
-    at = text.find(DSML_INVOKE_END)
-    while at >= 0:
-        before = text[:at].rstrip()
-        if before.endswith(DSML_PARAM_END) or DSML_PARAM not in before:
-            return at
-        at = text.find(DSML_INVOKE_END, at + 1)
-    return -1
-
-
-def parse_dsml_tool_call(body: str, schema: dict | None = None) -> ToolCall:
-    """`NAME">` and its parameter lines -> ToolCall.  A string="false" value is JSON; one that is not, or a value
-    without the attribute, is typed as parse_tool_call types it."""
-    name = dsml_call_name(body + '"') or ""
-    props = ((schema or {}).get("parameters") or {}).get("properties") or {}
-    args = {}
-    for key, kind, value in _DSML_PARAM.findall(body):
-        declared = (props.get(key) or {}).get("type")
-        if kind == "true":
-            args[key] = value
-            continue
-        try:
-            args[key] = json.loads(value) if kind == "false" else param_value(value, declared)
-        except ValueError:
-            args[key] = param_value(value, declared)
-    return ToolCall(name=name, arguments=args)
 
 
 # LFM2 writes its calls as a Python list between two tokens: <|tool_call_start|>[f(a='x', b=1), g()]<|tool_call_end|>.
@@ -2594,17 +2663,18 @@ class OutputParser:
         # announced when its name is complete and its arguments follow whole.  (its name, its end, its parser)
         # What tells a <function=...> call from a quoted one, or recovers one written beside the template's form
         # (a call inside the reasoning, `recover`), reads that form only and is not applied to these.
+        dsml = _DSML_V41 if _FAMILY == "deepseek41" else _DSML_V4
         self.whole = {"glm": (glm_call_name, glm_call_end, parse_glm_tool_call),
                       "gemma": (gemma_call_name, gemma_call_end, parse_gemma_tool_call),
-                      "dsml": (dsml_call_name, dsml_call_end, parse_dsml_tool_call),
+                      "dsml": (dsml_call_name, dsml.call_end, dsml.parse),
                       "lfm2": (lfm2_call_name, lfm2_call_end, parse_lfm2_tool_calls)}.get(call_format)
         self.call_start, self.call_stop = {"gemma": (GEMMA_CALL, GEMMA_CALL_END),
-                                           "dsml": (DSML_INVOKE, DSML_INVOKE_END),
+                                           "dsml": (dsml.invoke, dsml.invoke_end),
                                            "lfm2": (LFM2_CALL, LFM2_CALL_END)}.get(call_format,
                                                                                    (CALL_START, CALL_END))
         # tags around the calls that are neither a call nor content (DeepSeek V4's block of calls; Gemma's stray control tokens)
         self.call_format = call_format
-        self.noise = DSML_BLOCK if call_format == "dsml" else GEMMA_NOISE if call_format == "gemma" else ()
+        self.noise = dsml.block if call_format == "dsml" else GEMMA_NOISE if call_format == "gemma" else ()
         # Gemma opens its reasoning itself, as a channel, and ends it with a token of its own; the others' reasoning
         # is opened by the prompt and ends with </think>.  `opened`: this prompt ended on Gemma's opening (its
         # template writes it after a tool's answer), so the reply starts inside the reasoning.  GLM's calls come

@@ -13,7 +13,7 @@ import json
 import shutil
 from pathlib import Path
 
-from strata_control import user_args
+from strata_control import retired, user_args
 from strata_control import atomic as _atomic_mod
 
 # (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
@@ -62,6 +62,8 @@ EDITABLE = [
      "VRAM in MiB the engine leaves free for other programs (engine default 700)"),
 ]
 SPEC = {k: kind for k, kind, _ in EDITABLE}
+_R2_EDITABLE = {"fit_max_tokens", "drop_oldest", "preserve_thinking", "anthropic_thinking", "aliases",
+                "idle_unload_s", "lazy_load", "engine_silence_s", "api_monitor", "switch_on_request", "open_browser"}
 
 
 def _arg(cfg: dict, flag: str):
@@ -85,7 +87,10 @@ def value_of(cfg: dict, key: str):
 def view(cfg: dict, path: str | Path) -> dict:
     """GET /config: the editable keys with their values (None: not set, the default applies)."""
     out = []
+    r2 = retired.is_ds41_r2(cfg)
     for key, kind, help_ in EDITABLE:
+        if r2 and key not in _R2_EDITABLE:
+            continue
         k = kind[0] if isinstance(kind, tuple) else kind
         out.append({"key": key, "value": value_of(cfg, key), "help": help_,
                     "kind": "number" if k in ("sampling", "arg", "int>=0", "num>=0") else k,
@@ -106,6 +111,8 @@ def check(key: str, v, cfg: dict):
     """The value to store for `key`, or a ValueError naming what is expected.  None removes the key (its default)."""
     if key not in SPEC:
         raise ValueError(f"{key!r} cannot be changed here (only the keys the Settings view lists)")
+    if retired.is_ds41_r2(cfg) and key not in _R2_EDITABLE:
+        raise ValueError(f"{key!r} cannot be changed for ds41-r2")
     if v is None:
         return None
     kind = SPEC[key]

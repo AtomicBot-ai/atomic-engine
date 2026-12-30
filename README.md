@@ -250,7 +250,7 @@ Each build ran three 8,192-token prompts three times per GPU with 129 output tok
 | **Qwen4-35B-A3B** | Measured · Windows and Linux | Measured · M4 Max | [HTTP setup](#quick-start) |
 | **NemoChonk Nano 95B-A7B Preview** | Experimental · measured | Experimental | [Native worker and CLI](docs/NEMOCHONK.md) |
 | **Muse Glimmer 1.5 30B** | Experimental · Linux and Windows | Experimental · M4 Max | [Auto setup and model files](docs/MUSE_GLIMMER.md) |
-| **DeepSeek V4.1 Flash 1214** | Maya · CUDA 13 · tested with weights on Linux | No Maya build | [Maya and Atomic Chat Core](tools/maya/README.md) |
+| **DeepSeek V4.1 Flash 1214** | atomic-engine R2 · Linux CUDA 13 · tested on RTX 5090 | No R2 build | [R2 package](https://github.com/AtomicBot-ai/atomic-engine/releases/tag/ds41-r2-v1) · [Setup and HTTP](docs/models/ds41-r2.md) · [Maya and Atomic Chat Core](tools/maya/README.md) |
 | Qwen3.6-35B-A3B | Measured | Measured · M5 Ultra | [Model guide](docs/models/qwen36.md) |
 | LFM2.5-24B-A2B | Measured | [Smoke test](docs/MAC.md#lfm25-real-weight-smoke-test) · M5 Ultra | [Model guide](docs/models/lfm25.md) |
 | Inkling 2 Mini | Experimental · measured | Measured · M5 Ultra | [Model guide](docs/models/inkling.md) |

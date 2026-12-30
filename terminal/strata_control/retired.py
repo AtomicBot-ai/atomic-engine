@@ -1,7 +1,7 @@
 """DeepSeek models that this Strata no longer runs: how a saved config, a folder, a file or a typed name is recognised, and the words
 a person sees.
 
-Strata ran DeepSeek-V4.1-Flash up to 0.2.13 on an engine of its own (strata-dsv41).  This version does not: a DeepSeek config is
+Strata ran DeepSeek-V4.1-Flash up to 0.2.13 on an engine of its own (strata-dsv41).  Except for the separate R2 profile, a V4.1 config is
 refused before anything starts and before any file of it is written, its model files are never touched, and the words name where
 they are and how large, so the person can decide.  Every check here is local and bounded (config fields, a file name, the first
 bytes of one GGUF, the sizes of the files directly in one or two folders): it answers at once, also offline, and never raises.
@@ -17,6 +17,9 @@ from typing import Any, Iterable, Mapping
 
 #: the family and arch names setup and the server used for DeepSeek-V4.1-Flash
 FAMILY = "deepseek41"
+DS41_R2 = "ds41-r2"
+DS41_MODEL = "DeepSeek-V4.1-Flash-1214"
+DS41_MODES = ("auto", "full", "b35", "b40")
 ENGINE_NAMES = ("strata-dsv41", "strata-dsv41.exe")
 #: the model sizes setup and `strata launch` offered under --family deepseek41 (lower case); "UD-IQ1_M" and "UD-IQ1_S" are not here: they are also
 #: Unsloth Qwen names
@@ -122,11 +125,45 @@ def _tokenizer_pre(cfg: Mapping) -> str | None:
     return pre if isinstance(pre, str) else None
 
 
+def is_ds41_r2(cfg: Any) -> bool:
+    """Recognise only the dedicated launcher contract. Package verification belongs to install/start."""
+    if (not isinstance(cfg, Mapping) or cfg.get("arch") != FAMILY or cfg.get("engine_profile") != DS41_R2
+            or cfg.get("model_name") != DS41_MODEL or cfg.get("backend", "cuda") != "cuda"):
+        return False
+    for key in ("exe", "cwd", "tokenizer"):
+        path = cfg.get(key)
+        if not isinstance(path, str) or "\0" in path or not Path(path).is_absolute():
+            return False
+    exe = Path(cfg["exe"])
+    if exe.name != "atomic-engine" or exe.parent != Path(cfg["cwd"]):
+        return False
+    args = cfg.get("args")
+    if (not isinstance(args, list) or not 4 <= len(args) <= 11
+            or not all(isinstance(s, str) and "\0" not in s for s in args)
+            or args[0] != "--model" or args[2] != "--draft"
+            or not Path(args[1]).is_absolute() or not Path(args[3]).is_absolute()):
+        return False
+    opts = {}
+    it = iter(args[4:])
+    for flag in it:
+        if flag in opts or flag not in ("--micro", "--mode", "--no-dynamic-cache", "--expert-threads"):
+            return False
+        value = "1" if flag == "--no-dynamic-cache" else next(it, "")
+        if ((flag == "--micro" and not Path(value).is_absolute())
+                or (flag == "--mode" and value not in DS41_MODES)
+                or (flag == "--expert-threads" and not re.fullmatch(r"[1-9]|[1-5][0-9]|6[0-4]", value))):
+            return False
+        opts[flag] = value
+    return opts.get("--mode") not in ("b35", "b40") or "--micro" in opts
+
+
 def config_reason(cfg: Any) -> str | None:
     """Why a run config is a DeepSeek one ("arch", "engine", "tokenizer", "name"), or None.  Reads the config's fields and, only when it
     names no arch, the first megabyte of its tokenizer.json."""
     if not isinstance(cfg, Mapping):
         return None
+    if cfg.get("engine_profile") == DS41_R2 or cfg.get("arch") == FAMILY:
+        return None if is_ds41_r2(cfg) else "arch"
     exe = cfg.get("exe")
     if isinstance(exe, str) and re.split(r"[\\/]", exe)[-1].lower().startswith("strata-poly"):
         return None            # PolyStrata: DeepSeek V4 Flash on strata-poly is offered; what is retired is strata-dsv41's V4.1

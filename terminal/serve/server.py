@@ -593,6 +593,8 @@ def _freeze_val(v):
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
+from serve.server_parts import ds41  # noqa: E402
+from strata_control import retired  # noqa: E402
 from serve import models as registry  # noqa: E402
 from serve.model_gate import Cancelled, ModelGate  # noqa: E402
 from serve import expert_heat  # noqa: E402
@@ -1024,7 +1026,7 @@ class MockEngine:
     def __init__(self, tokenizer, script: str | list[str], max_context: int = 32768, delay_s: float = 0.0,
                  cycle: bool = False):
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
-        end = tokenizer.encode(IM_END, parse_special=True)
+        end = [ds41.EOS] if getattr(tokenizer, "pre", None) == "deepseek41" else tokenizer.encode(IM_END, parse_special=True)
         self.scripts = [tokenizer.encode(x, parse_special=True) + end for x in ([script] if isinstance(script, str)
                                                                                  else script)]
         self.script, self.turns = self.scripts[0], 0
@@ -1800,6 +1802,7 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    ds41_r2 = False
     turn_ids = frozenset()               # Service: the tokens that open a chat turn (turn_key()); survives restart()
     effort_tail_ids: tuple[int, ...] = ()   # Service: trailing effort turn header after <|im_start|> (turn_key()); survives restart()
     # Service: the tokens the engine itself ends a reply on (its default --eos-ids); survives restart().  A slot request
@@ -1838,6 +1841,8 @@ class StrataEngine:
     def disk_sessions(self) -> bool:
         """SAVE / RESTORE: the Strata project's engine has them.  strata-poly says so in its INFO line (sessions=1);
         one from before that, and strata-glm, answer them with a refusal (issue 114)."""
+        if self.ds41_r2:
+            return False
         if Path(str(self.spawn[0])).stem.lower() not in ("strata-poly", "strata-glm"):
             return True
         return bool((self.info or {}).get("sessions"))
@@ -1848,7 +1853,15 @@ class StrataEngine:
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0,
                  retry_args: list[str] | None = None, retry_vram_args: list[str] | None = None,
-                 max_active_decode: int | str | None = None, decode_quantum: int | None = None):
+                 max_active_decode: int | str | None = None, decode_quantum: int | None = None,
+                 *, ds41_r2: bool = False):
+        # A reload or retry re-enters __init__ on this same instance.
+        if ds41_r2:
+            self.ds41_r2 = True
+        if self.ds41_r2:
+            from strata_control import ds41_package
+            ds41_package.validate(Path(exe))
+        command = [exe, *args] if self.ds41_r2 else [exe, "--serve", *args]
         # Preserve scheduler cap settings across restart() (which re-calls __init__(*self.spawn)).
         if max_active_decode is not None:
             self.max_active_decode = parse_max_active_decode(max_active_decode)
@@ -1872,7 +1885,8 @@ class StrataEngine:
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
         self._pump_terminated = False
-        self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
+        self.max_context = ds41.CONTEXT if self.ds41_r2 else (
+            int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096)
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_hold = False            # the engine takes GEN hold=N:ID (READY <ctx> ... hold)
         self.can_hold_batch = False      # ... and its --batch slots end at the hold too, BDONE hold (READY ... holdb)
@@ -1922,8 +1936,7 @@ class StrataEngine:
                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
         if log:                                          # #779: when an engine started (a crash report has the time)
             try:
-                self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
-                               f"{' '.join(args)}\n")
+                self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {' '.join(command)}\n")
                 self.log.flush()
             except OSError:
                 pass
@@ -1941,7 +1954,7 @@ class StrataEngine:
         oomd_pacer.make_room(args)                       # Linux desktop: the file cache an earlier start left is dropped first, so the engine's RAM is free (serve/oomd_pacer.py)
         spawned_at = time.monotonic()
         try:
-            self.proc = popen("atomic-engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            self.proc = popen("atomic-engine", command, cwd=cwd, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", errors="replace",
                               bufsize=1, env=env, **pin)    # (#5044: a byte that is not UTF-8 killed the reader thread)
         except OSError:                                  # nothing started: the narrator stops, the log handle goes back
@@ -1980,6 +1993,19 @@ class StrataEngine:
                 self.can_hold_batch = "holdb" in f[2:]
                 break
         loading.set()
+        if self.ds41_r2 and self.max_context > 0:
+            if self.max_context != ds41.CONTEXT or not self.can_stop or start_info.get("batch_slots", 0):
+                proc.kill()
+                proc.wait()
+                proc.stdin.close()
+                proc.stdout.close()
+                if log:
+                    self.log.close()
+                raise RuntimeError("ds41-r2 expected READY 8192 stop without batch slots")
+            # INFO advertises the generic binary's features, including host logits
+            # and grammar. DSpark 1214 cannot use these with its greedy verifier.
+            start_info.update(grammar=0, grammar_tool=0, logit_bias=0, sessions=0, disk_pins=0)
+            start_info.pop("pinned_tokens", None)
         if self.max_context <= 0:
             if timed_out:                               # still loading, or hung: end it, so the turn is not held for good
                 try:
@@ -5090,6 +5116,10 @@ class StrataEngine:
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
+        if self.ds41_r2:
+            ds41.check_request(sampling or {})
+            if embeddings or prefill_only or not ids or max_new < 1 or len(ids) + max_new + CTX_SLACK > ds41.CONTEXT:
+                raise ValueError("ds41-r2 requires text with prompt + max_new + 8 <= 8192")
         bias_api.validate_request(sampling or {}, self, None)
         refuse_for_split(self, sampling or {})
         if getattr(self, "batch", 0) and not prefill_only:
@@ -5201,12 +5231,16 @@ class StrataEngine:
         split = getattr(self, 'split_engine', False)
         if prefill_only and sampling:
             sampling = {k: v for k, v in sampling.items() if k not in _GRAMMAR_KEYS}
-        keys = (self.sampling_keys(
+        if self.ds41_r2:
+            seed = (sampling or {}).get("seed")
+            keys = " temperature=0" + (f" seed={seed}" if type(seed) is int else "")
+        else:
+            keys = (self.sampling_keys(
                     {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
                     hy4=hy4, split=split)
-                + ("" if hy4 else self.turn_key(ids))
-                + ("" if embeddings else self.prefix_key(sampling, ids))
-                + ("" if embeddings else self.extra_marks_key(sampling, ids)))
+                    + ("" if hy4 else self.turn_key(ids))
+                    + ("" if embeddings else self.prefix_key(sampling, ids))
+                    + ("" if embeddings else self.extra_marks_key(sampling, ids)))
         if prefill_only:                                 # split serving (serve/split.py): read the prompt, make no token
             if embeddings or int(max_new) != 0:
                 raise ValueError("prefill_only is a text prompt and max_new 0")
@@ -6794,6 +6828,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     layer_split_value). `exe` is the engine program that will start: the drafter's flags follow what that program takes
     (strata_control/drafting.py engine_form). `announce=False` builds the arguments without the "[strata] drafting" lines
     and without leaving a note for the next engine start (the retry arguments of mtp_retry_args)."""
+    if retired.is_ds41_r2(cfg):
+        return list(cfg["args"])
     if hy4_kind.is_hy4(cfg):                     # the Hy4-Flash engine takes none of the Flash-Next flags below (serve/hy4_kind.py)
         return hy4_kind.engine_args(cfg, exe, announce=announce)
     args = list(cfg["args"])
@@ -7865,7 +7901,7 @@ class Service:
         self.reasoning_memory: collections.OrderedDict[str, str] = collections.OrderedDict()   # remember_reasoning()
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
-        self.answer_room = True                       # 0.1.45: see ANSWER_ROOM_MIN_CAP (the config's "answer_room": false turns it off)
+        self.answer_room = getattr(tokenizer, "pre", "") != "deepseek41"  # R2 never injects a synthetic end of thinking
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
@@ -8050,10 +8086,15 @@ class Service:
             if key in special}
         # how the model writes a tool call (serve/frontend.py's OutputParser)
         pre = getattr(tokenizer, "pre", "")
+        self.ds41_r2 = pre == "deepseek41"
+        if self.ds41_r2:
+            self.parser_cls = ds41.Parser
+            self.stop_ids = {ds41.EOS}
+            self.engine.eos_ids = frozenset(self.stop_ids)
         self.compact_think = bool(getattr(self.template, "compact_think", False))
         self.qwen4 = (pre == "qwen4") or bool(getattr(self.template, "_is_qwen4", False))
         self.call_format = "glm" if pre in ("glm4", "glm5", "flint", "laguna") else "gemma" if pre == "gemma4" else \
-            "dsml" if pre in ("joyai-llm", "deepseek-v3") else "lfm2" if pre == "lfm2" else \
+            "dsml" if pre in ("joyai-llm", "deepseek-v3", "deepseek41") else "lfm2" if pre == "lfm2" else \
             "inkling" if pre == "inkling2" else "function"
         if pre == "llama4" and "<|start|>assistant to=" in (getattr(self.template, "source", "") or ""):
             self.call_format = "muse"
@@ -8063,7 +8104,7 @@ class Service:
             self.parser_cls = InklingOutputParser
             self.text_open_ids = tokenizer.encode(INK_TEXT_OPEN, parse_special=True)
             self._force_text = inkling_forced_call
-        self.set_family("hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
+        self.set_family("deepseek41" if self.ds41_r2 else "hy4" if self.hy4 else "inkling" if self.call_format == "inkling"
                         else "qwen4" if self.qwen4 else None)
         openers = TURN_OPENERS_OF_PRE.get(pre) or TURN_OPENERS[self.call_format]
         # templates that read a tool as OpenAI sends it, {"type": "function", "function": {...}}: Gemma's and DeepSeek's
@@ -8073,7 +8114,7 @@ class Service:
                                                  for s in openers) if len(t) == 1)
         self.engine.turn_ids = self.turn_ids            # the GEN line's turn_at (StrataEngine.turn_key)
         self._sync_tail_effort_ids()
-        self.think_open_ids = []
+        self.think_open_ids = [ds41.THINK] if self.ds41_r2 else []
         if self.call_format == "gemma":
             # after its calls Gemma opens the tools' answer, which is the client's to give: the reply ends there.
             # Its template opens the reasoning for it after a tool's answer; run() looks for that at the prompt's end
@@ -8597,7 +8638,15 @@ class Service:
         """A registry model's run config as main() reads it (with the command line's --gpu / --replicas / --parallel and
         its saved tuning), its settings (model_settings()), tokenizer and chat template.  ValueError: it cannot be used."""
         try:
-            cfg = apply_saved_tuning(run_config(target["config"], self.cfg_overrides))
+            cfg = run_config(target["config"], self.cfg_overrides)
+            why = retired.config_reason(cfg)
+            if why:
+                raise ValueError(retired.server_line(why))
+            r2 = retired.is_ds41_r2(cfg)
+            if r2:
+                ds41.check_binding(getattr(self, "bind_host", "127.0.0.1"), self.api_key)
+            else:
+                cfg = apply_saved_tuning(cfg)
         except SystemExit as e:                           # read_config()'s word for a JSON mistake, with its place
             raise ValueError(f"{target['id']} cannot be loaded: {str(e).removeprefix('[strata] ')}") from None
         try:
@@ -8605,11 +8654,11 @@ class Service:
         except ValueError as e:
             raise ValueError(f"{target['id']} cannot be loaded: its config: {e}") from None
         tpath = Path(cfg.get("tokenizer") or "")
-        tok = load_tokenizer(tpath)
+        tok = load_tokenizer(tpath, cfg) if r2 else load_tokenizer(tpath)
         if tok is None:
             raise ValueError(f"{target['id']} cannot be loaded: its tokenizer is missing ({tpath})")
         tpl = tpath / "chat_template.jinja"
-        return cfg, settings, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja")
+        return cfg, settings, tok, ChatTemplate(tpl if r2 or tpl.exists() else ROOT / "serve/chat_template.jinja")
 
     def _switch_to(self, target: dict) -> None:
         """The switch, run by the gate (serve/model_gate.py) while no request runs.  One model is in memory at a time:
@@ -8736,7 +8785,7 @@ class Service:
         other.apply_settings(settings)
         other.read_shared(target["config"])
         try:
-            other.effort_end = resolve_effort_end(cfg, engine_exe(cfg), tok, announce=False)[0]
+            other.effort_end = not retired.is_ds41_r2(cfg) and resolve_effort_end(cfg, engine_exe(cfg), tok, announce=False)[0]
         except ValueError as e:
             raise ValueError(f"{target['id']} cannot be loaded: its config: {e}") from None
         self.counter = (key, other)
@@ -8747,6 +8796,8 @@ class Service:
         not known accurately for this model/template."""
         if self.hy4:
             return ["none", "high", "max"]
+        if self.ds41_r2:
+            return list(ds41.EFFORTS)
         if self.call_format == "inkling":
             return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         if self.qwen4:
@@ -8776,7 +8827,9 @@ class Service:
             and "resolved_reasoning_effort = reasoning_effort|default('xhigh')" in tpl_src
         )
         supported = self.supported_reasoning_efforts()
-        if self.hy4:
+        if self.ds41_r2:
+            default_effort = "high" if raw_default is None else raw_default
+        elif self.hy4:
             norm = hy4_dialect.normalize_effort(raw_default)
             default_effort: str | None = "none" if norm == "no_think" else norm
         elif self.call_format == "inkling":
@@ -9070,6 +9123,9 @@ class Service:
         """The settings shared with other apps (POST /settings), kept next to the model's run config as
         strata-<model>.shared-settings.json: from the last time this model ran."""
         self.shared_path = str(Path(config_path).with_suffix("")) + ".shared-settings.json"
+        if self.ds41_r2:
+            self.shared = load_shared_settings(self.shared_path, ds41_r2=True)
+            return
         try:
             self.shared = clean_shared_defaults(
                 json.loads(Path(self.shared_path).read_text(encoding="utf-8")),
@@ -9833,7 +9889,7 @@ class Service:
     def set_shared(self, defaults) -> dict:
         """The settings every client gets for what it leaves out; {} / None = clients use their own again."""
         self.shared = clean_shared_defaults(defaults, hy4=self.hy4, inkling=self.call_format == "inkling",
-                                            qwen4=self.qwen4)
+                                            qwen4=self.qwen4, ds41_r2=self.ds41_r2)
         if self.shared_path:
             try:
                 if self.shared:
@@ -10318,6 +10374,8 @@ class Service:
 
     def supports_constrained_decoding(self) -> bool:
         """True when the engine advertises `grammar=1`, is not a split/Hy4 engine, and the env kill switch is off."""
+        if self.ds41_r2:
+            return False
         if os.environ.get("STRATA_CONSTRAINED_DECODING", "1").strip().lower() in ("0", "false", "off", "no"):
             return False
         if getattr(self.engine, "split_engine", False) is True or getattr(self.engine, "hy4_engine", False) is True:
@@ -10980,6 +11038,11 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
+        if self.ds41_r2:
+            ds41.check_request(self.shared)
+            ds41.check_request(req or {})
+            if force or images_of(messages):
+                raise ValueError("ds41-r2 does not support images or forced tool calls")
         if self.call_format == "muse":
             fmt = (req or {}).get("response_format") or {}
             if tools or force or not isinstance(fmt, dict) or fmt.get("type", "text") != "text":
@@ -11027,6 +11090,8 @@ class Service:
                 raw_bps = self._shift_breakpoints_after_drop(raw_bps, pre_drop_messages, messages)
         thinking_on = (kwargs.get("enable_thinking", True) is not False
                        and str(kwargs.get("reasoning_effort") or "").strip().lower() not in ("off", "none"))
+        if self.ds41_r2:
+            thinking_on = ds41.thinking(ids)
         if force and not thinking_on:
             # (Inkling 2: the forced call is the reply's block, in place of the text block render_prompt() opened)
             if self.text_open_ids and ids[-len(self.text_open_ids):] == self.text_open_ids:
@@ -12310,7 +12375,8 @@ class Service:
                                     merged_bias[tok_id] = -100.0
                             if merged_bias:
                                 pass_sampling = {**(pass_sampling or {}), "logit_bias": merged_bias}
-                        sse_fast = getattr(cancel, "_strata_sse_fast", None)
+                        # R2 must observe individual control IDs before emitting either channel.
+                        sse_fast = None if self.ds41_r2 else getattr(cancel, "_strata_sse_fast", None)
                         if sse_fast is not None:
                             cancel._strata_yield_batches = True
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
@@ -12481,7 +12547,7 @@ class Service:
                                                 script_unlocked = True
                                     tail = (tail + piece)[-2:]
                                     prev_state = parser.state
-                                    evs = cut(parser.feed(piece))
+                                    evs = cut(parser.feed_token(t, piece) if self.ds41_r2 else parser.feed(piece))
                                     if evs:
                                         pending_note_evs.extend(evs)
                                     now_pc = time.perf_counter()
@@ -15531,6 +15597,9 @@ def host_names_for(bind_host: str, allowed_hosts=(), trusted_origins=()) -> set[
 
 
 def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
+    if svc.ds41_r2:
+        ds41.check_binding(host, svc.api_key)
+    svc.bind_host = host
     svc.host_names = host_names_for(host, svc.allowed_hosts, svc.trusted_origins)
     svc.server_ip = machine_ip()                       # About > This PC: the PC's real IP, worked out once at start
     svc.start_telemetry()
@@ -15779,8 +15848,9 @@ def run_config(path, overrides: dict | None = None) -> dict:
     written as one entry of "args" split (#2267), "--reasoning-effort" lifted out of them (#1641), and the command
     line's --gpu / --replicas / --parallel (`overrides`) written in.  SystemExit for JSON that cannot be read."""
     cfg = read_config(path)
-    split_joined_args(cfg)
-    lift_reasoning_effort_arg(cfg)
+    if cfg.get("engine_profile") != retired.DS41_R2:
+        split_joined_args(cfg)
+        lift_reasoning_effort_arg(cfg)
     cfg.update(overrides or {})
     return cfg
 
@@ -15792,6 +15862,9 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     then, so a switch to a model with a bad config leaves the loaded one alone.  The keys of the server itself (host,
     api_key, allowed_hosts, cors_origins, ...) are main()'s: they come from the config the server started with."""
     over = {k: v for k, v in (overrides or {}).items() if v is not None}
+    r2 = retired.is_ds41_r2(cfg)
+    if r2:
+        ds41.check_settings({**cfg, **over})
 
     def flag(key, default=False):                      # a boolean config option (true or false)
         v = cfg.get(key, default)
@@ -15813,7 +15886,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
                  or (poly_engine(cfg) and cfg.get("arch") == "qwen4exp")
                  or any("qwen4" in str(x).lower() for x in (cfg.get("args") or ())))
         effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]},
-                                       hy4=hy4_kind.is_hy4(cfg), inkling=is_ink, qwen4=is_q4).get("reasoning_effort")
+                                       hy4=hy4_kind.is_hy4(cfg), inkling=is_ink, qwen4=is_q4,
+                                       ds41_r2=r2).get("reasoning_effort")
     mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
     if mode not in ("model", "on_request"):
         raise ValueError(f"anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
@@ -15896,13 +15970,16 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         # their own defaults
         "model_arch": "qwen4exp" if cfg.get("arch") == "qwen4exp" else (
             None if poly_engine(cfg) else cfg.get("arch") or "qwen4exp"),
-        "answer_room": cfg.get("answer_room") is not False,                 # 0.1.45: see ANSWER_ROOM_MIN_CAP
+        "answer_room": not r2 and cfg.get("answer_room") is not False,      # 0.1.45: see ANSWER_ROOM_MIN_CAP
     }
 
 
-def load_tokenizer(tpath: Path):
+def load_tokenizer(tpath: Path, cfg: dict | None = None):
     """The tokenizer of a model's tokenizer directory (tools/strata_tokenizer.py wrote it), or None when the
     directory has none."""
+    if retired.is_ds41_r2(cfg):
+        from serve import ds41_tokenizer
+        return ds41_tokenizer.load(tpath)
     if not (tpath / "vocab.json").exists():
         return None
     import strata_tokenizer as ST
@@ -15924,10 +16001,30 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     card groups).  SystemExit for
     a config that cannot be used, RuntimeError for an engine that does not start."""
     offline, batch_telemetry = _start_options["offline"], _start_options["batch_telemetry"]
+    why = retired.config_reason(cfg)
+    if why:
+        raise SystemExit(retired.server_line(why))
+    r2 = retired.is_ds41_r2(cfg)
+    if r2 != (getattr(tok, "pre", None) == "deepseek41"):
+        raise SystemExit("[strata] ds41-r2 requires its own 1214 tokenizer and launch profile")
     vision = None
     # The engine's own environment. It carries the offline policy too: an engine that fetched a
     # missing shard or a plugin would break the promise the flag makes.
     env = child_env(cfg, offline=offline)
+    if r2:
+        try:
+            ds41.check_settings(cfg)
+            defaults = {"temperature": 0, **sampling_defaults_from_config(cfg)}
+            if len(gpu_list(cfg)) > 1 or gpu_all_off(cfg) or batch_telemetry:
+                raise ValueError("ds41-r2 needs one GPU without batch telemetry")
+            silence = engine_silence_s(cfg)
+            apply_ready_timeout(cfg)
+            engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg["cwd"], log=cfg.get("log"),
+                                  env=env, lazy=lazy, ds41_r2=True)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(f"[strata] ds41-r2: {exc}") from exc
+        engine.silence_s = silence
+        return engine, None, defaults, None, None
     configure_batch_telemetry_env(env, cfg, batch_telemetry)
     sampling_defaults = sampling_defaults_from_config(cfg)
     if sampling_defaults:
@@ -16353,13 +16450,14 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         ap.error("--shutdown-timeout must be in 0..300 seconds")
     config_bytes = Path(a.config).read_bytes() if a.config else b""
     cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config) if a.config else {}   # Notepad adds a BOM
-    split_joined_args(cfg)
-    from strata_control import retired
+    r2 = retired.is_ds41_r2(cfg)
+    if cfg.get("engine_profile") != retired.DS41_R2:
+        split_joined_args(cfg)
     _ds = retired.config_reason(cfg) if a.config else None
-    if _ds:                                             # DeepSeek: atomic-engine no longer runs it; stop before the engine starts (retired.py)
+    if _ds:
         print(retired.server_line(_ds), flush=True)
         return 2
-    if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg):     # (the Hy4-Flash engine has no tuning knobs)
+    if a.config and a.engine == "strata" and not r2 and not hy4_kind.is_hy4(cfg):
         cfg = apply_saved_tuning(cfg)
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
@@ -16412,7 +16510,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if "--batch-groups" in cfg["args"]:
             ap.error("--batch-groups conflicts with the saved engine args")
         cfg["args"] = [*cfg["args"], "--batch-groups", a.batch_groups]
-    lift_reasoning_effort_arg(cfg)
+    if not r2:
+        lift_reasoning_effort_arg(cfg)
     if a.replicas is not None:
         cfg["replicas"] = cfg_overrides["replicas"] = a.replicas
     if a.split_serve is not None:
@@ -16481,6 +16580,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     # (the file was read above, its saved tuning, --parallel, --batch-groups and --split-serve put on it: read again,
     # it lost them, and a server started with --parallel 16 answered one request at a time)
     cfg = {**cfg, **cfg_overrides} if a.config else dict(cfg_overrides)
+    if r2 and not retired.is_ds41_r2(cfg):
+        ap.error("ds41-r2 does not support extra engine arguments")
     try:
         _sp_mib = effective_shared_prefix_mib(cfg)
         _sp_dir = configured_shared_prefix_dir(cfg)
@@ -16489,7 +16590,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("--shared-prefix-dir requires --shared-prefix-mib > 0")
     except ValueError as e:
         ap.error(str(e))
-    if a.config and not configured_pin_dir(cfg):
+    if a.config and not r2 and not configured_pin_dir(cfg):
         default_pins = Path(a.config).with_name(Path(a.config).stem + ".pins")
         if default_pins.is_dir() and (
             any(default_pins.glob("*.bin"))
@@ -16509,26 +16610,33 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raw_key = ""
     try:
         preflight_api_key = api_key_of(raw_key)
+        if r2:
+            ds41.check_binding(a.host, preflight_api_key)
     except ValueError as e:
-        print(f"[strata] {e}: set a key, or leave it out", file=sys.stderr)
+        print(f"[strata] {e}" if r2 else f"[strata] {e}: set a key, or leave it out", file=sys.stderr)
         return 2
     # A key is recommended on a network, never required (owner decision 2026-10-20): the banner below warns once.
     try:                                                # before the minutes of loading: is the port free?
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError as e:
         ap.error(listen_problem(a.host, a.port, e))
-    if cfg:
+    if cfg and not r2:
         _autocorrect_shape_config(cfg)
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
     tok = ByteTokenizer()
     tcfg = {}
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    if not r2 and a.engine == "strata" and not (tpath / "vocab.json").exists():
         _ensure_shape_tokenizer(cfg, tpath)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
-        ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
+        if not (tpath / "vocab.json").exists():
+            ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
+    if r2:
+        try:
+            tok = load_tokenizer(tpath, cfg)
+        except (OSError, ValueError) as e:
+            ap.error(f"the model's tokenizer ({tpath}): {e}")
+    elif (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         try:                                            # the pack's pre-tokenizer name and special ids
             tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8"))
@@ -16538,6 +16646,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             tok = load_tokenizer(tpath)                 # as a switch reads it: Tokenizer.from_dir, which takes merges.json too
         except ST.UnknownPreTokenizer as e:             # a model with its own splitting rule: stop here, never split with another's
             ap.error(f"the model's tokenizer ({tpath}): {e}")
+    if r2 and a.mcp_config:
+        ap.error("ds41-r2 does not support --mcp-config")
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load):
         ap.error("--offline requires MCP servers and before_load commands to be disabled in this profile")
@@ -16591,11 +16701,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         effort_end = None
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
+            max_context=ds41.CONTEXT if r2 else 32768,
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
     # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, ChatTemplate(tpl if r2 or tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
@@ -16605,7 +16716,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.queue_timeout_s = float(queue_timeout) if queue_timeout is not None else None
     if a.engine == "strata":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
         svc.model_arch = cfg.get("arch") or "qwen4exp"
-        svc.set_family("hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling"
+        svc.set_family("deepseek41" if svc.ds41_r2 else "hy4" if svc.hy4 else "inkling" if svc.call_format == "inkling"
                        else "qwen4" if svc.qwen4 else None)
         if svc.hy4:
             svc._force_text = hy4_dialect.force_text
@@ -16627,7 +16738,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.apply_settings(settings)                        # (the lines below say some of them; applied again before serve())
     if a.engine != "strata" or (poly_engine(cfg) and cfg.get("arch") != "qwen4exp"):
         svc.model_arch = None
-    svc.answer_room = cfg.get("answer_room") is not False
+    svc.answer_room = not r2 and cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
@@ -16770,7 +16881,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.models_root = Path(a.config).resolve().parent   # the other models' configs are beside this one
     if a.config:                                        # the settings shared with other apps, from last time
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
-        svc.shared = load_shared_settings(svc.shared_path)      # #4933: one unknown key no longer clears the rest
+        svc.shared = load_shared_settings(svc.shared_path, ds41_r2=r2)  # #4933: one unknown key no longer clears the rest
         if svc.shared:
             print("[strata] other apps use the settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
