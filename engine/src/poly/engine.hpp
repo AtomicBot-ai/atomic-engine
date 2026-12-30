@@ -27,6 +27,7 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "strata/poly/far_cache.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 
@@ -226,6 +227,7 @@ struct Options {
                                   ///< (--basinkv-qsa, qwen4exp); keeps the learned indexer resident and scores blocks with it
     int64_t basinkv_pool_mib = 0; ///< BasinKV paged shared cold-block pool: 0 = off (static per-sequence cold tier),
                                   ///< -1 = auto, > 0 = MiB cap (--basinkv-pool-mib, --basinkv-paged = auto). CUDA/Metal.
+    bool ple_io_explicit = false;  ///< CLI or environment selected the reader, including mmap
     /// Qwen4 PLE: 1 reads rows directly from disk (default on SYCL), 0 maps the file.
     /// -1 selects automatically. Auto 3 checks free memory after placing experts.
     /// Outside Auto 3, auto uses direct when host RAM is below table size + 8 GiB.
@@ -1679,9 +1681,10 @@ protected:
                    const std::function<void()>* apply_prev = nullptr);
     void defer_finish(DeferState& pending);
     bool card_moe(int n);
-    bool moe_card_ring(Layer& L, int il, int n, bool defer_active = false, bool defer_cur = false);
+    bool moe_card_ring(Layer& L, int il, int n, bool defer_active = false, bool defer_cur = false,
+                       bool overlap = false);
     bool moe_card(Layer& L, int il, int n, bool defer_active = false, int prev_il = -1, int prev_pass = 0,
-                  bool defer_cur = false, bool pre_rung = false);
+                  bool defer_cur = false, bool pre_rung = false, bool pulled = false);
     /// Minimum token count for batched GPU MoE (moe_rows()). On Metal, non-step/window/block prompts above
     /// kMetalBellMaxRows (16) when partial-cache — or above max(1, card_rows() / n_used_) when all_cached() and
     /// metal_autotune_enabled() — enter moe_rows() directly instead of falling through to host-synced Engine::moe(),
@@ -1865,6 +1868,35 @@ protected:
     int prompt_q_max_ = 256;
     bool prompt_mixed_tiles_ = false;
     bool prompt_init_mapped_ = false;
+    bool keep_qwen4_prefill_ = false;   ///< keep prompt scratch and both staging slots between requests on CUDA
+    uint8_t* moe_overlay_ = nullptr;    ///< temporary space available to routed experts after attention
+    size_t moe_overlay_bytes_ = 0;
+    size_t decode_scratch_bytes_ = 0, decode_scratch_used_ = 0, decode_stage_used_ = 0;
+    bool qwen4_full_mirror_ = false;
+    // CUDA Qwen4. Graphs refer to these fixed arrays, never to a borrowed slot directly.
+    bool direct_cache_requested_ = false;
+    float* d_direct_scores_ = nullptr;
+    float* h_direct_draft_ = nullptr;  ///< private pinned row, never used by keep()
+    void** d_direct_spare_ = nullptr;   ///< n_expert_ entries per layer, including MTP
+    int* d_direct_available_ = nullptr;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    bool compact_pull_ = false;
+    FarPullStats* d_pull_stats_ = nullptr;
+    void pull_direct_layer(const Layer& L, int il, int rr, void* stream);
+#endif
+    void* ev_direct_plan_ = nullptr;   ///< capture-only events, never waited on by prompt staging
+    void* ev_direct_pull_ = nullptr;
+    void* ev_direct_down_ = nullptr;   ///< optional second fence for a split expert upload
+    bool direct_cache_active_ = false;  ///< d_slots_ owns the cache until return_decode_slots()
+    bool direct_cache_started_ = false; ///< restore recent_ on subsequent entries
+    bool hybrid_scatter_ = false;  ///< host writes one unweighted row per job for the fused CUDA sum
+    int hybrid_cap_ = 0, hybrid_min_fetch_ = 1;
+    int64_t hybrid_jobs_ = 0, hybrid_rings_ = 0;
+    double hybrid_ms_ = 0;
+    void plan_direct_layer(int il, int rr, bool hybrid);
+    int direct_stage_rows_ = 0;  ///< live staging prefix, including on graph replay
+    void begin_direct_cache(int assignments);
+    void return_decode_slots();
     bool prompt_lends_ = false, prompt_lent_ = false;
     /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
     /// from the start (alloc()).
@@ -2491,11 +2523,11 @@ protected:
     /// While moe() takes several rows: their picks from the card (h_ids_, h_wts_), as a token alone routes there
     const int32_t* step_ids_ = nullptr;
     void** d_slots_ = nullptr;                    ///< every layer's L.slot on the card, n_expert_ a layer (moe_card())
-    std::vector<void*> h_slots_;                  ///< what d_slots_ holds
+    std::vector<void*> h_slots_;                  ///< last host snapshot of d_slots_
     // card_far_: with most experts cached, a few tokens route on the card even so (card_moe()), and a call's experts
     // the card lacks are copied from their mirror slots into the staging buffer by the card first (moe_card())
     bool card_far_ = false;
-    void** d_far_ = nullptr;                      ///< per (layer, expert): its mirror slot where L.slot is null
+    void** d_far_ = nullptr;                      ///< mirror of misses, or of every expert with the direct cache
     std::vector<void*> h_far_;                    ///< what d_far_ holds
     void** d_tab_ = nullptr;                      ///< a call's table: the layer's slots and its staged experts
     FarFetch* d_fetch_ = nullptr;

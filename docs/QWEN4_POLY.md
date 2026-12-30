@@ -217,48 +217,348 @@ the 16 GiB Legion. This enables ranked trimming in its bounded process.
 Check stderr for `trim mapped experts` and actual pressure events. Choose
 the floor for the machine. A machine with ample free RAM may never trim.
 
-On CUDA, `STRATA_QWEN4_KERNEL_TABLES=1` lets a kernel read routing tables
-from pinned memory during a prompt split into several calls. This keeps
-the upload engine available for experts. It applies when experts are staged
-ahead of routing. A single call keeps the regular copy unless MTP uses
-the next-layer upload below. The default is off.
-With `STRATA_POLY_TRACE_STAGE_RING=1`, the first expert layer logs
-`stage-ring tables: kernel` when it uses this path.
+### Long prompts on one CUDA card
 
-Set `STRATA_QWEN4_KERNEL_TABLES=2` to also use a kernel for short,
-single-call MTP reads with a prefill cache bonus. For up to 256 rows
-below the batch limit, the engine packs token indices, expert positions
-and weights for just the rows in use. The selection rule stays the same.
-With `--trace-events`, look for `Qwen4 compact tables`. The counts are
-in 32-bit words per layer.
+For a prompt split into several calls, Qwen4 can read routing tables
+from pinned RAM with a kernel. This keeps the upload engine available
+for experts. It is on by default when staging experts ahead of routing.
+Set `STRATA_QWEN4_KERNEL_TABLES=0` to turn it off.
 
-With either setting, add `--stage-ring 1 --stage-next 1` to let a layer
-upload the first group of experts for the next layer while it finishes
-its own work. The group must fit in the free half of the existing staging
-buffer. The upload waits for its last reader. If the list of experts
-changes, the engine loads the group again.
+With `--stage-ring 1 --stage-next 1`, one half of the staging buffer
+can receive the next layer's experts while the GPU uses the other half.
+This works when the intermediate rows stay on the card and both groups
+fit. The engine checks the layer and expert IDs before reusing an upload.
+With `--stage-ring 0 --stage-next 1`, the upload waits for the last
+reader of the whole buffer and can overlap the next layer's attention.
 
-Use a single Qwen4 request on CUDA with a positive `--stage-ahead`.
-With `--no-draft --no-graphs`, this applies to reads with two packs
-that stay on the GPU. With single-GPU `--qwen4-mtp`, it also works for a single
-prompt call at or above the threshold, including when decode graphs
-are on. In that case the next layer waits for the upload at its first
-use. Reads with intermediate rows in RAM keep regular staging.
-The option is off by default and requests no extra VRAM.
+For repeated long prompts, try `STRATA_POLY_QWEN4_KEEP_PREFILL=1` with
+`--stage-ring 1 --stage-next 1`. Choose a `--prompt-batch` large enough
+to fit the input in one call. For example, use 3136 for a 3135-token
+prompt. At or above `--stage-ahead` (default 1024), a single call without
+checkpoints can then upload the next layer's experts during computation.
 
-With embedded MTP, you can also use
-`--stage-ring 0 --stage-next 1` with the same kernel tables and threshold.
-The upload waits for the last reader of the whole staging buffer. It uses
-the existing host buffers and can overlap the next layer's attention.
-Only an exact match of layer and expert IDs can reuse that upload.
-This works for a single call or a single sequence split into packs of
-at least 32 rows each. With three or more packs, the engine also moves
-intermediate rows through host RAM on a separate stream. The last pack
-starts the expert upload and the first pack of the next layer waits
-for it. Reads below the threshold and calls using prefill cache bias
-skip it.
-Use `STRATA_POLY_TRACE_STAGE_RING=1` to compare `stage-next` uploads with
-`stage-next reuse` records.
+This mode reserves prompt scratch and the staging buffer before sizing
+the expert cache. It avoids refilling the cache after each long prompt.
+The smaller cache can slow generation, and a large batch can run out
+of VRAM. Leave the variable unset for the usual memory sharing.
+Use one sequence, CUDA virtual memory and kernel tables. Leave the
+VRAM pool off and `--stage-mib` at its default. By default the ring
+is sized for two layers. To leave more permanent slots for experts,
+try `--stage-read-mib 512`. Use a limit above 128 MiB. The two halves
+are sized from the largest gate/up and down weights in the main
+model, even if they occur in different layers. Each half must fit
+at least one expert. A layer can be larger than the entire buffer.
+In that case the engine loads it in several rounds, which can slow
+prompt processing. Set `STRATA_POLY_GRAPH_STATS=1` and look for
+`Qwen4 fixed ring` to see how many experts fit in each half.
+
+For more room to generate an answer, add `STRATA_POLY_QWEN4_SHARE_MOE=1`
+to the setup above. Use embedded MTP and FP16 KV. Attention and routed
+experts use the same temporary memory at different times. The cache
+can also admit an expert after a single hit, before its score decays.
+
+With `--lock-experts` and expert swaps enabled, the engine can also
+use prompt memory for experts during generation. It needs a pinned
+copy of every expert in system RAM. Look for `Qwen4 decode cache can
+borrow` in the log. Before the next prompt, the engine moves frequently
+used experts to permanent slots on the card and releases the temporary
+slots. This adds work between requests. Changing which experts run on
+the CPU can change the generated tokens.
+
+### Select a decode profile at startup
+
+Pass `--auto` to the worker. No environment settings are required.
+
+```bash
+"$EXE" --model "$MODEL" --auto --serve
+```
+
+If you already use `--spec-auto`, keep that command. It also uses
+measured pricing when it selects embedded MTP. It still chooses between
+native decoding, MTP and any available DFlash2 drafter. Auto 3 keeps
+control of KV, window sizing and PLE placement.
+
+For a single greedy stream with a sequential MTP drafter, Auto uses the
+allocated window and learns from verification and draft times during
+normal generation. This works with a two-row window on Metal. It does
+not turn on a disabled drafter. Models without a compatible drafter
+keep their usual decode path. Batching, external drafting and split
+models keep their own policies. Look for `measured MTP request costs`
+the first time the worker uses this path.
+
+Qwen4 can also choose how to read its PLE embedding table and whether
+to use a CUDA expert cache. These decisions are separate. A skipped
+direct cache still allows serial MTP pricing.
+
+#### CUDA direct expert cache
+
+For one Qwen4-35B-A3B stream with embedded MTP and `--lock-experts`,
+the worker measures transfers from pinned RAM
+to the current GPU once at startup. It uses two warm-up copies and the
+median of five timed groups of four 4 MiB copies. It releases both
+4 MiB buffers before loading the weights. This example uses a dedicated
+GPU and the same prompt settings as the manual example below.
+
+```bash
+"$EXE" --model "$MODEL" --auto --lock-experts \
+  --prompt-batch 3136 --vram-reserve-mib 256 --max-context 8192 \
+  --draft-vocab-file terminal/data/draft_vocab.bin --draft-screen --serve
+```
+
+The worker needs `--lock-experts` because the pinned copy can take many
+GiB of RAM. Keep the memory settings appropriate for your model. The
+profile leaves the prompt batch, VRAM reserve and KV format alone.
+It requires FP16 KV, CUDA graphs, mapped host memory, unified addressing,
+32-thread warps and support for 256-thread blocks. It skips external drafts, adaptive KV, split models
+across devices and multiple sequences.
+
+Auto checks free VRAM **after** CUDA creates its context. This can be
+lower than the idle reading in `nvidia-smi`. Its initial estimate leaves
+6144 MiB for the model, prompt buffers and expert cache, plus the larger
+of 512 MiB and the requested VRAM reserve. An explicit staging limit
+above 512 MiB adds the excess to that estimate. With a 512 MiB reserve
+and 512 MiB staging, the minimum is 6656 MiB. This check does not change
+the requested reserve. The engine sizes the cache after loading weights.
+
+The profile starts with direct loading, a four-token window, 64 expert
+swaps, both staging switches, shared MoE scratch, fused Qwen4 weights,
+overlapped uploads, pipelined drafting and GPU greedy verification.
+It enables the normalization kernel for width 2048 and at least 32
+rows and caps linear drafts by the remaining answer length. It sets the warm swap
+half-life to 16 and the cumulative MTP scale to 0.80.
+
+| Measured transfer rate | Free VRAM | CPU jobs per layer | Draft cache |
+| --- | --- | --- | --- |
+| Below 18 GB/s | Budget met, below 9216 MiB | Up to one | Extra slots |
+| At least 18 GB/s | Budget met, below 9216 MiB | None | Usual |
+| Any measured rate | Budget met, at least 9216 MiB | None | Extra slots |
+
+When the PLE reader is unspecified, the worker compares the total size
+of the Qwen4 shards with the host memory budget. This includes cgroup
+limits on Linux, job and hard working-set limits on Windows, and an
+address space limit on macOS when available. If the files exceed the
+budget, it requests direct reads. An unknown budget keeps the existing
+reader. SYCL already defaults to direct reads.
+The reader batches random reads and keeps a cache of rows. A separate
+`--ple-gguf` or explicit PLE I/O setting keeps its own policy. A direct
+read request selects extra draft slots even on a small card with a fast
+link. If the reader cannot open the table, it falls back to mapping it.
+Use `--ple-mmap` to keep mapped reads on a slow disk.
+Use `--cpu-share 0` to disable automatic CPU sharing.
+
+Extra slots use `--draft-cache-boost 2`, `--stage-read-mib 512` and
+`STRATA_POLY_Q4_DRAFT_SPARE=1`. They turn off wide SAM proposals
+(`STRATA_POLY_OMNI_TREE=0`) to keep the borrowed slots. The 512 MiB
+limit can require extra rounds during prefill with larger experts.
+The thresholds are estimates. The probe measures transfer speed only.
+The worker still checks the actual expert types and memory layout.
+Changing CPU routing or draft width can change the output tokens.
+
+Explicit settings take priority. For example, pass `--stage-read-mib -1`
+to keep the normal staging size or set `STRATA_POLY_QWEN4_HYBRID=0`
+to keep verification on the GPU. An incompatible window or a disabled
+direct cache skips the profile. Check `Qwen4 auto GPU=` at startup and
+`Qwen4 direct cache active` during generation.
+
+### Direct expert loading on one CUDA card
+
+This example uses Qwen4-35B-A3B GSQ-RCO IQ2_S and embedded MTP on an
+8 GiB RTX 3070. Run it from the repository root. The prompt batch fits
+a 3135-token request. The full expert copy pinned about 10 GiB of system
+RAM on this machine. The 256 MiB VRAM reserve is for a dedicated card.
+Leave more room if the GPU also drives a display.
+
+```bash
+STRATA_POLY_QWEN4_FUSED=1 STRATA_POLY_QWEN4_KEEP_PREFILL=1 \
+STRATA_POLY_QWEN4_SHARE_MOE=1 STRATA_POLY_WARM_SWAP_HALF=16 \
+STRATA_POLY_CARD_FAR=1 STRATA_POLY_QWEN4_DIRECT_CACHE=1 \
+STRATA_POLY_MTP_CUM=1 \
+"$EXE" --model "$MODEL" --window 4 --stage-ring 1 --stage-next 1 \
+  --prompt-batch 3136 --expert-swaps 64 --lock-experts \
+  --vram-reserve-mib 256 --draft-vocab-file terminal/data/draft_vocab.bin \
+  --max-context 8192 --serve
+```
+
+Look for `Qwen4 direct cache active` during generation. This requires
+the full pinned copy above. Leave routing biases off. For each layer,
+the GPU loads a missing expert once per window, even when several
+tokens chose it. The GPU writes directly to a free slot or replaces a
+less frequently used expert. If no slot qualifies, it uses temporary
+space. The next prompt takes the borrowed memory back. Unset
+`STRATA_POLY_QWEN4_DIRECT_CACHE` and `STRATA_POLY_CARD_FAR` to restore
+the previous routing policy. The draft vocabulary and
+`STRATA_POLY_MTP_CUM=1` are optional. They restrict the tokens considered
+by the draft model and stop a draft early when confidence drops.
+For a smaller draft projection, try adding [`--draft-screen`](#two-bit-candidate-selection)
+to this command. Compare total request time on your card. The extra
+table takes VRAM that would otherwise hold experts.
+
+### Sharing decode misses with the CPU on CUDA
+
+With the direct cache above, set `STRATA_POLY_QWEN4_HYBRID=1` to let
+the CPU handle at most one missing expert per layer per verification
+window. The limit accepts 0 to 8. The default is 0. Keep the CPU
+doorbell enabled and leave routing filters and deferred experts off.
+The GPU fills empty slots first and keeps experts used by multiple
+tokens in the same window. It can send the least frequently used
+remaining singletons to the CPU while loading other weights from RAM.
+Prompt processing and the separate MTP draft step keep their own paths.
+
+`STRATA_POLY_QWEN4_MIN_FETCH` reserves up to this many missing experts
+for the GPU before sharing work (default 1, range 0 to 120). Use 0 to
+allow the CPU to take the only miss. Look for `Qwen4 hybrid enabled`
+and `Qwen4 direct cache active`. With `STRATA_POLY_GRAPH_STATS=1`,
+`Qwen4 hybrid decode` reports CPU jobs and CPU service time when the
+GPU hands the cache back. Some CPU work overlaps GPU work.
+
+Compare against the same settings with `STRATA_POLY_QWEN4_HYBRID=0`.
+CPU arithmetic can change generated tokens. The GPU waits for each
+layer's CPU results, so sharing can cost more than loading the weights,
+especially with few misses or a fast PCIe link.
+
+### Testing CUDA prompt normalization
+
+With `STRATA_POLY_Q4_NORM_2048=1`, Qwen4 uses a fixed loop size for
+residual stream normalization at width 2048 and 32 or more rows.
+Each CUDA thread handles eight values in the same order. This lets
+the compiler keep them in registers. Other widths and small decode
+windows use the usual kernel. This switch is independent of the
+expert quantization format and is off by default.
+
+### Testing CUDA decode with embedded MTP
+
+Start with the direct loading example above and add `--draft-screen`.
+These experimental environment variables are off by default. Set them
+before launching the process.
+
+* `STRATA_POLY_Q4_VERIFY_PICK=1` finds the first maximum in each row
+  of target scores in parallel. It skips the probability calculation
+  for greedy verification when only token IDs are needed. The draft
+  still uses its original confidence scores.
+* `STRATA_POLY_Q4_OVERLAP_PULL=1` lets the CUDA graph load missing
+  weights while computing the shared expert. Routed experts wait for
+  the loads to finish. This works with GPU-only and hybrid routing.
+  Look for `Qwen4 direct cache pull overlap enabled` and check graph
+  hits with `STRATA_POLY_GRAPH_STATS=1`.
+* `STRATA_POLY_Q4_PIPE_DRAFT=1` gives the embedded draft a private
+  row in pinned RAM (8 KiB at width 2048) when direct loading is
+  active. The CPU can prepare the next guess while the GPU commits
+  accepted tokens on the same stream. The engine still waits for a
+  cache resize, pending CPU expert work and each completed guess.
+  It copies the draft router scores to the CPU only on host fallback.
+  Look for `Qwen4 pipelined draft enabled` and `Qwen4 direct cache active`.
+* `STRATA_POLY_Q4_PLE_JOIN=1` reuses direct SSD reads during decode.
+  With the direct expert cache and PLE read-ahead active, the engine
+  starts reading the next known token before flushing the previous
+  window. It checks the sequence, position and actual n-gram row IDs
+  before reusing data. It can request the missing tail while earlier
+  reads are still in flight. Check `PLE joined windows` on shutdown.
+  Memory-mapped PLE and prompt reads keep their usual path.
+* `STRATA_POLY_Q4_MTP_LIMIT=1` caps linear greedy MTP guesses at the
+  number of remaining tokens minus one. The target supplies the last
+  prediction. This requires cumulative MTP confidence (`STRATA_POLY_MTP_CUM=1`).
+  Rounds with lookup or suffix proposals keep their existing limits.
+  Use `STRATA_POLY_MODE_AUDIT=1` to check for `MTP answer limit active`.
+* `STRATA_POLY_MTP_FIXED_COST=auto` selects measured serial MTP pricing
+  independently of the startup profile. The requested output length
+  does not select a cost table. Confidence controls drafting until
+  adjacent verification widths have repeat timings. Auto compares the
+  expected extra tokens with the cost of the next row and the draft
+  call. Graph recording time is excluded. Stale timings allow a new
+  probe. Prompt lookup shares the session's measured prices, with
+  interpolation between observed widths. The target checks every guess.
+
+  Set this option to `0` for the previous policy or `1` to force the
+  built-in cost estimates for a four-row window with cumulative MTP.
+  Explicit `STRATA_POLY_MTP_CUM=0`, `STRATA_SPEC_FIXED` and
+  `STRATA_SPEC_FIXED_TABLE` take precedence. Active fast MTP, calibration,
+  grammar, DMTP and block drafting keep their own paths. The selected
+  width can affect output tokens.
+* `STRATA_POLY_Q4_GRAPH_WARM=4096` also records CUDA graphs for a
+  4096-token attention bucket when a short request first uses a window
+  shape. Choose a length above 1024 that already fits in the mapped
+  KV cache. This requires single-sequence GPU routing with the direct
+  cache. It costs extra warmup time and VRAM. It can save a recording
+  on the first longer request with the same shape. The engine records
+  without running the extra graph and still uses a separate key for
+  the shorter context. Check for `Qwen4 warm graph` in the log.
+* `STRATA_POLY_Q4_MOE_FAST=1` tries alternate kernels for grouped
+  IQ2_XXS, IQ2_XS, IQ2_S and IQ3_S projections on CUDA devices with
+  32-thread warps and sufficient shared memory per block. Selection
+  is by shape (2048 by 512, eight choices, one to four rows, 256
+  threads), so other models with these dimensions can use them too.
+* `STRATA_POLY_Q4_MTP_FAST=1` limits later guesses using the remaining
+  answer length and how often earlier attempts at each position paid
+  off. Use an effective window of four, draft screening, `--draft-vocab-file`
+  and `STRATA_POLY_MTP_CUM=1` for a single greedy request. Rounds with
+  lookup or suffix proposals keep their usual policy. Set
+  `STRATA_POLY_MODE_AUDIT=1` to see how many guesses were skipped.
+
+Measure prompt time and generation separately. Changing the measured
+cost of a round can change the adaptive window and the generated IDs.
+For a controlled comparison of GPU kernels, use `STRATA_SPEC_FIXED=1`
+and `--cpu-share 0` on both runs. The first disables adaptive window
+pricing and the MTP experiment. The second keeps the prompt's expert
+split from adapting to CPU timings. Remove both for normal timing runs.
+
+### Measuring expert transfers on CUDA
+
+With the direct cache active, set `STRATA_POLY_Q4_PULL_STATS=1` to
+log transfers when the cache returns its temporary slots. The target
+and MTP draft have separate counters. Each `calls` entry represents
+one layer plan. `empty` counts plans with no GPU fetches, including
+those served entirely by the CPU and cached experts. `experts` counts
+the weights fetched after deduplication and CPU routing. `bytes` is
+the copy payload including alignment padding. It excludes PCIe protocol
+overhead, CPU jobs and prompt processing. Turn counters off for timing.
+
+The following experiments are off by default.
+
+* `STRATA_POLY_Q4_COMPACT_PULL=1` uses 16 CUDA blocks per plan across
+  all missing experts. This reduces the number of idle blocks on hits.
+* `STRATA_POLY_Q4_SPLIT_PULL=1` requires `STRATA_POLY_Q4_OVERLAP_PULL=1`
+  and fused MoE on CUDA. In the captured target graph it uses compact
+  transfers for the gate and up weights first. The GPU can compute these
+  projections while loading the down weights. The down projection waits
+  for that second transfer. Both parts count as one plan. Look for
+  `Qwen4 split far_pull enabled`.
+* `STRATA_POLY_Q4_PULL_PROFILE=1` uses expert frequencies to divide
+  temporary slots between layers. It takes `--draft-cache-boost` into
+  account. Unranked slots still follow the round-robin policy. Changing
+  slot placement can change which experts run on the CPU in hybrid mode.
+* `STRATA_POLY_Q4_DRAFT_SPARE=1` lets the MTP layer borrow unused
+  transfer space when verification starts with at most four rows
+  and eight experts per row. It keeps the first 32 transfers available
+  and leaves the target layers' slot budgets unchanged. A wider window
+  returns the temporary slots and rebuilds the full transfer buffer.
+  Prompt processing always gets the buffer back. Set
+  `STRATA_POLY_GRAPH_STATS=1` to see how many slots were borrowed.
+  To measure four-row windows without longer suffix proposals, use
+  `--window 4` and `STRATA_POLY_OMNI_TREE=0` in both runs.
+
+Here `Q4` in the variable names stands for Qwen4. The transfer code
+uses the actual weight sizes in each layer. The direct cache still
+needs supported CUDA kernels for all three expert projections, an
+embedded MTP layer and a pinned copy of all experts in system RAM.
+During generation, the buffer must fit the widest verification
+window using the largest aligned expert slot, including MTP. Check
+for `Qwen4 direct cache active` separately. If the buffer is too
+small, increase `--stage-read-mib` or omit the limit. A model
+without MTP cannot use the draft slots.
+
+Fewer copies may still mean slower generation. Compare prompt and
+generation times with counters off before choosing a setting.
+
+### Keeping prompt packs in VRAM
+
+For one Qwen4 sequence on one CUDA card, set `STRATA_POLY_QWEN4_READ4=1`
+to keep three or four packs in VRAM between layers. This avoids copying
+their intermediate rows over PCIe. It works with `--prompt-batch` up to
+1024. With the default batch of 1024 and room for four packs, Qwen4-35B-A3B
+uses 64 MiB more prompt scratch. That can leave room for fewer experts
+and slow down a request. Longer reads still use RAM. Look for
+`Qwen4 kept 4 prompt packs` or `Qwen4 kept 3 prompt packs` in the log.
+Leave the variable unset to keep the default.
 
 ### Auto 3 for single-sequence Qwen4
 
@@ -559,9 +859,23 @@ The worker also reads `STRATA_QWEN4_DRAFT_VOCAB_FILE` on CUDA and
 Metal. A file passed on the command line takes precedence. On CUDA,
 `STRATA_QWEN4_DRAFT_HEAD_Q4=1` enables Q4_0 packing. Set it to `0` or
 leave it unset to use the command line alone. Metal rejects Q4_0
-packing. Neither setting can be combined with two-bit selection on CUDA.
+packing. Neither setting can be combined with `STRATA_QWEN4_DRAFT_HEAD2=1`.
 
 #### Two-bit candidate selection
+
+On CUDA, a single Qwen4 sequence with embedded MTP can use
+`--draft-screen --draft-vocab-file terminal/data/draft_vocab.bin`.
+The worker ranks the selected vocabulary with two-bit weights and
+rescores up to 64 candidates with the original output weights. It uses
+the same index to map those candidates back to token IDs. The main
+model still verifies proposals with its full vocabulary. The proposal,
+its confidence and the resulting sequence can change.
+
+Look for `MTP 2-bit shortlist draft head active`. With Qwen4-35B-A3B
+GSQ-RCO IQ2_S and 106,299 selected rows the table took 64.9 MiB on
+an RTX 3060 Ti. If the table does not fit with the 256 MiB safety
+margin, the worker keeps the indexed draft projection. Omit
+`--draft-head-q4` when testing this option. Q4 packing takes precedence.
 
 With a Q6_K output matrix, CUDA Qwen4 MTP can use
 `STRATA_QWEN4_DRAFT_HEAD2=1`. The worker scores the vocabulary prefix

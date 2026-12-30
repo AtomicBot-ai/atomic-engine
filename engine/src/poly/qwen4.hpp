@@ -58,6 +58,9 @@ public:
     size_t commit_auto_basin();
     bool can_tile_read(int64_t first, int64_t end) const;
     bool begin_read_tiles(int64_t end);
+    // Called with a committed next token, before flushing the previous window.
+    void prefetch_mtp_token(int32_t token);
+    bool joins_ple() const { return ple_join_; }
     bool uses_direct_ple() const { return ple_direct_; }
     int64_t auto_ple_us() const { return ple_gather_us_.load(std::memory_order_relaxed); }
     int dflash2_read_limit() const;
@@ -274,7 +277,8 @@ protected:
                snap_bits_ == 0 && !gelu_ && !(situ_beta_ > 0.f) && sh_fo_ != nullptr && sg_ != nullptr &&
                n >= 1 && n <= 8;
 #else
-        return whole_rec_ && !bell_ && !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
+        return whole_rec_ && (!bell_ || (direct_cache_active_ && hybrid_scatter_)) &&
+               !rows_of_ && !opt_.dump && n >= 1 && n <= 8;
 #endif
     }
 #if defined(STRATA_GPU_METAL)
@@ -569,7 +573,7 @@ private:
     void turn_of(int64_t row, int32_t* thw) const;
     const int32_t* turns(int64_t pos, int n, int64_t* first);
     const int32_t* block_turns(int64_t pos, int n, int idx_block);
-    void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal = false);
+    void draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool single_draft = false);
     void validate_draft_head_options();
     void flush_df2_pending();
     void upload_df2_ring(int64_t pos0, int64_t n);
@@ -645,6 +649,11 @@ private:
     std::vector<uint8_t> ple_ahead_raw_;                         ///< kPleAhead tokens' rows, the reads' landing place
     strata::ngram::PleReader::Ticket ple_ahead_tk_[kPleAhead];   ///< the reads ple_read_ahead() has out
     int32_t ple_ahead_tok_[kPleAhead] = {};                      ///< the window's tokens read ahead, from pos_
+    bool ple_join_ = false;
+    uint64_t ple_join_windows_ = 0, ple_join_tails_ = 0;
+    int64_t ple_ahead_pos_ = -1;
+    int ple_ahead_seq_ = -1;
+    uint32_t ple_ahead_ids_[kPleAhead][64] = {};
     int ple_ahead_n_ = 0;                                        ///< tickets out
     int ple_ahead_next_ = 0;                                     ///< the window's next token to read ahead
     bool ple_ahead_ = true;                                      ///< STRATA_QWEN4_PLE_AHEAD=0: off

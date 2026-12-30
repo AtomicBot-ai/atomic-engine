@@ -7,6 +7,9 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "conversations.hpp"
 #include "qwen4.hpp"
+#include "qwen4_probe.hpp"
+#include "qwen4_auto.hpp"
+#include "auto_memory.hpp"
 #include "df2_auto.hpp"
 #include "spec_auto.hpp"
 #include "basinkv.hpp"
@@ -1126,6 +1129,10 @@ struct Session {
     std::vector<int32_t> repeats_synced;
     strata::poly::ContextSuffixAutomaton sam;
     strata::spec::DraftPolicy policy;
+    bool auto_decode = false;
+    bool reported_mtp_price = false;
+    std::unique_ptr<strata::spec::DraftPolicy> mtp_policy;
+    Guesses auto_guesses;  // keep measurements separate from manual and block modes
     Guesses shared_guesses;               // whether the block is asked in a round, and for how many (guesses.hpp)
     // --partial-window: the window tokens the block's guesses may fill, from 2 up while they are right (wide_cap.hpp).
     // One for the Session, so for every request and room of --serve: each answer starts at 2, and what it learned of
@@ -1145,6 +1152,7 @@ struct Session {
     bool co_done = false;                 // and that read took them
     bool trace_events = false;            // --trace-events / STRATA_TRACE_EVENTS=1: opt-in TTRACE control lines
     int mtp_window = kBlockWindow;        // --mtp-window / STRATA_POLY_MTP_WINDOW (default 8 on Qwen4 when window>=8, else 4)
+    bool q4_mtp_fast = false;             // opt-in serial CUDA MTP tail pricing
     bool leviathan = false;               // --leviathan / STRATA_POLY_LEVIATHAN=1: exact lossless rejection sampling
     bool stochastic_mtp = true;           // --stochastic-mtp / STRATA_POLY_STOCHASTIC_MTP (default ON under --leviathan)
     float draw_temp_scale = 0.4f;         // --draw-temp / STRATA_POLY_DRAW_TEMP: DFlash2/DMTP draw temperature scale
@@ -1190,6 +1198,7 @@ struct Session {
             cpu_scale = 1.0f + 0.5f * frac;
         }
         shared_guesses.set_mtp_cpu_scale(cpu_scale);
+        auto_guesses.set_mtp_cpu_scale(cpu_scale);
     }
 
     static uint64_t min_free_mib_to_bytes(int64_t mib) {
@@ -1836,7 +1845,7 @@ struct Session {
         // A sequential drafter normally uses host picks (Qwen3.6 MTP was faster that way).
         // Qwen4's embedded MTP can avoid copying a full vocabulary per verified row on CUDA.
         // Leave grammar fallback and all consumers of full logits on their existing paths.
-        const auto* qwen4 = dynamic_cast<const strata::poly::Qwen4*>(&engine);
+        auto* qwen4 = dynamic_cast<strata::poly::Qwen4*>(&engine);
         const bool card_picks = greedy && !follow && !reads_logits &&
             (target_only || !engine.drafts() || engine.guesses_at_once() ||
              (!grammar && qwen4 && qwen4->prefer_mtp_gpu_pick()));
@@ -1928,9 +1937,54 @@ struct Session {
             const float def_chain_thresh = all_cached_now ? 0.05f : (cache_frac_now >= 0.35f ? 0.10f : 0.20f);
 #endif
             float chain_prod_thresh = chain_thresh_env >= 0.0f ? chain_thresh_env : def_chain_thresh;
+            const char* price_mode = std::getenv("STRATA_POLY_MTP_FIXED_COST");
+            // --spec-auto owns drafter and KV selection. Price only its
+            // selected embedded MTP path, inside the calibrated window cap.
+            const bool selected_mtp = calibration && choice.mode == SpecAuto::Mtp && learn &&
+                auto_target && auto_target->has_embedded_mtp();
+            const auto price = Guesses::mtp_price(price_mode, auto_decode);
+            const bool serial = !engine.guesses_at_once() && engine.drafts() && block_window > 1 &&
+                greedy && !follow && !grammar && !target_only && !external_probe && !wide.active() &&
+                (!calibration || selected_mtp) && !policy.fixed() && !policy.learning() && !engine.is_dmtp_active() &&
+                !std::getenv("STRATA_SPEC_FIXED") && !std::getenv("STRATA_SPEC_FIXED_TABLE");
+            const bool auto_mtp = serial && price == Guesses::MtpPrice::Measured;
             const int mtp_cum_env = Guesses::mtp_cum_env();
-            const bool use_mtp_cum =
-                !engine.guesses_at_once() && (mtp_cum_env >= 0 ? (mtp_cum_env != 0) : (block_window > kBlockWindow));
+            const bool use_mtp_cum = !engine.guesses_at_once() && (mtp_cum_env >= 0 ? mtp_cum_env != 0 :
+                (block_window > kBlockWindow || (auto_mtp && !std::getenv("STRATA_POLY_MTP_CUM"))));
+            const bool fast_mtp = q4_mtp_fast && use_mtp_cum && most == 4 && block_window == 4 &&
+                card_picks && !grammar && !target_only && !external_probe && !wide.active() && !policy.fixed() &&
+                qwen4 && qwen4->prefer_mtp_gpu_pick();
+            const bool solo_mtp = card_picks && !grammar && !target_only && !external_probe && !wide.active() &&
+                                  qwen4 && qwen4->prefer_mtp_gpu_pick() && use_mtp_cum && !calibration;
+            const bool measure_mtp = auto_mtp && use_mtp_cum && !fast_mtp;
+            const bool fixed_mtp = serial && !calibration && price == Guesses::MtpPrice::Fixed && use_mtp_cum &&
+                most == 4 && block_window == 4 && !fast_mtp;
+            const char* limit_env = std::getenv("STRATA_POLY_Q4_MTP_LIMIT");
+            const bool limit_mtp = limit_env ? (solo_mtp || measure_mtp) && std::strcmp(limit_env, "1") == 0 : measure_mtp;
+            // select_spec already swapped in the session's MTP history.
+            const bool private_mtp = !calibration && (measure_mtp || fixed_mtp);
+            if (private_mtp) {
+                if (!mtp_policy || mtp_policy->max_t() != policy.max_t() || mtp_policy->fixed() != fixed_mtp) {
+                    mtp_policy = std::make_unique<strata::spec::DraftPolicy>(policy.max_t());
+                    if (fixed_mtp) mtp_policy->set_fixed_costs(nullptr, 0);
+                    else mtp_policy->set_measured_prices();
+                }
+                mtp_policy->set_all_cached(all_cached_now);
+            }
+            if ((measure_mtp || fixed_mtp) &&
+                ((measure_mtp && !reported_mtp_price) || env_flag_truthy("STRATA_POLY_MODE_AUDIT"))) {
+                std::fprintf(stderr, "strata-poly: %s MTP request costs (window=%d)\n",
+                             fixed_mtp ? "fixed" : "measured", block_window);
+                reported_mtp_price = true;
+            }
+            auto& round_policy = private_mtp ? *mtp_policy : policy;
+            if (limit_mtp && env_flag_truthy("STRATA_POLY_MODE_AUDIT"))
+                std::fprintf(stderr, "strata-poly: MTP answer limit active\n");
+            const auto prefetch = [&](int32_t id) {
+                if (solo_mtp && qwen4->joins_ple() && max_new - r.produced > 1 && !stop.load() && !is_eos(id))
+                    qwen4->prefetch_mtp_token(id);
+            };
+            Guesses::MtpTail mtp_tail;
             const uint64_t lev_seed = use_leviathan ? (s.seed != 0 ? (uint64_t) s.seed : rng()) : 0ull;
             struct DrawCtxGuard {
                 ~DrawCtxGuard() { strata::poly::dflash2_draw_context().clear(); }
@@ -2016,7 +2070,8 @@ struct Session {
             const double offload = fit_windows && cache_frac_now >= 0.75f ? 0. : spill;
             Guesses::BlockPricing pricing{offload, historical_slope, history_weight, prices};
             auto& guesses = local_window
-                ? calibration->df2_guesses.at(calibration->active).at(SpecAuto::bin(n, true)) : shared_guesses;
+                ? calibration->df2_guesses.at(calibration->active).at(SpecAuto::bin(n, true)) :
+                  private_mtp ? auto_guesses : shared_guesses;
             if (fit_windows && choice.mode == SpecAuto::Mtp)
                 guesses.set_mtp_cpu_scale(float(1. + 0.5*spill));
             // Keep hardware prices across requests, but never let the
@@ -2030,6 +2085,7 @@ struct Session {
             int32_t prefetched_anchor = -1;
             int64_t prefetched_pos = -1;
             int32_t t = pick(engine.logits());   // picked, and not shown yet
+            prefetch(t);
             int64_t next_ram_check = 32;
             while (show(t)) {
                 maybe_shrink_host_ram(false);
@@ -2318,12 +2374,15 @@ struct Session {
                 const int repeat_widest = match >= kCopyMatch ? most : std::min(most, kBlockWindow);
                 const int widest = match >= kCopyMatch ? most : std::min(most, block_window);   // this round's window
                 const int k = std::min(offered, repeat_widest - 1);
+                // Leave lookup competition, SAM extensions and tree grafts untouched.
+                const bool plain_mtp = fast_mtp && !k && !sam_k;
+                const bool cap_mtp = plain_mtp || (limit_mtp && !k && !sam_k);
                 // A repeat that fills the window, from a match of a length that has been right nine times in ten,
                 // is taken as it is: the block would mostly say the same, and asking it takes time.  Otherwise the
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
-                const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9) &&
-                                    (!offload_window || max_new - r.produced > 1);
-                const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
+                const bool blocks = engine.drafts() && room && !(k == widest - 1 && round_policy.lookup_rate(match) >= 0.9) &&
+                                    (!(offload_window || cap_mtp) || max_new - r.produced > 1);
+                const bool ask = guesses.begin(blocks, round_policy, engine.guesses_at_once(), measure_mtp);
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
                     return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
@@ -2333,7 +2392,7 @@ struct Session {
                 const bool use_prefetched = have_prefetched && guesses.has_ask_ms();
                 prefetched_draft = false;
                 if (!use_prefetched && engine.fused_draft_ready()) engine.clear_fused_draft();
-                strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                strata::spec::DraftPolicy::Pick use = round_policy.choose(1, k, match);
                 const strata::poly::PolyTreeSpec* active_tree = nullptr;
                 int dcut_sent = 0, text_available = 0;
                 const int64_t cold0 = wide.active() ? engine.stats().cpu_experts : 0;   // --partial-window only
@@ -2443,13 +2502,17 @@ struct Session {
                         // Separate MTP cumulative confidence bins (Basalt c30aefe1) + measured cost-aware rate gate:
                         // extends up to window 8 on high-confidence chains while trimming tail drafts that fail either
                         // the adaptive cumulative threshold or marginal verify cost-rate.
-                        for (int32_t from = t; n_d < max_d && guesses.mtp_wants(n_d); from = d[n_d++]) {
+                        // The last target row predicts one token beyond the drafts. It also
+                        // decides EOS, whether or not a proposed EOS would have matched.
+                        const int limit = cap_mtp ? int(std::min<int64_t>(max_d, max_new - r.produced - 1)) : max_d;
+                        for (int32_t from = t; n_d < limit && guesses.mtp_wants(n_d, plain_mtp ? &mtp_tail : nullptr);
+                             from = d[n_d++]) {
                             float p = 0.f;
                             const Clock::time_point asked_at = Clock::now();
                             d[n_d] = engine.draft(from, n_d, &p);
                             dp[n_d] = p;
                             ++drafts_called;
-                            if (!guesses.mtp_takes(n_d, p, ms_since(asked_at))) break;
+                            if (!guesses.mtp_takes(n_d, p, ms_since(asked_at)) || (plain_mtp && is_eos(d[n_d]))) break;
                         }
                     } else {
                         for (int32_t from = t; n_d < max_d && guesses.wants(n_d); from = d[n_d++]) {
@@ -2461,7 +2524,7 @@ struct Session {
                             if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
                         }
                     }
-                    use = policy.choose(1 + n_d, k, match);
+                    use = round_policy.choose(1 + n_d, k, match);
                     if (!use_leviathan && s.temperature <= 0.0f && engine.guesses_at_once() &&
                         !(grammar && grammar->active())) {
                         const strata::poly::PolyTreeSpec* bt = engine.block_tree();
@@ -2664,10 +2727,11 @@ struct Session {
                     engine.eval(&t, 1, true);
                     kept.read(&t, 1);
                     t = card_picks ? pick_picked_eval() : pick(engine.logits());
+                    prefetch(t);
                     if (text_available && !use.lookup)
                         text_calibration.observe(dp, text_available, 0, 0, t == d[0]);
                     const double cost = count(1, 1);
-                    policy.observe(false, 1, 0, 0, cost);
+                    round_policy.observe(false, 1, 0, 0, cost);
                     if (fit_windows && cost > 0. && learn && bound > 1) {
                         const double ms = ms_since(round);
                         curve.add(1, 1, ms);
@@ -2877,7 +2941,7 @@ struct Session {
                             engine.eval(&t, 1, true);
                             kept.read(&t, 1);
                             t = card_picks ? pick_picked_eval() : pick(engine.logits());
-                            policy.observe(false, 1, 0, 0, count(1, 1));
+                            round_policy.observe(false, 1, 0, 0, count(1, 1));
                             fell_back_to_eval = true;
                             break;
                         }
@@ -2955,6 +3019,7 @@ struct Session {
                     while (right < use.t - 1 && t == w[right + 1] && (more = show(t, /*flush=*/false)))
                         t = card_picks ? pick_picked_row(++right, any_override) : pick(engine.logits_of(++right));
                     engine.keep(right + 1);
+                    if (more) prefetch(t);
                     if (any_override) engine.clear_fused_draft();
                     kept.read(w, right + 1);
                 }
@@ -2973,6 +3038,8 @@ struct Session {
                     guesses.observe_block(use.t - 1, right);
                 }
                 if (use_mtp_cum && !use.lookup && ask) guesses.observe_mtp(use.t - 1, right);
+                if (plain_mtp && more && !use.lookup && !active_tree)
+                    mtp_tail.observe(drafts_called, use.t - 1, right);
                 const double win_round_ms = ms_since(round);
                 if ((use_dcut && calibration) || fit_windows) {
                     ++windows.at(use.t);
@@ -2989,7 +3056,7 @@ struct Session {
                     const double rtps = (double) (right + 1) * 1000.0 / std::max(0.5, win_round_ms);
                     ema_win8_tps = ema_win8_tps <= 0.0 ? rtps : (0.85 * ema_win8_tps + 0.15 * rtps);
                 }
-                policy.observe(use.lookup, use.t, right, match,
+                round_policy.observe(use.lookup, use.t, right, match,
                                guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready()));
                 if (omni_tree_on && most > 1 && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
@@ -3026,6 +3093,9 @@ struct Session {
                     prefetched_pos = engine.pos();
                 }
             }
+            if (fast_mtp && env_flag_truthy("STRATA_POLY_MODE_AUDIT"))
+                std::fprintf(stderr, "strata-poly: q4-mtp-fast skipped_second=%u skipped_third=%u\n",
+                             mtp_tail.depth[1].skipped(), mtp_tail.depth[2].skipped());
             if (price_text)
                 std::fprintf(stderr, "strata-poly: auto-text checked=%u matched=%u extra=%u extra_hits=%u wider=%u shorter=%u\n",
                              text_calibration.checked,text_calibration.matched,text_calibration.extra,
@@ -7126,6 +7196,7 @@ void usage() {
         "  --ple-io MODE          auto, mmap, ram (require lock) or direct\n"
         "  --qwen4-dflash2-probe   verify external guesses with STRATA_POLY_QWEN4_TAPS on a short text fixture\n"
         "  --qwen4-mtp            enable embedded draft, default lookup 0\n"
+        "  --auto                 tune serial MTP and compatible Qwen4 memory and expert paths\n"
         "  --mtp-hnorm MODE       auto, stream or pooled\n"
         "  --qwen4-dflash2 PATH   alias for --draft-model\n"
 #if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
@@ -8199,6 +8270,112 @@ static int nemochonk_main(int argc, char** argv) {
 }
 #endif
 
+// Only the mapped-host backend can offer the direct expert cache. PLE and
+// serial draft pricing are independent of that kernel and of the CLI spelling.
+static bool use_poly_auto(bool requested, bool qwen4) {
+    return strata::poly::poly_auto_enabled(requested, std::getenv("STRATA_POLY_AUTO"),
+                                          std::getenv("STRATA_POLY_Q4_AUTO"), qwen4);
+}
+
+static void configure_qwen4_auto(Options& o, const strata::poly::Qwen4Overrides& cli) {
+    // Auto 3 chooses PLE after placement and sizes its own KV and window.
+    if (o.batch || o.auto_window || !o.layer_split.empty()) return;
+    bool direct_layout = false;
+    try {
+        strata::GgufFile f(o.model);
+        const auto* arch = f.get("general.architecture");
+        if (!arch || arch->s != "qwen4exp") return;
+        const auto* mtp = f.get("qwen4exp.nextn_predict_layers");
+        const auto* count = f.get("qwen4exp.expert_count");
+        const auto* used = f.get("qwen4exp.expert_used_count");
+        direct_layout = mtp && mtp->u == 1 && count && count->u == 256 && used && used->u == 8;
+        if (!o.ple_io_explicit && !o.ple_direct && !o.ple_lock && o.ple_gguf.empty() &&
+            !std::getenv("STRATA_PLE_DIRECT") && strata::poly::auto_ple_io_available()) {
+            auto paths = o.shards;
+            if (paths.empty()) paths = strata::gguf_split_paths(o.model);
+            else paths.push_back(o.model);
+            uint64_t bytes = 0;
+            for (const auto& path : paths) bytes += std::filesystem::file_size(session_path(path));
+            const auto budget = strata::poly::auto_memory_budget();
+            if (strata::poly::qwen4_direct_ple(bytes, budget)) o.ple_direct = 1;
+            if (env_flag_truthy("STRATA_POLY_MODE_AUDIT"))
+                std::fprintf(stderr, "strata-poly: auto PLE model=%llu budget=%llu direct=%d\n",
+                             (unsigned long long) bytes, (unsigned long long) budget, o.ple_direct);
+        }
+    } catch (const std::exception&) {
+        return; // Normal loader owns shard resolution and diagnostics.
+    }
+    if (!direct_layout) return;
+    if (!o.lock_experts || !o.draft || !o.graphs || o.tree_window ||
+        !o.draft_model.empty() || !o.dmtp_dir.empty() || std::getenv("STRATA_POLY_DMTP_DIR") ||
+        o.freeze_experts || !o.gpu_experts ||
+        std::getenv("STRATA_FREEZE_EXPERTS") || std::getenv("STRATA_GPU_EXPERTS") ||
+        o.host_budget_bytes || o.ram_experts_mib >= 0 ||
+        o.kv_format != KvFmt::kFp16 || o.basinkv || o.kv_block_cache || o.kv_resident ||
+        o.expert_swaps == 0 || o.cache_bias != 0 || o.consensus_bias != 0 ||
+        (cli.window && o.window != 4) || (o.stage_ring_explicit && !o.stage_ring) ||
+        (cli.stage_next && !o.stage_next) || o.stage_mib || o.stage_ahead <= 0 ||
+        o.prompt_batch < o.stage_ahead || (o.stage_read_mib >= 0 && o.stage_read_mib <= 128)) {
+        std::fprintf(stderr, "strata-poly: direct expert cache skipped (requires compatible solo MTP with --lock-experts)\n");
+        return;
+    }
+    for (const char* name : {"STRATA_POLY_QWEN4_KEEP_PREFILL", "STRATA_POLY_QWEN4_SHARE_MOE",
+                             "STRATA_POLY_CARD_FAR", "STRATA_POLY_QWEN4_DIRECT_CACHE",
+                             "STRATA_POLY_STAGE_RING", "STRATA_POLY_STAGE_NEXT"}) {
+        const auto* v = std::getenv(name);
+        if (v && std::strcmp(v, "1")) {
+            std::fprintf(stderr, "strata-poly: direct expert cache skipped (explicit %s)\n", name);
+            return;
+        }
+    }
+    const auto transfer = qwen4_transfer();
+    if (transfer.device < 0) return;
+    const auto dev = transfer.device;
+    const auto avail = transfer.free_mib;
+    const double gbps = transfer.gbps;
+    const auto plan = strata::poly::qwen4_plan(avail, gbps, o.ple_direct > 0,
+                                               o.vram_reserve_mib, o.stage_read_mib);
+    if (!plan.enabled) {
+        const auto need = strata::poly::qwen4_direct_min_mib(o.vram_reserve_mib, o.stage_read_mib);
+        std::fprintf(stderr, "strata-poly: direct expert cache skipped (%s) GPU=%d free=%zu MiB "
+                             "required=%zu MiB H2D=%.2f GB/s\n",
+                     avail < need ? "low VRAM" : "no H2D measurement", dev, avail, need, gbps);
+        return;
+    }
+    const auto preset = [](const char* key, const char* value) {
+        if (std::getenv(key)) return;
+#ifdef _WIN32
+        if (_putenv_s(key, value))
+#else
+        if (setenv(key, value, 0))
+#endif
+            throw std::runtime_error(std::string("cannot set ") + key);
+    };
+    if (!cli.window) o.window = 4;
+    if (!cli.swaps && !o.swap_adaptive) o.expert_swaps = 64;
+    o.stage_ring = o.stage_next = true;
+    if (plan.spare && !cli.stage_read) o.stage_read_mib = 512;
+    if (plan.spare && !cli.boost && !std::getenv("STRATA_DRAFT_CACHE_BOOST")) o.draft_cache_boost = 2.f;
+    for (const char* key : {"STRATA_POLY_QWEN4_FUSED", "STRATA_POLY_QWEN4_KEEP_PREFILL",
+                            "STRATA_POLY_QWEN4_SHARE_MOE", "STRATA_POLY_CARD_FAR",
+                            "STRATA_POLY_QWEN4_DIRECT_CACHE", "STRATA_POLY_Q4_VERIFY_PICK",
+                            "STRATA_POLY_Q4_OVERLAP_PULL", "STRATA_POLY_MTP_CUM",
+                            "STRATA_POLY_Q4_NORM_2048", "STRATA_POLY_Q4_PIPE_DRAFT",
+                            "STRATA_POLY_Q4_MTP_LIMIT"}) preset(key, "1");
+    preset("STRATA_POLY_WARM_SWAP_HALF", "16");
+    preset("STRATA_POLY_MTP_CUM_SCALE", "0.80");
+    preset("STRATA_POLY_QWEN4_HYBRID", plan.hybrid && o.cpu_share != 0 ? "1" : "0");
+    if (plan.spare) {
+        preset("STRATA_POLY_Q4_DRAFT_SPARE", "1");
+        preset("STRATA_POLY_OMNI_TREE", "0");
+    }
+    std::fprintf(stderr, "strata-poly: Qwen4 auto GPU=%d free=%zu MiB H2D=%.2f GB/s ple_direct=%d hybrid=%s "
+                         "stage_read_mib=%d draft_boost=%.2f draft_spare=%s\n",
+                 dev, avail, gbps, o.ple_direct, std::getenv("STRATA_POLY_QWEN4_HYBRID"),
+                 o.stage_read_mib, o.draft_cache_boost,
+                 std::getenv("STRATA_POLY_Q4_DRAFT_SPARE") ? std::getenv("STRATA_POLY_Q4_DRAFT_SPARE") : "0");
+}
+
 #if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
 static std::unique_ptr<strata::GgufFile> muse_target(const std::string& path) {
     try {
@@ -8561,13 +8738,20 @@ static void configure_muse_auto(Options& o, const strata::GgufFile& file, bool b
 
 int main(int argc, char** argv) {
 #ifdef STRATA_POLY_NEMOCHONK
-    bool nano_auto = std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; });
-#if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
-    if (nano_auto) {
-        for (int i = 1; i + 1 < argc; ++i)
-            if (std::strcmp(argv[i], "--model") == 0 && muse_target(argv[i+1])) nano_auto = false;
+    bool nano_auto = false;
+    if (std::any_of(argv+1, argv+argc, [](const char* a) { return std::strcmp(a, "--auto") == 0; })) {
+        for (int i = 1; i + 1 < argc; ++i) {
+            if (std::strcmp(argv[i], "--model")) continue;
+            try {
+                strata::GgufFile f(argv[i+1]);
+                const auto* arch = f.get("general.architecture");
+                nano_auto = arch && arch->s == "nemochonk";
+            } catch (const std::exception&) {
+                // The normal loader reports unreadable files and resolves shards.
+            }
+            break;
+        }
     }
-#endif
     if (nano_auto ||
         (argc > 1 && std::strcmp(argv[1], "--nemochonk") == 0) ||
         (argc > 2 && std::strcmp(argv[1], "--serve") == 0 && std::strcmp(argv[2], "--nemochonk") == 0))
@@ -8604,9 +8788,9 @@ int main(int argc, char** argv) {
     cache.min_free_mib = strata::poly::poly_default_conversation_min_free_mib(Engine::metal_system_ram_bytes(), true);
 #endif
     Sampling s;
-    bool want_serve = false;
+    bool want_serve = false, worker_auto = false;
 #if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
-    bool muse_auto = false, context_set = false;
+    bool context_set = false;
     std::string muse_assets;
 #endif
     bool explicit_kv = false;
@@ -8624,6 +8808,7 @@ int main(int argc, char** argv) {
     bool stagger = false;   // --check-stagger
     bool want_trace_events = env_flag_truthy("STRATA_TRACE_EVENTS");
     bool want_draft_screen = env_flag_truthy("STRATA_POLY_DRAFT_SCREEN");
+    strata::poly::Qwen4Overrides q4_cli;
     bool want_leviathan = env_flag_truthy("STRATA_POLY_LEVIATHAN");
     bool want_stochastic_mtp = true;
     if (const char* v = std::getenv("STRATA_POLY_STOCHASTIC_MTP"); v && *v) {
@@ -8782,8 +8967,8 @@ int main(int argc, char** argv) {
             context_set = true;
 #endif
         }
+        else if (a == "--auto") worker_auto = true;
 #if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
-        else if (a == "--auto") muse_auto = true;
         else if (a == "--muse-assets") muse_assets = val();
 #endif
         else if (a == "--threads") { o.threads = std::atoi(val()); workers_set = true; }
@@ -8922,6 +9107,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--window" || a == "--auto8") {
             const std::string w = a == "--auto8" ? "auto8" : val();
+            q4_cli.window = true;
             o.tree_window = w == "tree8";
             if (w == "auto") o.window = 0;
             else if (w == "auto3" || w == "auto4" || w == "auto8" || o.tree_window) o.window = w.back() - '0';
@@ -9010,7 +9196,7 @@ int main(int argc, char** argv) {
                 o.dmtp_conf_cut = x;
             }
         }
-        else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
+        else if (a == "--expert-swaps") { o.expert_swaps = std::atoi(val()); q4_cli.swaps = true; }
         else if (a == "--swap-adaptive") o.swap_adaptive = true;
         else if (a == "--host-budget-mib") {
             const char* text = val();
@@ -9196,6 +9382,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.draft_cache_boost = x;
+            q4_cli.boost = true;
         } else {
             cli_handled = false;
         }
@@ -9238,8 +9425,8 @@ int main(int argc, char** argv) {
             o.stage_ring = std::atoi(val()) != 0;
             o.stage_ring_explicit = true;
         }
-        else if (a == "--stage-next") o.stage_next = std::atoi(val()) != 0;
-        else if (a == "--stage-read-mib") o.stage_read_mib = std::atoi(val());
+        else if (a == "--stage-next") { o.stage_next = std::atoi(val()) != 0; q4_cli.stage_next = true; }
+        else if (a == "--stage-read-mib") { o.stage_read_mib = std::atoi(val()); q4_cli.stage_read = true; }
         else if (a == "--cpu-share") o.cpu_share = (float) std::atof(val());
         else if (a == "--prompt-cache") cache.o.checkpoints = std::atoi(val());
         else if (a == "--prompt-cache-every") cache.o.every = std::atoll(val());
@@ -9321,11 +9508,11 @@ int main(int argc, char** argv) {
         return 2;
     }
 #if defined(STRATA_MUSE_CUDA) || defined(STRATA_GPU_METAL)
-    if (!muse_assets.empty() && !muse_auto) {
+    if (!muse_assets.empty() && !worker_auto) {
         std::fprintf(stderr, "--muse-assets requires --auto\n");
         return 2;
     }
-    if (muse_auto || o.spec_auto) {
+    if (worker_auto || o.spec_auto) {
         try {
             if (auto target = muse_target(o.model)) {
                 if (df2_auto || df2_limits || !spec_dir.empty() || probe || check || (lookup_set && lookup != 0))
@@ -9340,11 +9527,12 @@ int main(int argc, char** argv) {
                 configure_muse_metal(o, *target, batch_set, assets);
 #else
                 configure_muse_auto(o, *target, batch_set,
-                    strata::poly::muse::prompt_capacity(want_serve, o.max_context, ids.size()), assets, muse_auto);
+                    strata::poly::muse::prompt_capacity(want_serve, o.max_context, ids.size()), assets, worker_auto);
 #endif
                 lookup = 0;
-            } else if (muse_auto) {
-                throw std::invalid_argument("--auto requires a Muse Glimmer GGUF in this worker");
+                worker_auto = false;  // Muse already applied its model-specific plan.
+            } else if (!muse_assets.empty()) {
+                throw std::invalid_argument("--muse-assets requires a Muse Glimmer GGUF");
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "strata-poly: %s\n", e.what());
@@ -9557,6 +9745,10 @@ int main(int argc, char** argv) {
     bool enlarged_prompt = false;
     std::unique_ptr<Engine> loaded;
     try {
+        o.ple_io_explicit = ple_set;
+        const bool requested_auto = worker_auto || o.spec_auto;
+        if (use_poly_auto(requested_auto, true) && !df2_auto && !check && !probe && images.empty())
+            configure_qwen4_auto(o, q4_cli);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
         if (auto3) {
             size_t free_bytes = 0, total = 0;
@@ -9723,6 +9915,9 @@ int main(int argc, char** argv) {
                                      "(--conversation-cache-mib N asks for one anyway)\n");
         }
         Session ss(engine, eos, cache, lookup);
+        ss.auto_decode = use_poly_auto(requested_auto, dynamic_cast<strata::poly::Qwen4*>(&engine) != nullptr) &&
+            !df2_auto && !check && !probe && images.empty() && !o.batch &&
+            (o.spec_auto || o.draft_model.empty()) && o.layer_split.empty() && !o.tree_window;
         if (df2_auto) {
             ss.auto_target = dynamic_cast<strata::poly::Qwen4*>(&engine);
             if (!ss.auto_target || !ss.auto_target->has_dflash2() || ss.most <= 1)
@@ -9738,13 +9933,24 @@ int main(int argc, char** argv) {
         }
         ss.configure_spec(req_mtp_window, want_leviathan, want_stochastic_mtp, draw_temp_scale, mtp_draw_temp_scale,
                           want_lookup_aimd, batch_mtp_cap);
+        if (const char* fast = std::getenv("STRATA_POLY_Q4_MTP_FAST"); fast && std::strcmp(fast, "1") == 0) {
+            const char* cum = std::getenv("STRATA_POLY_MTP_CUM");
+            ss.q4_mtp_fast = cum && std::strcmp(cum, "1") == 0 && ss.most == 4 && want_draft_screen &&
+                !o.draft_vocab_file.empty() && !o.draft_head_q4 && !env_flag_truthy("STRATA_QWEN4_DRAFT_HEAD_Q4") &&
+                !o.batch && !o.spec_auto && !df2_auto && o.draft_model.empty();
+        }
         if (o.spec_auto) {
             ss.auto_target = dynamic_cast<strata::poly::Qwen4*>(&engine);
             if (!ss.auto_target) throw std::invalid_argument("--spec-auto requires Qwen4");
             ss.df2_policy = df2_policy;
             ss.calibration = std::make_unique<Session::Calibration>(ss.most);
             ss.calibration->mtp_guesses = ss.shared_guesses;
+            const bool measured = Guesses::mtp_price(std::getenv("STRATA_POLY_MTP_FIXED_COST"), ss.auto_decode)
+                == Guesses::MtpPrice::Measured && Guesses::mtp_cum_env() != 0 &&
+                !std::getenv("STRATA_SPEC_FIXED") && !std::getenv("STRATA_SPEC_FIXED_TABLE");
+            if (measured) ss.calibration->mtp_policy.set_measured_prices();
             strata::core::SessionIdentityBuilder key(session_binds(engine));
+            if (measured) key.i64("measured_mtp", 1);
             key.str("model", o.model);
             key.str("drafter", o.draft_model);
             key.i64("threads", engine.threads());

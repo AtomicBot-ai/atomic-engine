@@ -293,6 +293,9 @@ Qwen4::~Qwen4() {
     } catch (...) {
     }
     if (ple_reader_ && ple_reader_->is_open()) {   // the n-gram reads, reported the way Flash Next reports its own
+        if (ple_join_)
+            std::fprintf(stderr, "strata-poly: Qwen4 PLE joined windows=%llu tails=%llu\n",
+                         (unsigned long long) ple_join_windows_, (unsigned long long) ple_join_tails_);
         const auto s = ple_reader_->snapshot();
         std::fprintf(stderr,
                      "strata-poly: qwen4: PLE table: %llu rows asked, %llu from the row cache, %llu SSD reads of "
@@ -1032,7 +1035,13 @@ void Qwen4::load_drafter() {
                          "strata-poly: qwen4: MTP curated draft head (%d/%d rows, %.1f MiB; target output.weight untouched)\n",
                          mtp_head_rows_, n_vocab_, (double) sub_bytes / 1048576.0);
         }
+#if !defined(STRATA_USE_HIP)
+        // The curated CUDA index also maps the 2-bit screen back to target token IDs.
+        // Keep the native indexed head available if the screen does not fit.
+        if (draft_head_q4_ || mtp_head_sub_ || opt_.batch || !draft_head_screen_enabled()) return;
+#else
         return;
+#endif
     }
 #endif
 #if defined(STRATA_GPU_METAL)
@@ -1126,7 +1135,8 @@ bool Qwen4::ensure_shared_draft_screen(int64_t n_rows) {
     if (shared_screen_table_ && shared_screen_rows_ == n_rows) return true;
     if (shared_screen_table_) return false;   // already packed for a different row count
     const size_t tbl_bytes = draft_head_screen_bytes(n_embd_, n_rows);
-    const size_t dv_bytes = draft_vocab_ids_.empty() ? 0u : (draft_vocab_ids_.size() * sizeof(int32_t));
+    const bool reuse_index = mtp_dvocab_ && mtp_head_rows_ == n_rows;
+    const size_t dv_bytes = reuse_index ? 0u : draft_vocab_ids_.size() * sizeof(int32_t);
     sync_st("draft screen check");
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
@@ -1140,7 +1150,9 @@ bool Qwen4::ensure_shared_draft_screen(int64_t n_rows) {
     } else {
         (void) cudaGetLastError();
     }
-    if (dv_bytes > 0) {
+    if (reuse_index) {
+        shared_screen_dvocab_ = mtp_dvocab_;
+    } else if (dv_bytes > 0) {
         shared_screen_dvocab_ = (int32_t*) dmalloc(dv_bytes, "shared draft screen vocab");
         h2d(shared_screen_dvocab_, draft_vocab_ids_.data(), dv_bytes);
     }
@@ -2459,9 +2471,19 @@ void Qwen4::assign_scratch() {
     const size_t heads = n * (size_t) n_head_ * (size_t) head_dim_;
     const size_t kv = n * (size_t) n_kv_ * (size_t) head_dim_;
 
-    // GR buffers (kept outside recurrent/attention union; gr_xn_ >= 2*hc_dim_ for MTP eh_concat even at buf_rows_==1)
-    gr_xn_ = fbuf(std::max<size_t>(n, 2) * (size_t) hc_dim_);
-    gr_gate_ = fbuf(n * (size_t) hc_dim_);
+    // In a plain CUDA MTP read, GR, attention and the routed experts run
+    // serially on st_. Keep injection weights, the residual and prefetched
+    // PLE embeddings separate because they live across those phases.
+    const char* share = std::getenv("STRATA_POLY_QWEN4_SHARE_MOE");
+    const bool overlay = buf_rows_ == rows_ && keep_qwen4_prefill_ && share && std::strcmp(share, "1") == 0 &&
+                         has_embedded_mtp() && !df2_ && !loop_on() && !opt_.auto_kv && !basinkv_on() &&
+                         !kv_ring_alloc() && opt_.kv_format == KvFmt::kFp16 && opt_.defer_rank < 0;
+    const size_t norm = std::max<size_t>(n, 2) * (size_t) hc_dim_;   // MTP eh_concat needs at least two rows
+    const size_t gate = n * (size_t) hc_dim_;
+    if (!overlay) {
+        gr_xn_ = fbuf(norm);
+        gr_gate_ = fbuf(gate);
+    }
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     gr_inv_ = fbuf(n * (size_t) hc_);
 #endif
@@ -2552,7 +2574,18 @@ void Qwen4::assign_scratch() {
         loop_on()
             ? (n * (size_t) (2 * hc_dim_) + n * (size_t) hc_dim_ + n * loop_rank_max + n * (size_t) (2 * hc_))
             : 0;
-    float* arena = fbuf(std::max({layout.total, ple_tmp_need, loop_tmp_need}));
+    const size_t gr_need = overlay ? poly_scratch::plus(poly_scratch::aligned(norm), gate) : 0;
+    const size_t arena_size = std::max({layout.total, ple_tmp_need, loop_tmp_need, gr_need});
+    float* arena = fbuf(arena_size);
+    if (overlay) {
+        gr_xn_ = arena;
+        gr_gate_ = arena ? arena + poly_scratch::aligned(norm) : nullptr;
+        // The ranker also reads this flag. Publish only once, during allocation.
+        if (!moe_overlay_ && arena) {
+            moe_overlay_ = reinterpret_cast<uint8_t*>(arena);
+            moe_overlay_bytes_ = arena_size * sizeof(float);
+        }
+    }
     auto at = [&](size_t off) { return arena != nullptr ? arena + off : nullptr; };
 
     qkv_gate_ = at(layout.a[0]);
@@ -3408,34 +3441,66 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         // the whole step's rows at once: the reader dedupes them, sorts them by page and runs its reads on its
         // io thread, and collect blocks only for the ones the disk still owes - the same issue/collect pair the
         // Flash Next engine runs for its own n-gram PLE, over the same table layout
-        ple_drain_ahead();   // the rows read ahead are in the row cache now
-        // a prompt's (read_begins()), only while this call is that read's: another sequence, or tokens that are not
-        // the read's (a read given up, then another request), and what it asked for is dropped
-        if (!ple_pr_tok_.empty()) {
-            const int64_t end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
-            bool same = !rows_of_ && bound_ == ple_pr_seq_ && pos_ >= ple_pr_pos0_ && pos_ + n <= end;
-            for (int t = 0; same && t < n; ++t) {
-                const int32_t want = image_at(pos_ + t) ? ple_img_ : tokens[t];
-                same = ple_pr_tok_[(size_t) (pos_ + t - ple_pr_pos0_)] == want;
-            }
-            if (!same) ple_ahead_reset();
+        // The last token of a linear window often has no draft step. Start
+        // its read before waiting on earlier tokens. Compare actual table
+        // indices, since a token alone does not identify its n-gram context.
+        int ready = 0;
+        if (ple_join_ && direct_cache_active_ && !in_read_ && !tree_verify_ && !rows_of_ &&
+            n <= kPleAhead && ple_ahead_n_ && ple_ahead_pos_ == pos_ && ple_ahead_seq_ == bound_ &&
+            ple_pr_tok_.empty() && ple_pr_.empty() && prefer_mtp_gpu_pick()) {
+            while (ready < n && ready < ple_ahead_n_ &&
+                   std::equal(ple_ahead_ids_[ready], ple_ahead_ids_[ready] + ple_n_heads_,
+                              ple_idx_.data() + (size_t) ready * ple_n_heads_)) ++ready;
         }
-        if (!ple_pr_.empty() || ple_pr_next_ < ple_pr_pos0_ + (int64_t) ple_pr_tok_.size()) {   // a prompt's (read_begins())
-            ple_prompt_drain(pos_ + n);
-            const int64_t pr_end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
-            if (pos_ >= ple_pr_pos0_ && pos_ < pr_end) ple_prompt_issue(pos_ + n + kPleAheadToks);
-            if (ple_pr_.empty() && ple_pr_next_ >= pr_end) {   // the read's rows are all in
-                ple_pr_tok_.clear();
-                ple_pr_asked_.clear();
-                ple_pr_seq_ = -1;
+        if (ready) {
+            const size_t skip = (size_t) ready * ple_n_heads_;
+            const size_t rest = (size_t) (n - ready) * ple_n_heads_;
+            strata::ngram::PleReader::Ticket tail{};
+            ++ple_join_windows_;
+            if (rest) {
+                ++ple_join_tails_;
+                uint32_t ids[kPleAhead * 64];
+                std::copy_n(ple_idx_.data() + skip, rest, ids);
+                tail = ple_reader_->issue(ids, rest, h_ple_raw_ + skip * ple_row_bytes_);
             }
+            // Collect every ticket even on failure, before reusing either buffer.
+            std::string err;
+            bool ok = true;
+            for (int i = 0; i < ple_ahead_n_; ++i) ok &= ple_reader_->collect(ple_ahead_tk_[i], err);
+            ple_ahead_n_ = 0;
+            if (rest) ok &= ple_reader_->collect(tail, err);
+            if (!ok) throw std::runtime_error("qwen4: joined PLE read failed: " + err);
+            std::memcpy(h_ple_raw_, ple_ahead_raw_.data(), skip * ple_row_bytes_);
+        } else {
+            ple_drain_ahead();   // the rows read ahead are in the row cache now
+            // a prompt's (read_begins()), only while this call is that read's: another sequence, or tokens that are not
+            // the read's (a read given up, then another request), and what it asked for is dropped
+            if (!ple_pr_tok_.empty()) {
+                const int64_t end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
+                bool same = !rows_of_ && bound_ == ple_pr_seq_ && pos_ >= ple_pr_pos0_ && pos_ + n <= end;
+                for (int t = 0; same && t < n; ++t) {
+                    const int32_t want = image_at(pos_ + t) ? ple_img_ : tokens[t];
+                    same = ple_pr_tok_[(size_t) (pos_ + t - ple_pr_pos0_)] == want;
+                }
+                if (!same) ple_ahead_reset();
+            }
+            if (!ple_pr_.empty() || ple_pr_next_ < ple_pr_pos0_ + (int64_t) ple_pr_tok_.size()) {   // a prompt's (read_begins())
+                ple_prompt_drain(pos_ + n);
+                const int64_t pr_end = ple_pr_pos0_ + (int64_t) ple_pr_tok_.size();
+                if (pos_ >= ple_pr_pos0_ && pos_ < pr_end) ple_prompt_issue(pos_ + n + kPleAheadToks);
+                if (ple_pr_.empty() && ple_pr_next_ >= pr_end) {   // the read's rows are all in
+                    ple_pr_tok_.clear();
+                    ple_pr_asked_.clear();
+                    ple_pr_seq_ = -1;
+                }
+            }
+            std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
+            for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
+            const strata::ngram::PleReader::Ticket tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
+            std::string err;
+            if (!ple_reader_->collect(tk, err))
+                throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
         }
-        std::vector<uint32_t> asked((size_t) n * (size_t) ple_n_heads_);
-        for (size_t i = 0; i < asked.size(); ++i) asked[i] = (uint32_t) ple_idx_[i];
-        const strata::ngram::PleReader::Ticket tk = ple_reader_->issue(asked.data(), asked.size(), h_ple_raw_);
-        std::string err;
-        if (!ple_reader_->collect(tk, err))
-            throw std::runtime_error("qwen4: the direct PLE table read failed: " + err);
     }
     auto dequant_tok = [&](int t) {
         const int64_t* idx = ple_idx_.data() + (size_t) t * (size_t) ple_n_heads_;
@@ -3481,14 +3546,24 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     }
 }
 
+void Qwen4::prefetch_mtp_token(int32_t token) {
+    if (ple_join_ && direct_cache_active_ && !in_read_ && !rows_of_ && prefer_mtp_gpu_pick() &&
+        token >= 0 && token < n_vocab_ && pos_ < opt_.max_context)
+        ple_read_ahead(token, pos_);
+}
+
 void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
     if (!ple_direct_ || !ple_ahead_ || rows_of_ || ple_ahead_raw_.empty()) return;
     const int64_t at = pos - pos_;
     if (at < 0 || at >= kPleAhead) return;   // (the window's first kPleAhead tokens only)
     const int i = (int) at;
     if (i == 0) {   // a new window: whatever the last round asked for has been taken or is not wanted
+        if (ple_join_ && ple_ahead_n_ == 1 && ple_ahead_pos_ == pos && ple_ahead_seq_ == bound_ &&
+            ple_ahead_tok_[0] == (image_at(pos) ? ple_img_ : token)) return;
         ple_drain_ahead();
         ple_ahead_next_ = 0;
+        ple_ahead_pos_ = pos;
+        ple_ahead_seq_ = bound_;
     }
     // the window's tokens in order, from its first: the rows of each need the two before it
     if (i != ple_ahead_next_ || ple_ahead_n_ >= kPleAhead) return;
@@ -3521,6 +3596,7 @@ void Qwen4::ple_read_ahead(int32_t token, int64_t pos) {
         }
     }
     uint8_t* land = ple_ahead_raw_.data() + (size_t) ple_ahead_n_ * (size_t) ple_n_heads_ * ple_row_bytes_;
+    if (ple_join_) std::copy_n(asked, ple_n_heads_, ple_ahead_ids_[ple_ahead_n_]);
     ple_ahead_tk_[ple_ahead_n_++] = ple_reader_->issue(asked, (size_t) ple_n_heads_, land);
 }
 
@@ -4000,6 +4076,12 @@ bool Qwen4::open_ple_reader(size_t cache_rows, bool after_placement) {
     if (after_placement)
         h_ple_raw_ = (uint8_t*) hmalloc((size_t) rows_ * (size_t) ple_n_heads_ * ple_row_bytes_,
                                         "pinned PLE table rows");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const char* join = std::getenv("STRATA_POLY_Q4_PLE_JOIN");
+    ple_join_ = ple_ahead_ && join && std::strcmp(join, "1") == 0 && ple_n_heads_ <= 64 &&
+                !opt_.batch && !split_;
+    if (ple_join_) std::fprintf(stderr, "strata-poly: Qwen4 joined PLE reads enabled\n");
+#endif
     ple_reader_ = std::move(reader);
     ple_direct_ = true;
     drop_ple_mmap_pages(ple_table_, ple_table_bytes_);
@@ -9313,7 +9395,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
 
 // ---- 4-Stream MTP Draft Block (blk.40) ----
 
-void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool synced_metal) {
+void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, int n, bool single_draft) {
     const size_t e = (size_t) n_embd_;
 #if defined(STRATA_GPU_METAL)
     bool used_gpu_embed = false;
@@ -9329,7 +9411,7 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
         }
         if (ok) {
             int32_t* direct_tid =
-                (synced_metal && n < kStageRows) ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
+                (single_draft && n < kStageRows) ? static_cast<int32_t*>(gpu::host_view(d_tok_ids_)) : nullptr;
             if (direct_tid) {
                 std::memcpy(direct_tid, tokens, (size_t) n * sizeof(int32_t));
             } else {
@@ -9353,13 +9435,17 @@ void Qwen4::draft_input_q4(const int32_t* tokens, int64_t row, const float* h, i
         }
     }
     if (!used_gpu_embed) {
-    float* direct_cur = (synced_metal && n < kStageRows) ? static_cast<float*>(gpu::host_view(cur_)) : nullptr;
+    float* direct_cur = (single_draft && n < kStageRows) ? static_cast<float*>(gpu::host_view(cur_)) : nullptr;
 #else
-    (void) synced_metal;
+    (void) single_draft;
     float* direct_cur = nullptr;
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (mega_graph_ && d_tok_embd_ && d_tok_one_ && h_tok_one_ && n == 1 && !image_at(row)) {
+    if (single_draft && n == 1 && h_direct_draft_ && direct_cache_active_) {
+        // The final sync in draft() releases this row before the next guess.
+        input(tokens[0], row, h_direct_draft_);
+        copy2(h_direct_draft_, cur_, n_embd_, nullptr, nullptr, 0, st_);
+    } else if (mega_graph_ && d_tok_embd_ && d_tok_one_ && h_tok_one_ && n == 1 && !image_at(row)) {
         if (tokens[0] < 0 || tokens[0] >= n_vocab_) throw std::runtime_error("a token id is outside the vocabulary");
         *h_tok_one_ = tokens[0];
         ck(cudaMemcpyAsync(d_tok_one_, h_tok_one_, sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)), "mega tok_one");
@@ -9498,11 +9584,11 @@ void Qwen4::draft_step(int32_t token, int i) {
     mtp_draw_slot_ = i;
 #endif
     ple_read_ahead(token, pos_ + i);   // the next window's rows of this token, read while the guesses are drafted
-    draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*synced_metal=*/true);
+    draft_input_q4(&token, pos_ + i, i == 0 ? hn_ : own, 1, /*single_draft=*/true);
     block_attend(pos_ + i, 1);
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, xq_, gr_inj_ffn_, 1);
-    moe_router(L, 1);
 #if defined(STRATA_GPU_METAL)
+    moe_router(L, 1);
     const bool draft_bell = !all_cached() && bell_on(1) && card_moe(1) && L.card != 0 &&
                             metal_bell_slots_ >= 1 &&
                             kernels::native_mmvq_ids_supported((int) L.gu_type) &&
@@ -9540,11 +9626,15 @@ void Qwen4::draft_step(int32_t token, int i) {
 #else
     // A fully resident trunk can skip the host router copy even outside the mega graph.
     // Use the draft layer's own GPU capabilities, which can differ from the trunk's.
-    const bool draft_card = (mega_graph_ || !router_rows_to_host(1)) &&
-                            all_cached() && card_moe(1) && L.card != 0 &&
+    // Direct decoding keeps the draft layer in the same GPU-owned table.
+    const bool draft_card = (direct_cache_active_ || (all_cached() && (mega_graph_ || !router_rows_to_host(1)))) &&
+                            card_moe(1) && L.card != 0 &&
                             kernels::native_mmvq_ids_supported((int) L.gu_type) &&
                             kernels::native_mmvq_ids_supported((int) L.u_type) &&
                             kernels::native_mmvq_ids_supported((int) L.d_type);
+    const bool device_router = h_direct_draft_ && direct_cache_active_ && draft_card;
+    if (device_router) router_scores(L, 1);
+    else moe_router(L, 1);
 #endif
     {
         if (!draft_card) ck(cudaEventRecord((cudaEvent_t) ev_, cs(st_)), "router");
@@ -9554,7 +9644,7 @@ void Qwen4::draft_step(int32_t token, int i) {
             bool record_router = draft_card;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
             // The host fallback must see this token's scores and hidden state.
-            if (!router_rows_to_host(1)) {
+            if (device_router || !router_rows_to_host(1)) {
                 copy2(rl_, h_rl_, n_expert_, xn_, h_x_, n_embd_, st_);
                 record_router = true;
             }
@@ -9758,6 +9848,7 @@ bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_
 }
 
 void Qwen4::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeliest* out) {
+    if (out && direct_cache_active_) return_decode_slots();   // the batched draft path uses host slots
     if (n <= 0) return;
     Layer& L = layers_[(size_t) n_layer_];
     Block& B = blocks_[(size_t) n_layer_];

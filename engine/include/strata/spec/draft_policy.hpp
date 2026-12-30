@@ -207,6 +207,8 @@ public:
     /// Full-VRAM prior shape: when every routed expert is resident in VRAM, wider verify windows avoid the partial-cache
     /// CPU offload cliff (~+8%/token prior instead of +35%/token).  Off by default (byte-identical partial-cache path).
     void set_all_cached(bool all_cached) { all_cached_ = all_cached; }
+    // Serial Auto compares lookup with MTP using this session's timings.
+    void set_measured_prices() { measured_prices_ = true; }
     bool all_cached() const { return all_cached_; }
 
     /// Fixed costs for `bucket` (round ms of the windows of 1..n rows): they replace whatever was measured, and from now on no round time
@@ -323,6 +325,7 @@ private:
     double rounds_ = 0;                                    // rounds observed so far
     bool robust_ = false;
     bool all_cached_ = false;                              // set_all_cached: flatter full-VRAM initial prior shape
+    bool measured_prices_ = false;
     bool fixed_ = false;                                   // set_fixed_costs: no round time changes a cost
     bool learning_ = false;                                // set_learning: round times also go to learner_
     double busy_age_ = -1.0;                               // set_busy_age
