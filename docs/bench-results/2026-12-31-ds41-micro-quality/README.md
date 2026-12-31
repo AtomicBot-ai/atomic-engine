@@ -16,6 +16,8 @@ A loss is a correct Full answer that B40 got wrong. A gain is the reverse. Diffe
 
 ![Paired MMLU-Pro and HumanEval scores, including a separate check with missing imports restored](quality.png)
 
+**[Follow-up with reasoning enabled](reasoning/README.md)** · On 100 of the same questions with a 2,048-token budget, Full scored 81/100 and B40 scored 66/100. In 14 of the 15 losses, B40 ran out of tokens before giving a final answer. This separate experiment does not change the scores above.
+
 ## MMLU-Pro
 
 We asked for one uppercase letter with a limit of eight output tokens. After seeing the first 280 pairs, we extended the same sampling order across all 14 subjects. Each question counts once.

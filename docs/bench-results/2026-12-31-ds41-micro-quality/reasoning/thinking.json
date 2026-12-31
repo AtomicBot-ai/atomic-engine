@@ -1,0 +1,105 @@
+{
+  "full_chat": {
+    "correct": 62,
+    "cutoffs": 0,
+    "invalid_stops": 3,
+    "closed_reasoning": 0,
+    "mean_tokens": 27.01,
+    "mean_reasoning": 0,
+    "mean_seconds": 2.64
+  },
+  "full_thinking": {
+    "correct": 81,
+    "cutoffs": 10,
+    "invalid_stops": 0,
+    "closed_reasoning": 90,
+    "mean_tokens": 473.97,
+    "mean_reasoning": 471.27,
+    "mean_seconds": 11.956
+  },
+  "b40_chat": {
+    "correct": 61,
+    "cutoffs": 1,
+    "invalid_stops": 4,
+    "closed_reasoning": 0,
+    "mean_tokens": 38.81,
+    "mean_reasoning": 0,
+    "mean_seconds": 1.882
+  },
+  "b40_thinking": {
+    "correct": 66,
+    "cutoffs": 24,
+    "invalid_stops": 0,
+    "closed_reasoning": 76,
+    "mean_tokens": 692.9,
+    "mean_reasoning": 690.62,
+    "mean_seconds": 12.871
+  },
+  "b40_chat minus full_chat": {
+    "delta_pp": -1,
+    "losses": 7,
+    "gains": 6,
+    "ci95_pp": [
+      -8.0,
+      6.0
+    ],
+    "mcnemar_exact": 1.0,
+    "both_valid": {
+      "n": 93,
+      "full_chat": 61,
+      "b40_chat": 60
+    }
+  },
+  "b40_thinking minus full_thinking": {
+    "delta_pp": -15,
+    "losses": 15,
+    "gains": 0,
+    "ci95_pp": [
+      -22.0,
+      -9.0
+    ],
+    "mcnemar_exact": 6.103515625e-05,
+    "both_valid": {
+      "n": 76,
+      "full_thinking": 67,
+      "b40_thinking": 66
+    }
+  },
+  "full_thinking minus full_chat": {
+    "delta_pp": 19,
+    "losses": 8,
+    "gains": 27,
+    "ci95_pp": [
+      9.0,
+      29.0
+    ],
+    "mcnemar_exact": 0.001878225477412343,
+    "both_valid": {
+      "n": 88,
+      "full_chat": 56,
+      "full_thinking": 79
+    }
+  },
+  "b40_thinking minus b40_chat": {
+    "delta_pp": 5,
+    "losses": 15,
+    "gains": 20,
+    "ci95_pp": [
+      -5.0,
+      15.0
+    ],
+    "mcnemar_exact": 0.49955983320251107,
+    "both_valid": {
+      "n": 73,
+      "b40_chat": 49,
+      "b40_thinking": 63
+    }
+  },
+  "change in B40 minus Full with thinking": {
+    "delta_pp": -14,
+    "ci95_pp": [
+      -23.0,
+      -5.0
+    ]
+  }
+}
