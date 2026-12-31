@@ -1,0 +1,29 @@
+{
+  "command": [
+    "bin/head/strata-poly",
+    "--model",
+    "weights/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+    "--max-context",
+    "8192",
+    "--serve",
+    "--auto",
+    "--ds41-draft",
+    "weights/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+    "--expert-threads",
+    "16",
+    "--ds41-mode",
+    "b40",
+    "--ds41-no-dynamic-cache",
+    "--ds41-micro",
+    "kit/micro1214-59d18299467d.bin"
+  ],
+  "binary": "25dbf8e7dd59481aaaf1d30017c97ece649bb00cc75d584d2685ecc514f8d9fe",
+  "start": 1798711745.851869,
+  "inputs": "e65bf1c2c2aed6c32a4123c91532867dc8651f9eb4805c6ec623d8046de6ab79",
+  "finish": 1798713240.259468,
+  "profile": [
+    "strata-poly: DS41 Auto mode=b40 threads=16",
+    "DS41_AUTO mode=b40 verify_swap=0",
+    "DS41_CONTEXT_LOADED actual=8192"
+  ]
+}
