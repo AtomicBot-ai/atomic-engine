@@ -167,6 +167,8 @@ Both development builds ran on Windows 11 with a Core i7-14700HX, 64 GB RAM, emb
 
 In a separate RTX 5090 test, dynamic expert caching pushed B40 from **47.40 to 50.84 tokens/s** with identical output tokens on all 32 tasks. These R2 development runs used up to 2,048 output tokens. MICRO can change answers. [Benchmarks and scores](docs/bench-results/2026-12-30-r21/README.md#micro-and-expert-caching)
 
+**How much does MICRO change accuracy?** With the same IQ2_XXS weights on an RTX PRO 6000, Full scored 66.0% and B40 scored 62.7% on 1,000 direct-choice MMLU-Pro questions. On HumanEval the ranking depended on missing Python imports. [Paired scores, answers and reproduction steps](docs/bench-results/2026-12-31-ds41-micro-quality/README.md)
+
 **32K context with DSpark.** The [r21 Linux test](docs/bench-results/2026-12-30-r21/README.md#long-context) on an H100 NVL recovered the exact phrase hidden near the start of a 32,728-token prompt. Let Auto size the context or request `--auto --max-context 32768`. [Get started on Windows or Linux](docs/models/ds41-r2.md)
 
 ### Qwen4 on five NVIDIA systems
