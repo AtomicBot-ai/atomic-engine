@@ -1,0 +1,172 @@
+{
+  "pilot/b40-m": {
+    "command": [
+      "bin/head/strata-poly",
+      "--model",
+      "weights/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+      "--max-context",
+      "8192",
+      "--serve",
+      "--auto",
+      "--ds41-draft",
+      "weights/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+      "--expert-threads",
+      "16",
+      "--ds41-mode",
+      "b40",
+      "--ds41-no-dynamic-cache",
+      "--ds41-micro",
+      "kit/micro1214-59d18299467d.bin"
+    ],
+    "binary": "25dbf8e7dd59481aaaf1d30017c97ece649bb00cc75d584d2685ecc514f8d9fe",
+    "start": 1798703550.5364375,
+    "inputs": "7a69df7f0f3e73ff78ed0c95b98c04416c029d30e34eae2c78c4be104c3c4273",
+    "finish": 1798703985.1803677,
+    "profile": [
+      "strata-poly: DS41 Auto mode=b40 threads=16",
+      "DS41_AUTO mode=b40 verify_swap=0",
+      "DS41_CONTEXT_LOADED actual=8192"
+    ]
+  },
+  "pilot/full-mg": {
+    "command": [
+      "bin/head/strata-poly",
+      "--model",
+      "weights/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+      "--max-context",
+      "8192",
+      "--serve",
+      "--auto",
+      "--ds41-draft",
+      "weights/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+      "--expert-threads",
+      "16",
+      "--ds41-mode",
+      "full",
+      "--ds41-no-dynamic-cache"
+    ],
+    "binary": "25dbf8e7dd59481aaaf1d30017c97ece649bb00cc75d584d2685ecc514f8d9fe",
+    "start": 1798703985.2435763,
+    "inputs": "7a69df7f0f3e73ff78ed0c95b98c04416c029d30e34eae2c78c4be104c3c4273",
+    "finish": 1798704867.8537266,
+    "profile": [
+      "strata-poly: DS41 Auto mode=full threads=16",
+      "DS41_AUTO mode=full verify_swap=0",
+      "DS41_CONTEXT_LOADED actual=8192"
+    ]
+  },
+  "pilot/b40-g": {
+    "command": [
+      "bin/head/strata-poly",
+      "--model",
+      "weights/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+      "--max-context",
+      "8192",
+      "--serve",
+      "--auto",
+      "--ds41-draft",
+      "weights/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+      "--expert-threads",
+      "16",
+      "--ds41-mode",
+      "b40",
+      "--ds41-no-dynamic-cache",
+      "--ds41-micro",
+      "kit/micro1214-59d18299467d.bin"
+    ],
+    "binary": "25dbf8e7dd59481aaaf1d30017c97ece649bb00cc75d584d2685ecc514f8d9fe",
+    "start": 1798704867.9185312,
+    "inputs": "7a69df7f0f3e73ff78ed0c95b98c04416c029d30e34eae2c78c4be104c3c4273",
+    "finish": 1798705036.8477356,
+    "profile": [
+      "strata-poly: DS41 Auto mode=b40 threads=16",
+      "DS41_AUTO mode=b40 verify_swap=0",
+      "DS41_CONTEXT_LOADED actual=8192"
+    ]
+  },
+  "extension/b40-h": {
+    "command": [
+      "bin/head/strata-poly",
+      "--model",
+      "weights/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+      "--max-context",
+      "8192",
+      "--serve",
+      "--auto",
+      "--ds41-draft",
+      "weights/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+      "--expert-threads",
+      "16",
+      "--ds41-mode",
+      "b40",
+      "--ds41-no-dynamic-cache",
+      "--ds41-micro",
+      "kit/micro1214-59d18299467d.bin"
+    ],
+    "binary": "25dbf8e7dd59481aaaf1d30017c97ece649bb00cc75d584d2685ecc514f8d9fe",
+    "start": 1798705940.3332646,
+    "inputs": "b4fb8c6f8689ecb1ff25fd3be645d6849e03f073f144f9fb123d1bcb542a63f2",
+    "finish": 1798706252.2125583,
+    "profile": [
+      "strata-poly: DS41 Auto mode=b40 threads=16",
+      "DS41_AUTO mode=b40 verify_swap=0",
+      "DS41_CONTEXT_LOADED actual=8192"
+    ]
+  },
+  "extension/full-hm": {
+    "command": [
+      "bin/head/strata-poly",
+      "--model",
+      "weights/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+      "--max-context",
+      "8192",
+      "--serve",
+      "--auto",
+      "--ds41-draft",
+      "weights/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+      "--expert-threads",
+      "16",
+      "--ds41-mode",
+      "full",
+      "--ds41-no-dynamic-cache"
+    ],
+    "binary": "25dbf8e7dd59481aaaf1d30017c97ece649bb00cc75d584d2685ecc514f8d9fe",
+    "start": 1798706252.277638,
+    "inputs": "b4fb8c6f8689ecb1ff25fd3be645d6849e03f073f144f9fb123d1bcb542a63f2",
+    "finish": 1798708342.335005,
+    "profile": [
+      "strata-poly: DS41 Auto mode=full threads=16",
+      "DS41_AUTO mode=full verify_swap=0",
+      "DS41_CONTEXT_LOADED actual=8192"
+    ]
+  },
+  "extension/b40-m": {
+    "command": [
+      "bin/head/strata-poly",
+      "--model",
+      "weights/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+      "--max-context",
+      "8192",
+      "--serve",
+      "--auto",
+      "--ds41-draft",
+      "weights/DeepSeek-V4.1-Flash-1214-DSpark.gguf",
+      "--expert-threads",
+      "16",
+      "--ds41-mode",
+      "b40",
+      "--ds41-no-dynamic-cache",
+      "--ds41-micro",
+      "kit/micro1214-59d18299467d.bin"
+    ],
+    "binary": "25dbf8e7dd59481aaaf1d30017c97ece649bb00cc75d584d2685ecc514f8d9fe",
+    "start": 1798708342.3971372,
+    "inputs": "b4fb8c6f8689ecb1ff25fd3be645d6849e03f073f144f9fb123d1bcb542a63f2",
+    "finish": 1798709332.1227043,
+    "profile": [
+      "strata-poly: DS41 Auto mode=b40 threads=16",
+      "DS41_AUTO mode=b40 verify_swap=0",
+      "DS41_CONTEXT_LOADED actual=8192"
+    ]
+  }
+}

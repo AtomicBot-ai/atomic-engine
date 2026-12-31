@@ -1,0 +1,184 @@
+{
+  "MMLU-Pro": {
+    "n": 1000,
+    "losses": 61,
+    "gains": 28,
+    "delta_pp": -3.3,
+    "paired_bootstrap_95_pp": [
+      -5.1,
+      -1.5
+    ],
+    "mcnemar_exact_two_sided": 0.0006102590502807981,
+    "both_correct": 599,
+    "full": {
+      "correct": 660,
+      "accuracy": 66.0,
+      "truncated": 25,
+      "unparsed_stops": 0,
+      "generated": 2150
+    },
+    "b40": {
+      "correct": 627,
+      "accuracy": 62.7,
+      "truncated": 48,
+      "unparsed_stops": 0,
+      "generated": 2288
+    }
+  },
+  "HumanEval": {
+    "n": 164,
+    "losses": 5,
+    "gains": 11,
+    "delta_pp": 3.658536585365854,
+    "paired_bootstrap_95_pp": [
+      -1.2195121951219512,
+      8.536585365853659
+    ],
+    "mcnemar_exact_two_sided": 0.210113525390625,
+    "both_correct": 138,
+    "full": {
+      "correct": 143,
+      "accuracy": 87.1951219512195,
+      "truncated": 0,
+      "unparsed_stops": 0,
+      "generated": 16426
+    },
+    "b40": {
+      "correct": 149,
+      "accuracy": 90.85365853658537,
+      "truncated": 0,
+      "unparsed_stops": 0,
+      "generated": 17174
+    }
+  },
+  "GSM8K": {
+    "n": 100,
+    "losses": 1,
+    "gains": 0,
+    "delta_pp": -1.0,
+    "paired_bootstrap_95_pp": [
+      -3.0,
+      0.0
+    ],
+    "mcnemar_exact_two_sided": 1.0,
+    "both_correct": 97,
+    "full": {
+      "correct": 98,
+      "accuracy": 98.0,
+      "truncated": 0,
+      "unparsed_stops": 0,
+      "generated": 11022
+    },
+    "b40": {
+      "correct": 97,
+      "accuracy": 97.0,
+      "truncated": 0,
+      "unparsed_stops": 0,
+      "generated": 11172
+    }
+  },
+  "HumanEval with imports": {
+    "n": 164,
+    "losses": 5,
+    "gains": 2,
+    "delta_pp": -1.829268292682927,
+    "paired_bootstrap_95_pp": [
+      -4.878048780487805,
+      1.2195121951219512
+    ],
+    "mcnemar_exact_two_sided": 0.453125,
+    "both_correct": 152,
+    "full": {
+      "correct": 157,
+      "accuracy": 95.73170731707317,
+      "truncated": 0,
+      "unparsed_stops": 0,
+      "generated": 16426
+    },
+    "b40": {
+      "correct": 154,
+      "accuracy": 93.90243902439025,
+      "truncated": 0,
+      "unparsed_stops": 0,
+      "generated": 17174
+    }
+  },
+  "MMLU-Pro pilot": {
+    "n": 280,
+    "losses": 15,
+    "gains": 10,
+    "delta_pp": -1.7857142857142858,
+    "paired_bootstrap_95_pp": [
+      -5.357142857142857,
+      1.7857142857142858
+    ],
+    "mcnemar_exact_two_sided": 0.42435622215270996,
+    "both_correct": 171,
+    "full": {
+      "correct": 186,
+      "accuracy": 66.42857142857143,
+      "truncated": 7,
+      "unparsed_stops": 0,
+      "generated": 602
+    },
+    "b40": {
+      "correct": 181,
+      "accuracy": 64.64285714285714,
+      "truncated": 12,
+      "unparsed_stops": 0,
+      "generated": 632
+    }
+  },
+  "MMLU-Pro extension": {
+    "n": 720,
+    "losses": 46,
+    "gains": 18,
+    "delta_pp": -3.888888888888889,
+    "paired_bootstrap_95_pp": [
+      -6.111111111111111,
+      -1.8055555555555556
+    ],
+    "mcnemar_exact_two_sided": 0.0006173782640671298,
+    "both_correct": 428,
+    "full": {
+      "correct": 474,
+      "accuracy": 65.83333333333333,
+      "truncated": 18,
+      "unparsed_stops": 0,
+      "generated": 1548
+    },
+    "b40": {
+      "correct": 446,
+      "accuracy": 61.94444444444444,
+      "truncated": 36,
+      "unparsed_stops": 0,
+      "generated": 1656
+    }
+  },
+  "MMLU-Pro both stopped": {
+    "n": 945,
+    "losses": 49,
+    "gains": 26,
+    "delta_pp": -2.433862433862434,
+    "paired_bootstrap_95_pp": [
+      -4.232804232804233,
+      -0.6349206349206349
+    ],
+    "mcnemar_exact_two_sided": 0.010582117051705276,
+    "both_correct": 599,
+    "full": {
+      "correct": 648,
+      "accuracy": 68.57142857142857,
+      "truncated": 0,
+      "unparsed_stops": 0,
+      "generated": 1890
+    },
+    "b40": {
+      "correct": 625,
+      "accuracy": 66.13756613756614,
+      "truncated": 0,
+      "unparsed_stops": 0,
+      "generated": 1890
+    }
+  }
+}

@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the PolyStrata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 229 folders and 3 loose files, 3849 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 230 folders and 3 loose files, 3875 files in all.
 
 
 ## 2026-09
@@ -255,6 +255,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-30-qwen4-deterministic-prefill](2026-12-30-qwen4-deterministic-prefill/) | Deterministic Qwen4 prefill on RTX 4070 Laptop | 12 |
 | [2026-12-30-qwen4-repeat](2026-12-30-qwen4-repeat/) | Qwen4 at temperature zero on RTX 4070 Laptop | 13 |
 | [2026-12-30-r21](2026-12-30-r21/) | atomic-engine r21 benchmark notes | 5 |
+| [2026-12-31-ds41-micro-quality](2026-12-31-ds41-micro-quality/) | DeepSeek V4.1 Flash 1214 quality with MICRO B40 vs Full | 26 |
 
 ## Loose files
 
