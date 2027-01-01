@@ -44798,6 +44798,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_DS41_FULL_SIX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/dsv41_rl40_test.cpp",
+     "line": 26,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "",
+   "note": "Internal six-expert control set by --ds41-mode full or Auto without MICRO. The RL40 host test checks this flag.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_DS41_HOT_LIST",
    "backends": [
     "cuda-hip"
@@ -44909,14 +44937,26 @@
    ],
    "reads": [
     {
+     "file": "engine/src/poly/dsv41_auto.hpp",
+     "line": 76,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/poly/dsv41_prefill_batch.hpp",
      "line": 73,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
+     "file": "engine/src/poly/dsv41_rl40_test.cpp",
+     "line": 28,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/poly/engine.cpp",
-     "line": 14418,
+     "line": 14420,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -44959,6 +44999,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/poly/dsv41_auto.hpp",
+     "line": 75,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/poly/dsv41_prefill_batch.hpp",
      "line": 64,
      "backend": "cuda-hip",
@@ -44996,6 +45042,12 @@
     "cuda-hip"
    ],
    "reads": [
+    {
+     "file": "engine/src/poly/dsv41_auto.hpp",
+     "line": 77,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
     {
      "file": "engine/src/poly/dsv41_prefill_batch.hpp",
      "line": 72,
