@@ -19,6 +19,10 @@ class Ds41MicroPredictor {
     };
     static_assert(sizeof(Parameters) == 145837 * sizeof(float));
     Parameters p;
+    struct Adapter {
+        float w[8][8], bias[8], out[8], offset;
+    } adapter{};
+    static_assert(sizeof(Adapter) == 81 * sizeof(float));
 
     template<size_t N, size_t M>
     static void linear(const float* x, const float (&w)[N][M], const float (&bias)[M],
@@ -73,6 +77,7 @@ class Ds41MicroPredictor {
     }
 
     const std::array<float, 40> cutoffs_;
+    bool rl40_ = false;
 
 public:
     float threshold(int il) const {
@@ -89,6 +94,27 @@ public:
                         std::fread(&p, 1, sizeof(p), f) == sizeof(p) && std::fgetc(f) == EOF && !std::ferror(f);
         std::fclose(f);
         if (!ok) throw std::runtime_error("DS41 predictor format");
+    }
+
+    // Upgrade only the verified stock companion. Manual and custom heads keep
+    // the original predictor, even when they use the B40 cutoff.
+    bool select_builtin_rl40();
+    bool rl40() const { return rl40_; }
+
+    template<class Layers>
+    static bool rl40_layout(const Layers& layers) {
+        // The calibrated 1214 IQ2_XXS mix. Check actual GGUF matrix types,
+        // including split gate/up, independently of the model filename.
+        int iq1 = 0, xxs = 0, xs = 0;
+        for (int il = 0; il < 40; ++il) {
+            const auto& l = layers[il];
+            for (auto type : {l.gu_type, l.u_type, l.d_type}) {
+                iq1 += type == 29;
+                xxs += type == 16;
+                xs += type == 17;
+            }
+        }
+        return iq1 == 60 && xxs == 42 && xs == 18;
     }
 
     // RD03 stored the input as BF16, then the normalized sketch as FP16.
@@ -112,9 +138,92 @@ public:
         float error[20];
     };
 
+    struct Candidates {
+        float score[6];
+        unsigned mask[6];
+        int k;
+    };
+
+    struct Record {
+        int ids[6];
+        int k;
+        float risk;
+        unsigned mask;
+    };
+
+    // The last tile is provisional. Its successor starts exactly after
+    // the kept prefix. Take only that prefix's final input row.
+    struct History {
+        Record tile[40][64];
+        int base[40]{}, rows[40]{};
+        const void* owner = nullptr;
+        unsigned request = 0, reads = 0, changed = 0, rewinds = 0, resets = 0;
+        void report() const {
+            if (owner) std::fprintf(stderr,
+                "DS41_MM_STATS request=%u reads=%u changed=%u rollbacks=%u cold=%u\n",
+                request, reads, changed, rewinds, resets);
+        }
+        ~History() { report(); }
+        Record* begin(const void* engine, unsigned req, int il, int pos, int n, Record& prev) {
+            if (owner != engine || request != req || (!il && !pos)) {
+                report();
+                owner = engine;
+                request = req;
+                reads = changed = rewinds = resets = 0;
+                std::fill_n(rows, 40, 0);
+            }
+            const int kept = pos - base[il];
+            if (kept > 0 && kept <= rows[il]) {
+                prev = tile[il][kept - 1];
+                rewinds += !il && kept < rows[il];
+            } else {
+                prev.k = -1;  // cold start, including any missing or restored prefix
+                ++resets;
+            }
+            base[il] = pos;
+            rows[il] = n;
+            return tile[il];
+        }
+    };
+
+    unsigned adjust(const Candidates& c, int il, const int* ids, const float* weights,
+                    const Record& prev, Record& next, History& history) const {
+        // Store the uncorrected B40 decision and predicted risk, never a label.
+        std::copy_n(ids, 6, next.ids);
+        next.k = c.k;
+        next.risk = c.score[c.k];
+        next.mask = c.mask[c.k];
+        if (prev.k < 0) return next.mask;
+        ++history.reads;
+        int overlap = 0, repeated = 0;
+        for (int i = 0; i < 6; ++i) for (int j = 0; j < 6; ++j)
+            if (ids[i] == prev.ids[j]) {
+                ++overlap;
+                repeated += int((prev.mask >> j) & 1u);
+            }
+        const float x[8] = {
+            (prev.k - 2.5f)*.6f, (prev.risk - .25f)*8.f,
+            overlap*.5f - .5f, repeated - .5f,
+            (c.k - 2.5f)*.6f, (next.risk - .25f)*8.f,
+            (il - 19.5f)/12.f, (*std::max_element(weights, weights + 6) - .5f)*3.f
+        };
+        float z = adapter.offset;
+        for (int h = 0; h < 8; ++h) {
+            float a = adapter.bias[h];
+            for (int j = 0; j < 8; ++j) a += x[j]*adapter.w[h][j];
+            z += adapter.out[h]*std::max(0.f, a);
+        }
+        if (!std::isfinite(z)) throw std::logic_error("DS41 memory score");
+        const float delta = std::clamp(z, -.03f, .03f);
+        int k = 5;
+        while (k && c.score[k] + delta > threshold(il)) --k;
+        history.changed += k != c.k;
+        return c.mask[k];
+    }
+
     // Bit k refers to the original router position. No reordering or rescaling.
     unsigned omit(const float* s, int il, const int* ids, const float* weights,
-                  Options* options = nullptr) const {
+                  Options* options = nullptr, Candidates* row = nullptr) const {
         const float limit = threshold(il);
         float features[90], a[96], b[64], c[21];
         linear(s, p.proj, p.pb, features);
@@ -150,6 +259,22 @@ public:
         }
         if (!std::isfinite(q[63])) throw std::runtime_error("DS41 predictor nonfinite");
         const float denom = std::max(.02f, q[63]);
+        if (row) {
+            row->score[0] = 0;
+            row->mask[0] = 0;
+            row->k = 0;
+            std::fill_n(row->score + 1, 5, 1.e30f);
+            for (unsigned m = 1; m < 63; ++m) {
+                const unsigned j = count[m];
+                const float e = std::sqrt(std::max(q[m], 1.e-10f) / denom);
+                if (e < row->score[j]) {
+                    row->score[j] = e;
+                    row->mask[j] = m;
+                }
+            }
+            for (int j = 1; j <= 5; ++j) if (row->score[j] <= limit) row->k = j;
+            return row->mask[row->k];
+        }
         unsigned best = 0;
         float best_err = 0;
         if (options) options->size = 0;

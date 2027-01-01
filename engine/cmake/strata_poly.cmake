@@ -462,6 +462,18 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   if(STRATA_ENABLE_CUDA AND STRATA_CPU_X86)
     target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_DS41_R2_CUDA=1)
     target_compile_definitions(strata_poly_kernels PUBLIC STRATA_DS41_R2_CUDA=1)
+    set(_rl40_head "${CMAKE_CURRENT_SOURCE_DIR}/src/poly/dsv41_rl40.bin")
+    set(_rl40_inc "${CMAKE_CURRENT_BINARY_DIR}/dsv41_rl40.inc")
+    set(_rl40_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/dsv41_rl40.cmake")
+    add_custom_command(OUTPUT "${_rl40_inc}"
+      COMMAND "${CMAKE_COMMAND}" "-DHEAD=${_rl40_head}" "-DOUT=${_rl40_inc}" -P "${_rl40_script}"
+      DEPENDS "${_rl40_head}" "${_rl40_script}" VERBATIM)
+    set(_rl40_hash "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-llama/vendor/hash")
+    set_source_files_properties("${_rl40_hash}/sha256/sha256.c" PROPERTIES LANGUAGE CXX)
+    add_library(strata_ds41_rl40 STATIC src/poly/dsv41_rl40.cpp "${_rl40_inc}" "${_rl40_hash}/sha256/sha256.c")
+    target_include_directories(strata_ds41_rl40 PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${_rl40_hash}")
+    # All consumers compiling engine.cpp with R2 support need the predictor.
+    target_link_libraries(strata_poly_kernels INTERFACE strata_ds41_rl40)
   endif()
   option(STRATA_POLY_NEMOCHONK "Enable experimental NemoChonk Nano text inference (CUDA)" OFF)
   if(STRATA_POLY_NEMOCHONK)
@@ -697,6 +709,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                    ${_strata_gpu_include_directories})
   target_link_libraries(poly_dsv4_test PRIVATE ${_strata_gpu_runtime_target})
   if(STRATA_ENABLE_CUDA AND STRATA_CPU_X86)
+    # Manual host regression with the original MICRO companion (no model or GPU).
+    add_executable(poly_dsv41_rl40_test EXCLUDE_FROM_ALL src/poly/dsv41_rl40_test.cpp)
+    target_link_libraries(poly_dsv41_rl40_test PRIVATE strata_ds41_rl40)
     add_executable(poly_dsv41_context_test src/poly/dsv41_context_test.cpp)
     target_include_directories(poly_dsv41_context_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME poly_dsv41_context_test COMMAND poly_dsv41_context_test)

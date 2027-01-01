@@ -17,6 +17,8 @@ namespace strata::poly {
 struct Ds41Auto {
     std::vector<std::string> args;
     std::vector<char*> pointers;
+    // The R2 process serves a single model. Set once before any worker starts.
+    inline static bool rl40_candidate = false;
     int requested_context = 0;  // omitted, never a valid CLI value
 
     static void preset(const std::string& name, const std::string& value) {
@@ -68,6 +70,11 @@ struct Ds41Auto {
         }
         if (!serve || draft.empty())
             throw std::invalid_argument("DeepSeek 1214 requires --serve --auto --model FIRST.gguf --ds41-draft DSpark.gguf");
+        // Core 0.26.11 passes the pinned B40 companion without a manual mode.
+        const bool auto_micro = mode == "auto" && !micro.empty() &&
+            !std::getenv("STRATA_POLY_DS41_MICRO_HEAD") &&
+            !std::getenv("STRATA_POLY_DS41_MICRO_CAP") &&
+            !std::getenv("STRATA_POLY_DS41_MICRO_PHASE");
         if (mode == "auto") mode = micro.empty() ? "full" : "b40";
         if (mode != "full" && ((mode != "b35" && mode != "b40") || micro.empty()))
             throw std::invalid_argument("DS41 expects full or b35/b40 with --ds41-micro");
@@ -127,6 +134,7 @@ struct Ds41Auto {
             set("VERIFY_SWAP_MAX","16");
             set("VERIFY_SWAP_TOTAL","256");
         }
+        rl40_candidate = auto_micro;
         args = {argv[0], "--model", model, "--serve", "--no-graphs",
                 "--threads", std::to_string(workers), "--window", "6", "--no-gpu-experts", "--no-pool-uncached",
                 "--prompt-batch", "64", "--stage-mib", "40", "--stage-read-mib", "0",

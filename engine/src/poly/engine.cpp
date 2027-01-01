@@ -133,6 +133,7 @@ inline constexpr size_t kPolyMaxKernelStackBytes = 0;
 #endif
 #ifdef STRATA_DS41_R2_CUDA
 #include <condition_variable>
+#include "dsv41_auto.hpp"
 #include "dsv41_micro_predictor.hpp"
 #endif
 #if defined(__APPLE__)
@@ -14415,12 +14416,24 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
         if (full_six) micro_kept = 6 * m;
         if (head_path && !full_six) {
             const auto begin = Clock::now();
-            static const Ds41MicroPredictor head(head_path, std::getenv("STRATA_POLY_DS41_MICRO_CAP"));
+            static const auto predictor = [&] {
+                auto h = std::make_unique<Ds41MicroPredictor>(head_path, std::getenv("STRATA_POLY_DS41_MICRO_CAP"));
+                if (Ds41Auto::rl40_candidate && Ds41MicroPredictor::rl40_layout(layers_))
+                    h->select_builtin_rl40();
+                std::fprintf(stderr, "DS41_MICRO source=%s cutoff=%.16f\n",
+                             h->rl40() ? "builtin-rl40" : "external", double(h->threshold(0)));
+                return h;
+            }();
+            const auto& head = *predictor;
             constexpr char hex[] = "0123456789abcdef";
             char masks[2 * max_route_rows + 1]{};
-            // One predictor per row. Only the serving thread updates counters and traces.
+            // Per-row writes only. The serving thread owns history after the join.
+            Ds41MicroPredictor::Candidates candidates[64];
             const auto one_mask = [&](int r) {
-                omit[r]=Ds41Phase::mask(head,h_x_ + size_t(r) * e_row,il,ids_of[r],w_of[r]);
+                float sketch[256];
+                head.sketch(h_x_ + size_t(r) * e_row, sketch);
+                omit[r] = head.omit(sketch, il, ids_of[r], w_of[r], nullptr,
+                                    head.rl40() ? candidates + r : nullptr);
             };
             if (parallel_head && workers_ && m >= 2) {
                 static const bool logged=[] {
@@ -14430,8 +14443,8 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
                 (void)logged;
                 if (combined_route) {
                     // Same per-row route() as route_host_batch's spread path.
-                    // The mask needs only this row. A single pool join publishes
-                    // all IDs, weights and masks before counters or dispatch.
+                    // A single pool join publishes the independent candidates
+                    // before the serving thread applies lag-one memory.
                     static const bool logged_sync=[] {
                         std::fprintf(stderr,"DS41_ROUTE_SYNC active=1\n");
                         return true;
@@ -14455,8 +14468,16 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
             } else {
                 for (int r=0; r<m; ++r) one_mask(r);
             }
+            if (head.rl40()) {
+                static thread_local Ds41MicroPredictor::History history;
+                Ds41MicroPredictor::Record prev{};
+                auto* records = history.begin(this, memory->request, il, int(pos_), m, prev);
+                for (int r = 0; r < m; ++r)
+                    omit[r] = head.adjust(candidates[r], il, ids_of[r], w_of[r],
+                                          r ? records[r-1] : prev, records[r], history);
+            }
             for (int r = 0; r < m; ++r) {
-                const unsigned mask=omit[r];
+                const unsigned mask = omit[r];
                 if (!rd10_light) {
                     masks[2 * r] = hex[mask >> 4];
                     masks[2 * r + 1] = hex[mask & 15];
